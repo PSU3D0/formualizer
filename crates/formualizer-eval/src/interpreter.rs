@@ -1060,7 +1060,7 @@ impl<'a> Interpreter<'a> {
             ASTNodeType::BinaryOp { op, left, right } if *op == BinaryOperator::Range => {
                 let lref = self.evaluate_ast_as_reference(left)?;
                 let rref = self.evaluate_ast_as_reference(right)?;
-                crate::reference::combine_references(&lref, &rref)
+                self.combine_range_operands(lref, rref)
             }
             ASTNodeType::UnaryOp { op, expr } if *op == UnaryOperator::Spill => {
                 self.ast_spill_reference(expr)
@@ -1185,7 +1185,7 @@ impl<'a> Interpreter<'a> {
                     self.evaluate_arena_ast_as_reference(*left_id, data_store, sheet_registry)?;
                 let rref =
                     self.evaluate_arena_ast_as_reference(*right_id, data_store, sheet_registry)?;
-                crate::reference::combine_references(&lref, &rref)
+                self.combine_range_operands(lref, rref)
             }
             AstNodeData::UnaryOp { operator, expr_id } if *operator == UnaryOperator::Spill => {
                 self.arena_spill_reference(*expr_id, data_store, sheet_registry)
@@ -1193,6 +1193,40 @@ impl<'a> Interpreter<'a> {
             _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                 .with_message("Expression cannot be used as a reference")),
         }
+    }
+
+    /// The bounding range of `a:b`. A defined name as an endpoint stands for
+    /// the cell or range it refers to (`Start:End`, `Start:B9`), and an
+    /// endpoint without a sheet is on the formula's sheet.
+    fn combine_range_operands(
+        &self,
+        a: ReferenceType,
+        b: ReferenceType,
+    ) -> Result<ReferenceType, ExcelError> {
+        let resolve = |r: ReferenceType| match &r {
+            ReferenceType::NamedRange(name) if !self.has_local_name(name) => self
+                .context
+                .named_reference(name, self.current_sheet)
+                .unwrap_or(r),
+            _ => r,
+        };
+        let (mut a, mut b) = (resolve(a), resolve(b));
+        fn sheet_of(r: &mut ReferenceType) -> Option<&mut Option<String>> {
+            match r {
+                ReferenceType::Cell { sheet, .. } | ReferenceType::Range { sheet, .. } => {
+                    Some(sheet)
+                }
+                _ => None,
+            }
+        }
+        let current = self.current_sheet.to_string();
+        if let (Some(sa), Some(sb)) = (sheet_of(&mut a), sheet_of(&mut b))
+            && sa.is_some() != sb.is_some()
+        {
+            sa.get_or_insert_with(|| current.clone());
+            sb.get_or_insert(current);
+        }
+        crate::reference::combine_references(&a, &b)
     }
 
     /// The anchor a spill operand names: a single-cell reference or a name,
@@ -2125,7 +2159,7 @@ impl<'a> Interpreter<'a> {
                         data_store,
                         sheet_registry,
                     )?;
-                    return match crate::reference::combine_references(&lref, &rref) {
+                    return match self.combine_range_operands(lref, rref) {
                         Ok(_r) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                             ExcelError::new(ExcelErrorKind::Ref).with_message(
                                 "Reference produced by ':' cannot be used directly as a value",
@@ -2738,7 +2772,7 @@ impl<'a> Interpreter<'a> {
         if op == BinaryOperator::Range {
             let left_ref = self.evaluate_ast_as_reference(left_node)?;
             let right_ref = self.evaluate_ast_as_reference(right_node)?;
-            return match crate::reference::combine_references(&left_ref, &right_ref) {
+            return match self.combine_range_operands(left_ref, right_ref) {
                 Ok(_) => Err(ExcelError::new(ExcelErrorKind::Ref)
                     .with_message("Reference produced by ':' cannot be used directly as a value")),
                 Err(error) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),

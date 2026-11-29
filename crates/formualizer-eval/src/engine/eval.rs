@@ -20391,6 +20391,33 @@ impl<R> crate::traits::EvaluationContext for Engine<R>
 where
     R: EvaluationContext,
 {
+    fn named_reference(&self, name: &str, current_sheet: &str) -> Option<ReferenceType> {
+        use crate::engine::named_range::NamedDefinition;
+        let sheet = self.graph.sheet_id(current_sheet)?;
+        match &self.graph.resolve_name_entry(name, sheet)?.definition {
+            NamedDefinition::Cell(cell) => Some(ReferenceType::Cell {
+                sheet: Some(self.graph.sheet_name(cell.sheet_id).to_string()),
+                row: cell.coord.row() + 1,
+                col: cell.coord.col() + 1,
+                row_abs: true,
+                col_abs: true,
+            }),
+            NamedDefinition::Range(range) if range.start.sheet_id == range.end.sheet_id => {
+                Some(ReferenceType::Range {
+                    sheet: Some(self.graph.sheet_name(range.start.sheet_id).to_string()),
+                    start_row: Some(range.start.coord.row() + 1),
+                    start_col: Some(range.start.coord.col() + 1),
+                    end_row: Some(range.end.coord.row() + 1),
+                    end_col: Some(range.end.coord.col() + 1),
+                    start_row_abs: true,
+                    start_col_abs: true,
+                    end_row_abs: true,
+                    end_col_abs: true,
+                })
+            }
+            _ => None,
+        }
+    }
     fn named_binding_presence(&self, name: &str, current_sheet: &str) -> Option<bool> {
         let sheet = self.graph.sheet_id(current_sheet)?;
         if self.graph.resolve_name_entry(name, sheet).is_some() {

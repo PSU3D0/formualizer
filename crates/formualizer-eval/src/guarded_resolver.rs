@@ -385,6 +385,15 @@ impl<R: EvaluationContext> EvaluationContext for GuardedResolver<R> {
             || self.inner.locale(),
         )
     }
+    fn named_reference(&self, name: &str, current_sheet: &str) -> Option<ReferenceType> {
+        let label = Label("named_reference", Some(name));
+        external_callbacks::optional_callback(
+            &self.callbacks,
+            label,
+            || FALLBACK.named_reference(name, current_sheet),
+            || self.inner.named_reference(name, current_sheet),
+        )
+    }
     fn named_binding_presence(&self, _name: &str, _current_sheet: &str) -> Option<bool> {
         let label = Label("named_binding_presence", Some(_name));
         external_callbacks::optional_callback(
