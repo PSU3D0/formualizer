@@ -1145,6 +1145,29 @@ mod tests {
     }
 
     #[test]
+    fn a_named_month_fixes_the_order_where_numbers_would_not() {
+        // Day and month both 12 or under: numerically ambiguous, so the
+        // numeric form follows the parser's fixed month/day/year order, while
+        // a named month reads the same under either locale order.
+        assert_eq!(parse_excel_date_text("05/03/2023"), Some(date(2023, 5, 3)));
+        assert_eq!(
+            parse_excel_date_text("05 March 2023"),
+            Some(date(2023, 3, 5))
+        );
+        assert_eq!(parse_excel_date_text("05 Mar 23"), Some(date(2023, 3, 5)));
+        assert_eq!(
+            parse_excel_date_text("March 05, 2023"),
+            Some(date(2023, 3, 5))
+        );
+        // A day above 12 written first is not a month/day/year date.
+        assert_eq!(parse_excel_date_text("28/02/2023"), None);
+        assert_eq!(
+            parse_excel_date_text("28 February 2023"),
+            parse_excel_date_text("02/28/2023")
+        );
+    }
+
+    #[test]
     fn day_month_name_year_rejects_what_excel_rejects() {
         for text in [
             "31 February 2023",
