@@ -532,8 +532,8 @@ fn workbook_profile_admits_sparse_declared_and_actual_grid_corners() {
 }
 
 #[test]
-fn source_iteration_requires_verified_state_or_explicit_cold_start() {
-    use formualizer_workbook::{CalculationDeferredReason, IoError, SourceIterationInitialState};
+fn source_iteration_uses_saved_cache_unless_cold_start_is_selected() {
+    use formualizer_workbook::SourceIterationInitialState;
     let mut p = single("A1+1", "<v>5</v>");
     let workbook = p.get_mut("xl/workbook.xml").unwrap();
     *workbook = workbook.replace(
@@ -541,13 +541,26 @@ fn source_iteration_requires_verified_state_or_explicit_cold_start() {
         "<calcPr iterate=\"1\" iterateCount=\"1\" iterateDelta=\"0.001\"/></workbook>",
     );
     let input = pack(&p);
-    assert!(matches!(
-        recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()),
-        Err(IoError::CalculationDeferred {
-            reason: CalculationDeferredReason::IterativeInitialStateUnverified,
-            ..
-        })
-    ));
+    let seeded = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
+    assert_eq!(data(&seeded.bytes, 0), Data::Float(6.0));
+    assert_eq!(
+        member(&seeded.bytes, "xl/workbook.xml"),
+        p["xl/workbook.xml"]
+    );
+    for config in [
+        formualizer_workbook::workbook::WorkbookConfig::ephemeral(),
+        formualizer_workbook::workbook::WorkbookConfig::interactive(),
+    ] {
+        let mut workbook = load_workbook(&input, config);
+        workbook.evaluate_all().unwrap();
+        assert_eq!(
+            workbook.get_value("Sheet1", 1, 1),
+            Some(formualizer_common::LiteralValue::Number(6.0)),
+        );
+    }
+    p.insert(SHEET.into(), single("A1+1", "")[SHEET].clone());
+    let missing = recalculate_xlsx_bytes(&pack(&p), XlsxRecalculateOptions::workbook()).unwrap();
+    assert_eq!(data(&missing.bytes, 0), Data::Float(1.0));
     let mut options = XlsxRecalculateOptions::workbook();
     options
         .calculation
@@ -568,6 +581,19 @@ fn source_iteration_requires_verified_state_or_explicit_cold_start() {
         .clone_from(&single("1+1", "<v>0</v>")[SHEET]);
     let out = recalculate_xlsx_bytes(&pack(&p), XlsxRecalculateOptions::workbook()).unwrap();
     assert_eq!(data(&out.bytes, 0), Data::Float(2.0));
+}
+
+fn load_workbook(
+    bytes: &[u8],
+    config: formualizer_workbook::workbook::WorkbookConfig,
+) -> formualizer_workbook::Workbook {
+    use formualizer_workbook::SpreadsheetReader;
+    formualizer_workbook::Workbook::from_reader(
+        formualizer_workbook::CalamineAdapter::open_bytes(bytes.to_vec()).unwrap(),
+        formualizer_workbook::traits::LoadStrategy::EagerAll,
+        config,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -888,6 +914,132 @@ fn grounded_formula_names_and_transitive_dependencies() {
 }
 
 #[test]
+fn formula_names_use_ranges_arrays_scopes_and_caller_coordinates() {
+    use formualizer_common::LiteralValue;
+    use formualizer_workbook::workbook::WorkbookConfig;
+    let p = with_names(
+        parts(concat!(
+            r#"<row r="1"><c r="A1"><v>7</v></c><c r="B1"><f>SUM(DynRange)</f></c><c r="C1"><f>SUM(ConstArr)</f></c><c r="D1"><f>INDEX(ConstArr,2)</f></c><c r="E1"><f>NextColTimes2</f></c><c r="F1"><v>11</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><f>A1+1</f></c><c r="B2"><f>SUM(IndexRange)</f></c><c r="D2"><f>ROW(DynTail)</f></c><c r="E2"><f>SUM(NextColTimes2)</f></c><c r="F2"><v>22</v></c></row>"#,
+            r#"<row r="3"><c r="B3"><f>AliasOfRelative</f></c><c r="C3"><v>33</v></c></row>"#,
+            r#"<row r="4"><c r="B4"><f>SUM(OFFSET(DynTail,-1,0,1,1))</f></c></row>"#,
+        )),
+        concat!(
+            r#"<definedName name="DynRange">OFFSET(Sheet1!$A$1,0,0,COUNTA(Sheet1!$A$1:$A$20),1)</definedName>"#,
+            r#"<definedName name="DynTail">OFFSET(Sheet1!$A$1,1,0,1,1)</definedName>"#,
+            r#"<definedName name="IndexRange">INDEX(Sheet1!$A$1:$A$20,0,1)</definedName>"#,
+            r#"<definedName name="ConstArr">{10,20,30}</definedName>"#,
+            r#"<definedName name="NextColTimes2">100</definedName>"#,
+            r#"<definedName name="NextColTimes2" localSheetId="0">Sheet1!B1*2</definedName>"#,
+            r#"<definedName name="AliasOfRelative" localSheetId="0">NextColTimes2+1</definedName>"#,
+        ),
+    );
+    let input = pack(&p);
+    let expected = [
+        (1, 2, 15.0),
+        (1, 3, 60.0),
+        (1, 4, 20.0),
+        (1, 5, 22.0),
+        (2, 2, 15.0),
+        (2, 4, 2.0),
+        (2, 5, 44.0),
+        (3, 2, 67.0),
+        (4, 2, 7.0),
+    ];
+    let mut workbook = load_workbook(&input, WorkbookConfig::interactive());
+    workbook.evaluate_all().unwrap();
+    assert!(workbook.name_import_diagnostics().is_empty());
+    for (row, col, value) in expected {
+        assert_eq!(
+            workbook.get_value("Sheet1", row, col),
+            Some(LiteralValue::Number(value)),
+            "R{row}C{col}"
+        );
+    }
+
+    let output = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
+    assert_eq!(
+        member(&output.bytes, "xl/workbook.xml"),
+        p["xl/workbook.xml"]
+    );
+    let mut reader = Xlsx::new(Cursor::new(&output.bytes)).unwrap();
+    let values = reader.worksheet_range("Sheet1").unwrap();
+    for (row, col, value) in expected {
+        assert_eq!(
+            values.get_value((row - 1, col - 1)),
+            Some(&Data::Float(value)),
+            "R{row}C{col}"
+        );
+    }
+
+    let saved = workbook.to_xlsx_bytes().unwrap();
+    let mut reloaded = load_workbook(&saved, WorkbookConfig::ephemeral());
+    reloaded.evaluate_all().unwrap();
+    for (row, col, value) in expected {
+        assert_eq!(
+            reloaded.get_value("Sheet1", row, col),
+            Some(LiteralValue::Number(value)),
+            "R{row}C{col}"
+        );
+    }
+    workbook
+        .set_value("Sheet1", 2, 6, LiteralValue::Number(30.0))
+        .unwrap();
+    workbook
+        .set_value("Sheet1", 3, 1, LiteralValue::Number(12.0))
+        .unwrap();
+    workbook.evaluate_all().unwrap();
+    assert_eq!(
+        workbook.get_value("Sheet1", 2, 5),
+        Some(LiteralValue::Number(60.0))
+    );
+    assert_eq!(
+        workbook.get_value("Sheet1", 1, 2),
+        Some(LiteralValue::Number(27.0))
+    );
+}
+
+#[test]
+fn defined_lambdas_invoke_and_recurse() {
+    use formualizer_common::LiteralValue;
+    let p = with_names(
+        parts(concat!(
+            r#"<row r="1"><c r="A1"><f>ADD_ONE(41)</f></c></row>"#,
+            r#"<row r="2"><c r="A2"><f>FACT_REC(6)</f></c></row>"#,
+            r#"<row r="3"><c r="A3"><f>READ_NEXT()</f></c><c r="B3"><f>3*2</f></c></row>"#,
+        )),
+        concat!(
+            r#"<definedName name="ADD_ONE">_xlfn.LAMBDA(_xlpm.n,_xlpm.n+1)</definedName>"#,
+            r#"<definedName name="FACT_REC">_xlfn.LAMBDA(_xlpm.n,IF(_xlpm.n&lt;=1,1,_xlpm.n*FACT_REC(_xlpm.n-1)))</definedName>"#,
+            r#"<definedName name="READ_NEXT">_xlfn.LAMBDA(Sheet1!$B$3)</definedName>"#,
+        ),
+    );
+    let input = pack(&p);
+    let mut workbook = load_workbook(
+        &input,
+        formualizer_workbook::workbook::WorkbookConfig::interactive(),
+    );
+    workbook.evaluate_all().unwrap();
+    let output = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
+    for (row, value) in [(1, 42.0), (2, 720.0), (3, 6.0)] {
+        assert_eq!(
+            workbook.get_value("Sheet1", row, 1),
+            Some(LiteralValue::Number(value))
+        );
+        assert_eq!(data(&output.bytes, row - 1), Data::Float(value));
+    }
+    workbook
+        .set_value("Sheet1", 3, 2, LiteralValue::Number(12.0))
+        .unwrap();
+    workbook.evaluate_all().unwrap();
+    assert_eq!(
+        workbook.get_value("Sheet1", 3, 1),
+        Some(LiteralValue::Number(12.0))
+    );
+    assert!(workbook.name_import_diagnostics().is_empty());
+}
+
+#[test]
 fn current_workbook_index_zero_resolves_names_and_keeps_formula_text() {
     // Excel stores `[0]!Name` for a workbook-scoped name qualified with the
     // current workbook (external links are numbered from 1).
@@ -984,15 +1136,11 @@ fn calculation_name_local_shadowing_and_local_formula_base() {
 fn unsupported_and_cyclic_calculation_names_refuse_publication() {
     for names in [
         "<definedName name=\"ResultName\">Sheet1!$A$1,Sheet1!$B$1</definedName>",
-        "<definedName name=\"ResultName\">Sheet1!A1</definedName>",
         "<definedName name=\"ResultName\">$A$1*2</definedName>",
-        "<definedName name=\"ResultName\">Sheet1!A1*2</definedName>",
         "<definedName name=\"ResultName\">INDIRECT(&quot;A1&quot;)</definedName>",
         "<definedName name=\"ResultName\">ROW()</definedName>",
         "<definedName name=\"ResultName\">OFFSET(#REF!,0,0,2,1)</definedName>",
-        "<definedName name=\"ResultName\">OFFSET(Sheet1!$A$1,0,0,2,1)</definedName>",
         "<definedName name=\"ResultName\">[0]!X</definedName>",
-        "<definedName name=\"ResultName\">{1,2}</definedName>",
         "<definedName name=\"ResultName\">[other.xlsx]Sheet1!$A$1</definedName>",
         "<definedName name=\"ResultName\">ResultName</definedName>",
         "<definedName name=\"ResultName\">OtherName</definedName><definedName name=\"OtherName\">ResultName</definedName>",
@@ -1253,7 +1401,7 @@ fn unused_unevaluable_names_are_preserved() {
 fn unevaluable_name_readers_follow_engine_unicode_case_folding() {
     let p = with_names(
         single("äBAD", "<v>99</v>"),
-        "<definedName name=\"Äbad\">{1,2}</definedName>",
+        "<definedName name=\"Äbad\">OFFSET(#REF!,0,0)</definedName>",
     );
     assert!(
         matches!(recalculate_xlsx_bytes(&pack(&p), Default::default()),
@@ -1295,7 +1443,7 @@ fn newly_admitted_workbooks_do_not_expose_masked_legacy_name_errors() {
     let legacy = "<definedName name=\"_xlnm.Auto_Open_hook\">[1]!Register.DClick</definedName>";
     let p = with_names(
         single("1+1", "<v>99</v>"),
-        &format!("{legacy}<definedName name=\"Unused\">{{1,2}}</definedName>"),
+        &format!("{legacy}<definedName name=\"Unused\">OFFSET(#REF!,0,0)</definedName>"),
     );
     assert!(
         matches!(recalculate_xlsx_bytes(&pack(&p), Default::default()),
@@ -1366,7 +1514,7 @@ fn generic_calamine_load_omits_unused_cycle() {
 fn literal_indirect_reads_unevaluable_names() {
     let p = with_names(
         single("INDIRECT(&quot;BadName&quot;)", "<v>99</v>"),
-        "<definedName name=\"FirstBad\">{1,2}</definedName><definedName name=\"BadName\">OFFSET(Sheet1!$A$2,0,0)</definedName>",
+        "<definedName name=\"FirstBad\">ROW()</definedName><definedName name=\"BadName\">OFFSET(#REF!,0,0)</definedName>",
     );
     assert!(
         matches!(recalculate_xlsx_bytes(&pack(&p), Default::default()),
@@ -1379,7 +1527,7 @@ fn nonliteral_indirect_is_guarded_only_for_newly_omitted_names() {
     let formula = "INDIRECT(&quot;A&quot;&amp;&quot;2&quot;)";
     let p = with_names(
         single(formula, "<v>99</v>"),
-        "<definedName name=\"Unused\">{1,2}</definedName>",
+        "<definedName name=\"Unused\">OFFSET(#REF!,0,0)</definedName>",
     );
     assert!(
         matches!(recalculate_xlsx_bytes(&pack(&p), Default::default()),

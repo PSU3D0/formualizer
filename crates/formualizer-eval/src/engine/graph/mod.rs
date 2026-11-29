@@ -585,6 +585,7 @@ pub struct DependencyGraph {
     // Named ranges support
     /// Workbook-scoped named ranges
     named_ranges: FxHashMap<String, NamedRange>,
+    caller_relative_names: FxHashSet<VertexId>,
 
     /// Normalized-key lookup for workbook-scoped names.
     ///
@@ -1992,6 +1993,7 @@ impl DependencyGraph {
             sheet_reg,
             default_sheet_id,
             named_ranges: FxHashMap::default(),
+            caller_relative_names: FxHashSet::default(),
             named_ranges_lookup: FxHashMap::default(),
             sheet_named_ranges: FxHashMap::default(),
             sheet_named_ranges_lookup: FxHashMap::default(),

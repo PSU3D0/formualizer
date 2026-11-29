@@ -1225,6 +1225,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             return result;
         }
         if let Some(reference) = self.reference_attempt() {
+            if let Ok(ReferenceType::NamedRange(name)) = &reference
+                && let Some(value) = self.interp.evaluate_contextual_name(name)
+            {
+                return value.map(crate::function::FunctionResolution::Value);
+            }
             return Ok(match reference {
                 Ok(reference) => crate::function::FunctionResolution::Reference(reference),
                 Err(error) => crate::function::FunctionResolution::ReferenceError(error),
@@ -2296,6 +2301,16 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
     /// Metadata-only binding presence in the current sheet scope. None means
     /// the resolver cannot attest presence or absence; values are never read.
     fn named_binding_presence(&self, _name: &str, _current_sheet: &str) -> Option<bool> {
+        None
+    }
+
+    /// A formula name's expression and source scope for context-sensitive reads.
+    #[doc(hidden)]
+    fn contextual_formula_name(
+        &self,
+        _name: &str,
+        _current_sheet: &str,
+    ) -> Option<(&ASTNode, Option<&str>, bool)> {
         None
     }
 

@@ -28,7 +28,7 @@ fn unused_unevaluable_names_are_diagnosed_and_omitted() {
     for definitions in [
         vec![("Unused", "Missing")],
         vec![("Unused", "[0]!Macro")],
-        vec![("Unused", "{1,2}")],
+        vec![("Unused", "ROW()")],
         vec![("Unused", "OFFSET(#REF!,0,0,2,1)")],
         vec![("Unused", "Other"), ("Other", "Unused")],
     ] {

@@ -216,6 +216,13 @@ impl<'a, R: EvaluationContext> FunctionProvider for DynamicRefCollector<'a, R> {
 }
 
 impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> {
+    fn contextual_formula_name(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<(&formualizer_parse::ASTNode, Option<&str>, bool)> {
+        self.engine.contextual_formula_name(name, current_sheet)
+    }
     fn operation_diagnostic_collector(
         &self,
     ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {

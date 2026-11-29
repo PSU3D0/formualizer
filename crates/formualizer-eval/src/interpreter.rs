@@ -32,6 +32,14 @@ fn call_expression_error() -> ExcelError {
         .with_message("Immediate-invocation calls are not yet supported")
 }
 
+pub(crate) fn is_lambda_formula(ast: &ASTNode) -> bool {
+    matches!(
+        &ast.node_type,
+        ASTNodeType::Function { name, .. }
+            if name.eq_ignore_ascii_case("LAMBDA") || name.eq_ignore_ascii_case("_xlfn.LAMBDA")
+    )
+}
+
 pub(crate) fn probe_range_dimensions<C: EvaluationContext + ?Sized>(
     context: &C,
     current_sheet: &str,
@@ -448,6 +456,7 @@ pub struct Interpreter<'a> {
     local_env: LocalEnv,
     reference_row_delta: i64,
     reference_col_delta: i64,
+    defined_name_depth: u8,
     disable_ast_planner: bool,
     parameter_bindings: Option<InterpreterParameterBindings<'a>>,
 }
@@ -627,6 +636,7 @@ impl<'a> Interpreter<'a> {
             local_env: LocalEnv::default(),
             reference_row_delta: 0,
             reference_col_delta: 0,
+            defined_name_depth: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
         }
@@ -647,6 +657,7 @@ impl<'a> Interpreter<'a> {
             local_env: LocalEnv::default(),
             reference_row_delta: 0,
             reference_col_delta: 0,
+            defined_name_depth: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
         }
@@ -759,6 +770,7 @@ impl<'a> Interpreter<'a> {
             local_env: self.local_env.clone(),
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
         }
@@ -775,6 +787,7 @@ impl<'a> Interpreter<'a> {
             local_env: env,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
         }
@@ -794,6 +807,7 @@ impl<'a> Interpreter<'a> {
             local_env: self.local_env.clone(),
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: Some(bindings),
         }
@@ -842,6 +856,112 @@ impl<'a> Interpreter<'a> {
             LocalBinding::Callable(c) => Some(c),
             LocalBinding::Value(_) | LocalBinding::ValueWithReference { .. } => None,
         }
+    }
+
+    fn for_defined_name(&self, sheet: Option<&'a str>, relative: bool) -> Result<Self, ExcelError> {
+        const MAX_DEFINED_NAME_DEPTH: u8 = 32;
+        if self.defined_name_depth >= MAX_DEFINED_NAME_DEPTH {
+            return Err(ExcelError::new(ExcelErrorKind::Num)
+                .with_message("Defined name recursion limit exceeded"));
+        }
+        let mut scoped = Self::new(self.context, sheet.unwrap_or(self.current_sheet));
+        scoped.current_cell = self.current_cell;
+        scoped.resolved_functions = self.resolved_functions;
+        scoped.defined_name_depth = self.defined_name_depth + 1;
+        if relative && let Some(cell) = self.current_cell {
+            scoped.reference_row_delta = i64::from(cell.coord.row());
+            scoped.reference_col_delta = i64::from(cell.coord.col());
+        }
+        scoped.disable_ast_planner = true;
+        Ok(scoped)
+    }
+
+    pub(crate) fn evaluate_contextual_name(
+        &self,
+        name: &str,
+    ) -> Option<Result<crate::traits::CalcValue<'a>, ExcelError>> {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        if !relative {
+            return None;
+        }
+        Some(
+            self.for_defined_name(sheet, relative)
+                .and_then(|scoped| scoped.evaluate_ast(ast)),
+        )
+    }
+
+    fn defined_name_reference(&self, name: &str) -> Option<Result<ReferenceType, ExcelError>> {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        match &ast.node_type {
+            ASTNodeType::Reference {
+                reference: ReferenceType::Cell { .. } | ReferenceType::Range { .. },
+                ..
+            } => {}
+            ASTNodeType::Function { name, .. }
+                if self.ast_function_capabilities(name).is_some_and(|caps| {
+                    caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)
+                }) => {}
+            _ => return None,
+        }
+        let scoped = match self.for_defined_name(sheet, relative) {
+            Ok(scoped) => scoped,
+            Err(error) => return Some(Err(error)),
+        };
+        scoped.try_evaluate_ast_as_reference(ast).map(|result| {
+            result.map(|mut reference| {
+                if let ReferenceType::Cell { sheet, .. } | ReferenceType::Range { sheet, .. } =
+                    &mut reference
+                    && sheet.is_none()
+                {
+                    *sheet = Some(scoped.current_sheet.to_owned());
+                }
+                reference
+            })
+        })
+    }
+
+    fn invoke_defined_lambda<'b>(
+        &self,
+        name: &str,
+        args: impl IntoIterator<Item = ArgumentHandle<'b, 'a>>,
+    ) -> Option<Result<crate::traits::CalcValue<'a>, ExcelError>>
+    where
+        'a: 'b,
+    {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        if !relative || !is_lambda_formula(ast) {
+            return None;
+        }
+        Some((|| {
+            let scoped = self.for_defined_name(sheet, relative)?;
+            let crate::traits::CalcValue::Callable(callable) = scoped.evaluate_ast(ast)? else {
+                return Err(ExcelError::new(ExcelErrorKind::Value));
+            };
+            let mut values = Vec::new();
+            let mut references = Vec::new();
+            for arg in args {
+                references.push(arg.bound_reference_in_env(&self.local_env));
+                values.push(arg.value()?.into_literal());
+            }
+            self.function_call(name, || {
+                callable.invoke_with_references(&scoped, &values, &references)
+            })
+        })())
     }
 
     pub(crate) fn has_local_name(&self, name: &str) -> bool {
@@ -1229,6 +1349,7 @@ impl<'a> Interpreter<'a> {
             local_env: self.local_env.clone(),
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -1239,6 +1360,11 @@ impl<'a> Interpreter<'a> {
         &self,
         reference: &ReferenceType,
     ) -> Result<ReferenceType, ExcelError> {
+        if let ReferenceType::NamedRange(name) = reference
+            && let Some(resolved) = self.defined_name_reference(name)
+        {
+            return resolved;
+        }
         self.effective_reference(reference)
             .map(|reference| reference.into_owned())
     }
@@ -1282,6 +1408,7 @@ impl<'a> Interpreter<'a> {
             local_env: self.local_env.clone(),
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -1306,6 +1433,7 @@ impl<'a> Interpreter<'a> {
             local_env: self.local_env.clone(),
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -2071,6 +2199,13 @@ impl<'a> Interpreter<'a> {
                         callable.invoke_with_references(self, &eval_args, &arg_references)
                     });
                 }
+                if let Some(result) = self.invoke_defined_lambda(
+                    name,
+                    args.iter()
+                        .map(|id| ArgumentHandle::new_arena(*id, self, data_store, sheet_registry)),
+                ) {
+                    return result;
+                }
 
                 self.unknown_function(name);
                 Err(ExcelError::new(ExcelErrorKind::Name)
@@ -2232,6 +2367,11 @@ impl<'a> Interpreter<'a> {
         &self,
         reference: &ReferenceType,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if let ReferenceType::NamedRange(name) = reference
+            && let Some(value) = self.evaluate_contextual_name(name)
+        {
+            return value;
+        }
         if let ReferenceType::Cell {
             sheet, row, col, ..
         } = reference
@@ -2617,6 +2757,11 @@ impl<'a> Interpreter<'a> {
             return self.function_call(name, || {
                 callable.invoke_with_references(self, &eval_args, &arg_references)
             });
+        }
+        if let Some(result) =
+            self.invoke_defined_lambda(name, args.iter().map(|arg| ArgumentHandle::new(arg, self)))
+        {
+            return result;
         }
 
         self.unknown_function(name);

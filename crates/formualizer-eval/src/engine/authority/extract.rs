@@ -24,10 +24,10 @@ use super::store::{
 };
 use super::template::template_facts;
 use crate::SheetId;
-use crate::engine::arena::AstNodeId;
 use crate::engine::graph::DependencyGraph;
 use crate::engine::named_range::{NameScope, NamedDefinition, NamedRange};
 use crate::engine::refs::{self, SemanticReference};
+use crate::engine::{VertexId, arena::AstNodeId};
 use formualizer_common::ExcelError;
 use formualizer_parse::parser::ASTNode;
 
@@ -40,9 +40,10 @@ struct Ctx<'a> {
     sheet: SheetId,
     row: u32,
     col: u32,
-    /// Flattening a formula-defined name: every bound is absolute, every
-    /// edge is `X` and owned by `symbol`.
+    /// Edges expanded from a defined name are owned by this lookup.
     symbol: Option<LkKey>,
+    caller_relative: bool,
+    expanding_names: Vec<VertexId>,
     depth: u32,
     edges: Vec<EdgeSpec>,
     flags: u16,
@@ -173,37 +174,67 @@ impl Ctx<'_> {
         }
     }
 
-    fn flatten_name_formula(&mut self, ast: &ASTNode, scope: NameScope, lk: LkKey) {
+    fn flatten_name_formula(
+        &mut self,
+        ast: &ASTNode,
+        vertex: VertexId,
+        scope: NameScope,
+        lk: LkKey,
+        caller_relative: bool,
+    ) {
+        if self.expanding_names.contains(&vertex) {
+            // A recursive LAMBDA can read its body multiple times, but
+            // those invocations share the same static precedent geometry.
+            return;
+        }
         if self.depth > 32 {
             self.flags |= F_OPAQUE;
             return;
         }
         let scope_sheet = match scope {
             NameScope::Sheet(id) => id,
+            NameScope::Workbook if caller_relative => self.sheet,
             NameScope::Workbook => self.graph.default_sheet_id(),
         };
+        let mut expanding_names = self.expanding_names.clone();
+        expanding_names.push(vertex);
         let mut inner = Ctx {
             graph: self.graph,
             sheet: scope_sheet,
             row: 0,
             col: 0,
             symbol: Some(self.symbol.clone().unwrap_or(lk)),
+            caller_relative,
+            expanding_names,
             depth: self.depth + 1,
             edges: Vec::new(),
             flags: 0,
             sheet_key: None,
             missing: Vec::new(),
         };
-        let _ = refs::visit_tree_references(
+        let _ = refs::visit_tree_dependencies(
             ast,
             &mut inner,
             |_, name, _| refs::builtin_local_binding_style(name),
             collect,
+            is_named_call,
         );
         self.edges.append(&mut inner.edges);
         self.missing.append(&mut inner.missing);
         self.flags |= inner.flags;
     }
+}
+
+fn is_named_call(ctx: &Ctx<'_>, name: &str) -> bool {
+    ctx.graph.has_caller_relative_names()
+        && ctx
+            .graph
+            .resolve_name_entry(name, ctx.sheet)
+            .is_some_and(|entry| {
+                ctx.graph.is_caller_relative_name(entry.vertex)
+                    && matches!(&entry.definition, NamedDefinition::Formula { ast, .. }
+                    if crate::interpreter::is_lambda_formula(ast))
+            })
 }
 
 fn collect_keyed(
@@ -218,7 +249,7 @@ fn collect_keyed(
 }
 
 fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> {
-    let fixed = ctx.symbol.is_some();
+    let fixed = ctx.symbol.is_some() && !ctx.caller_relative;
     match r {
         SemanticReference::Cell(c) => {
             if let Some(s) = ctx.resolve_sheet(c.sheet.name()) {
@@ -252,6 +283,14 @@ fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError
         SemanticReference::Name(name) => {
             let lk = ctx.name_lk(name);
             match ctx.graph.resolve_name_entry(name, ctx.sheet) {
+                Some(entry) if ctx.graph.is_caller_relative_name(entry.vertex) => {
+                    if !ctx.push_symbol_node(entry.vertex, &lk) {
+                        ctx.miss(lk.name.to_string());
+                    }
+                    if let NamedDefinition::Formula { ast, .. } = &entry.definition {
+                        ctx.flatten_name_formula(ast, entry.vertex, entry.scope, lk, true);
+                    }
+                }
                 Some(entry) if ctx.push_symbol_node(entry.vertex, &lk) => match &entry.definition {
                     NamedDefinition::Cell(cr) => {
                         let (r, c) = (cr.coord.row(), cr.coord.col());
@@ -293,7 +332,7 @@ fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError
                         NamedDefinition::Literal(_) => {}
                         NamedDefinition::Formula { ast, .. } => {
                             let (ast, scope) = (ast.clone(), entry.scope);
-                            ctx.flatten_name_formula(&ast, scope, lk);
+                            ctx.flatten_name_formula(&ast, entry.vertex, scope, lk, false);
                         }
                     }
                 }
@@ -376,6 +415,8 @@ pub fn extract_formula(
         row,
         col,
         symbol: None,
+        caller_relative: false,
+        expanding_names: Vec::new(),
         depth: 0,
         edges: Vec::new(),
         flags: 0,
@@ -389,6 +430,7 @@ pub fn extract_formula(
         |c| c.graph.sheet_reg(),
         |_, name, _| refs::builtin_local_binding_style(name),
         collect_keyed,
+        is_named_call,
     );
     // Keep only references that instantiate at the cell (all do for an
     // installed formula), then deduplicate: R is a set.
@@ -457,6 +499,8 @@ pub fn extract_symbol_binding(
         row: 0,
         col: 0,
         symbol: Some(lk.clone()),
+        caller_relative: false,
+        expanding_names: vec![entry.vertex],
         depth: 1,
         edges: Vec::new(),
         flags: 0,
@@ -478,14 +522,16 @@ pub fn extract_symbol_binding(
             lk,
         ),
         NamedDefinition::Literal(_) => {}
-        NamedDefinition::Formula { ast, .. } => {
-            let _ = refs::visit_tree_references(
+        NamedDefinition::Formula { ast, .. } if !graph.is_caller_relative_name(entry.vertex) => {
+            let _ = refs::visit_tree_dependencies(
                 ast,
                 &mut ctx,
                 |_, name, _| refs::builtin_local_binding_style(name),
                 collect,
+                is_named_call,
             );
         }
+        NamedDefinition::Formula { .. } => {}
     }
     ctx.edges.sort_unstable();
     ctx.edges.dedup();

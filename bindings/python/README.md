@@ -312,7 +312,7 @@ Legacy deterministic keywords remain supported. With a source policy, explicit l
 
 Results include canonical `calculation` settings/origins/warnings (or `None` on the legacy route), `coverage`, `coverage_scope`, `caches_invalidated`, `calculation_flags_changed`, and full `operation_diagnostics` (camelCase nested fields, including scoped function incidence, unavailable result cells and bounded samples). Complete coverage means no known gaps under the declared assumptions; it is not an Excel-equivalence guarantee. Partial results clear affected caches while retaining independent results.
 
-`require_complete=True` rejects known gaps while allowing legitimate Excel error values. Catch `fz.CalculationDeferred` for typed `reason` and `context`; iterative source workbooks require verified initial state by default. Explicit `cold_start` uses a fresh evaluator state and is recorded as an assumption. Engine cancellation/resource failures retain `ExcelEvaluationError` fields; corrupt packages and output failures remain errors. A refusal never returns newly certified workbook bytes.
+`require_complete=True` rejects known gaps while allowing legitimate Excel error values. Catch `fz.CalculationDeferred` for typed `reason` and `context`. Iterative source workbooks start from finite numeric formula caches and use zero when a cell has no numeric cache. Explicit `cold_start` uses a fresh evaluator state and is recorded as an assumption. Engine cancellation/resource failures retain `ExcelEvaluationError` fields.
 
 Both source routes accept `limits=None` and `physical_telemetry=False`. The native strict or workbook preset is selected before explicit legacy keywords and limits are merged. Neither `calculation` nor `require_complete` selects the workbook preset.
 
