@@ -43,6 +43,7 @@ fn plan(data: &[u8]) -> SheetPlan {
         cells: scan.cells,
         index: scan.index,
         hidden_rows: scan.hidden_rows,
+        unprovable_hidden_rows: scan.unprovable_hidden_rows,
         rows_hidden_by_default: scan.rows_hidden_by_default,
         active_filters: scan.active_filters,
         tables: Vec::new(),

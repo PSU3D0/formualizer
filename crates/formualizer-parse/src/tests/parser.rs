@@ -3040,6 +3040,19 @@ mod structured_references {
         );
     }
 
+    #[test]
+    fn this_row_at_shorthand_column_range() {
+        let t = expect_table("=Sales[@[Qty]:[Amount]]");
+        let parts = expect_combination(t.specifier);
+        assert_eq!(
+            parts,
+            vec![
+                TableSpecifier::SpecialItem(SpecialItem::ThisRow),
+                TableSpecifier::ColumnRange("Qty".to_string(), "Amount".to_string()),
+            ]
+        );
+    }
+
     // ----------- positive: case-insensitivity -----------
 
     #[test]

@@ -30,8 +30,8 @@ fn hidden(
             if p.rows_hidden_by_default {
                 return true;
             }
-            let at = p.hidden_rows.partition_point(|r| *r < first);
-            p.hidden_rows.get(at).is_some_and(|r| *r <= last)
+            let at = p.unprovable_hidden_rows.partition_point(|r| *r < first);
+            p.unprovable_hidden_rows.get(at).is_some_and(|r| *r <= last)
                 || p.active_filters
                     .iter()
                     .chain(p.tables.iter().filter_map(|t| t.active_filter.as_ref()))
@@ -337,7 +337,7 @@ pub(in crate::xlsx::recalculate) fn validate(
     options: &XlsxRecalculateOptions,
 ) -> Result<(), IoError> {
     if plans.iter().all(|p| {
-        p.hidden_rows.is_empty()
+        p.unprovable_hidden_rows.is_empty()
             && !p.rows_hidden_by_default
             && p.active_filters.is_empty()
             && p.tables.iter().all(|t| t.active_filter.is_none())

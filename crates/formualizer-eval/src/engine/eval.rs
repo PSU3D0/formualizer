@@ -2831,7 +2831,8 @@ fn fill_numeric_equality_nulls(
                             view.sheet().date_system,
                         )
                     };
-                    let equal = number.is_some_and(|x| (x - n).abs() < 1e-12);
+                    let equal =
+                        number.is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, n).is_eq());
                     out.append_value(equal != ne);
                 } else {
                     out.append_value(ne);
@@ -2881,50 +2882,19 @@ fn compute_criteria_mask(
     } else {
         (view, col_in_view)
     };
-    use crate::compute_prelude::{boolean, cmp, concat_engine_arrays as concat_arrays};
+    use crate::compute_prelude::{boolean, concat_engine_arrays as concat_arrays};
     use arrow_array::{
         Array as _, ArrayRef, BooleanArray, Float64Array, StringArray, builder::BooleanBuilder,
     };
     use arrow_string::like::{ilike, nilike};
 
-    // Helper: apply a numeric predicate to a single Float64Array chunk
+    // Helper: apply a numeric predicate to a single Float64Array chunk using
+    // Excel's 15-significant-digit decimal-rounded comparator (-0.0 == +0.0).
     fn apply_numeric_pred(
         chunk: &Float64Array,
         pred: &crate::args::CriteriaPredicate,
     ) -> Option<BooleanArray> {
-        match pred {
-            crate::args::CriteriaPredicate::Gt(n) => {
-                cmp::gt(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Ge(n) => {
-                cmp::gt_eq(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Lt(n) => {
-                cmp::lt(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Le(n) => {
-                cmp::lt_eq(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Eq(v) => match v {
-                formualizer_common::LiteralValue::Number(x) => {
-                    cmp::eq(chunk, &Float64Array::new_scalar(*x)).ok()
-                }
-                formualizer_common::LiteralValue::Int(i) => {
-                    cmp::eq(chunk, &Float64Array::new_scalar(*i as f64)).ok()
-                }
-                _ => None,
-            },
-            crate::args::CriteriaPredicate::Ne(v) => match v {
-                formualizer_common::LiteralValue::Number(x) => {
-                    cmp::neq(chunk, &Float64Array::new_scalar(*x)).ok()
-                }
-                formualizer_common::LiteralValue::Int(i) => {
-                    cmp::neq(chunk, &Float64Array::new_scalar(*i as f64)).ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        crate::numeric_cmp::eval_numeric_criteria_array(chunk, pred)
     }
 
     // Check if this is a numeric predicate that can be applied per-chunk
@@ -12151,6 +12121,21 @@ where
         )
     }
 
+    /// Return all 1-based row indices hidden on `sheet` under `source` (sorted ascending).
+    pub fn hidden_rows(&self, sheet: &str, source: Option<RowVisibilitySource>) -> Vec<u32> {
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return Vec::new();
+        };
+        let Some(state) = self.row_visibility.get(&sheet_id) else {
+            return Vec::new();
+        };
+        state
+            .collect_hidden_rows0(source)
+            .into_iter()
+            .map(|row0| row0 + 1)
+            .collect()
+    }
+
     pub fn row_visibility_version(&self, sheet: &str) -> Option<u64> {
         let sheet_id = self.graph.sheet_id(sheet)?;
         Some(
@@ -20919,6 +20904,15 @@ where
         reference: &ReferenceType,
         current_sheet: &str,
     ) -> Result<RangeView<'c>, ExcelError> {
+        self.resolve_range_view_at(reference, current_sheet, None)
+    }
+
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<RangeView<'c>, ExcelError> {
         match reference {
             ReferenceType::External(ext) => {
                 let name = ext.raw.as_str();
@@ -21171,120 +21165,35 @@ where
                 Ok(RangeView::from_owned_rows(data, self.config.date_system))
             }
             ReferenceType::Table(tref) => {
-                if let Some(table) = self.graph.resolve_table_entry(&tref.name) {
+                let resolved_table = if tref.name.is_empty() {
+                    current_cell.and_then(|cell| self.graph.find_table_containing_cell(cell))
+                } else {
+                    self.graph.resolve_table_entry(&tref.name)
+                };
+                if let Some(table) = resolved_table {
                     let sheet_name = self.graph.sheet_name(table.range.start.sheet_id);
                     let asheet = self
                         .sheet_store()
                         .sheet(sheet_name)
                         .expect("Arrow sheet missing for table reference");
 
-                    let sr0 = table.range.start.coord.row() as usize;
-                    let sc0 = table.range.start.coord.col() as usize;
-                    let er0 = table.range.end.coord.row() as usize;
-                    let ec0 = table.range.end.coord.col() as usize;
-
-                    let has_totals = table.totals_row;
-                    let has_headers = table.header_row;
-                    let data_sr = if table.empty_body {
-                        er0.saturating_add(1)
-                    } else if has_headers {
-                        sr0.saturating_add(1)
-                    } else {
-                        sr0
-                    };
-                    let data_er = if has_totals {
-                        er0.saturating_sub(1)
-                    } else {
-                        er0
-                    };
-
-                    let select = |sr: usize, sc: usize, er: usize, ec: usize| {
-                        if sr > er || sc > ec {
+                    let av = match table
+                        .resolve_specifier_range(tref.specifier.as_ref(), current_cell)?
+                    {
+                        crate::engine::graph::tables::ResolvedTableRange::Empty => {
                             asheet.range_view(1, 1, 0, 0)
-                        } else {
-                            asheet.range_view(sr, sc, er, ec)
                         }
-                    };
-
-                    let av = match &tref.specifier {
-                        None => {
-                            return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                                "Table reference without specifier is unsupported".to_string(),
-                            ));
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::Column(col)) => {
-                            let Some(idx) = table.col_index(col) else {
-                                return Err(ExcelError::new(ExcelErrorKind::Ref).with_message(
-                                    "Column refers to unknown table column".to_string(),
-                                ));
-                            };
-                            let c0 = sc0 + idx;
-                            select(data_sr, c0, data_er, c0)
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::ColumnRange(
-                            start,
-                            end,
-                        )) => {
-                            let Some(si) = table.col_index(start) else {
-                                return Err(ExcelError::new(ExcelErrorKind::Ref).with_message(
-                                    "Column range refers to unknown column(s)".to_string(),
-                                ));
-                            };
-                            let Some(ei) = table.col_index(end) else {
-                                return Err(ExcelError::new(ExcelErrorKind::Ref).with_message(
-                                    "Column range refers to unknown column(s)".to_string(),
-                                ));
-                            };
-                            let (mut a, mut b) = (si, ei);
-                            if a > b {
-                                std::mem::swap(&mut a, &mut b);
-                            }
-                            let c_start = sc0 + a;
-                            let c_end = sc0 + b;
-                            select(data_sr, c_start, data_er, c_end)
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::All)
-                        | Some(formualizer_parse::parser::TableSpecifier::SpecialItem(
-                            formualizer_parse::parser::SpecialItem::All,
-                        )) => select(sr0, sc0, er0, ec0),
-                        Some(formualizer_parse::parser::TableSpecifier::Data)
-                        | Some(formualizer_parse::parser::TableSpecifier::SpecialItem(
-                            formualizer_parse::parser::SpecialItem::Data,
-                        )) => select(data_sr, sc0, data_er, ec0),
-                        Some(formualizer_parse::parser::TableSpecifier::Headers)
-                        | Some(formualizer_parse::parser::TableSpecifier::SpecialItem(
-                            formualizer_parse::parser::SpecialItem::Headers,
-                        )) => {
-                            if !has_headers {
-                                asheet.range_view(1, 1, 0, 0)
-                            } else {
-                                select(sr0, sc0, sr0, ec0)
-                            }
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::Totals)
-                        | Some(formualizer_parse::parser::TableSpecifier::SpecialItem(
-                            formualizer_parse::parser::SpecialItem::Totals,
-                        )) => {
-                            if !has_totals {
-                                asheet.range_view(1, 1, 0, 0)
-                            } else {
-                                select(er0, sc0, er0, ec0)
-                            }
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::SpecialItem(
-                            formualizer_parse::parser::SpecialItem::ThisRow,
-                        )) => {
-                            return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                                "@ (This Row) requires table-aware context; not yet supported"
-                                    .to_string(),
-                            ));
-                        }
-                        Some(formualizer_parse::parser::TableSpecifier::Row(_))
-                        | Some(formualizer_parse::parser::TableSpecifier::Combination(_)) => {
-                            return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                                "Complex structured references not yet supported".to_string(),
-                            ));
-                        }
+                        crate::engine::graph::tables::ResolvedTableRange::Rect {
+                            sr0,
+                            sc0,
+                            er0,
+                            ec0,
+                        } => asheet.range_view(
+                            sr0 as usize,
+                            sc0 as usize,
+                            er0 as usize,
+                            ec0 as usize,
+                        ),
                     };
 
                     return Ok(av);

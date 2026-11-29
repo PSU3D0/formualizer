@@ -299,17 +299,20 @@ pub(super) fn scan(
     loop {
         match xml.read_event()? {
             Event::Start(e) if e.local_name().as_ref() == b"row" => {
-                let r = e
-                    .iter_raw_attrs()
-                    .find_map(|a| match a {
-                        Ok((b"r", v)) => Some(Ok(v)),
-                        Err(e) => Some(Err(e)),
-                        _ => None,
-                    })
-                    .transpose()
+                let (r, hidden, ht) = get_attrs!(e, b"r" => r, b"hidden" => hidden, b"ht" => ht)
                     .map_err(|e| xml_error(quick_xml::Error::InvalidAttr(e)))?;
                 if let Some(r) = r {
                     row_index = row_column_optional(r).map_err(xlsx)?.0;
+                }
+                let is_hidden = matches!(hidden, Some(b"1" | b"true"))
+                    || ht.is_some_and(|raw| {
+                        std::str::from_utf8(raw)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .is_some_and(|h| h <= 0.0)
+                    });
+                if is_hidden && row_index < 1_048_576 {
+                    sink.record_hidden_row(row_index + 1);
                 }
             }
             Event::End(e) if e.local_name().as_ref() == b"row" => {
@@ -570,7 +573,7 @@ fn scalar(v: &[u8], kind: Option<&[u8]>) -> Result<Value<'static>> {
                 Value::Empty
             } else {
                 match fast_float2::parse::<f64, _>(v) {
-                    Ok(n) => Value::Number(n),
+                    Ok(n) => Value::Number(if n == 0.0 { 0.0 } else { n }),
                     Err(_) if kind.is_none() => Value::Text(Cow::Owned(s.to_owned())),
                     Err(_) => {
                         return Err(xlsx(XlsxError::ParseFloat(s.parse::<f64>().unwrap_err())));

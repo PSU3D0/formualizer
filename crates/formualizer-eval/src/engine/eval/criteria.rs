@@ -42,7 +42,7 @@ use crate::args::CriteriaPredicate as P;
 use crate::engine::arena::{AstNodeData, CompactRefType, DataStore};
 use crate::engine::range_view::RangeView;
 use crate::function::FamilyKernel;
-use arrow_array::{Array as _, BooleanArray, Float64Array, StringArray};
+use arrow_array::{Array as _, BooleanArray, StringArray};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Agg {
@@ -781,7 +781,7 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
         for i in 0..len {
             let row = (start + i) as u32;
             let class = lane.is_valid(i).then(|| {
-                let x = lane.value(i);
+                let x = crate::numeric_cmp::canonicalize_zero(lane.value(i));
                 *by_bits.entry(x.to_bits()).or_insert_with(|| {
                     out.values.push(x);
                     out.rows.push(Vec::new());
@@ -842,24 +842,22 @@ fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
     (next == rows).then_some(out)
 }
 
-/// A numeric predicate's verdict per number class with Arrow's `cmp`
-/// (the numeric mask's kernel); non-numbers are null, so no match.
+/// A numeric predicate's verdict per number class using Excel's
+/// 15-significant-digit comparator (-0.0 == +0.0); non-numbers are null, so
+/// no match (except `<>`).
 fn number_verdicts(classes: &Classes<f64>, pred: &P, n: f64) -> Option<(Vec<bool>, bool, bool)> {
-    use crate::compute_prelude::cmp;
-    let values = Float64Array::from(classes.values.clone());
-    let scalar = Float64Array::new_scalar(n);
-    let mask = match pred {
-        P::Gt(_) => cmp::gt(&values, &scalar),
-        P::Ge(_) => cmp::gt_eq(&values, &scalar),
-        P::Lt(_) => cmp::lt(&values, &scalar),
-        P::Le(_) => cmp::lt_eq(&values, &scalar),
-        P::Eq(_) => cmp::eq(&values, &scalar),
-        P::Ne(_) => cmp::neq(&values, &scalar),
+    let op = match pred {
+        P::Gt(_) => crate::numeric_cmp::NumericCmpOp::Gt,
+        P::Ge(_) => crate::numeric_cmp::NumericCmpOp::Ge,
+        P::Lt(_) => crate::numeric_cmp::NumericCmpOp::Lt,
+        P::Le(_) => crate::numeric_cmp::NumericCmpOp::Le,
+        P::Eq(_) => crate::numeric_cmp::NumericCmpOp::Eq,
+        P::Ne(_) => crate::numeric_cmp::NumericCmpOp::Ne,
         _ => return None,
-    }
-    .ok()?;
+    };
+    let bools = classes.values.iter().map(|&v| op.eval(v, n)).collect();
     // A non-number row (blank, text, boolean, error) never equals a number.
-    Some((mask_bools(&mask), matches!(pred, P::Ne(_)), false))
+    Some((bools, matches!(pred, P::Ne(_)), false))
 }
 
 /// A text `=`/`<>` verdict per lowered-text class with Arrow's

@@ -294,6 +294,28 @@ pub enum ReferenceType {
     NamedRange(String),
 }
 
+fn escape_table_column(column: &str) -> String {
+    let mut out = String::with_capacity(column.len());
+    for ch in column.chars() {
+        if matches!(ch, '\'' | '[' | ']' | '#' | '@') {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn write_escaped_table_column(f: &mut fmt::Formatter<'_>, column: &str) -> fmt::Result {
+    for ch in column.chars() {
+        if matches!(ch, '\'' | '[' | ']' | '#' | '@') {
+            write!(f, "'{ch}")?;
+        } else {
+            write!(f, "{ch}")?;
+        }
+    }
+    Ok(())
+}
+
 impl Display for TableSpecifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -302,8 +324,12 @@ impl Display for TableSpecifier {
             TableSpecifier::Headers => write!(f, "#Headers"),
             TableSpecifier::Totals => write!(f, "#Totals"),
             TableSpecifier::Row(row) => write!(f, "{row}"),
-            TableSpecifier::Column(column) => write!(f, "{column}"),
-            TableSpecifier::ColumnRange(start, end) => write!(f, "{start}:{end}"),
+            TableSpecifier::Column(column) => write_escaped_table_column(f, column),
+            TableSpecifier::ColumnRange(start, end) => {
+                write_escaped_table_column(f, start)?;
+                write!(f, ":")?;
+                write_escaped_table_column(f, end)
+            }
             TableSpecifier::SpecialItem(item) => write!(f, "{item}"),
             TableSpecifier::Combination(specs) => {
                 // Emit nested bracketed parts so the surrounding Table formatter prints
@@ -319,7 +345,11 @@ impl Display for TableSpecifier {
                     first = false;
                     match spec.as_ref() {
                         TableSpecifier::ColumnRange(start, end) => {
-                            write!(f, "[{start}]:[{end}]")?;
+                            write!(f, "[")?;
+                            write_escaped_table_column(f, start)?;
+                            write!(f, "]:[")?;
+                            write_escaped_table_column(f, end)?;
+                            write!(f, "]")?;
                         }
                         other => write!(f, "[{other}]")?,
                     }
@@ -1186,14 +1216,21 @@ impl Display for ReferenceType {
                 ReferenceType::External(ext) => ext.raw.clone(),
                 ReferenceType::Table(table_ref) => {
                     if let Some(specifier) = &table_ref.specifier {
-                        // For table references, we need to handle column specifiers specially
-                        // to remove leading/trailing whitespace
                         match specifier {
                             TableSpecifier::Column(column) => {
-                                format!("{}[{}]", table_ref.name, column.trim())
+                                format!(
+                                    "{}[{}]",
+                                    table_ref.name,
+                                    escape_table_column(column.trim())
+                                )
                             }
                             TableSpecifier::ColumnRange(start, end) => {
-                                format!("{}[{}:{}]", table_ref.name, start.trim(), end.trim())
+                                format!(
+                                    "{}[{}:{}]",
+                                    table_ref.name,
+                                    escape_table_column(start.trim()),
+                                    escape_table_column(end.trim())
+                                )
                             }
                             _ => {
                                 // For other specifiers, use the standard formatting
@@ -2062,6 +2099,16 @@ impl ASTNode {
     /// Whether this AST contains any volatile functions.
     pub fn contains_volatile(&self) -> bool {
         self.contains_volatile
+    }
+
+    /// Whether this node was explicitly enclosed in grouping parentheses
+    /// (preserved for `BinaryOp` and `Function` nodes so evaluators can
+    /// distinguish `=(A1-B1)` from `=A1-B1`).
+    pub fn is_parenthesized(&self) -> bool {
+        matches!(
+            self.source_token.as_ref().map(|t| t.token_type),
+            Some(TokenType::Paren)
+        )
     }
 
     /// Structural fingerprint of this tree; the same value as
@@ -3188,7 +3235,7 @@ impl Parser {
             }
             TokenType::Paren if token.subtype == TokenSubType::Open => {
                 self.advance();
-                let expr = self.parse_expression()?;
+                let mut expr = self.parse_expression()?;
                 self.skip_whitespace();
                 if !self.peek_is(TokenType::Paren, TokenSubType::Close) {
                     return Err(ParserError {
@@ -3197,6 +3244,12 @@ impl Parser {
                     });
                 }
                 self.advance();
+                if matches!(
+                    expr.node.node_type,
+                    ASTNodeType::BinaryOp { .. } | ASTNodeType::Function { .. }
+                ) {
+                    expr.node.source_token = Some(self.span_to_token(&token));
+                }
                 Ok(expr)
             }
             TokenType::Array if token.subtype == TokenSubType::Open => {

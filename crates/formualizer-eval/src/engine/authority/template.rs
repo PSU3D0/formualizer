@@ -145,7 +145,11 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
                 left_id,
                 right_id,
             } => {
-                f.tokens.extend([T_BINARY, u64::from(operator as u32)]);
+                f.tokens.extend([
+                    T_BINARY,
+                    u64::from(operator as u32),
+                    u64::from(ds.ast_is_parenthesized(id)),
+                ]);
                 stack.push(right_id);
                 stack.push(left_id);
             }
@@ -154,8 +158,12 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
                 args_count,
                 ..
             } => {
-                f.tokens
-                    .extend([T_FUNC, u64::from(name_id.as_u32()), u64::from(args_count)]);
+                f.tokens.extend([
+                    T_FUNC,
+                    u64::from(name_id.as_u32()),
+                    u64::from(args_count),
+                    u64::from(ds.ast_is_parenthesized(id)),
+                ]);
                 if let Some(args) = ds.get_args(id) {
                     stack.extend(args.iter().rev().copied());
                 }

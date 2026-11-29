@@ -222,6 +222,12 @@ pub(crate) const AGGREGATE_CALL: u8 = 2;
 /// Conservative visibility-guard match not recognized by the legacy nested-
 /// subtotal evaluator. Kept separate so guard fixes do not change evaluation.
 const VISIBILITY_REDUCER_ONLY_CALL: u8 = 4;
+/// Mask for all subtotal/visibility-reducer call bits in `subtotal_calls`.
+const SUBTOTAL_CALLS_MASK: u8 = SUBTOTAL_CALL | AGGREGATE_CALL | VISIBILITY_REDUCER_ONLY_CALL;
+/// [`AstNodeEntry::subtotal_calls`] bit: this node was explicitly enclosed in
+/// grouping parentheses (e.g., `=(C1-B1)` vs `=C1-B1`). Not propagated to
+/// ancestors.
+const PARENTHESIZED_NODE: u8 = 8;
 
 fn visibility_reducer_call_bit(name: &str) -> u8 {
     let legacy = subtotal_call_bit(name);
@@ -432,6 +438,15 @@ impl AstArena {
     }
 
     fn insert_entry(&mut self, node: AstNodeData, meta: AstNodeMetadata) -> AstNodeId {
+        self.insert_entry_with_paren(node, meta, false)
+    }
+
+    fn insert_entry_with_paren(
+        &mut self,
+        node: AstNodeData,
+        meta: AstNodeMetadata,
+        parenthesized: bool,
+    ) -> AstNodeId {
         if let AstNodeData::Function { name_id, .. } = &node {
             self.function_names.insert(*name_id);
         }
@@ -450,13 +465,19 @@ impl AstArena {
         {
             self.sheet_names.insert(*id);
         }
-        // Compute structural hash. Metadata is deliberately excluded.
-        let hash = self.hash_node(&node);
+        // Compute structural hash. Metadata is deliberately excluded; explicit
+        // grouping parens are mixed in so `=(C1-B1)` and `=C1-B1` stay distinct.
+        let mut hash = self.hash_node(&node);
+        if parenthesized {
+            hash ^= 0x9e37_79b9_7f4a_7c15;
+        }
 
         // Check for existing node
         if let Some(&id) = self.dedup_map.get(&hash) {
             // Verify it's actually the same (handle hash collisions)
-            if self.expand_node(&self.nodes[id.0 as usize].data) == node {
+            let existing = &self.nodes[id.0 as usize];
+            let existing_paren = (existing.subtotal_calls & PARENTHESIZED_NODE) != 0;
+            if existing_paren == parenthesized && self.expand_node(&existing.data) == node {
                 self.dedup_hits += 1;
                 return id;
             }
@@ -464,7 +485,10 @@ impl AstArena {
 
         // Add new node
         let id = AstNodeId(self.nodes.len() as u32);
-        let subtotal_calls = self.node_subtotal_calls(&node);
+        let mut subtotal_calls = self.node_subtotal_calls(&node);
+        if parenthesized {
+            subtotal_calls |= PARENTHESIZED_NODE;
+        }
         let data = node.map_reference(|reference| {
             let id = RefId(self.references.len() as u32);
             self.references.push(reference);
@@ -516,27 +540,54 @@ impl AstArena {
         left: AstNodeId,
         right: AstNodeId,
     ) -> AstNodeId {
+        self.insert_binary_op_with_paren(op, left, right, false)
+    }
+
+    pub(crate) fn insert_binary_op_with_paren(
+        &mut self,
+        op: BinaryOperator,
+        left: AstNodeId,
+        right: AstNodeId,
+        parenthesized: bool,
+    ) -> AstNodeId {
         let operator = op;
-        self.insert(AstNodeData::BinaryOp {
-            operator,
-            left_id: left,
-            right_id: right,
-        })
+        self.insert_entry_with_paren(
+            AstNodeData::BinaryOp {
+                operator,
+                left_id: left,
+                right_id: right,
+            },
+            AstNodeMetadata::default(),
+            parenthesized,
+        )
     }
 
     /// Insert a function call node
     pub fn insert_function(&mut self, name: &str, args: Vec<AstNodeId>) -> AstNodeId {
+        self.insert_function_with_paren(name, args, false)
+    }
+
+    pub(crate) fn insert_function_with_paren(
+        &mut self,
+        name: &str,
+        args: Vec<AstNodeId>,
+        parenthesized: bool,
+    ) -> AstNodeId {
         let name_id = self.strings.intern(name);
         let args_offset = self.function_args.len() as u32;
         let args_count = args.len() as u16;
 
         self.function_args.extend(args);
 
-        self.insert(AstNodeData::Function {
-            name_id,
-            args_offset,
-            args_count,
-        })
+        self.insert_entry_with_paren(
+            AstNodeData::Function {
+                name_id,
+                args_offset,
+                args_count,
+            },
+            AstNodeMetadata::default(),
+            parenthesized,
+        )
     }
 
     /// Insert an array literal node
@@ -580,7 +631,14 @@ impl AstArena {
     pub(crate) fn subtotal_calls(&self, id: AstNodeId) -> u8 {
         self.nodes
             .get(id.0 as usize)
-            .map_or(0, |entry| entry.subtotal_calls)
+            .map_or(0, |entry| entry.subtotal_calls & SUBTOTAL_CALLS_MASK)
+    }
+
+    /// Whether the arena node `id` was explicitly enclosed in grouping parentheses.
+    pub(crate) fn is_parenthesized(&self, id: AstNodeId) -> bool {
+        self.nodes
+            .get(id.0 as usize)
+            .is_some_and(|entry| (entry.subtotal_calls & PARENTHESIZED_NODE) != 0)
     }
 
     /// `subtotal_calls` of a node about to be inserted: its own function
@@ -850,15 +908,22 @@ impl AstArena {
                 };
                 let meta = self.metadata.get(&AstNodeId(id)).copied();
                 let subtotal_calls = entry.subtotal_calls;
+                let parenthesized = (subtotal_calls & PARENTHESIZED_NODE) != 0;
                 let expanded = self.expand_node(&data);
-                let hash = self.hash_node(&expanded);
+                let mut hash = self.hash_node(&expanded);
+                if parenthesized {
+                    hash ^= 0x9e37_79b9_7f4a_7c15;
+                }
                 let new_id = match dedup_map.get(&hash) {
                     Some(&existing)
-                        if nodes[existing.0 as usize]
-                            .data
-                            .clone()
-                            .map_reference(|id| references[id.0 as usize])
-                            == expanded =>
+                        if ((nodes[existing.0 as usize].subtotal_calls & PARENTHESIZED_NODE)
+                            != 0)
+                            == parenthesized
+                            && nodes[existing.0 as usize]
+                                .data
+                                .clone()
+                                .map_reference(|id| references[id.0 as usize])
+                                == expanded =>
                     {
                         existing
                     }

@@ -431,7 +431,9 @@ where
                         .as_ref()
                         .map(|c| c.scope(crate::operation_diagnostics::Mode::Suppressed));
                     let walked = interpreter
-                        .evaluate_arena_ast_with_offset(template, row_delta, col_delta, ds, reg)
+                        .evaluate_arena_ast_root_with_offset(
+                            template, row_delta, col_delta, ds, reg,
+                        )
                         .map(|cv| {
                             let format = cv.format_id();
                             (
@@ -499,7 +501,9 @@ where
                             .as_ref()
                             .map(|c| c.scope(crate::operation_diagnostics::Mode::Suppressed));
                         let walked = interpreter
-                            .evaluate_arena_ast_with_offset(template, row_delta, col_delta, ds, reg)
+                            .evaluate_arena_ast_root_with_offset(
+                                template, row_delta, col_delta, ds, reg,
+                            )
                             .map(|cv| {
                                 let format = cv.format_id();
                                 (
@@ -528,7 +532,7 @@ where
                     Ok(hit)
                 }
                 None => interpreter
-                    .evaluate_arena_ast_with_offset(template, row_delta, col_delta, ds, reg)
+                    .evaluate_arena_ast_root_with_offset(template, row_delta, col_delta, ds, reg)
                     .map(|cv| {
                         let format = cv.format_id();
                         let value = materialize_published_calc_result(
@@ -626,7 +630,9 @@ where
                     let row_delta = i64::from(run.row0 + i as u32) - i64::from(anchor.0);
                     Interpreter::new_with_cell(self, sheet_name, cell)
                         .with_resolved_functions(&self.resolved_functions)
-                        .evaluate_arena_ast_with_offset(template, row_delta, col_delta, ds, reg)
+                        .evaluate_arena_ast_root_with_offset(
+                            template, row_delta, col_delta, ds, reg,
+                        )
                         .map(|cv| {
                             let format = cv.format_id();
                             (

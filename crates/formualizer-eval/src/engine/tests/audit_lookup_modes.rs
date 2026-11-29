@@ -155,8 +155,9 @@ fn ceiling_supported_sign_fraction_zero_and_error_controls() {
         ("=CEILING(0.6,0.25)", 0.75),
         ("=CEILING(-0.6,0.25)", -0.5),
         ("=CEILING(0,-2)", 0.),
-        ("=CEILING(-0.0,2)", -0.0),
-        ("=CEILING(-0.0,-2)", -0.0),
+        // Excel canonicalizes `-0.0` to `+0.0` (#564).
+        ("=CEILING(-0.0,2)", 0.),
+        ("=CEILING(-0.0,-2)", 0.),
         // Retain the existing positive-number/negative-significance behavior.
         ("=CEILING(2.5,-2)", 4.),
     ] {

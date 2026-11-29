@@ -21,6 +21,18 @@ pub(crate) struct TableEntry {
     pub(crate) vertex: VertexId,
 }
 
+/// Resolved 0-based inclusive rectangle for a structured table reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedTableRange {
+    Rect {
+        sr0: u32,
+        sc0: u32,
+        er0: u32,
+        ec0: u32,
+    },
+    Empty,
+}
+
 impl TableEntry {
     pub fn sheet_id(&self) -> SheetId {
         self.range.start.sheet_id
@@ -31,6 +43,214 @@ impl TableEntry {
         self.headers
             .iter()
             .position(|h| h.to_lowercase() == header_key)
+    }
+
+    /// Resolve a structured-reference specifier against this table's bounds and
+    /// optional evaluating cell context (needed for `#This Row` / `@`).
+    pub(crate) fn resolve_specifier_range(
+        &self,
+        spec: Option<&formualizer_parse::parser::TableSpecifier>,
+        current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<ResolvedTableRange, ExcelError> {
+        use formualizer_parse::parser::{SpecialItem, TableRowSpecifier, TableSpecifier};
+
+        const HEADERS: u8 = 1;
+        const DATA: u8 = 2;
+        const TOTALS: u8 = 4;
+        const THIS_ROW: u8 = 8;
+        const ALL: u8 = 16;
+
+        fn fold_spec(
+            table: &TableEntry,
+            spec: &TableSpecifier,
+            rows: &mut u8,
+            cols: &mut Option<(usize, usize)>,
+        ) -> Result<(), ExcelError> {
+            let bit = match spec {
+                TableSpecifier::All | TableSpecifier::SpecialItem(SpecialItem::All) => Some(ALL),
+                TableSpecifier::Data | TableSpecifier::SpecialItem(SpecialItem::Data) => Some(DATA),
+                TableSpecifier::Headers | TableSpecifier::SpecialItem(SpecialItem::Headers) => {
+                    Some(HEADERS)
+                }
+                TableSpecifier::Totals | TableSpecifier::SpecialItem(SpecialItem::Totals) => {
+                    Some(TOTALS)
+                }
+                TableSpecifier::SpecialItem(SpecialItem::ThisRow)
+                | TableSpecifier::Row(TableRowSpecifier::Current) => Some(THIS_ROW),
+                TableSpecifier::Column(col) => {
+                    let Some(idx) = table.col_index(col) else {
+                        return Err(ExcelError::new(ExcelErrorKind::Ref)
+                            .with_message("Column refers to unknown table column".to_string()));
+                    };
+                    if cols.replace((idx, idx)).is_some() {
+                        return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                            "Duplicate column specifier in structured reference".to_string(),
+                        ));
+                    }
+                    None
+                }
+                TableSpecifier::ColumnRange(start, end) => {
+                    let Some(si) = table.col_index(start) else {
+                        return Err(ExcelError::new(ExcelErrorKind::Ref)
+                            .with_message("Column range refers to unknown column(s)".to_string()));
+                    };
+                    let Some(ei) = table.col_index(end) else {
+                        return Err(ExcelError::new(ExcelErrorKind::Ref)
+                            .with_message("Column range refers to unknown column(s)".to_string()));
+                    };
+                    let span = (si.min(ei), si.max(ei));
+                    if cols.replace(span).is_some() {
+                        return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                            "Duplicate column specifier in structured reference".to_string(),
+                        ));
+                    }
+                    None
+                }
+                TableSpecifier::Combination(parts) => {
+                    for part in parts {
+                        fold_spec(table, part, rows, cols)?;
+                    }
+                    None
+                }
+                TableSpecifier::Row(_) => {
+                    return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
+                        "Complex structured references not yet supported".to_string(),
+                    ));
+                }
+            };
+            if let Some(b) = bit {
+                if *rows & b != 0 {
+                    return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                        "Duplicate row specifier in structured reference".to_string(),
+                    ));
+                }
+                *rows |= b;
+            }
+            Ok(())
+        }
+
+        let mut rows: u8 = 0;
+        let mut cols: Option<(usize, usize)> = None;
+        match spec {
+            Some(s) => fold_spec(self, s, &mut rows, &mut cols)?,
+            None => {
+                // Bare table name means its data body (same as `Table[#Data]`).
+                rows = DATA;
+            }
+        }
+        if rows == 0 {
+            rows = DATA;
+        }
+
+        let sr0 = self.range.start.coord.row();
+        let sc0 = self.range.start.coord.col();
+        let er0 = self.range.end.coord.row();
+        let ec0 = self.range.end.coord.col();
+        let data_sr0 = if self.empty_body {
+            er0.saturating_add(1)
+        } else if self.header_row {
+            sr0.saturating_add(1)
+        } else {
+            sr0
+        };
+        let data_er0 = if self.totals_row {
+            er0.saturating_sub(1)
+        } else {
+            er0
+        };
+
+        let (sel_sc0, sel_ec0) = match cols {
+            Some((a, b)) => (sc0 + a as u32, sc0 + b as u32),
+            None => (sc0, ec0),
+        };
+
+        if rows == ALL {
+            return Ok(ResolvedTableRange::Rect {
+                sr0,
+                sc0: sel_sc0,
+                er0,
+                ec0: sel_ec0,
+            });
+        }
+
+        if rows == THIS_ROW {
+            let Some(cell) = current_cell else {
+                return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                    "#This Row structured reference requires a cell context".to_string(),
+                ));
+            };
+            if cell.sheet_id != self.sheet_id() {
+                return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                    "#This Row structured reference is on a different sheet than the table"
+                        .to_string(),
+                ));
+            }
+            let row0 = cell.coord.row();
+            if self.empty_body || row0 < data_sr0 || row0 > data_er0 {
+                return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                    "#This Row structured reference is outside the table's data rows".to_string(),
+                ));
+            }
+            return Ok(ResolvedTableRange::Rect {
+                sr0: row0,
+                sc0: sel_sc0,
+                er0: row0,
+                ec0: sel_ec0,
+            });
+        }
+
+        // Invalid combination (e.g., #All with #Data, or #This Row with #Headers).
+        if rows & !(HEADERS | DATA | TOTALS) != 0 {
+            return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                "Invalid combination of special items in structured reference".to_string(),
+            ));
+        }
+
+        if (rows & HEADERS) != 0 && !self.header_row {
+            if rows == HEADERS {
+                return Ok(ResolvedTableRange::Empty);
+            }
+            return Err(ExcelError::new(ExcelErrorKind::Ref)
+                .with_message("Table has no header row".to_string()));
+        }
+        if (rows & TOTALS) != 0 && !self.totals_row {
+            if rows == TOTALS {
+                return Ok(ResolvedTableRange::Empty);
+            }
+            return Err(ExcelError::new(ExcelErrorKind::Ref)
+                .with_message("Table has no totals row".to_string()));
+        }
+        if rows == (HEADERS | TOTALS) && !self.empty_body && data_sr0 <= data_er0 {
+            return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
+                "Non-contiguous structured reference (#Headers and #Totals)".to_string(),
+            ));
+        }
+
+        let sel_sr0 = if (rows & HEADERS) != 0 {
+            sr0
+        } else if (rows & DATA) != 0 {
+            data_sr0
+        } else {
+            er0
+        };
+        let sel_er0 = if (rows & TOTALS) != 0 {
+            er0
+        } else if (rows & DATA) != 0 {
+            data_er0
+        } else {
+            sr0
+        };
+
+        if sel_sr0 > sel_er0 || sel_sc0 > sel_ec0 {
+            return Ok(ResolvedTableRange::Empty);
+        }
+
+        Ok(ResolvedTableRange::Rect {
+            sr0: sel_sr0,
+            sc0: sel_sc0,
+            er0: sel_er0,
+            ec0: sel_ec0,
+        })
     }
 }
 

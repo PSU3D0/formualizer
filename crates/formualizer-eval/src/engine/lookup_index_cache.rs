@@ -102,28 +102,10 @@ impl LookupHashKey {
 #[inline]
 fn normalize_f64_bits(n: f64) -> u64 {
     if n.is_nan() {
-        return f64::NAN.to_bits();
-    }
-    // Fast path for exact integer-valued doubles (|n| <= 2^52): avoids libm round().
-    const MAX_EXACT_INT: f64 = 4_503_599_627_370_496.0;
-    if n.abs() <= MAX_EXACT_INT {
-        let trunc = (n as i64) as f64;
-        if trunc == n {
-            return if n == 0.0 {
-                0.0f64.to_bits()
-            } else {
-                n.to_bits()
-            };
-        }
-    }
-    let rounded = n.round();
-    if (n - rounded).abs() < 1e-12 {
+        f64::NAN.to_bits()
+    } else if n == 0.0 {
         // Exact comparisons identify signed zero; the index must do so too.
-        if rounded == 0.0 {
-            0.0f64.to_bits()
-        } else {
-            rounded.to_bits()
-        }
+        0.0f64.to_bits()
     } else {
         n.to_bits()
     }
@@ -803,7 +785,7 @@ impl LookupIndex {
                         }
                         prev = Some(val);
                         if mode == 1 {
-                            if val <= nn + 1e-12 && cmp_f64_lookup(val, nn) <= 0 {
+                            if cmp_f64_lookup(val, nn) <= 0 {
                                 best = Some(idx);
                             }
                         } else if !found_exact_desc {

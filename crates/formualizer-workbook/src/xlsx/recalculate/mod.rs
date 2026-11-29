@@ -146,7 +146,7 @@ impl Cache {
                 if !serial.is_finite() {
                     return Err(unsupported("non-finite formula cache", "cache-only writer"));
                 }
-                Self::Number(serial)
+                Self::Number(if serial == 0.0 { 0.0 } else { serial })
             }
         })
     }
@@ -160,7 +160,7 @@ impl Cache {
     }
     fn text(&self) -> String {
         match self {
-            Self::Number(n) => n.to_string(),
+            Self::Number(n) => (if *n == 0.0 { 0.0 } else { *n }).to_string(),
             Self::Boolean(b) => if *b { "1" } else { "0" }.into(),
             Self::Text(t) | Self::Error(t) => quick_xml::escape::escape(t).replace('\r', "&#13;"),
             Self::Empty => String::new(),
@@ -238,6 +238,7 @@ pub(super) struct FormulaTextTransform {
 pub(crate) struct SheetPlan {
     pub(super) tables: Vec<tables::Table>,
     pub(super) hidden_rows: Vec<u32>,
+    pub(super) unprovable_hidden_rows: Vec<u32>,
     /// `sheetFormatPr/@zeroHeight`: row visibility is not provable.
     pub(super) rows_hidden_by_default: bool,
     pub(super) active_filters: Vec<sheet::SourceRect>,
@@ -437,6 +438,7 @@ pub(super) fn admit_source<'a>(
         values.push(scanned_values);
         plans.push(SheetPlan {
             hidden_rows: scan.hidden_rows,
+            unprovable_hidden_rows: scan.unprovable_hidden_rows,
             rows_hidden_by_default: scan.rows_hidden_by_default,
             active_filters: scan.active_filters,
             tables,

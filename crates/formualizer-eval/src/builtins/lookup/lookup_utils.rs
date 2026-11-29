@@ -119,10 +119,11 @@ pub fn text_equal_ci(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// Fast numeric comparison matching [`cmp_for_lookup`]'s `1e-12` tolerance and `NaN` behavior.
+/// Fast bit-exact IEEE-754 numeric comparison for lookup functions (`-0.0 == +0.0`,
+/// `NaN` ordered last to match legacy behavior).
 #[inline]
 pub(crate) fn cmp_f64_lookup(x: f64, y: f64) -> i32 {
-    if (x - y).abs() < 1e-12 {
+    if x == y {
         0
     } else if x < y {
         -1
@@ -306,7 +307,7 @@ pub(crate) fn approximate_search_in_view(
                 }
                 prev = Some(val);
                 if mode == 1 {
-                    if val <= nn + 1e-12 && cmp_f64_lookup(val, nn) <= 0 {
+                    if cmp_f64_lookup(val, nn) <= 0 {
                         best = Some(idx);
                     }
                 } else if !found_exact_desc {
@@ -429,10 +430,7 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
         value_to_f64_lenient(a, date_system),
         value_to_f64_lenient(b, date_system),
     ) {
-        if (x - y).abs() < 1e-12 {
-            return Some(0);
-        }
-        return Some(if x < y { -1 } else { 1 });
+        return Some(cmp_f64_lookup(x, y));
     }
     match (a, b) {
         (LiteralValue::Text(x), LiteralValue::Text(y)) => {
@@ -985,7 +983,7 @@ fn find_exact_number_in_view(
             if !cols.is_empty() {
                 let arr = &cols[0];
                 for i in 0..arr.len() {
-                    if !arr.is_null(i) && (arr.value(i) - n).abs() < 1e-12 {
+                    if !arr.is_null(i) && arr.value(i) == n {
                         return Ok(Some(row_start + i));
                     }
                 }
@@ -996,7 +994,7 @@ fn find_exact_number_in_view(
         for res in view.numbers_slices() {
             let (_row_start, _row_len, cols) = res?;
             for (c, arr) in cols.iter().enumerate() {
-                if !arr.is_null(0) && (arr.value(0) - n).abs() < 1e-12 {
+                if !arr.is_null(0) && arr.value(0) == n {
                     return Ok(Some(c));
                 }
             }

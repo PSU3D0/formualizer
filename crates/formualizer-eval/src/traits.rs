@@ -1282,11 +1282,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
         let value = match self.resolve_reference_or_value()? {
             crate::function::FunctionResolution::Reference(reference) => {
-                return match self
-                    .interp
-                    .context
-                    .resolve_range_view(&reference, self.interp.current_sheet())
-                {
+                return match self.interp.context.resolve_range_view_at(
+                    &reference,
+                    self.interp.current_sheet(),
+                    self.interp.current_cell(),
+                ) {
                     Ok(view) => Ok(ResolvedArgument::Range(
                         self.with_context_cancel_token(view),
                     )),
@@ -1343,10 +1343,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 ASTNodeType::Reference { reference, .. } => {
                     // Prefer RangeView since it has explicit current-sheet context.
                     let reference = self.interp.reference_for_current_offset(reference)?;
-                    let view = self
-                        .interp
-                        .context
-                        .resolve_range_view(&reference, self.interp.current_sheet())?;
+                    let view = self.interp.context.resolve_range_view_at(
+                        &reference,
+                        self.interp.current_sheet(),
+                        self.interp.current_cell(),
+                    )?;
                     let (rows, cols) = view.dims();
                     self.check_materialized_cells(rows, cols)?;
                     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
@@ -1361,10 +1362,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 }
                 ASTNodeType::Function { .. } | ASTNodeType::BinaryOp { .. } => {
                     let reference = self.reference_for_eval()?;
-                    let view = self
-                        .interp
-                        .context
-                        .resolve_range_view(&reference, self.interp.current_sheet())?;
+                    let view = self.interp.context.resolve_range_view_at(
+                        &reference,
+                        self.interp.current_sheet(),
+                        self.interp.current_cell(),
+                    )?;
                     let (rows, cols) = view.dims();
                     self.check_materialized_cells(rows, cols)?;
                     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
@@ -1402,10 +1404,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     | crate::engine::arena::AstNodeData::Function { .. }
                     | crate::engine::arena::AstNodeData::BinaryOp { .. } => {
                         let reference = self.reference_for_eval()?;
-                        let view = self
-                            .interp
-                            .context
-                            .resolve_range_view(&reference, self.interp.current_sheet())?;
+                        let view = self.interp.context.resolve_range_view_at(
+                            &reference,
+                            self.interp.current_sheet(),
+                            self.interp.current_cell(),
+                        )?;
                         let (rows, cols) = view.dims();
                         self.check_materialized_cells(rows, cols)?;
                         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
@@ -2208,6 +2211,17 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         Err(ExcelError::new(ExcelErrorKind::NImpl))
     }
 
+    /// Resolve a reference into a `RangeView` with optional evaluating cell context
+    /// (used for table `#This Row` / `@` structured references).
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        _current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<RangeView<'c>, ExcelError> {
+        self.resolve_range_view(reference, current_sheet)
+    }
+
     /// Resolve a single-cell reference as a scalar value.
     ///
     /// Default implementation preserves existing reference semantics by routing through
@@ -2808,7 +2822,7 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         current_sheet: &str,
     ) -> Result<RangeView<'a>, ExcelError> {
         self.base
-            .resolve_range_view(reference, current_sheet)
+            .resolve_range_view_at(reference, current_sheet, self.current)
             .map(|view| view.with_cell_budget(self.base.materialized_array_cells()))
     }
 

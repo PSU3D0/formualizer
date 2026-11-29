@@ -1212,10 +1212,17 @@ impl<R: EvaluationContext> Engine<R> {
             TableSpecifier::Row(_) => return None,
             TableSpecifier::Combination(parts) => {
                 let mut this_row = false;
+                let mut explicit_rows = false;
                 let mut selected_column: Option<(u32, u32)> = None;
                 for part in parts {
                     match part.as_ref() {
-                        TableSpecifier::SpecialItem(SpecialItem::ThisRow) => this_row = true,
+                        TableSpecifier::SpecialItem(SpecialItem::ThisRow)
+                        | TableSpecifier::Row(
+                            formualizer_parse::parser::TableRowSpecifier::Current,
+                        ) => {
+                            this_row = true;
+                            explicit_rows = true;
+                        }
                         TableSpecifier::Column(name) => {
                             let column = col_index(&metadata.headers, name)?;
                             selected_column = Some((column, column));
@@ -1231,6 +1238,7 @@ impl<R: EvaluationContext> Engine<R> {
                         TableSpecifier::Data | TableSpecifier::SpecialItem(SpecialItem::Data) => {
                             start_row = data_start;
                             end_row = data_end;
+                            explicit_rows = true;
                         }
                         TableSpecifier::Headers
                         | TableSpecifier::SpecialItem(SpecialItem::Headers) => {
@@ -1238,6 +1246,7 @@ impl<R: EvaluationContext> Engine<R> {
                                 return None;
                             }
                             end_row = start_row;
+                            explicit_rows = true;
                         }
                         TableSpecifier::Totals
                         | TableSpecifier::SpecialItem(SpecialItem::Totals) => {
@@ -1245,8 +1254,11 @@ impl<R: EvaluationContext> Engine<R> {
                                 return None;
                             }
                             start_row = end_row;
+                            explicit_rows = true;
                         }
-                        TableSpecifier::All | TableSpecifier::SpecialItem(SpecialItem::All) => {}
+                        TableSpecifier::All | TableSpecifier::SpecialItem(SpecialItem::All) => {
+                            explicit_rows = true;
+                        }
                         TableSpecifier::Row(_) | TableSpecifier::Combination(_) => return None,
                     }
                 }
@@ -1261,7 +1273,7 @@ impl<R: EvaluationContext> Engine<R> {
                 if let Some((first, last)) = selected_column {
                     start_col = metadata.start_col + first;
                     end_col = metadata.start_col + last;
-                    if !this_row {
+                    if !explicit_rows {
                         start_row = data_start;
                         end_row = data_end;
                     }

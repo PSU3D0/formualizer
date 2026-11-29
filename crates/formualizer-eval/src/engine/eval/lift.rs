@@ -147,6 +147,10 @@ const INVARIANT_FUNCTIONS: &[&str] = &[
 
 pub(super) struct LiftProgram {
     nodes: Vec<LiftNode>,
+    /// True when the formula root is unparenthesized, enabling Excel's
+    /// top-level `< 8` ULP cancellation snap-to-zero on a final `+`, `-`, or
+    /// built-in `SUM` node.
+    snap_root: bool,
 }
 
 /// Programs larger than this are left to the walk (bounded compile work).
@@ -188,7 +192,11 @@ impl LiftProgram {
         template: AstNodeId,
         names: &dyn Fn(&str, bool) -> bool,
     ) -> Option<Self> {
-        let mut program = Self { nodes: Vec::new() };
+        let snap_root = !ds.ast_is_parenthesized(template);
+        let mut program = Self {
+            nodes: Vec::new(),
+            snap_root,
+        };
         program.compile_node(functions, evidence, ds, template, names)?;
         // A template that is itself one run-invariant call (or name) stays
         // on the walk, member by member, like the walk's own invariant
@@ -490,7 +498,9 @@ where
         // Each node is used once (the program is a tree): children's columns
         // are moved into their parent, and constants stay one value.
         let mut columns: Vec<Column> = Vec::with_capacity(program.nodes.len());
-        for node in &program.nodes {
+        let last_idx = program.nodes.len().saturating_sub(1);
+        for (node_idx, node) in program.nodes.iter().enumerate() {
+            let snap_root = node_idx == last_idx && program.snap_root;
             let column = match node {
                 LiftNode::Value(value) => Column::Const(Ok((value.clone(), None))),
                 LiftNode::Cell {
@@ -544,12 +554,14 @@ where
                     let apply = |l: Lifted, r: Lifted| {
                         let (lv, lf) = l?;
                         let (rv, rf) = r?;
-                        interpreter.apply_binary_op(*op, lv, lf, rv, rf).map(split)
+                        interpreter
+                            .apply_binary_op_with_snap(*op, lv, lf, rv, rf, snap_root)
+                            .map(split)
                     };
                     let (l, r) = (take(&mut columns, *left), take(&mut columns, *right));
                     match (l, r) {
                         (Column::Const(l), Column::Const(r)) => Column::Const(apply(l, r)),
-                        (l, r) => Column::Lane(Lane::binary(*op, l, r, n, apply)),
+                        (l, r) => Column::Lane(Lane::binary(*op, l, r, n, snap_root, apply)),
                     }
                 }
                 // `IfFn::eval` through `dispatch` (SHORT_CIRCUIT: arity was
@@ -580,8 +592,9 @@ where
                 LiftNode::Builtin { kernel, args } => {
                     let args: smallvec::SmallVec<[Column; 4]> =
                         args.iter().map(|&k| take(&mut columns, k)).collect();
+                    let snap_sum = snap_root && *kernel == crate::function::FamilyKernel::Sum;
                     match crate::function::catch_function_panic(kernel.name(), || {
-                        Lane::builtin(*kernel, &args, n, self.config.date_system)
+                        Lane::builtin(*kernel, &args, n, self.config.date_system, snap_sum)
                     }) {
                         Ok(lane) => Column::Lane(lane),
                         Err(error) => {
@@ -932,9 +945,11 @@ where
         let mut carry = typed(carry);
         let mut out = Vec::with_capacity(n);
         let mut values: Vec<V> = Vec::with_capacity(program.nodes.len());
+        let last_idx = program.nodes.len().saturating_sub(1);
         for i in 0..n {
             values.clear();
-            for (node, source) in program.nodes.iter().zip(&sources) {
+            for (node_idx, (node, source)) in program.nodes.iter().zip(&sources).enumerate() {
+                let snap_root = node_idx == last_idx && program.snap_root;
                 let value: V = match (node, source) {
                     (_, Some(Source::Const(v))) => typed(Ok((v.clone(), None))),
                     (_, Some(Source::Above)) => match &carry {
@@ -980,15 +995,20 @@ where
                         let r = std::mem::replace(&mut values[*right], V::Num(0.0));
                         match (l, r, arithmetic_byte(*op)) {
                             (V::Num(a), V::Num(b), Some(o)) => {
-                                match crate::interpreter::arith_f64(o, a, b) {
+                                let res = if snap_root && matches!(o, b'+' | b'-') {
+                                    crate::interpreter::arith_f64_snapped(o, a, b)
+                                } else {
+                                    crate::interpreter::arith_f64(o, a, b)
+                                };
+                                match res {
                                     Ok(v) => V::Num(v),
                                     Err(e) => V::Boxed(Err(e)),
                                 }
                             }
                             (l, r, _) => typed(match (boxed(l), boxed(r)) {
-                                (Ok((lv, lf)), Ok((rv, rf))) => {
-                                    interpreter.apply_binary_op(*op, lv, lf, rv, rf).map(split)
-                                }
+                                (Ok((lv, lf)), Ok((rv, rf))) => interpreter
+                                    .apply_binary_op_with_snap(*op, lv, lf, rv, rf, snap_root)
+                                    .map(split),
                                 (Err(e), _) | (_, Err(e)) => Err(e),
                             }),
                         }
@@ -1166,6 +1186,7 @@ impl Lane {
         l: Column,
         r: Column,
         n: usize,
+        snap_root: bool,
         apply: impl Fn(Lifted, Lifted) -> Lifted,
     ) -> Lane {
         let arith = match op {
@@ -1197,7 +1218,13 @@ impl Lane {
             match (a, b) {
                 (Elem::Num(a), Elem::Num(b)) if arith.is_some() => {
                     // `+`/`-` annotate from the operand formats: none here.
-                    match crate::interpreter::arith_f64(arith.unwrap(), a, b) {
+                    let o = arith.unwrap();
+                    let res = if snap_root && matches!(o, b'+' | b'-') {
+                        crate::interpreter::arith_f64_snapped(o, a, b)
+                    } else {
+                        crate::interpreter::arith_f64(o, a, b)
+                    };
+                    match res {
                         Ok(v) => out.vals[i] = v,
                         Err(e) => out.put(i, Ok((LiteralValue::Error(e), None))),
                     }
@@ -1300,6 +1327,7 @@ impl Lane {
         args: &[Column],
         n: usize,
         date_system: crate::engine::DateSystem,
+        snap_sum: bool,
     ) -> Lane {
         use crate::function::FamilyKernel as K;
         let kind = match kernel {
@@ -1382,10 +1410,16 @@ impl Lane {
                 // `aggregate_result`.
                 K::Sum => {
                     let mut total = 0.0f64;
+                    let mut last_step = (0.0f64, 0.0f64);
                     let mut ok = true;
                     for e in &elems {
                         match num(e) {
-                            Some(x) => total += x,
+                            Some(x) => {
+                                if snap_sum {
+                                    last_step = (total, x);
+                                }
+                                total += x;
+                            }
                             None => {
                                 ok = false;
                                 break;
@@ -1395,7 +1429,14 @@ impl Lane {
                     if !ok {
                         None
                     } else if total.is_finite() {
-                        Some(total)
+                        if snap_sum {
+                            total = crate::numeric_cmp::snap_cancellation_to_zero(
+                                last_step.0,
+                                last_step.1,
+                                total,
+                            );
+                        }
+                        Some(crate::numeric_cmp::canonicalize_zero(total))
                     } else {
                         out.put(i, Ok((LiteralValue::Error(ExcelError::new_num()), None)));
                         continue;

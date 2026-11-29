@@ -260,7 +260,7 @@ impl CustomCallable for LambdaClosure {
         }
 
         let scoped = interp.with_local_env(env);
-        scoped.evaluate_ast(&self.body)
+        scoped.evaluate_ast_uncached(&self.body)
     }
 }
 

@@ -28,6 +28,7 @@ mod evaluation;
 mod evaluation_resource_ledger;
 mod evaluation_resource_observability;
 mod excel_datetime_compat;
+mod excel_precision_573_564;
 mod function_panics;
 mod graph_basic;
 mod graph_internal_helpers;

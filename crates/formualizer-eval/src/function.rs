@@ -221,6 +221,15 @@ pub trait Function: Send + Sync + 'static {
         None
     }
 
+    /// Engine-internal: true only for the built-in `SumFn` implementation, so
+    /// top-level unparenthesized `SUM(...)` can apply Excel's `< 8` ULP
+    /// cancellation snap without invoking `family_kernel()` or intercepting
+    /// custom user overrides.
+    #[doc(hidden)]
+    fn is_builtin_sum(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str;
     fn namespace(&self) -> &'static str {
         ""

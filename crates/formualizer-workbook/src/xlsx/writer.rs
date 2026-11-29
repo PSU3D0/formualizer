@@ -66,6 +66,18 @@ pub(crate) fn write_workbook_to_xlsx_bytes(workbook: &Workbook) -> Result<Vec<u8
         calc_settings.full_calc_on_load = parsed.full_calc_on_load;
     }
 
+    let all_tables = workbook.tables();
+    let mut tables_by_sheet: std::collections::BTreeMap<
+        &str,
+        Vec<(usize, &formualizer_eval::engine::TableMetadata)>,
+    > = std::collections::BTreeMap::new();
+    for (idx, table) in all_tables.iter().enumerate() {
+        tables_by_sheet
+            .entry(table.sheet.as_str())
+            .or_default()
+            .push((idx + 1, table));
+    }
+
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut out = Vec::with_capacity(4096);
     {
@@ -75,7 +87,7 @@ pub(crate) fn write_workbook_to_xlsx_bytes(workbook: &Workbook) -> Result<Vec<u8
             &mut zip,
             "[Content_Types].xml",
             options,
-            build_content_types_xml(sheet_names.len()).as_bytes(),
+            build_content_types_xml(sheet_names.len(), all_tables.len()).as_bytes(),
         )?;
         write_zip_entry(&mut zip, "_rels/.rels", options, RELS_XML.as_bytes())?;
         write_zip_entry(
@@ -95,13 +107,37 @@ pub(crate) fn write_workbook_to_xlsx_bytes(workbook: &Workbook) -> Result<Vec<u8
         let mut sheet_xml = String::with_capacity(4096);
         for (idx, name) in sheet_names.iter().enumerate() {
             sheet_xml.clear();
+            let sheet_tables = tables_by_sheet
+                .get(name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if has_sheets {
-                write_worksheet_xml(&mut sheet_xml, workbook, name, date_system);
+                write_worksheet_xml(&mut sheet_xml, workbook, name, date_system, sheet_tables);
             } else {
                 write_empty_worksheet_xml(&mut sheet_xml);
             }
-            let part = format!("xl/worksheets/sheet{}.xml", idx + 1);
+            let sheet_num = idx + 1;
+            let part = format!("xl/worksheets/sheet{sheet_num}.xml");
             write_zip_entry(&mut zip, &part, options, sheet_xml.as_bytes())?;
+
+            if !sheet_tables.is_empty() {
+                let rels_part = format!("xl/worksheets/_rels/sheet{sheet_num}.xml.rels");
+                write_zip_entry(
+                    &mut zip,
+                    &rels_part,
+                    options,
+                    build_worksheet_rels_xml(sheet_tables).as_bytes(),
+                )?;
+                for &(table_id, table) in sheet_tables {
+                    let table_part = format!("xl/tables/table{table_id}.xml");
+                    write_zip_entry(
+                        &mut zip,
+                        &table_part,
+                        options,
+                        build_table_xml(table_id, table).as_bytes(),
+                    )?;
+                }
+            }
         }
 
         zip.finish()
@@ -123,8 +159,8 @@ fn write_zip_entry<W: Write + std::io::Seek>(
     Ok(())
 }
 
-fn build_content_types_xml(sheet_count: usize) -> String {
-    let mut xml = String::with_capacity(512 + sheet_count * 128);
+fn build_content_types_xml(sheet_count: usize, table_count: usize) -> String {
+    let mut xml = String::with_capacity(512 + (sheet_count + table_count) * 128);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     let _ = write!(
         xml,
@@ -136,7 +172,64 @@ fn build_content_types_xml(sheet_count: usize) -> String {
             r#"<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
         );
     }
+    for idx in 1..=table_count {
+        let _ = write!(
+            xml,
+            r#"<Override PartName="/xl/tables/table{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#
+        );
+    }
     xml.push_str("</Types>");
+    xml
+}
+
+fn build_worksheet_rels_xml(
+    sheet_tables: &[(usize, &formualizer_eval::engine::TableMetadata)],
+) -> String {
+    let mut xml = String::with_capacity(256 + sheet_tables.len() * 128);
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    let _ = write!(xml, r#"<Relationships xmlns="{REL_NS}">"#);
+    for (idx, &(table_id, _)) in sheet_tables.iter().enumerate() {
+        let rid = idx + 1;
+        let _ = write!(
+            xml,
+            r#"<Relationship Id="rId{rid}" Type="{DOC_REL_NS}/table" Target="../tables/table{table_id}.xml"/>"#
+        );
+    }
+    xml.push_str("</Relationships>");
+    xml
+}
+
+fn build_table_xml(table_id: usize, table: &formualizer_eval::engine::TableMetadata) -> String {
+    let mut xml = String::with_capacity(512 + table.headers.len() * 64);
+    let start_col = col_to_a1(table.start_col);
+    let end_col = col_to_a1(table.end_col);
+    let table_ref = if table.start_row == table.end_row && table.start_col == table.end_col {
+        format!("{start_col}{}", table.start_row)
+    } else {
+        format!("{start_col}{}:{end_col}{}", table.start_row, table.end_row)
+    };
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    let _ = write!(xml, r#"<table xmlns="{MAIN_NS}" id="{table_id}" name=""#);
+    push_xml_escaped_ooxml_attr(&mut xml, &table.name);
+    xml.push_str(r#"" displayName=""#);
+    push_xml_escaped_ooxml_attr(&mut xml, &table.name);
+    let _ = write!(xml, r#"" ref="{table_ref}""#);
+    if !table.header_row {
+        xml.push_str(r#" headerRowCount="0""#);
+    }
+    if table.totals_row {
+        xml.push_str(r#" totalsRowCount="1" totalsRowShown="1""#);
+    } else {
+        xml.push_str(r#" totalsRowShown="0""#);
+    }
+    let _ = write!(xml, r#"><tableColumns count="{}">"#, table.headers.len());
+    for (idx, header) in table.headers.iter().enumerate() {
+        let col_id = idx + 1;
+        let _ = write!(xml, r#"<tableColumn id="{col_id}" name=""#);
+        push_xml_escaped_ooxml_attr(&mut xml, header);
+        xml.push_str(r#""/>"#);
+    }
+    xml.push_str(r#"</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#);
     xml
 }
 
@@ -261,62 +354,113 @@ fn write_worksheet_xml(
     workbook: &Workbook,
     sheet_name: &str,
     date_system: DateSystem,
+    sheet_tables: &[(usize, &formualizer_eval::engine::TableMetadata)],
 ) {
     let dims = workbook
         .sheet_dimensions(sheet_name)
         .filter(|&(r, c)| r > 0 && c > 0);
-    let Some((max_row, max_col)) = dims else {
+    let hidden_rows = workbook.engine().hidden_rows(sheet_name, None);
+    if dims.is_none() && hidden_rows.is_empty() && sheet_tables.is_empty() {
         write_empty_worksheet_xml(out);
         return;
-    };
+    }
 
     out.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
-    let _ = write!(out, r#"<worksheet xmlns="{MAIN_NS}">"#);
-    if max_row == 1 && max_col == 1 {
-        out.push_str(r#"<dimension ref="A1"/>"#);
+    if sheet_tables.is_empty() {
+        let _ = write!(out, r#"<worksheet xmlns="{MAIN_NS}">"#);
     } else {
-        let end_col = col_to_a1(max_col);
-        let _ = write!(out, r#"<dimension ref="A1:{end_col}{max_row}"/>"#);
+        let _ = write!(
+            out,
+            r#"<worksheet xmlns="{MAIN_NS}" xmlns:r="{DOC_REL_NS}">"#
+        );
+    }
+    if let Some((max_row, max_col)) = dims {
+        let dim_max_row = hidden_rows
+            .last()
+            .copied()
+            .map_or(max_row, |r| max_row.max(r));
+        let dim_max_row = sheet_tables
+            .iter()
+            .map(|(_, t)| t.end_row)
+            .max()
+            .map_or(dim_max_row, |r| dim_max_row.max(r));
+        let dim_max_col = sheet_tables
+            .iter()
+            .map(|(_, t)| t.end_col)
+            .max()
+            .map_or(max_col, |c| max_col.max(c));
+        if dim_max_row == 1 && dim_max_col == 1 {
+            out.push_str(r#"<dimension ref="A1"/>"#);
+        } else {
+            let end_col = col_to_a1(dim_max_col);
+            let _ = write!(out, r#"<dimension ref="A1:{end_col}{dim_max_row}"/>"#);
+        }
     }
     out.push_str("<sheetData>");
 
-    // Precompute column letters once per sheet (`1..=max_col`) to avoid
-    // repeated heap allocations on large sheets.
-    let col_letters: Vec<String> = (1..=max_col).map(col_to_a1).collect();
-    let mut row_buf = String::with_capacity(256);
+    let mut hidden_iter = hidden_rows.iter().copied().peekable();
+    if let Some((max_row, max_col)) = dims {
+        // Precompute column letters once per sheet (`1..=max_col`) to avoid
+        // repeated heap allocations on large sheets.
+        let col_letters: Vec<String> = (1..=max_col).map(col_to_a1).collect();
+        let mut row_buf = String::with_capacity(256);
 
-    for row in 1..=max_row {
-        row_buf.clear();
-        for (col_idx, col_a1) in col_letters.iter().enumerate() {
-            let col = (col_idx as u32) + 1;
-            let formula = workbook.get_formula(sheet_name, row, col);
-            let value = workbook.get_value(sheet_name, row, col);
+        for row in 1..=max_row {
+            let is_hidden = if hidden_iter.peek() == Some(&row) {
+                hidden_iter.next();
+                true
+            } else {
+                false
+            };
+            row_buf.clear();
+            for (col_idx, col_a1) in col_letters.iter().enumerate() {
+                let col = (col_idx as u32) + 1;
+                let formula = workbook.get_formula(sheet_name, row, col);
+                let value = workbook.get_value(sheet_name, row, col);
 
-            match (formula, value) {
-                (Some(formula_text), cached) => {
-                    write_formula_cell(
-                        &mut row_buf,
-                        col_a1,
-                        row,
-                        &formula_text,
-                        cached.as_ref(),
-                        date_system,
-                    );
+                match (formula, value) {
+                    (Some(formula_text), cached) => {
+                        write_formula_cell(
+                            &mut row_buf,
+                            col_a1,
+                            row,
+                            &formula_text,
+                            cached.as_ref(),
+                            date_system,
+                        );
+                    }
+                    (None, Some(val)) => {
+                        write_value_cell(&mut row_buf, col_a1, row, &val, date_system);
+                    }
+                    (None, None) => {}
                 }
-                (None, Some(val)) => {
-                    write_value_cell(&mut row_buf, col_a1, row, &val, date_system);
+            }
+            if !row_buf.is_empty() {
+                if is_hidden {
+                    let _ = write!(out, r#"<row r="{row}" hidden="1">"#);
+                } else {
+                    let _ = write!(out, r#"<row r="{row}">"#);
                 }
-                (None, None) => {}
+                out.push_str(&row_buf);
+                out.push_str("</row>");
+            } else if is_hidden {
+                let _ = write!(out, r#"<row r="{row}" hidden="1"/>"#);
             }
         }
-        if !row_buf.is_empty() {
-            let _ = write!(out, r#"<row r="{row}">"#);
-            out.push_str(&row_buf);
-            out.push_str("</row>");
-        }
+    }
+    for row in hidden_iter {
+        let _ = write!(out, r#"<row r="{row}" hidden="1"/>"#);
     }
 
-    out.push_str("</sheetData></worksheet>");
+    out.push_str("</sheetData>");
+    if !sheet_tables.is_empty() {
+        let _ = write!(out, r#"<tableParts count="{}">"#, sheet_tables.len());
+        for idx in 1..=sheet_tables.len() {
+            let _ = write!(out, r#"<tablePart r:id="rId{idx}"/>"#);
+        }
+        out.push_str("</tableParts>");
+    }
+    out.push_str("</worksheet>");
 }
 
 /// Classic OOXML `t="e"` error tokens accepted by both Excel and Calamine/source-recalc
@@ -367,7 +511,7 @@ fn write_formula_cell(
         Some(LiteralValue::Int(i)) => CachedEncoding::Int(*i),
         Some(LiteralValue::Number(n)) => {
             if n.is_finite() {
-                CachedEncoding::Number(*n)
+                CachedEncoding::Number(if *n == 0.0 { 0.0 } else { *n })
             } else {
                 CachedEncoding::Error(ExcelErrorKind::Num)
             }
@@ -450,6 +594,7 @@ fn write_value_cell(
         }
         LiteralValue::Number(n) => {
             if n.is_finite() {
+                let n = if *n == 0.0 { 0.0 } else { *n };
                 let _ = write!(out, r#"<c r="{col_a1}{row}"><v>{n}</v></c>"#);
             } else {
                 let _ = write!(
@@ -552,6 +697,42 @@ fn push_xml_escaped_attr(out: &mut String, s: &str) {
             }
             c => out.push(c),
         }
+    }
+}
+
+/// Escape an OOXML `ST_Xstring` attribute value (e.g. `<tableColumn name="...">`),
+/// preserving literal `_xHHHH_` sequences as `_x005F_xHHHH_` so ST_Xstring readers
+/// recover the exact original string.
+fn push_xml_escaped_ooxml_attr(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'_'
+            && i + 7 <= bytes.len()
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            out.push_str("_x005F_");
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("valid utf-8 boundary");
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#xD;"),
+            '\n' => out.push_str("&#xA;"),
+            '\t' => out.push_str("&#x9;"),
+            c if is_illegal_xml10_char(c) => {
+                let _ = write!(out, "_x{:04X}_", c as u32);
+            }
+            c => out.push(c),
+        }
+        i += ch.len_utf8();
     }
 }
 
