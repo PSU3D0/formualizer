@@ -172,6 +172,9 @@ impl CalculationNames {
     pub(in crate::xlsx) fn raw_calculation_names(&self) -> &Vec<(String, String, Option<usize>)> {
         &self.raw
     }
+    pub(in crate::xlsx) fn has_calculation_name(&self, name: &str, sheet: usize) -> bool {
+        self.calculation_name_index(name, Some(sheet)).is_some()
+    }
     fn lazy_defined_names(&self) -> &Vec<DefinedName> {
         self.defined_names.get_or_init(|| {
             if self.calamine_defined_names.is_empty() {

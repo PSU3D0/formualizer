@@ -624,6 +624,7 @@ fn scan_inner(
                             value: None,
                             inline: None,
                             formula: None,
+                            array_follower_formula: None,
                             literal_refusal: None,
                         });
                         index.rows.last_mut().expect("open row").cells.end = index.cells.len();
@@ -795,6 +796,7 @@ fn scan_inner(
                             value: cell.value.as_ref().map(|v| v.span.clone()),
                             inline: cell.inline.clone(),
                             formula: cell.has_formula.then_some(cells.len()),
+                            array_follower_formula: None,
                             literal_refusal: refusal,
                         });
                         index.rows.last_mut().expect("open row").cells.end = index.cells.len();

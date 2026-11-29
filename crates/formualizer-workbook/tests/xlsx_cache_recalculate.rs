@@ -787,6 +787,37 @@ fn workbook_partial_internal_cycle_and_zero_sample_scope_are_truthful() {
 /// reads no value, and A4 reads B4 only through an `IF` branch not taken.
 /// Under `Static` both loops were #CIRC!, which has no cache encoding.
 #[test]
+fn workbook_publishes_proven_formula_errors_alongside_an_unrelated_cycle() {
+    use formualizer_workbook::SourceCalculationCoverage;
+    let mut input = parts(concat!(
+        r#"<row r="1"><c r="A1"><f>A5:A6 B5:B6</f><v>99</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><f>MissingName</f><v>99</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><f>IFERROR(A2,7)+ERROR.TYPE(A1)</f><v>99</v></c></row>"#,
+        r#"<row r="4"><c r="A4"><f>A4+1</f><v>99</v></c><c r="B4"><f>IFERROR(A4,5)</f><v>99</v></c></row>"#,
+        r#"<row r="5"><c r="A5"><f>BoundName</f><v>99</v></c></row>"#,
+    ));
+    let workbook = input.get_mut("xl/workbook.xml").unwrap();
+    *workbook = workbook.replace(
+        "</workbook>",
+        r#"<definedNames><definedName name="BoundName" localSheetId="0">42</definedName></definedNames></workbook>"#,
+    );
+    let out = recalculate_xlsx_bytes(&pack(&input), XlsxRecalculateOptions::workbook()).unwrap();
+    let xml = member(&out.bytes, SHEET);
+    for expected in [
+        r#"<f>A5:A6 B5:B6</f><v>#NULL!</v>"#,
+        r#"<f>MissingName</f><v>#NAME?</v>"#,
+        r#"<f>IFERROR(A2,7)+ERROR.TYPE(A1)</f><v>8</v>"#,
+        r#"<f>A4+1</f></c>"#,
+        r#"<f>IFERROR(A4,5)</f></c>"#,
+        r#"<f>BoundName</f><v>42</v>"#,
+    ] {
+        assert!(xml.contains(expected), "missing {expected} in {xml}");
+    }
+    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
+    assert_eq!(out.caches_invalidated, 2);
+}
+
+#[test]
 fn loops_that_never_execute_recalculate() {
     use formualizer_workbook::{SourceCalculationCoverage, SourceModeVerification};
     let input = pack(&parts(concat!(

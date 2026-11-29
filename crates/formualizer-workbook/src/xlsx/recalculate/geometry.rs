@@ -256,7 +256,16 @@ pub(super) fn plan(
         }
         if let Some(cell) = index.cell_at(row, col) {
             match &want {
-                None => mask_child(cell, &mut cell_patches),
+                None => {
+                    mask_child(cell, &mut cell_patches);
+                    // A resized spill cannot leave a follower outside its declaration.
+                    if let Some(span) = &cell.array_follower_formula {
+                        cell_patches.push(Patch {
+                            span: span.clone(),
+                            replacement: Vec::new(),
+                        });
+                    }
+                }
                 Some(cache) => write_existing(data, cell, cache, &mut cell_patches),
             }
             if !cell_patches.is_empty() {
@@ -583,10 +592,16 @@ fn write_existing(data: &[u8], cell: &IndexedCell, cache: &Cache, out: &mut Vec<
                 replacement: format!(">{v}</{name}>").into_bytes(),
             });
         }
-        None => out.push(Patch {
-            span: cell.open_end..cell.open_end,
-            replacement: v.into_bytes(),
-        }),
+        None => {
+            let at = cell
+                .array_follower_formula
+                .as_ref()
+                .map_or(cell.open_end, |span| span.end);
+            out.push(Patch {
+                span: at..at,
+                replacement: v.into_bytes(),
+            });
+        }
     }
 }
 fn cell_name(data: &[u8], start: usize) -> String {

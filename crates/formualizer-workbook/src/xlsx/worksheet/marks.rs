@@ -301,6 +301,8 @@ pub(in crate::xlsx) struct IndexedCell {
     pub inline: Option<Range<usize>>,
     /// Index into the scan's formula cells.
     pub formula: Option<usize>,
+    /// Empty formula marker owned by a previously declared array.
+    pub array_follower_formula: Option<Range<usize>>,
     /// Literal-cache refusal deferred until ownership is classified: a proven
     /// generated child is masked, any other such literal is still refused.
     pub(in crate::xlsx) literal_refusal: Option<&'static str>,
