@@ -2,6 +2,8 @@
 //! Unsupported package/formula cases fail before any output is published.
 pub(crate) use crate::cached_external_links as external_links;
 pub(super) use crate::xlsx::metadata::dynamic as dynamic_metadata;
+mod edits;
+pub use edits::{DecideEdits, XlsxCellContent, XlsxCellEdit, XlsxRecalcView};
 mod geometry;
 mod guards;
 pub(super) mod ownership;
@@ -250,6 +252,10 @@ pub(crate) struct SheetPlan {
     pub(super) serialized: usize,
     /// Logical `(max_row, max_col)` counted toward the workbook area bound.
     pub(super) bounds: (u32, u32),
+    /// Cells the caller changed before the final evaluation, and their
+    /// coordinates (their source formulas, if any, are not republished).
+    pub(super) edits: Vec<XlsxCellEdit>,
+    pub(super) edited: HashSet<(u32, u32)>,
 }
 pub(super) struct SourceAdmission<'a> {
     pub(super) archive: package::Archive<'a>,
@@ -448,6 +454,8 @@ pub(super) fn admit_source<'a>(
             ownership,
             serialized: scan.serialized,
             bounds: scan.bounds,
+            edits: Vec::new(),
+            edited: HashSet::new(),
         });
     }
     if !table_names.is_empty() {
@@ -536,7 +544,18 @@ fn check_spill_policy(spill: &SpillConfig) -> Result<(), IoError> {
 /// original package bytes.
 pub fn recalculate_xlsx_bytes(
     bytes: &[u8],
+    options: XlsxRecalculateOptions,
+) -> Result<XlsxRecalculateResult, IoError> {
+    recalculate_xlsx_bytes_with_edits(bytes, options, None)
+}
+/// [`recalculate_xlsx_bytes`] with a step between two evaluations: `decide`
+/// reads the first evaluation and returns cell edits, which are applied, the
+/// workbook is evaluated again incrementally, and the edited cells are written
+/// into the output package with every formula cache.
+pub fn recalculate_xlsx_bytes_with_edits(
+    bytes: &[u8],
     mut options: XlsxRecalculateOptions,
+    decide: Option<&mut DecideEdits<'_>>,
 ) -> Result<XlsxRecalculateResult, IoError> {
     if let Some(policy) = &options.calculation {
         policy.validate()?;
@@ -621,9 +640,26 @@ pub fn recalculate_xlsx_bytes(
             ),
         ));
     }
-    let (clock_now_utc, cycle_errors) = evaluate(&mut ingested.engine, &options)?;
+    let (mut clock_now_utc, mut cycle_errors) = evaluate(&mut ingested.engine, &options)?;
     // Source parse refusals stay fatal ahead of recoverable coverage outcomes.
     refuse_parse_failure(&ingested.engine, ingested.refuse_parse_failures)?;
+    if let Some(decide) = decide {
+        let view = XlsxRecalcView {
+            engine: &ingested.engine,
+            sheets: ingested.sheets.iter().map(|s| s.name.clone()).collect(),
+        };
+        let edits = decide(&view)?;
+        if !edits.is_empty() {
+            edits::apply(
+                &mut ingested.engine,
+                &ingested.sheets,
+                &mut ingested.plans,
+                edits,
+            )?;
+            (clock_now_utc, cycle_errors) = evaluate(&mut ingested.engine, &options)?;
+            clock.lap("edits and second evaluation");
+        }
+    }
     if precision_gap.is_some() && options.profile == crate::XlsxRecalculateProfile::Workbook {
         return Err(IoError::CalculationDeferred {
             reason: crate::CalculationDeferredReason::WorkbookPrecisionUnverified,
@@ -889,12 +925,23 @@ pub fn recalculate_xlsx_file(
     output: Option<&Path>,
     options: XlsxRecalculateOptions,
 ) -> Result<XlsxRecalculateResult, IoError> {
+    recalculate_xlsx_file_with_edits(input, output, options, None)
+}
+/// [`recalculate_xlsx_file`] with [`recalculate_xlsx_bytes_with_edits`]'s step
+/// between two evaluations.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn recalculate_xlsx_file_with_edits(
+    input: &Path,
+    output: Option<&Path>,
+    options: XlsxRecalculateOptions,
+    decide: Option<&mut DecideEdits<'_>>,
+) -> Result<XlsxRecalculateResult, IoError> {
     checkpoint(&options.cancel)?;
     let mut source = Vec::new();
     std::fs::File::open(input)?
         .take((options.limits.max_input_bytes as u64).saturating_add(1))
         .read_to_end(&mut source)?;
-    let result = recalculate_xlsx_bytes(&source, options.clone())?;
+    let result = recalculate_xlsx_bytes_with_edits(&source, options.clone(), decide)?;
     let dest = output.unwrap_or(input);
     let metadata = match std::fs::symlink_metadata(dest) {
         Ok(m) => Some(m),

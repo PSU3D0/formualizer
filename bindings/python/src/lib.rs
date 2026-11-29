@@ -44,6 +44,7 @@ mod reference;
 mod sheet; // retain for compatibility
 mod sheetport;
 mod source_calculation;
+mod source_edits;
 mod token;
 mod tokenizer;
 mod value;
@@ -763,7 +764,7 @@ fn recalculate_xlsx_bytes(
     gen_stub_pyfunction(module = "formualizer.formualizer_py")
 )]
 #[pyfunction]
-#[pyo3(signature = (path, output=None, *, error_location_limit=None, rng_seed=None, deterministic_timestamp_utc=None, deterministic_timezone=None, external_links="cached", profile="strict", calculation=None, require_complete=false, limits=None, physical_telemetry=false))]
+#[pyo3(signature = (path, output=None, *, error_location_limit=None, rng_seed=None, deterministic_timestamp_utc=None, deterministic_timezone=None, external_links="cached", profile="strict", calculation=None, require_complete=false, limits=None, physical_telemetry=false, decide=None, legacy_formulas="calc_chain"))]
 #[allow(clippy::too_many_arguments)]
 fn recalculate_xlsx_file(
     py: Python<'_>,
@@ -779,8 +780,10 @@ fn recalculate_xlsx_file(
     require_complete: bool,
     limits: Option<&Bound<'_, PyAny>>,
     physical_telemetry: bool,
+    decide: Option<Py<PyAny>>,
+    legacy_formulas: &str,
 ) -> PyResult<Py<PyAny>> {
-    let options = xlsx_recalc_options(
+    let mut options = xlsx_recalc_options(
         error_location_limit,
         rng_seed,
         deterministic_timestamp_utc,
@@ -792,14 +795,45 @@ fn recalculate_xlsx_file(
         limits,
         physical_telemetry,
     )?;
+    options.legacy_formulas = match legacy_formulas {
+        "calc_chain" => formualizer::workbook::LegacyFormulaEvidence::CalcChain,
+        "always" => formualizer::workbook::LegacyFormulaEvidence::Always,
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "legacy_formulas must be 'calc_chain' or 'always', got {other:?}"
+            )));
+        }
+    };
     let config = options.eval_config.clone();
     let input = std::path::PathBuf::from(path);
     let output = output.map(std::path::PathBuf::from);
-    let result = py
-        .detach(move || {
-            formualizer::workbook::recalculate_xlsx_file(&input, output.as_deref(), options)
-        })
-        .map_err(errors::recalculate_error_to_pyerr)?;
+    let failure: std::sync::Mutex<Option<PyErr>> = std::sync::Mutex::new(None);
+    let result = py.detach(|| {
+        let mut call = |view: &formualizer::workbook::XlsxRecalcView<'_>| {
+            source_edits::decide(decide.as_ref().expect("decide given"), view).map_err(|error| {
+                *failure.lock().expect("decide failure slot") = Some(error);
+                formualizer::workbook::IoError::Unsupported {
+                    feature: "decide callback failed".into(),
+                    context: "recalculate_xlsx_file".into(),
+                }
+            })
+        };
+        let decide_step: Option<&mut formualizer::workbook::DecideEdits<'_>> = if decide.is_some() {
+            Some(&mut call)
+        } else {
+            None
+        };
+        formualizer::workbook::recalculate_xlsx_file_with_edits(
+            &input,
+            output.as_deref(),
+            options,
+            decide_step,
+        )
+    });
+    if let Some(error) = failure.into_inner().expect("decide failure slot") {
+        return Err(error);
+    }
+    let result = result.map_err(errors::recalculate_error_to_pyerr)?;
     xlsx_result_to_py(py, result, &config)
 }
 
@@ -823,6 +857,7 @@ fn formualizer_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     recalc::register(m)?;
     sheet::register(m)?;
     sheetport::register(m)?;
+    m.add_class::<source_edits::PySourceRecalcView>()?;
     // Convenience functions
     m.add_function(wrap_pyfunction!(tokenize, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;

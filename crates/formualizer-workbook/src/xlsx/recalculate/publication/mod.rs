@@ -199,8 +199,9 @@ fn publish_spill_caches(
         edits: package::Edits::default(),
         worksheets: 0,
     };
-    for ((sheet, plan), patches) in sheets.iter().zip(plans).zip(planned.patches) {
+    for ((sheet, plan), mut patches) in sheets.iter().zip(plans).zip(planned.patches) {
         checkpoint(&options.cancel)?;
+        patches.extend(super::edits::sheet_patches(engine, sheet, plan, options)?);
         replace_sheet(
             &mut publication,
             expanded,
@@ -330,6 +331,10 @@ fn plan_spill_publication_covered(
             .ok_or_else(|| unsupported("missing admitted engine sheet", &sheet.name))?;
         for (i, cell) in plan.cells.iter().enumerate() {
             checkpoint(&options.cancel)?;
+            if plan.edited.contains(&(cell.row, cell.col)) {
+                // Rewritten whole by its edit.
+                continue;
+            }
             if let Some(rect) = cell
                 .data_table_ref()
                 .filter(|rect| rect.cell_count() != Some(1))

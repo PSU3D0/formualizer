@@ -4,9 +4,12 @@ use crate::recalculate::{DEFAULT_ERROR_LOCATION_LIMIT, RecalculateSummary};
 use chrono::{DateTime, Utc};
 use formualizer_eval::engine::{CancelToken, EvalConfig};
 
-pub use crate::xlsx::recalculate::recalculate_xlsx_bytes;
+pub use crate::xlsx::recalculate::{
+    DecideEdits, XlsxCellContent, XlsxCellEdit, XlsxRecalcView, recalculate_xlsx_bytes,
+    recalculate_xlsx_bytes_with_edits,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::xlsx::recalculate::recalculate_xlsx_file;
+pub use crate::xlsx::recalculate::{recalculate_xlsx_file, recalculate_xlsx_file_with_edits};
 
 /// Bounds apply to actual decompression, XML depth/cells and output, not only ZIP headers.
 #[derive(Debug, Clone)]

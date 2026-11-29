@@ -45,6 +45,7 @@ __all__ = [
     "Sheet",
     "SheetPortSession",
     "SlowUnitReport",
+    "SourceRecalcView",
     "SpillRole",
     "SpillRoleKind",
     "Staleness",

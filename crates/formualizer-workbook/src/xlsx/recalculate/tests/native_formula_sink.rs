@@ -50,6 +50,8 @@ fn plan(data: &[u8]) -> SheetPlan {
         ownership: Default::default(),
         serialized: scan.serialized,
         bounds: scan.bounds,
+        edits: Vec::new(),
+        edited: Default::default(),
     }
 }
 fn text(engine: &Engine<WBResolver>, row: u32, col: u32) -> Option<String> {
