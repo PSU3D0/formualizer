@@ -47,6 +47,8 @@ fn last_row_array_formulas_match_excel_and_preserve_blank_semantics() {
         ("=SUM(--(A2:A1048576=1))", 24.0),
         // #590 guard: trailing blanks satisfy ="" and =0, do NOT satisfy <>0
         ("=SUM(--(A1:A1048576=\"\"))", trailing as f64),
+        ("=SUM(--(A:A=\"\"))", trailing as f64),
+        ("=SUM((A:A=1)*B:B)", 625.0),
         ("=SUM(--(A2:A1048576=0))", (25 + trailing) as f64),
         ("=SUM(--(A1:A1048576<>0))", 25.0),
         // IF with last-row ranges (both inert and blank-counting)
@@ -85,6 +87,7 @@ fn last_row_array_formulas_match_excel_and_preserve_blank_semantics() {
         ("=SUM(COS(A1:A1048576*0))", total_rows as f64),
         // INDEX past used extent returns blank -> 0, not #REF!
         ("=INDEX(A1:A1048576,1048000)", 0.0),
+        ("=INDEX(A:A,1048000)", 0.0),
         ("=INDEX(--(A1:A1048576=\"\"),1048000)", 1.0),
         // ROWS preserves full logical extent
         ("=ROWS(A1:A1048576=1)", total_rows as f64),
@@ -445,4 +448,29 @@ fn should_fix5_row_major_error_precedence_on_2d_tailed_ranges() {
             engine.get_cell_value("Out", row, 1)
         );
     }
+}
+
+#[test]
+fn whole_axis_references_include_trailing_blanks_and_recalculate() {
+    let mut engine = seeded_engine(50);
+    assert_eq!(
+        eval_single(&mut engine, "=ISBLANK(INDEX(S!A:A,1048000))"),
+        LiteralValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_at(&mut engine, 3, 10, "=SUM(--(1:1=\"\"))"),
+        LiteralValue::Number(16_381.0)
+    );
+    assert_eq!(
+        eval_at(&mut engine, 4, 10, "=ISBLANK(INDEX(1:1,16384))"),
+        LiteralValue::Boolean(true)
+    );
+    engine
+        .set_cell_value("S", 1048000, 1, LiteralValue::Number(7.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 1, 10),
+        Some(LiteralValue::Boolean(false))
+    );
 }

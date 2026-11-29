@@ -15,7 +15,8 @@
 //! (absolute, in the name's scope; nested names are edges to their nodes) or
 //! its cell/range target as X precedents, owned by the name's LK.
 //! | table | the table's whole range, as legacy registers it | X, symbol (LK) |
-//! | unresolved name, unknown sheet, 3-D, unsupported | none; formula marked opaque | — |
+//! | 3-D with known endpoints | the rectangle on every sheet in the span | R1, text |
+//! | unresolved name, unknown sheet, unsupported | none; formula marked opaque | — |
 
 use super::geom::{MAX_COL, MAX_ROW, SYMBOL_SHEET};
 use super::proj::{AxisMap, Bound, RefProj};
@@ -391,9 +392,19 @@ fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError
                 }
             },
         },
-        SemanticReference::ExternalSource(_)
-        | SemanticReference::ThreeDimensional(_)
-        | SemanticReference::Unsupported(_) => ctx.flags |= F_OPAQUE,
+        SemanticReference::ThreeDimensional(reference) => {
+            match ctx.graph.sheet_reg().reference_areas(reference) {
+                Ok(areas) => {
+                    for area in &areas {
+                        collect(ctx, refs::classify(area))?;
+                    }
+                }
+                Err(_) => ctx.flags |= F_OPAQUE,
+            }
+        }
+        SemanticReference::ExternalSource(_) | SemanticReference::Unsupported(_) => {
+            ctx.flags |= F_OPAQUE;
+        }
     }
     Ok(())
 }

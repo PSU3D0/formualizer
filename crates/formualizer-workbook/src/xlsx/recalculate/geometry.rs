@@ -218,7 +218,8 @@ pub(super) fn plan(
                             "worksheet",
                         ));
                     }
-                    let owned = ownership.owner_of(row, col).is_some();
+                    let owned = plan.cells[anchor.formula].data_table().is_some()
+                        || ownership.owner_of(row, col).is_some();
                     if !owned && (cell.value.is_some() || cell.inline.is_some()) {
                         return Err(unsupported(
                             "dynamic spill over an unowned source value",
@@ -256,7 +257,16 @@ pub(super) fn plan(
         }
         if let Some(cell) = index.cell_at(row, col) {
             match &want {
-                None => mask_child(cell, &mut cell_patches),
+                None => {
+                    mask_child(cell, &mut cell_patches);
+                    // A resized spill cannot leave a follower outside its declaration.
+                    if let Some(span) = &cell.array_follower_formula {
+                        cell_patches.push(Patch {
+                            span: span.clone(),
+                            replacement: Vec::new(),
+                        });
+                    }
+                }
                 Some(cache) => write_existing(data, cell, cache, &mut cell_patches),
             }
             if !cell_patches.is_empty() {
@@ -346,6 +356,11 @@ pub(super) fn plan(
     for anchor in anchors {
         checkpoint(cancel)?;
         let cell = &plan.cells[anchor.formula];
+        // Data-table anchors take the scalar cache path. Their source
+        // descriptor has fixed geometry and needs no formula/metadata edit.
+        if cell.data_table().is_some() {
+            continue;
+        }
         if anchor.cache.matches(cell, data) {
             // No cache edit.
         } else {
@@ -583,10 +598,16 @@ fn write_existing(data: &[u8], cell: &IndexedCell, cache: &Cache, out: &mut Vec<
                 replacement: format!(">{v}</{name}>").into_bytes(),
             });
         }
-        None => out.push(Patch {
-            span: cell.open_end..cell.open_end,
-            replacement: v.into_bytes(),
-        }),
+        None => {
+            let at = cell
+                .array_follower_formula
+                .as_ref()
+                .map_or(cell.open_end, |span| span.end);
+            out.push(Patch {
+                span: at..at,
+                replacement: v.into_bytes(),
+            });
+        }
     }
 }
 fn cell_name(data: &[u8], start: usize) -> String {

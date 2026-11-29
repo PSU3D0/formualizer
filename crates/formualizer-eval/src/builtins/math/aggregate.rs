@@ -8,7 +8,9 @@ use crate::function_contract::{
 };
 use crate::traits::{ArgumentHandle, FunctionContext};
 use arrow_array::Array;
-use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+#[cfg(test)]
+use formualizer_common::ExcelErrorKind;
+use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 /// Add one row chunk in reading order, retaining the caller's accumulator.
@@ -2082,11 +2084,10 @@ pub struct AggregateFn;
 /// Aggregates references with options for hidden rows, errors and nested totals.
 ///
 /// # Remarks
-/// - Function numbers `1` through `11` select the same operations as SUBTOTAL.
-/// - Options `0` through `7` control whether to include hidden rows, errors, and nested SUBTOTAL or AGGREGATE results.
-///
-/// # Differences from Excel
-/// Excel's function numbers `12` through `19`, including the array form that takes a rank or percentile, return `#N/IMPL!` in Formualizer for otherwise valid inputs.
+/// - Function numbers 1–11 select the same operations as SUBTOTAL.
+/// - Function numbers 12 and 13 select MEDIAN and MODE.SNGL.
+/// - Function numbers 14–19 take a fourth argument for the rank, percentile, or quartile.
+/// - Options 0–7 control whether to include hidden rows, errors, and nested totals.
 ///
 /// [formualizer-docgen:schema:start]
 /// Name: AGGREGATE
@@ -2137,8 +2138,6 @@ impl Function for AggregateFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        // Validate options and array-form arity before selecting an unavailable
-        // operation. An invalid call must not acquire an AGGREGATE root.
         let options = match parse_strict_int_arg(&args[1]) {
             Ok(v) if (0..=7).contains(&v) => v,
             Ok(_) => {
@@ -2148,160 +2147,15 @@ impl Function for AggregateFn {
             }
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        if (14..=19).contains(&function_num) && args.get(3).is_none_or(ArgumentHandle::is_omitted) {
+        let array_form = function_num >= 14;
+        if !(1..=19).contains(&function_num)
+            || (array_form && (args.len() != 4 || args[3].is_omitted()))
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
-        let op = if (1..=11).contains(&function_num) {
-            aggregate_op_from_function_num(function_num)
-                .expect("validated AGGREGATE function_num maps to operation")
-        } else if (12..=19).contains(&function_num) {
-            let array_form = function_num >= 14;
-            if array_form && args.len() != 4 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-            let visibility = if options % 2 == 1 {
-                VisibilityPolicy::ExcludeManualOrFilterHidden
-            } else {
-                VisibilityPolicy::IncludeAll
-            };
-            let error_policy = if matches!(options, 2 | 3 | 6 | 7) {
-                ErrorPolicy::Ignore
-            } else {
-                ErrorPolicy::Propagate
-            };
-            let nested = if options <= 3 {
-                NestedPolicy::SkipSubtotalAndAggregate
-            } else {
-                NestedPolicy::IncludeNested
-            };
-            // Reuse established data traversal/visibility/error policies without
-            // including array-form k as another data point. No unavailable
-            // receipt may precede a propagated data error.
-            let data_args = if array_form { &args[..3] } else { args };
-            let data = match AggregateCollector::collect_args(
-                data_args,
-                2,
-                ctx,
-                AggregateOp::Sum,
-                visibility,
-                error_policy,
-                nested,
-            ) {
-                Ok(data) => data,
-                Err(error) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-                }
-            };
-            let n = data.numeric_values.len();
-            let mut unverified = data.numeric_values.iter().any(|value| !value.is_finite());
-            // Direct text/logical/date coercion is not established by the
-            // numeric array/range domain fixtures. Preserve uncertainty rather
-            // than assert that a skipped/coerced scalar is a valid domain.
-            for arg in data_args.iter().skip(2) {
-                if matches!(
-                    arg.value()?.as_scalar(),
-                    Some(
-                        LiteralValue::Text(_)
-                            | LiteralValue::Boolean(_)
-                            | LiteralValue::Date(_)
-                            | LiteralValue::DateTime(_)
-                            | LiteralValue::Time(_)
-                            | LiteralValue::Duration(_)
-                    )
-                ) {
-                    unverified = true;
-                }
-            }
-            if array_form {
-                let raw_k = args[3].value()?.into_literal();
-                if let LiteralValue::Error(error) = raw_k {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-                }
-                if matches!(raw_k, LiteralValue::Array(_)) {
-                    unverified = true;
-                } else {
-                    let k = match coerce_num(&raw_k) {
-                        Ok(k) if k.is_finite() => k,
-                        Ok(_) => {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                ExcelError::new_num(),
-                            )));
-                        }
-                        Err(error) => {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                error,
-                            )));
-                        }
-                    };
-                    let valid = match function_num {
-                        14 | 15 => k.trunc() >= 1.0 && k.trunc() <= n as f64,
-                        16 => (0.0..=1.0).contains(&k),
-                        17 => (0.0..=4.0).contains(&k.trunc()),
-                        18 => {
-                            k > 0.0
-                                && k < 1.0
-                                && k * (n as f64 + 1.0) >= 1.0
-                                && k * (n as f64 + 1.0) <= n as f64
-                        }
-                        19 => {
-                            (1.0..=3.0).contains(&k.trunc())
-                                && k.trunc() / 4.0 * (n as f64 + 1.0) >= 1.0
-                                && k.trunc() / 4.0 * (n as f64 + 1.0) <= n as f64
-                        }
-                        _ => unreachable!(),
-                    };
-                    // An uncertain data coercion may change n, but cannot make
-                    // a syntactically invalid percentile/quartile k valid.
-                    let independent_invalid = match function_num {
-                        14 | 15 => k.trunc() < 1.0,
-                        16 | 18 => {
-                            !(0.0..=1.0).contains(&k)
-                                || (function_num == 18 && (k == 0.0 || k == 1.0))
-                        }
-                        17 => !(0.0..=4.0).contains(&k.trunc()),
-                        19 => !(1.0..=3.0).contains(&k.trunc()),
-                        _ => false,
-                    };
-                    if independent_invalid || (!unverified && !valid) {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new_num(),
-                        )));
-                    }
-                }
-            }
-            if array_form && !unverified && n == 0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
-            if unverified {
-                ctx.report_unavailable_operation(
-                    crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
-                        name: self.name().into(),
-                        mode: "data_or_k_domain",
-                    },
-                );
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::NImpl),
-                )));
-            }
-            ctx.report_unavailable_operation(
-                crate::operation_diagnostics::UnavailableOperation::UnimplementedFunction {
-                    name: "AGGREGATE".into(),
-                },
-            );
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::NImpl),
-            )));
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        };
+        let op = aggregate_op_from_function_num(function_num);
 
         // Options 0-3 skip nested SUBTOTAL and AGGREGATE cells; 4-7 count
         // them. Odd options skip hidden rows, 2-3 and 6-7 skip errors.
@@ -2321,20 +2175,61 @@ impl Function for AggregateFn {
             NestedPolicy::IncludeNested
         };
 
-        let collected = match AggregateCollector::collect_args(
-            args,
-            2,
-            ctx,
-            op,
-            visibility,
-            error_policy,
-            nested,
-        ) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
+        let data_args = if array_form { &args[..3] } else { args };
+        let result = (|| {
+            let mut collected = AggregateCollector::collect_args(
+                data_args,
+                2,
+                ctx,
+                op.unwrap_or(AggregateOp::Sum),
+                visibility,
+                error_policy,
+                nested,
+            )?;
+            if let Some(op) = op {
+                return Ok(collected.finalize(op));
+            }
+            let k = if array_form {
+                Some(coerce_num(&crate::builtins::stats::scalar_like_value(
+                    &args[3],
+                )?)?)
+            } else {
+                None
+            };
+            let result = aggregate_order_statistic(function_num, &mut collected.numeric_values, k)?;
+            Ok(super::super::utils::aggregate_result(result))
+        })();
+        Ok(crate::traits::CalcValue::Scalar(
+            result.unwrap_or_else(LiteralValue::Error),
+        ))
+    }
+}
 
-        Ok(crate::traits::CalcValue::Scalar(collected.finalize(op)))
+fn aggregate_order_statistic(
+    function_num: i32,
+    nums: &mut [f64],
+    k: Option<f64>,
+) -> Result<f64, ExcelError> {
+    use crate::builtins::stats::{
+        median, mode_single, nth_smallest, percentile_exc, percentile_inc,
+    };
+
+    if let Some(k) = k {
+        let n = nums.len();
+        let index = k.trunc();
+        match function_num {
+            14 if index >= 1.0 && index <= n as f64 => Ok(nth_smallest(nums, n - index as usize)),
+            15 if index >= 1.0 && index <= n as f64 => Ok(nth_smallest(nums, index as usize - 1)),
+            16 => percentile_inc(nums, k),
+            17 if (0.0..=4.0).contains(&index) => percentile_inc(nums, index / 4.0),
+            18 => percentile_exc(nums, k),
+            19 if (1.0..=3.0).contains(&index) => percentile_exc(nums, index / 4.0),
+            _ => Err(ExcelError::new_num()),
+        }
+    } else if function_num == 12 {
+        median(nums)
+    } else {
+        mode_single(nums)
     }
 }
 
@@ -2571,7 +2466,7 @@ mod tests_subtotal_aggregate {
     }
 
     #[test]
-    fn aggregate_unsupported_function_num_returns_nimpl() {
+    fn aggregate_median_accepts_an_array() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AggregateFn));
         let ctx = interp(&wb);
 
@@ -2584,7 +2479,7 @@ mod tests_subtotal_aggregate {
                 lit(LiteralValue::Array(vec![vec![LiteralValue::Int(1)]])),
             ],
         );
-        assert_error_kind(out, ExcelErrorKind::NImpl);
+        assert_eq!(out, LiteralValue::Number(1.0));
     }
 }
 

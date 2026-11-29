@@ -1,6 +1,6 @@
 //! Cells family members reference at load count toward the used extent of
-//! an otherwise empty column, as the legacy placeholders did (decision 27
-//! keeps them in the graph's extent record, not as vertices).
+//! an otherwise empty column. A whole-column array still sees all worksheet
+//! rows, while a partially open reference follows the used extent.
 use crate::common::build_workbook;
 use formualizer_workbook::{
     CalamineAdapter, LiteralValue, LoadStrategy, SpreadsheetReader, Workbook, WorkbookConfig,
@@ -57,7 +57,7 @@ fn load_time_family_references_bound_an_empty_columns_extent() {
         wb.evaluate_all().unwrap();
         assert_eq!(
             wb.get_value("Data", 1, 5),
-            Some(LiteralValue::Number(3040.0))
+            Some(LiteralValue::Number(1_048_576.0))
         );
         assert_eq!(
             wb.get_value("Data", 2, 5),
@@ -68,6 +68,11 @@ fn load_time_family_references_bound_an_empty_columns_extent() {
         wb.evaluate_all().unwrap();
         assert_eq!(
             wb.get_value("Data", 1, 5),
+            Some(LiteralValue::Number(1_048_576.0)),
+            "interactive {interactive}"
+        );
+        assert_eq!(
+            wb.get_value("Data", 2, 5),
             Some(LiteralValue::Number(3042.0)),
             "interactive {interactive}"
         );

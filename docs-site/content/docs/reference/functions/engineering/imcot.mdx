@@ -25,24 +25,20 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 The complex cotangent is cos(z) / sin(z). It has poles at integer multiples of π, including zero.
 
-## Differences from Excel
-
-The raw Formualizer text can contain more significant digits than Excel’s complex-number text. The examples round each coefficient to 15 significant digits for display.
-
 ## Examples
 
 <FunctionExample
   title={"Divide complex cosine by complex sine at 3 + 4i."}
   formula={"=IMCOT(\"3+4i\")"}
   grid={{}}
-  expected={"-0.000187587737983679-1.00064439247156i"}
+  expected={"-0.000187587737983659-1.00064439247156i"}
 />
 
 <FunctionExample
   title={"Reflect the input across the real axis to reflect the cotangent."}
   formula={"=IMCOT(\"3-4j\")"}
   grid={{}}
-  expected={"-0.000187587737983679+1.00064439247156j"}
+  expected={"-0.000187587737983659+1.00064439247156j"}
 />
 
 <FunctionExample

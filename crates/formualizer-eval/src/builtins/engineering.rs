@@ -2867,76 +2867,52 @@ fn parse_complex(s: &str) -> Result<(f64, f64, Option<char>), ExcelError> {
     }
 }
 
-/// Clean up floating point noise by rounding values very close to integers
-fn clean_float(val: f64) -> f64 {
-    let rounded = val.round();
-    if (val - rounded).abs() < 1e-10 {
-        rounded
-    } else {
-        val
+fn complex_component_text(value: f64) -> String {
+    let plain = crate::coercion::number_to_text(value);
+    if !(0.0 < value && value < 1e-4 || value >= 1e15 && value.is_finite()) {
+        return plain;
     }
+
+    let (integer, fractional) = plain.split_once('.').unwrap_or((&plain, ""));
+    let (digits, exponent) = if integer == "0" {
+        let significant = fractional.trim_start_matches('0');
+        (
+            significant.to_owned(),
+            significant.len() as i32 - fractional.len() as i32 - 1,
+        )
+    } else {
+        (format!("{integer}{fractional}"), integer.len() as i32 - 1)
+    };
+    let digits = digits.trim_end_matches('0');
+    let Some((first, rest)) = digits.split_at_checked(1) else {
+        return plain;
+    };
+    let separator = if rest.is_empty() { "" } else { "." };
+    format!("{first}{separator}{rest}E{exponent:+03}")
 }
 
-/// Format a complex number as a string
+/// Format each component at worksheet precision before assembling the complex text.
 fn format_complex(real: f64, imag: f64, suffix: char) -> String {
-    // Clean up floating point noise
-    let real = clean_float(real);
-    let imag = clean_float(imag);
-
-    // Handle special cases for cleaner output
-    let real_is_zero = real.abs() < 1e-15;
-    let imag_is_zero = imag.abs() < 1e-15;
-
-    if real_is_zero && imag_is_zero {
-        return "0".to_string();
+    let mut result = String::new();
+    if real != 0.0 || imag == 0.0 {
+        if real < 0.0 {
+            result.push('-');
+        }
+        result.push_str(&complex_component_text(real.abs()));
     }
-
-    if imag_is_zero {
-        // Purely real
-        if real == real.trunc() && real.abs() < 1e15 {
-            return format!("{}", real as i64);
+    if imag != 0.0 {
+        if imag < 0.0 {
+            result.push('-');
+        } else if real != 0.0 {
+            result.push('+');
         }
-        return format!("{}", real);
+        let magnitude = complex_component_text(imag.abs());
+        if magnitude != "1" {
+            result.push_str(&magnitude);
+        }
+        result.push(suffix);
     }
-
-    if real_is_zero {
-        // Purely imaginary
-        if (imag - 1.0).abs() < 1e-15 {
-            return format!("{}", suffix);
-        }
-        if (imag + 1.0).abs() < 1e-15 {
-            return format!("-{}", suffix);
-        }
-        if imag == imag.trunc() && imag.abs() < 1e15 {
-            return format!("{}{}", imag as i64, suffix);
-        }
-        return format!("{}{}", imag, suffix);
-    }
-
-    // Both parts are non-zero
-    let real_str = if real == real.trunc() && real.abs() < 1e15 {
-        format!("{}", real as i64)
-    } else {
-        format!("{}", real)
-    };
-
-    let imag_str = if (imag - 1.0).abs() < 1e-15 {
-        format!("+{}", suffix)
-    } else if (imag + 1.0).abs() < 1e-15 {
-        format!("-{}", suffix)
-    } else if imag > 0.0 {
-        if imag == imag.trunc() && imag.abs() < 1e15 {
-            format!("+{}{}", imag as i64, suffix)
-        } else {
-            format!("+{}{}", imag, suffix)
-        }
-    } else if imag == imag.trunc() && imag.abs() < 1e15 {
-        format!("{}{}", imag as i64, suffix)
-    } else {
-        format!("{}{}", imag, suffix)
-    };
-
-    format!("{}{}", real_str, imag_str)
+    result
 }
 
 /// Coerce a LiteralValue to a complex number string
@@ -3771,7 +3747,7 @@ impl Function for ImProductFn {
 ///
 /// # Remarks
 /// - Inputs are coerced to complex-number text before parsing.
-/// - Returns `#DIV/0!` when the divisor is `0+0i`.
+/// - Returns `#NUM!` when the divisor is `0+0i`.
 /// - Invalid complex text returns `#NUM!`.
 ///
 /// # Examples
@@ -3784,7 +3760,7 @@ impl Function for ImProductFn {
 /// ```yaml,sandbox
 /// title: "Division by zero complex"
 /// formula: "=IMDIV(\"2+i\",\"0\")"
-/// expected: "#DIV/0!"
+/// expected: "#NUM!"
 /// ```
 /// ```yaml,docs
 /// related:
@@ -3792,8 +3768,8 @@ impl Function for ImProductFn {
 ///   - IMSUB
 ///   - IMCONJUGATE
 /// faq:
-///   - q: "When does `IMDIV` return `#DIV/0!`?"
-///     a: "If the divisor is `0+0i` (denominator magnitude near zero), division is undefined and returns `#DIV/0!`."
+///   - q: "When does `IMDIV` return `#NUM!`?"
+///     a: "If both coefficients of the divisor are zero, division is undefined and returns `#NUM!`."
 /// ```
 #[derive(Debug)]
 pub struct ImDivFn;
@@ -3858,17 +3834,27 @@ impl Function for ImDivFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        // Division by zero check - returns #DIV/0! for Excel compatibility
-        let denom = c * c + d * d;
-        if denom.abs() < 1e-15 {
+        if c == 0.0 && d == 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_div(),
+                ExcelError::new_num(),
             )));
         }
 
         // (a + bi) / (c + di) = ((ac + bd) + (bc - ad)i) / (c^2 + d^2)
+        let denom = c * c + d * d;
+        let (a, b, c, d, denom) = if denom.is_normal() {
+            (a, b, c, d, denom)
+        } else {
+            let scale = c.abs().max(d.abs());
+            let c = c / scale;
+            let d = d / scale;
+            (a / scale, b / scale, c, d, c * c + d * d)
+        };
         let real = (a * c + b * d) / denom;
         let imag = (b * c - a * d) / denom;
+        if !real.is_finite() || !imag.is_finite() {
+            return Err(ExcelError::new_num());
+        }
 
         let result = format_complex(real, imag, result_suffix.unwrap_or('i'));
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
@@ -4244,7 +4230,7 @@ impl Function for ImLog2Fn {
 /// ```yaml,sandbox
 /// title: "Square a complex value"
 /// formula: "=IMPOWER(\"1+i\",2)"
-/// expected: "2i"
+/// expected: "1.22514845490862E-16+2i"
 /// ```
 ///
 /// ```yaml,sandbox
@@ -4331,7 +4317,7 @@ impl Function for ImPowerFn {
         // z^n = |z|^n * (cos(n*theta) + i*sin(n*theta))
         let r_n = modulus.powf(n);
         let n_theta = n * theta;
-        let real = r_n * n_theta.cos();
+        let real = r_n * polar_cos(n_theta);
         let imag = r_n * n_theta.sin();
 
         let result = format_complex(real, imag, suffix.unwrap_or('i'));
@@ -4352,7 +4338,7 @@ impl Function for ImPowerFn {
 /// ```yaml,sandbox
 /// title: "Square root of a negative real"
 /// formula: "=IMSQRT(\"-4\")"
-/// expected: "2i"
+/// expected: "1.22514845490862E-16+2i"
 /// ```
 ///
 /// ```yaml,sandbox
@@ -4418,11 +4404,22 @@ impl Function for ImSqrtFn {
         // sqrt(z) = sqrt(|z|) * (cos(theta/2) + i*sin(theta/2))
         let sqrt_r = modulus.sqrt();
         let half_theta = theta / 2.0;
-        let real = sqrt_r * half_theta.cos();
+        let real = sqrt_r * polar_cos(half_theta);
         let imag = sqrt_r * half_theta.sin();
 
         let result = format_complex(real, imag, suffix.unwrap_or('i'));
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+    }
+}
+
+fn polar_cos(angle: f64) -> f64 {
+    // Excel's polar formulas retain the residual from an extended-precision
+    // pi when reducing the binary64 half-pi angle.
+    const HALF_PI_TAIL: f64 = 6.1257422745431e-17;
+    if angle.abs() == std::f64::consts::FRAC_PI_2 {
+        HALF_PI_TAIL
+    } else {
+        angle.cos()
     }
 }
 
@@ -4788,7 +4785,11 @@ impl Function for ImSecFn {
             let sin_a = a.sin();
             let cosh_b = b.cosh();
             let sinh_b = b.sinh();
-            let denom = cos_a * cos_a * cosh_b * cosh_b + sin_a * sin_a * sinh_b * sinh_b;
+            let denom = if (0.5..350.0).contains(&b.abs()) && a.abs() <= f64::MAX / 2.0 {
+                ((2.0 * a).cos() + (2.0 * b).cosh()) / 2.0
+            } else {
+                cos_a * cos_a * cosh_b * cosh_b + sin_a * sin_a * sinh_b * sinh_b
+            };
             Ok((cos_a * cosh_b / denom, sin_a * sinh_b / denom, suffix))
         })
     }
@@ -5017,14 +5018,11 @@ impl Function for ImTanFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         eval_complex_unary(args, |a, b, suffix| {
-            let tan_a = a.tan();
-            let tanh_b = b.tanh();
-            let denom = 1.0 + tan_a * tan_a * tanh_b * tanh_b;
-            Ok((
-                (tan_a - tan_a * tanh_b * tanh_b) / denom,
-                (tanh_b + tan_a * tan_a * tanh_b) / denom,
-                suffix,
-            ))
+            if b == 0.0 {
+                return Ok((a.tan(), 0.0, suffix));
+            }
+            let (real, imag) = complex_tan_parts(a, b, false);
+            Ok((real, imag, suffix))
         })
     }
 }
@@ -5037,7 +5035,7 @@ impl Function for ImTanFn {
 /// ```yaml,sandbox
 /// title: "Cotangent of one"
 /// formula: '=IMCOT("1")'
-/// expected: "0.6420926159343306"
+/// expected: "0.642092615934331"
 /// ```
 ///
 /// ```yaml,docs
@@ -5084,15 +5082,43 @@ impl Function for ImCotFn {
             if b == 0.0 {
                 return Ok((1.0 / a.tan(), 0.0, suffix));
             }
-            let cot_a = 1.0 / a.tan();
-            let coth_b = 1.0 / b.tanh();
-            let denom = cot_a * cot_a + coth_b * coth_b;
-            Ok((
-                (cot_a * coth_b * coth_b - cot_a) / denom,
-                (-cot_a * cot_a * coth_b - coth_b) / denom,
-                suffix,
-            ))
+            let (real, imag) = complex_tan_parts(a, b, true);
+            Ok((real, imag, suffix))
         })
+    }
+}
+
+// sin(x)/(cos(x)+cosh(y)) and sinh(y)/(cos(x)+cosh(y)), scaled
+// for large |y| so the hyperbolic terms do not overflow.
+fn complex_tan_parts(a: f64, b: f64, reciprocal: bool) -> (f64, f64) {
+    let (sin_a, cos_a) = a.sin_cos();
+    let (sin, cos) = if a.abs() <= f64::MAX / 2.0 {
+        (2.0 * a).sin_cos()
+    } else {
+        (2.0 * sin_a * cos_a, cos_a * cos_a - sin_a * sin_a)
+    };
+    let (cos, y, axis) = if reciprocal {
+        (-cos, -2.0 * b, sin_a)
+    } else {
+        (cos, 2.0 * b, cos_a)
+    };
+    if y.abs() < 1.0 {
+        // Near a pole, adding cos and cosh can round a nonzero
+        // denominator to zero. Use the equivalent sum of squares.
+        let sinh = b.sinh();
+        let denom = 2.0 * (axis * axis + sinh * sinh);
+        (sin / denom, y.sinh() / denom)
+    } else if y.abs() < 350.0 {
+        let denom = cos + y.cosh();
+        (sin / denom, y.sinh() / denom)
+    } else {
+        let scale = (-y.abs()).exp();
+        let square = scale * scale;
+        let denom = 1.0 + 2.0 * cos * scale + square;
+        (
+            2.0 * sin * scale / denom,
+            (1.0 - square).copysign(y) / denom,
+        )
     }
 }
 
@@ -5678,12 +5704,18 @@ mod tests {
             LiteralValue::Text("3+2j".into())
         );
         assert!(
-            matches!(eval("=IMDIV(\"3+4j\",\"0\")"), LiteralValue::Error(e) if e.kind == ExcelErrorKind::Div)
+            matches!(eval("=IMDIV(\"3+4j\",\"0\")"), LiteralValue::Error(e) if e.kind == ExcelErrorKind::Num)
         );
 
         // IMPOWER / IMCONJUGATE
-        assert_eq!(eval("=IMPOWER(\"1+j\",2)"), LiteralValue::Text("2j".into()));
-        assert_eq!(eval("=IMPOWER(\"-1\",0.5)"), LiteralValue::Text("i".into()));
+        assert_eq!(
+            eval("=IMPOWER(\"1+j\",2)"),
+            LiteralValue::Text("1.22514845490862E-16+2j".into())
+        );
+        assert_eq!(
+            eval("=IMPOWER(\"-1\",0.5)"),
+            LiteralValue::Text("6.1257422745431E-17+i".into())
+        );
         assert_eq!(
             eval("=IMCONJUGATE(\"3+4j\")"),
             LiteralValue::Text("3-4j".into())

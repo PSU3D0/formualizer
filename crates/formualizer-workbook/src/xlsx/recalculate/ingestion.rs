@@ -55,6 +55,17 @@ pub(super) fn ingest_source<'a>(
         .flat_map(|p| &p.tables)
         .map(|t| t.name.to_lowercase())
         .collect();
+    let workbook = package::read_part(
+        &mut archive,
+        "xl/workbook.xml",
+        options.limits.max_worksheet_bytes,
+    )?;
+    let mut names = names::CalculationNames::new(
+        &workbook,
+        &sheets,
+        options.cancel.clone(),
+        names::NameImportPolicy::STRICT_REFERENCED,
+    );
     let mut evaluation_texts = Vec::with_capacity(plans.len());
     for (index, (sheet, plan)) in sheets.iter().zip(&plans).enumerate() {
         let mut transforms = Vec::new();
@@ -77,6 +88,26 @@ pub(super) fn ingest_source<'a>(
                 options,
             )?);
         }
+        if options.profile == crate::XlsxRecalculateProfile::Workbook {
+            let errors = transforms::source_errors::lowered_texts(
+                plan,
+                |name| {
+                    external.is_some()
+                        || names.has_calculation_name(name, index)
+                        || table_names
+                            .iter()
+                            .any(|table| table == &name.to_lowercase())
+                },
+                options,
+            )?;
+            // A proven scalar error takes precedence over implicit intersection.
+            transforms.retain(|edit| {
+                errors
+                    .binary_search_by_key(&edit.span.start, |error| error.span.start)
+                    .is_err()
+            });
+            transforms.extend(errors);
+        }
         evaluation_texts.push(formulas::EvaluationTexts::new(transforms)?);
     }
     inert_sheets::validate_projection_names(&mut archive, &sheets, options)?;
@@ -84,17 +115,6 @@ pub(super) fn ingest_source<'a>(
     if let Some(error) = native_metadata_error {
         return Err(error);
     }
-    let workbook = package::read_part(
-        &mut archive,
-        "xl/workbook.xml",
-        options.limits.max_worksheet_bytes,
-    )?;
-    let mut names = names::CalculationNames::new(
-        &workbook,
-        &sheets,
-        options.cancel.clone(),
-        names::NameImportPolicy::STRICT_REFERENCED,
-    );
     checkpoint(&options.cancel)?;
     let mut config = options.eval_config.clone();
     config.date_system = date_system;
@@ -190,6 +210,16 @@ pub(super) fn ingest_source<'a>(
     );
     checkpoint(&options.cancel)?;
     ingested?;
+    for (sheet, plan) in sheets.iter().zip(&plans) {
+        crate::xlsx::data_table::install_members(
+            &mut engine,
+            &sheet.name,
+            plan.cells
+                .iter()
+                .filter_map(|cell| cell.data_table().cloned()),
+            &options.cancel,
+        )?;
+    }
     // Hydrate explicit `<row hidden="1"|"true">` / `ht="0"` row visibility
     // into the engine so `SUBTOTAL(101..111)` and hidden-row `AGGREGATE`
     // evaluate accurately without refusing manually hidden rows.

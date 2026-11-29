@@ -442,13 +442,27 @@ fn write_worksheet_xml(
                 let formula = workbook.get_formula(sheet_name, row, col);
                 let value = workbook.get_value(sheet_name, row, col);
 
+                #[cfg(feature = "xlsx-recalc")]
+                if let Some(formula_text) = formula.as_deref()
+                    && let Some(attributes) = table_formula_attributes(formula_text)
+                {
+                    write_formula_cell(
+                        &mut row_buf,
+                        col_a1,
+                        row,
+                        OutgoingFormula::DataTable(attributes),
+                        value.as_ref(),
+                        date_system,
+                    );
+                    continue;
+                }
                 match (formula, value) {
                     (Some(formula_text), cached) => {
                         write_formula_cell(
                             &mut row_buf,
                             col_a1,
                             row,
-                            &formula_text,
+                            OutgoingFormula::Ordinary(&formula_text),
                             cached.as_ref(),
                             date_system,
                         );
@@ -510,16 +524,52 @@ fn is_excel_formula_cache_error(kind: ExcelErrorKind) -> bool {
     is_classic_ooxml_error(kind) || matches!(kind, ExcelErrorKind::Spill | ExcelErrorKind::Calc)
 }
 
+enum OutgoingFormula<'a> {
+    Ordinary(&'a str),
+    // An empty list denotes a generated result cell within the anchor's ref.
+    #[cfg(feature = "xlsx-recalc")]
+    DataTable(Vec<String>),
+}
+
+#[cfg(feature = "xlsx-recalc")]
+fn table_formula_attributes(formula: &str) -> Option<Vec<String>> {
+    use crate::xlsx::data_table::{ATTRIBUTES, FUNCTION};
+    use formualizer_parse::parser::{ASTNodeType, parse};
+
+    formula
+        .trim_start_matches('=')
+        .strip_prefix(FUNCTION)?
+        .strip_prefix('(')?;
+    let ASTNodeType::Function { args, .. } = parse(format!("={}", formula.trim_start_matches('=')))
+        .ok()?
+        .node_type
+    else {
+        return None;
+    };
+    match args.len() {
+        3 | 5 => Some(Vec::new()),
+        11 | 13 => args
+            .into_iter()
+            .rev()
+            .take(ATTRIBUTES.len())
+            .rev()
+            .map(|arg| match arg.node_type {
+                ASTNodeType::Literal(LiteralValue::Text(text)) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 fn write_formula_cell(
     out: &mut String,
     col_a1: &str,
     row: u32,
-    formula: &str,
+    formula: OutgoingFormula<'_>,
     cached: Option<&LiteralValue>,
     date_system: DateSystem,
 ) {
-    let formula_body = formula.strip_prefix('=').unwrap_or(formula);
-
     // Determine optional `t="..."` cell type from cached value.
     enum CachedEncoding<'a> {
         None,
@@ -572,9 +622,28 @@ fn write_formula_cell(
     if let Some(t) = cell_type {
         let _ = write!(out, r#" t="{t}""#);
     }
-    out.push_str("><f>");
-    push_xml_escaped_text(out, formula_body);
-    out.push_str("</f>");
+    out.push('>');
+    match formula {
+        OutgoingFormula::Ordinary(text) => {
+            out.push_str("<f>");
+            push_xml_escaped_text(out, text.strip_prefix('=').unwrap_or(text));
+            out.push_str("</f>");
+        }
+        #[cfg(feature = "xlsx-recalc")]
+        OutgoingFormula::DataTable(attributes) if !attributes.is_empty() => {
+            out.push_str(r#"<f t="dataTable""#);
+            for (name, value) in crate::xlsx::data_table::ATTRIBUTES.iter().zip(attributes) {
+                if !value.is_empty() {
+                    let _ = write!(out, " {name}=\"");
+                    push_xml_escaped_attr(out, &value);
+                    out.push('"');
+                }
+            }
+            out.push_str("/>");
+        }
+        #[cfg(feature = "xlsx-recalc")]
+        OutgoingFormula::DataTable(_) => {}
+    }
 
     match enc {
         CachedEncoding::None => {}

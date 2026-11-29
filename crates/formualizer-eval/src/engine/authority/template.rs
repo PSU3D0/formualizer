@@ -127,12 +127,44 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
                     f.tokens.extend([T_EXTERNAL, u64::from(raw_id.as_u32())]);
                     f.relocatable = false;
                 }
-                CompactRefType::Cell3D { .. } => {
-                    f.tokens.push(T_CELL3D);
+                CompactRefType::Cell3D {
+                    sheet_first,
+                    sheet_last,
+                    row: r,
+                    col: c,
+                    row_abs,
+                    col_abs,
+                } => {
+                    f.tokens.extend([
+                        T_CELL3D,
+                        u64::from(sheet_first.as_u32()),
+                        u64::from(sheet_last.as_u32()),
+                        axis(r, row_abs, row),
+                        axis(c, col_abs, col),
+                    ]);
                     f.relocatable = false;
                 }
-                CompactRefType::Range3D { .. } => {
-                    f.tokens.push(T_RANGE3D);
+                CompactRefType::Range3D {
+                    sheet_first,
+                    sheet_last,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    start_row_abs,
+                    start_col_abs,
+                    end_row_abs,
+                    end_col_abs,
+                } => {
+                    f.tokens.extend([
+                        T_RANGE3D,
+                        u64::from(sheet_first.as_u32()),
+                        u64::from(sheet_last.as_u32()),
+                        open_axis(start_row, 0, start_row_abs, row),
+                        open_axis(start_col, 0, start_col_abs, col),
+                        open_axis(end_row, u32::MAX, end_row_abs, row),
+                        open_axis(end_col, u32::MAX, end_col_abs, col),
+                    ]);
                     f.relocatable = false;
                 }
             },
