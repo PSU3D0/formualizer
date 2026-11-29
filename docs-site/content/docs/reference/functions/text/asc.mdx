@@ -1,12 +1,12 @@
 ---
 title: "ASC"
 seoTitle: "ASC function: formula syntax and examples"
-description: "Converts full-width Latin and ASCII characters to half-width text. =ASC(text)"
+description: "Converts full-width ASCII and katakana characters to half-width text. =ASC(text)"
 ---
 
-Converts full-width Latin and ASCII characters to half-width text.
+Converts full-width ASCII and katakana characters to half-width text.
 
-Maps full-width ASCII punctuation, digits, letters, and ideographic space to
+Maps full-width ASCII punctuation, digits, letters, katakana, and ideographic space to
  their half-width equivalents while leaving other characters unchanged.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
@@ -24,6 +24,10 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## Return type
 
 Can return text.
+
+## Differences from Excel
+
+Formualizer applies width conversion consistently across locales. Excel enables width conversion in double-byte character set languages.
 
 ## Examples
 
@@ -62,6 +66,13 @@ Can return text.
   expected={"A B"}
 />
 
+<FunctionExample
+  title={"Convert voiced katakana"}
+  formula={"=ASC(\"エクセル ガパ\")"}
+  grid={{}}
+  expected={"ｴｸｾﾙ ｶﾞﾊﾟ"}
+/>
+
 ## Related functions
 
 - [CHAR](/docs/reference/functions/text/char)
@@ -71,7 +82,7 @@ Can return text.
 ## FAQ
 
 ### Are non-ASCII full-width characters transliterated?
-No. ASC only maps the full-width ASCII block and ideographic space.
+ASC maps katakana and its punctuation, including voiced syllables. Other scripts are preserved.
 
 ## Implementation
 

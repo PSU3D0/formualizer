@@ -79,6 +79,62 @@
       "wasm": "-42.0594943047239"
     },
     {
+      "name": "IMCOT",
+      "formula": "=IMCOT(\"3+4i\")",
+      "grid": {},
+      "native": "-0.000187587737983659-1.00064439247156i",
+      "wasm": "-0.000187587737983679-1.00064439247156i"
+    },
+    {
+      "name": "IMCOT",
+      "formula": "=IMCOT(\"3-4j\")",
+      "grid": {},
+      "native": "-0.000187587737983659+1.00064439247156j",
+      "wasm": "-0.000187587737983679+1.00064439247156j"
+    },
+    {
+      "name": "IMDIV",
+      "formula": "=IMDIV(\"3+4i\",\"0\")",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#DIV/0!"
+    },
+    {
+      "name": "IMDIV",
+      "formula": "=IMDIV(\"2+i\",\"0\")",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#DIV/0!"
+    },
+    {
+      "name": "IMPOWER",
+      "formula": "=IMPOWER(\"1+i\",2)",
+      "grid": {},
+      "native": "1.22514845490862E-16+2i",
+      "wasm": "2i"
+    },
+    {
+      "name": "IMSQRT",
+      "formula": "=IMSQRT(\"-4\")",
+      "grid": {},
+      "native": "1.22514845490862E-16+2i",
+      "wasm": "2i"
+    },
+    {
+      "name": "IMTAN",
+      "formula": "=IMTAN(\"3+4i\")",
+      "grid": {},
+      "native": "-0.000187346204629478+0.999355987381473i",
+      "wasm": "-0.000187346204629488+0.999355987381473i"
+    },
+    {
+      "name": "IMTAN",
+      "formula": "=IMTAN(\"3-4j\")",
+      "grid": {},
+      "native": "-0.000187346204629478-0.999355987381473j",
+      "wasm": "-0.000187346204629488-0.999355987381473j"
+    },
+    {
       "name": "PRICE",
       "formula": "=PRICE(DATE(2024,2,20),DATE(2027,1,15),0.05,0.06,100,2,3)",
       "grid": {},
@@ -91,6 +147,60 @@
       "grid": {},
       "native": "0.00880192022912068",
       "wasm": "0.00880192023640008"
+    },
+    {
+      "name": "XIRR",
+      "formula": "=XIRR(A1:A3,B1:B3)",
+      "grid": {
+        "A1": "-100",
+        "A2": "60",
+        "A3": "55",
+        "B1": "=DATE(2024,1,1)",
+        "B2": "=DATE(2024,9,1)",
+        "B3": "=DATE(2025,5,1)"
+      },
+      "native": "0.153661543130875",
+      "wasm": "0.153661538188134"
+    },
+    {
+      "name": "XIRR",
+      "formula": "=XIRR(A1:A3,B1:B3,0.15)",
+      "grid": {
+        "A1": "-100",
+        "A2": "60",
+        "A3": "55",
+        "B1": "=DATE(2024,1,1)",
+        "B2": "=DATE(2024,9,1)",
+        "B3": "=DATE(2025,5,1)"
+      },
+      "native": "0.153661543130875",
+      "wasm": "0.153661538188134"
+    },
+    {
+      "name": "XIRR",
+      "formula": "=XIRR(A1:A2,B1:B2)",
+      "grid": {
+        "A1": "-100",
+        "A2": "60",
+        "B1": "=DATE(2024,1,1)",
+        "B2": "=DATE(2024,9,1)"
+      },
+      "native": "-0.534267988055944",
+      "wasm": "-0.534267986223805"
+    },
+    {
+      "name": "XIRR",
+      "formula": "=XIRR({-10000,2750,4250,3250,2750}, {0,365,730,1095,1460})",
+      "grid": {},
+      "native": "0.115412783250213",
+      "wasm": "0.115412783100558"
+    },
+    {
+      "name": "XIRR",
+      "formula": "=XIRR({-5000,1200,1800,2400}, {0,180,365,730}, 0.1)",
+      "grid": {},
+      "native": "0.0600182950496673",
+      "wasm": "0.0600182949212776"
     },
     {
       "name": "XNPV",
@@ -112,6 +222,24 @@
       "grid": {},
       "native": "0.0575622012804956",
       "wasm": "0.0575628142273999"
+    },
+    {
+      "name": "FORMULATEXT",
+      "formula": "=FORMULATEXT(A1)",
+      "grid": {
+        "A1": "=1+2"
+      },
+      "native": "=1+2",
+      "wasm": "=1 + 2"
+    },
+    {
+      "name": "FORMULATEXT",
+      "formula": "=FORMULATEXT(B1)",
+      "grid": {
+        "B1": "=SUM(1,2)"
+      },
+      "native": "=SUM(1,2)",
+      "wasm": "=SUM(1, 2)"
     },
     {
       "name": "BYCOL",
@@ -362,37 +490,43 @@
       "native": "9",
       "wasm": "5"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1,2,3,4,5},2,0)",
       "grid": {},
       "native": "{1, 3, 5; 2, 4, 0}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1;2;3},2,\"x\")",
       "grid": {},
       "native": "{1, 3; 2, \"x\"}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1,2,3},5)",
       "grid": {},
       "native": "{1; 2; 3}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1,2,3,4,5},2,0)",
       "grid": {},
       "native": "{1, 2; 3, 4; 5, 0}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1;2;3},2,\"x\")",
       "grid": {},
       "native": "{1, 2; 3, \"x\"}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1,2,3},5)",
       "grid": {},
       "native": "{1, 2, 3}",
@@ -485,6 +619,13 @@
       "grid": {},
       "native": "1",
       "wasm": "#NAME?"
+    },
+    {
+      "name": "ASC",
+      "formula": "=ASC(\"エクセル ガパ\")",
+      "grid": {},
+      "native": "ｴｸｾﾙ ｶﾞﾊﾟ",
+      "wasm": "エクセル ガパ"
     }
   ]
 }

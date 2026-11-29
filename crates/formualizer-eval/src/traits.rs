@@ -1587,6 +1587,29 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// Resolve an array argument whose shape must align with the result of
+    /// an elementwise expression, including the blank tail of a whole axis.
+    pub(crate) fn range_view_or_scalar_with_sheet_bounds(
+        &self,
+    ) -> Result<RangeView<'b>, ExcelError> {
+        if self.may_return_reference()
+            && let crate::function::FunctionResolution::Reference(reference) =
+                self.resolve_reference_or_value()?
+            && let Some(bounded) = crate::reference::bounded_whole_axis(
+                &reference,
+                Some(self.interp.context.materialized_array_cells()),
+            )
+        {
+            let view = self.interp.context.resolve_range_view_at(
+                &bounded,
+                self.interp.current_sheet(),
+                self.interp.current_cell(),
+            )?;
+            return Ok(self.with_context_cancel_token(view));
+        }
+        self.range_view_or_scalar()
+    }
+
     pub fn value_or_range(&self) -> Result<EvaluatedArg<'_>, ExcelError> {
         self.range().map(EvaluatedArg::Range).or_else(|_| {
             self.value()

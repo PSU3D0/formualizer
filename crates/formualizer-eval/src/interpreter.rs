@@ -2018,7 +2018,12 @@ impl<'a> Interpreter<'a> {
             AstNodeData::Reference { ref_type, .. } => {
                 let ref_type = data_store.compact_ref(*ref_type);
                 if self.local_env.is_empty()
-                    && matches!(ref_type, CompactRefType::Range { .. })
+                    && matches!(
+                        ref_type,
+                        CompactRefType::Range { start_row, start_col, end_row, end_col, .. }
+                            if !(*start_row == 0 && *end_row == u32::MAX
+                                || *start_col == 0 && *end_col == u32::MAX)
+                    )
                     && let (Some(resolver), Some(cell)) = (self.arena_cells, self.current_cell)
                 {
                     let view = resolver
@@ -2415,6 +2420,11 @@ impl<'a> Interpreter<'a> {
             return Ok(self.annotate_cell_value(sheet.as_deref(), *row, *col, value));
         }
 
+        let bounded = crate::reference::bounded_whole_axis(
+            reference,
+            Some(self.context.materialized_array_cells()),
+        );
+        let reference = bounded.as_ref().unwrap_or(reference);
         let view = self
             .context
             .resolve_range_view_at(reference, self.current_sheet, self.current_cell)?

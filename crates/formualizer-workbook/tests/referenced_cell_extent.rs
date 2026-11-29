@@ -1,9 +1,9 @@
 //! Cells a formula only references (and value cells) have no vertex
 //! (decision 27), but the legacy graph's used extent counted them: an open
 //! range over a column that has no value and no formula resolves to that
-//! extent (evaluation-compat policy), so results over it depended on the
-//! referenced cells. The graph keeps them in an extent record; these results
-//! are the ones the legacy graph (main `19f30912`) gives.
+//! extent when the consumer uses evaluation-compat bounds. Whole-axis
+//! array operators and FILTER use worksheet dimensions, while partially
+//! open ranges and used-region consumers still follow the extent record.
 use formualizer_common::RangeAddress;
 use formualizer_workbook::{LiteralValue, Workbook, WorkbookConfig, traits::NamedRangeScope};
 
@@ -81,11 +81,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_576.0),
             n(5000.0),
+            n(1_048_576.0),
             n(5000.0),
-            n(5000.0),
-            n(5000.0),
-            n(7000.0),
-            n(1.0),
+            n(1_048_576.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(0.0),
         ],
     );
@@ -99,11 +99,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_576.0),
             n(5000.0),
-            n(5000.0),
-            n(5000.0),
+            n(1_048_576.0),
             n(5000.0),
             n(1_048_576.0),
-            n(2.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(0.0),
         ],
     );
@@ -119,11 +119,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_576.0),
             n(5000.0),
-            n(5000.0),
-            n(5000.0),
+            n(1_048_576.0),
             n(5000.0),
             n(1_048_576.0),
-            n(1.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(0.0),
         ],
     );
@@ -138,11 +138,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_576.0),
             n(5000.0),
-            n(5000.0),
-            n(5000.0),
+            n(1_048_576.0),
             n(5000.0),
             n(1_048_576.0),
-            n(1.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(0.0),
         ],
     );
@@ -156,11 +156,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_576.0),
             n(5000.0),
-            n(5000.0),
-            n(5000.0),
+            n(1_048_576.0),
             n(5000.0),
             n(1_048_576.0),
-            n(1.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(0.0),
         ],
     );
@@ -176,11 +176,11 @@ fn dangling_references_bound_open_ranges_over_empty_columns() {
         [
             n(1_048_566.0),
             n(0.0),
-            n(10.0),
-            n(10.0),
-            n(1.0),
             n(1_048_576.0),
-            n(1.0),
+            n(10.0),
+            n(1_048_566.0),
+            n(1_048_576.0),
+            n(16_384.0),
             n(1.0),
         ],
     );
@@ -194,7 +194,7 @@ fn a_value_typed_below_a_reference_moves_the_extent_and_readers_follow() {
         let _ = read(&mut wb);
         wb.set_value("Data", 6000, 1, n(3.0)).unwrap();
         wb.evaluate_all().unwrap();
-        assert_eq!(wb.get_value("Out", 1, 5), Some(n(6000.0)));
+        assert_eq!(wb.get_value("Out", 1, 5), Some(n(1_048_576.0)));
         assert_eq!(wb.get_value("Out", 1, 3), Some(n(5999.0)));
     }
 }

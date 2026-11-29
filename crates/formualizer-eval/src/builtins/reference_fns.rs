@@ -271,6 +271,7 @@ impl IndexFn {
             None
         };
 
+        let base = crate::reference::bounded_whole_axis(&base, None).unwrap_or(base);
         let (sheet, sr, sc, er, ec) = match resolve_reference_bounds(ctx, &base) {
             Ok(Some(bounds)) => bounds,
             // A name bound to a value rather than a sheet region: let `eval`
