@@ -25,11 +25,17 @@ fn spill_operand_error() -> ExcelError {
         .with_message("Spill reference operand must be a single cell or a name")
 }
 
-/// Postfix calls (`LAMBDA(x,x+1)(B1)`) are parsed and stored but not evaluated;
-/// the parsed tree and its arena copy fail the same way.
+/// A postfix call's callee must evaluate to a callable.
 fn call_expression_error() -> ExcelError {
-    ExcelError::new(ExcelErrorKind::NImpl)
-        .with_message("Immediate-invocation calls are not yet supported")
+    ExcelError::new_value().with_message("Expression is not callable")
+}
+
+pub(crate) fn is_lambda_formula(ast: &ASTNode) -> bool {
+    matches!(
+        &ast.node_type,
+        ASTNodeType::Function { name, .. }
+            if name.eq_ignore_ascii_case("LAMBDA") || name.eq_ignore_ascii_case("_xlfn.LAMBDA")
+    )
 }
 
 pub(crate) fn probe_range_dimensions<C: EvaluationContext + ?Sized>(
@@ -100,6 +106,7 @@ pub struct LocalEnv {
 struct EnvFrame {
     parent: Option<Arc<EnvFrame>>,
     bindings: FxHashMap<String, LocalBinding>,
+    omitted: bool,
 }
 
 impl LocalEnv {
@@ -128,25 +135,37 @@ impl LocalEnv {
     }
 
     pub fn lookup(&self, name: &str) -> Option<LocalBinding> {
-        self.head.as_ref()?;
+        self.lookup_slot(name).map(|(value, _)| value.clone())
+    }
+
+    fn lookup_slot(&self, name: &str) -> Option<(&LocalBinding, bool)> {
+        let mut current = Some(self.head.as_deref()?);
         let key = Self::norm(name);
-        let mut cur = self.head.as_ref().cloned();
-        while let Some(frame) = cur {
-            if let Some(v) = frame.bindings.get(&key) {
-                return Some(v.clone());
+        while let Some(frame) = current {
+            if let Some(value) = frame.bindings.get(&key) {
+                return Some((value, frame.omitted));
             }
-            cur = frame.parent.clone();
+            current = frame.parent.as_deref();
         }
         None
     }
 
+    pub(crate) fn is_omitted(&self, name: &str) -> bool {
+        self.lookup_slot(name).is_some_and(|(_, omitted)| omitted)
+    }
+
     pub fn with_binding(&self, name: &str, value: LocalBinding) -> Self {
+        self.with_parameter(name, value, false)
+    }
+
+    pub(crate) fn with_parameter(&self, name: &str, value: LocalBinding, omitted: bool) -> Self {
         let mut bindings = FxHashMap::default();
         bindings.insert(Self::norm(name), value);
         Self {
             head: Some(Arc::new(EnvFrame {
                 parent: self.head.clone(),
                 bindings,
+                omitted,
             })),
         }
     }
@@ -459,8 +478,13 @@ pub struct Interpreter<'a> {
     current_sheet: &'a str,
     current_cell: Option<crate::CellRef>,
     local_env: LocalEnv,
+    // Set only on the interpreter passed across a callable boundary. A
+    // closure consumes the slot flags when it constructs its lexical frame.
+    call_omissions: smallvec::SmallVec<[bool; 4]>,
+    allow_missing_trailing_args: bool,
     reference_row_delta: i64,
     reference_col_delta: i64,
+    defined_name_depth: u8,
     disable_ast_planner: bool,
     parameter_bindings: Option<InterpreterParameterBindings<'a>>,
 }
@@ -485,11 +509,6 @@ impl<'a> Interpreter<'a> {
                 name: name.to_owned(),
             },
         );
-    }
-
-    fn unsupported_call(&self) -> ExcelError {
-        self.unavailable(crate::operation_diagnostics::UnavailableOperation::PostfixInvocation);
-        call_expression_error()
     }
 
     /// Catch function/callable code without changing healthy dispatch telemetry.
@@ -638,8 +657,11 @@ impl<'a> Interpreter<'a> {
             current_sheet,
             current_cell: None,
             local_env: LocalEnv::default(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: 0,
             reference_col_delta: 0,
+            defined_name_depth: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
         }
@@ -658,8 +680,11 @@ impl<'a> Interpreter<'a> {
             current_sheet,
             current_cell: Some(cell),
             local_env: LocalEnv::default(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: 0,
             reference_col_delta: 0,
+            defined_name_depth: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
         }
@@ -770,8 +795,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: Some(cell),
             local_env: self.local_env.clone(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
         }
@@ -786,8 +814,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
             local_env: env,
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
         }
@@ -805,8 +836,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: Some(bindings),
         }
@@ -855,6 +889,112 @@ impl<'a> Interpreter<'a> {
             LocalBinding::Callable(c) => Some(c),
             LocalBinding::Value(_) | LocalBinding::ValueWithReference { .. } => None,
         }
+    }
+
+    fn for_defined_name(&self, sheet: Option<&'a str>, relative: bool) -> Result<Self, ExcelError> {
+        const MAX_DEFINED_NAME_DEPTH: u8 = 32;
+        if self.defined_name_depth >= MAX_DEFINED_NAME_DEPTH {
+            return Err(ExcelError::new(ExcelErrorKind::Num)
+                .with_message("Defined name recursion limit exceeded"));
+        }
+        let mut scoped = Self::new(self.context, sheet.unwrap_or(self.current_sheet));
+        scoped.current_cell = self.current_cell;
+        scoped.resolved_functions = self.resolved_functions;
+        scoped.defined_name_depth = self.defined_name_depth + 1;
+        if relative && let Some(cell) = self.current_cell {
+            scoped.reference_row_delta = i64::from(cell.coord.row());
+            scoped.reference_col_delta = i64::from(cell.coord.col());
+        }
+        scoped.disable_ast_planner = true;
+        Ok(scoped)
+    }
+
+    pub(crate) fn evaluate_contextual_name(
+        &self,
+        name: &str,
+    ) -> Option<Result<crate::traits::CalcValue<'a>, ExcelError>> {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        if !relative {
+            return None;
+        }
+        Some(
+            self.for_defined_name(sheet, relative)
+                .and_then(|scoped| scoped.evaluate_ast(ast)),
+        )
+    }
+
+    fn defined_name_reference(&self, name: &str) -> Option<Result<ReferenceType, ExcelError>> {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        match &ast.node_type {
+            ASTNodeType::Reference {
+                reference: ReferenceType::Cell { .. } | ReferenceType::Range { .. },
+                ..
+            } => {}
+            ASTNodeType::Function { name, .. }
+                if self.ast_function_capabilities(name).is_some_and(|caps| {
+                    caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)
+                }) => {}
+            _ => return None,
+        }
+        let scoped = match self.for_defined_name(sheet, relative) {
+            Ok(scoped) => scoped,
+            Err(error) => return Some(Err(error)),
+        };
+        scoped.try_evaluate_ast_as_reference(ast).map(|result| {
+            result.map(|mut reference| {
+                if let ReferenceType::Cell { sheet, .. } | ReferenceType::Range { sheet, .. } =
+                    &mut reference
+                    && sheet.is_none()
+                {
+                    *sheet = Some(scoped.current_sheet.to_owned());
+                }
+                reference
+            })
+        })
+    }
+
+    fn invoke_defined_lambda<'b>(
+        &self,
+        name: &str,
+        args: impl IntoIterator<Item = ArgumentHandle<'b, 'a>>,
+    ) -> Option<Result<crate::traits::CalcValue<'a>, ExcelError>>
+    where
+        'a: 'b,
+    {
+        if self.has_local_name(name) {
+            return None;
+        }
+        let (ast, sheet, relative) = self
+            .context
+            .contextual_formula_name(name, self.current_sheet)?;
+        if !relative || !is_lambda_formula(ast) {
+            return None;
+        }
+        Some((|| {
+            let scoped = self.for_defined_name(sheet, relative)?;
+            let crate::traits::CalcValue::Callable(callable) = scoped.evaluate_ast(ast)? else {
+                return Err(ExcelError::new(ExcelErrorKind::Value));
+            };
+            let mut values = Vec::new();
+            let mut references = Vec::new();
+            for arg in args {
+                references.push(arg.bound_reference_in_env(&self.local_env));
+                values.push(arg.value()?.into_literal());
+            }
+            self.function_call(name, || {
+                callable.invoke_with_references(&scoped, &values, &references)
+            })
+        })())
     }
 
     pub(crate) fn has_local_name(&self, name: &str) -> bool {
@@ -1102,6 +1242,9 @@ impl<'a> Interpreter<'a> {
         &self,
         node: &ASTNode,
     ) -> Option<Result<ReferenceType, ExcelError>> {
+        if matches!(node.node_type, ASTNodeType::Call { .. }) {
+            return None;
+        }
         let ASTNodeType::Function { name, args } = &node.node_type else {
             return Some(self.evaluate_ast_as_reference(node));
         };
@@ -1154,7 +1297,8 @@ impl<'a> Interpreter<'a> {
                 let fun = self.arena_function(*name_id, data_store).ok_or_else(|| {
                     let name = data_store.resolve_ast_string(*name_id);
                     if name == CALL_NODE_NAME {
-                        self.unsupported_call()
+                        ExcelError::new(ExcelErrorKind::Ref)
+                            .with_message("Expression cannot be used as a reference")
                     } else {
                         self.unknown_function(name);
                         ExcelError::new(ExcelErrorKind::Name)
@@ -1300,7 +1444,7 @@ impl<'a> Interpreter<'a> {
             None => {
                 let name = data_store.resolve_ast_string(*name_id);
                 if name == CALL_NODE_NAME {
-                    return Some(Err(self.unsupported_call()));
+                    return None;
                 }
                 self.unknown_function(name);
                 return Some(Err(ExcelError::new(ExcelErrorKind::Name)
@@ -1401,8 +1545,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -1413,6 +1560,11 @@ impl<'a> Interpreter<'a> {
         &self,
         reference: &ReferenceType,
     ) -> Result<ReferenceType, ExcelError> {
+        if let ReferenceType::NamedRange(name) = reference
+            && let Some(resolved) = self.defined_name_reference(name)
+        {
+            return resolved;
+        }
         self.effective_reference(reference)
             .map(|reference| reference.into_owned())
     }
@@ -1454,8 +1606,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -1478,8 +1633,11 @@ impl<'a> Interpreter<'a> {
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
+            call_omissions: smallvec::SmallVec::new(),
+            allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
+            defined_name_depth: self.defined_name_depth,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
         };
@@ -2204,12 +2362,21 @@ impl<'a> Interpreter<'a> {
                     return Ok(Self::annotated(value.clone(), *format));
                 }
                 let function = self.arena_function(*name_id, data_store);
-                if function.is_none() && data_store.resolve_ast_string(*name_id) == CALL_NODE_NAME {
-                    return Err(self.unsupported_call());
-                }
                 let args = data_store.get_args(node_id).ok_or_else(|| {
                     ExcelError::new(ExcelErrorKind::Value).with_message("Missing function args")
                 })?;
+                let name = data_store.resolve_ast_string(*name_id);
+                if name == CALL_NODE_NAME {
+                    let (callee, args) = args.split_first().ok_or_else(ExcelError::new_value)?;
+                    let callee =
+                        self.evaluate_arena_ast_inner(*callee, data_store, sheet_registry)?;
+                    return self.eval_callable_expression(
+                        callee,
+                        args.iter().copied().map(|id| {
+                            ArgumentHandle::new_arena(id, self, data_store, sheet_registry)
+                        }),
+                    );
+                }
 
                 if let Some(fun) = function {
                     let handles: smallvec::SmallVec<[ArgumentHandle; 4]> = args
@@ -2235,24 +2402,22 @@ impl<'a> Interpreter<'a> {
                     );
                 }
 
-                let name = data_store.resolve_ast_string(*name_id);
                 if let Some(callable) = self.resolve_local_callable(name) {
-                    let mut eval_args = Vec::with_capacity(args.len());
-                    let mut arg_references = Vec::with_capacity(args.len());
-                    for arg_id in args {
-                        // Same rule as the AST twin above.
-                        arg_references.push(
-                            ArgumentHandle::new_arena(*arg_id, self, data_store, sheet_registry)
-                                .bound_reference_in_env(&self.local_env),
-                        );
-                        eval_args.push(
-                            self.evaluate_arena_ast_inner(*arg_id, data_store, sheet_registry)?
-                                .into_literal(),
-                        );
-                    }
-                    return self.function_call(name, || {
-                        callable.invoke_with_references(self, &eval_args, &arg_references)
-                    });
+                    return self.invoke_formula_callable(
+                        name,
+                        callable.as_ref(),
+                        args.iter().copied().map(|id| {
+                            ArgumentHandle::new_arena(id, self, data_store, sheet_registry)
+                        }),
+                        true,
+                    );
+                }
+                if let Some(result) = self.invoke_defined_lambda(
+                    name,
+                    args.iter()
+                        .map(|id| ArgumentHandle::new_arena(*id, self, data_store, sheet_registry)),
+                ) {
+                    return result;
                 }
 
                 self.unknown_function(name);
@@ -2300,7 +2465,7 @@ impl<'a> Interpreter<'a> {
             ASTNodeType::UnaryOp { op, expr } => self.eval_unary(*op, expr),
             ASTNodeType::BinaryOp { op, left, right } => self.eval_binary(*op, left, right),
             ASTNodeType::Function { name, args } => self.eval_function_to_calc(name, args),
-            ASTNodeType::Call { .. } => Err(self.unsupported_call()),
+            ASTNodeType::Call { callee, args } => self.eval_postfix_call(callee, args),
             ASTNodeType::Array(rows) => self.eval_array_literal_to_calc(rows),
         }
     }
@@ -2370,7 +2535,7 @@ impl<'a> Interpreter<'a> {
                 }
                 self.eval_function_to_calc(name, args)
             }
-            ASTNodeType::Call { .. } => Err(self.unsupported_call()),
+            ASTNodeType::Call { callee, args } => self.eval_postfix_call(callee, args),
             ASTNodeType::Array(rows) => self.eval_array_literal_to_calc(rows),
         }
     }
@@ -2415,6 +2580,11 @@ impl<'a> Interpreter<'a> {
         &self,
         reference: &ReferenceType,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if let ReferenceType::NamedRange(name) = reference
+            && let Some(value) = self.evaluate_contextual_name(name)
+        {
+            return value;
+        }
         if let ReferenceType::Cell {
             sheet, row, col, ..
         } = reference
@@ -2795,19 +2965,17 @@ impl<'a> Interpreter<'a> {
         }
 
         if let Some(callable) = self.resolve_local_callable(name) {
-            let mut eval_args = Vec::with_capacity(args.len());
-            let mut arg_references = Vec::with_capacity(args.len());
-            for arg in args {
-                // Same rule `LET` uses to keep a bound range: a
-                // syntactic reference expression, or a local that itself
-                // carries a bound reference; nothing else.
-                arg_references
-                    .push(ArgumentHandle::new(arg, self).bound_reference_in_env(&self.local_env));
-                eval_args.push(self.evaluate_ast_uncached(arg)?.into_literal());
-            }
-            return self.function_call(name, || {
-                callable.invoke_with_references(self, &eval_args, &arg_references)
-            });
+            return self.invoke_formula_callable(
+                name,
+                callable.as_ref(),
+                args.iter().map(|arg| ArgumentHandle::new(arg, self)),
+                true,
+            );
+        }
+        if let Some(result) =
+            self.invoke_defined_lambda(name, args.iter().map(|arg| ArgumentHandle::new(arg, self)))
+        {
+            return result;
         }
 
         self.unknown_function(name);
@@ -2815,6 +2983,73 @@ impl<'a> Interpreter<'a> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
             ExcelError::new(ExcelErrorKind::Name).with_message(format!("Unknown function: {name}")),
         )))
+    }
+
+    fn eval_postfix_call(
+        &self,
+        callee: &ASTNode,
+        args: &[ASTNode],
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let callee = self.evaluate_ast_uncached(callee)?;
+        self.eval_callable_expression(
+            callee,
+            args.iter().map(|arg| ArgumentHandle::new(arg, self)),
+        )
+    }
+
+    fn eval_callable_expression<'h>(
+        &'h self,
+        callee: crate::traits::CalcValue<'a>,
+        args: impl Iterator<Item = ArgumentHandle<'h, 'a>>,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        use crate::traits::CalcValue;
+        match callee {
+            CalcValue::Callable(callable) => {
+                self.invoke_formula_callable("LAMBDA", callable.as_ref(), args, false)
+            }
+            CalcValue::Scalar(LiteralValue::Error(error)) => Err(error),
+            _ => Err(call_expression_error()),
+        }
+    }
+
+    fn invoke_formula_callable<'h>(
+        &'h self,
+        name: &str,
+        callable: &dyn crate::traits::CustomCallable,
+        args: impl Iterator<Item = ArgumentHandle<'h, 'a>>,
+        allow_missing_trailing_args: bool,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let mut values = Vec::with_capacity(args.size_hint().0);
+        let mut references = Vec::with_capacity(values.capacity());
+        let mut omissions = smallvec::SmallVec::new();
+        for arg in args {
+            omissions.push(arg.is_omitted_slot());
+            references.push(arg.bound_reference_in_env(&self.local_env));
+            values.push(arg.value()?.into_literal());
+        }
+        let mut scoped = self.with_local_env(self.local_env.clone());
+        scoped.call_omissions = omissions;
+        scoped.allow_missing_trailing_args = allow_missing_trailing_args;
+        self.function_call(name, || {
+            callable.invoke_with_references(&scoped, &values, &references)
+        })
+    }
+
+    pub(crate) fn is_call_argument_omitted(&self, index: usize) -> bool {
+        self.call_omissions.get(index).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn allows_missing_trailing_args(&self) -> bool {
+        self.allow_missing_trailing_args
+    }
+
+    pub(crate) fn invoke_callable(
+        &self,
+        name: &str,
+        callable: &dyn crate::traits::CustomCallable,
+        args: &[LiteralValue],
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        self.function_call(name, || callable.invoke(self, args))
     }
 
     fn eval_function(&self, name: &str, args: &[ASTNode]) -> Result<LiteralValue, ExcelError> {
@@ -3211,6 +3446,9 @@ pub(crate) fn cmp_f64(a: f64, b: f64, op: BinaryOperator) -> bool {
 /// fractional exponent (`(-8)^(2/3)`, `(-8)^(1/2)`) is `#NUM!`. Shared by
 /// `^` and `POWER`.
 pub(crate) fn excel_pow(base: f64, exponent: f64) -> Result<f64, ExcelError> {
+    if base == 0.0 && exponent == 0.0 {
+        return Err(ExcelError::new_num());
+    }
     if base < 0.0 && exponent.fract() != 0.0 {
         let root = 1.0 / exponent;
         // 15 significant digits, as Excel displays and compares numbers.

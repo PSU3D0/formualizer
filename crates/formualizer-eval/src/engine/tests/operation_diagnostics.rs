@@ -60,9 +60,9 @@ fn recalc_contract_diagnostics_callable_and_postfix() {
     assert_eq!(r.logical_cell_reason_count, 3, "{r:?}");
     assert!(r.roots.iter().any(|root| matches!(
         root.operation.as_ref(),
-        crate::operation_diagnostics::UnavailableOperation::PostfixInvocation
+        crate::operation_diagnostics::UnavailableOperation::UnknownFunction { name }
+            if name == "GAP_BODY"
     )));
-    assert!(!format!("{r:?}").contains("GAP_BODY"));
     for row in 1..=3 {
         assert_eq!(
             e.get_cell_value("Sheet1", row, 2),
@@ -154,7 +154,11 @@ fn recalc_contract_diagnostics_tree_and_arena_agree() {
     assert_eq!(value, LiteralValue::Number(9.0));
     let r = e.operation_diagnostics().unwrap().unwrap();
     assert_eq!(r.logical_cell_reason_count, 2, "{r:?}");
-    assert!(!format!("{r:?}").contains("GAP_BODY"));
+    assert!(r.roots.iter().any(|root| matches!(
+        root.operation.as_ref(),
+        crate::operation_diagnostics::UnavailableOperation::UnknownFunction { name }
+            if name == "GAP_BODY"
+    )));
 }
 
 #[test]

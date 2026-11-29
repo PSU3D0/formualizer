@@ -1,0 +1,56 @@
+---
+title: "EXPAND"
+seoTitle: "EXPAND function: formula syntax and examples"
+description: "Pads an array to the given dimensions. =EXPAND(array, rows, [columns], [pad_with])"
+---
+
+Pads an array to the given dimensions.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=EXPAND(array, rows, [columns], [pad_with])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array` | any (array) | Required | — |
+| `rows` | any | Required | — |
+| `columns` | any | Optional | — |
+| `pad_with` | any | Optional | — |
+
+## Examples
+
+<FunctionExample
+  title={"Pad to three rows and two columns with zero."}
+  formula={"=EXPAND({1;2},3,2,0)"}
+  grid={{}}
+  expected={"{1, 0; 2, 0; 0, 0}"}
+/>
+
+<FunctionExample
+  title={"Fill new rows and columns with text."}
+  formula={"=EXPAND({1,2},2,3,\"x\")"}
+  grid={{}}
+  expected={"{1, 2, \"x\"; \"x\", \"x\", \"x\"}"}
+/>
+
+<FunctionExample
+  title={"Keep the original width when the column count is omitted."}
+  formula={"=EXPAND({1,2},2,,0)"}
+  grid={{}}
+  expected={"{1, 2; 0, 0}"}
+/>
+
+<FunctionExample
+  title={"A target dimension smaller than the input returns an error."}
+  formula={"=EXPAND({1;2},1)"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lookup/array_shape.rs)

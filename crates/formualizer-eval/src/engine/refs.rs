@@ -240,6 +240,16 @@ pub(crate) fn visit_tree_references<C>(
     local_binding_style: fn(&C, &str, usize) -> LocalBindingStyle,
     visitor: fn(&mut C, SemanticReference<'_>) -> Result<(), ExcelError>,
 ) -> Result<(), ExcelError> {
+    visit_tree_dependencies(ast, context, local_binding_style, visitor, |_, _| false)
+}
+
+pub(crate) fn visit_tree_dependencies<C>(
+    ast: &ASTNode,
+    context: &mut C,
+    local_binding_style: fn(&C, &str, usize) -> LocalBindingStyle,
+    visitor: fn(&mut C, SemanticReference<'_>) -> Result<(), ExcelError>,
+    is_named_call: fn(&C, &str) -> bool,
+) -> Result<(), ExcelError> {
     enum Frame<'a> {
         Node(&'a ASTNode),
         AddBinding(&'a str),
@@ -281,6 +291,14 @@ pub(crate) fn visit_tree_references<C>(
             }
             ASTNodeType::UnaryOp { expr, .. } => stack.push(Frame::Node(expr)),
             ASTNodeType::Function { name, args } => {
+                if is_named_call(context, name)
+                    && !local_scopes
+                        .iter()
+                        .rev()
+                        .any(|scope| scope.contains(&name.to_ascii_uppercase()))
+                {
+                    visitor(context, SemanticReference::Name(name))?;
+                }
                 match local_binding_style(context, name, args.len()) {
                     LocalBindingStyle::LocalBindingPairs
                         if args.len() >= 3 && args.len() % 2 == 1 =>
@@ -408,6 +426,7 @@ pub(crate) fn visit_arena_references_keyed<C>(
     sheet_registry: fn(&C) -> &SheetRegistry,
     local_binding_style: fn(&C, &str, usize) -> LocalBindingStyle,
     visitor: fn(&mut C, SemanticReference<'_>, Option<u16>) -> Result<(), ExcelError>,
+    is_named_call: fn(&C, &str) -> bool,
 ) -> Result<(), ExcelError> {
     use crate::engine::arena::{CompactRefType, SheetKey, StringId};
     enum Frame {
@@ -501,7 +520,19 @@ pub(crate) fn visit_arena_references_keyed<C>(
                 stack.push(Frame::Node(*left_id));
             }
             AstNodeData::Function { name_id, .. } => {
-                let fn_name = store.resolve_ast_string(*name_id);
+                let name_id = *name_id;
+                let fn_name = store.resolve_ast_string(name_id);
+                if is_named_call(context, fn_name)
+                    && !local_scopes
+                        .iter()
+                        .rev()
+                        .any(|scope| scope.contains(&fn_name.to_ascii_uppercase()))
+                {
+                    let called_name = fn_name.to_owned();
+                    visitor(context, SemanticReference::Name(&called_name), None)?;
+                }
+                let store = data_store(context);
+                let fn_name = store.resolve_ast_string(name_id);
                 let args = store.get_args(id).unwrap_or(&[]);
                 match local_binding_style(context, fn_name, args.len()) {
                     LocalBindingStyle::LocalBindingPairs

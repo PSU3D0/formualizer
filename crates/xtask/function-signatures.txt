@@ -70,6 +70,13 @@ ISFORMULA: reference
 NA FALSE TRUE PI RAND:
 SHEET SHEETS COLUMN ROW: [reference]
 LAMBDA: [parameter1, ...], calculation
+ISOMITTED: argument
+BYROW BYCOL: array, lambda
+MAP: array1, [array2, ...], lambda
+REDUCE SCAN: [initial_value], array, lambda
+MAKEARRAY: rows, columns, lambda
+WRAPROWS WRAPCOLS: vector, wrap_count, [pad_with]
+EXPAND: array, rows, [columns], [pad_with]
 LET: name1, name_value1, [name2, name_value2, ...], calculation
 AND OR XOR: logical1, [logical2], ...
 IF: logical_test, value_if_true, [value_if_false]
@@ -112,7 +119,7 @@ AVERAGEIFS: average_range, criteria_range1, criteria1, [(criteria_range2, criter
 BASE: number, radix, [min_length]
 CEILING FLOOR: number, significance
 CEILING.PRECISE FLOOR.PRECISE ISO.CEILING: number, [significance]
-CEILING.MATH FLOOR.MATH: number, [significance]
+CEILING.MATH FLOOR.MATH: number, [significance], [mode]
 COMBIN COMBINA PERMUT: number, number_chosen
 COUNT: value1, [value2], ...
 COUNTA: value1, [value2], ...
@@ -121,7 +128,7 @@ COUNTIF: range, criteria
 COUNTIFS: criteria_range1, criteria1, [(criteria_range2, criteria2), ...]
 DECIMAL: text, radix
 DEGREES RADIANS: angle
-GCD LCM: number1, [number2]
+GCD LCM: number1, [number2], ...
 LOG: number, [base]
 MOD: number, divisor
 MROUND: number, multiple

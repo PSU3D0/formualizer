@@ -85,11 +85,10 @@ def test_legitimate_excel_errors_are_complete():
     assert reopen(result)[1]["B1"].value == 4
 
 
-def test_verified_iteration_defers_and_explicit_cold_start_is_reported():
+def test_verified_iteration_falls_back_to_zero_and_explicit_cold_start_is_reported():
     source = book({"A1": "=(A1+1)/2"}, iterate=True)
-    with pytest.raises(fz.CalculationDeferred) as exc:
-        fz.recalculate_xlsx_bytes(source, profile="workbook")
-    assert exc.value.reason == "IterativeInitialStateUnverified"
+    seeded = fz.recalculate_xlsx_bytes(source, profile="workbook")
+    assert seeded["calculation"]["iterationInitialState"] == "require_verified"
     result = fz.recalculate_xlsx_bytes(
         source, profile="workbook", calculation={"iterationInitialState": "cold_start"}
     )
@@ -98,6 +97,7 @@ def test_verified_iteration_defers_and_explicit_cold_start_is_reported():
     assert result["calculation"]["maxIterations"] == 100
     assert result["calculation"]["maxChange"] == 0.001
     assert reopen(result)[1]["A1"].value > 0.99
+    assert reopen(seeded)[1]["A1"].value == reopen(result)[1]["A1"].value
 
 
 def test_exact_seed_clock_source_date_system_and_legacy_merge():
@@ -185,9 +185,15 @@ def test_file_options_and_failures_preserve_destination(tmp_path):
     assert out.read_bytes() == result["bytes"]
     assert reopen(result)[1]["A1"].value == 4
     source.write_bytes(book({"A1": "=(A1+1)/2"}, iterate=True))
+    result = fz.recalculate_xlsx_file(str(source), str(out), profile="workbook")
+    assert out.read_bytes() == result["bytes"]
+    assert reopen(result)[1]["A1"].value > 0.99
+    source.write_bytes(book({"A1": "=NOT_IMPLEMENTED(2)"}))
     before = out.read_bytes()
     with pytest.raises(fz.CalculationDeferred):
-        fz.recalculate_xlsx_file(str(source), str(out), profile="workbook")
+        fz.recalculate_xlsx_file(
+            str(source), str(out), profile="workbook", require_complete=True
+        )
     assert out.read_bytes() == before
     source.write_bytes(book({"A1": "=2+2"}))
     with pytest.raises(OSError):

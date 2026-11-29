@@ -3,6 +3,48 @@ use crate::test_workbook::TestWorkbook;
 use formualizer_parse::parser::{ASTNode, ASTNodeType};
 use std::sync::Arc;
 
+#[test]
+fn irr_charges_work_during_root_iterations() {
+    use crate::engine::{Engine, EvalConfig, EvaluationBudgets, WorkResourceBudget};
+    use formualizer_common::{ExcelErrorExtra, ResourceExhaustionReason};
+    use formualizer_parse::parser::parse;
+
+    let formula = parse("=IRR({-100,50,70})").unwrap();
+    let mut engine = Engine::new(
+        TestWorkbook::default(),
+        EvalConfig::default().with_evaluation_budgets(EvaluationBudgets {
+            work: WorkResourceBudget {
+                max_work_units: Some(12),
+            },
+            ..EvaluationBudgets::default()
+        }),
+    );
+    engine.set_cell_formula("Sheet1", 1, 1, formula).unwrap();
+    let error = engine.evaluate_all().unwrap_err();
+    assert!(matches!(
+        error.extra(),
+        ExcelErrorExtra::Resource { detail } if detail.reason == ResourceExhaustionReason::WorkUnits
+    ));
+}
+
+#[test]
+fn periodic_and_dated_returns_have_distinct_convergence() {
+    let cashflows = [-2200.0, -180.0, -140.0, -90.0, -40.0, 10.0];
+    let dates = [0.0, 365.0, 730.0, 1096.0, 1461.0, 1826.0];
+    assert_eq!(
+        irr_solve(&cashflows, 0.1, None).unwrap_err().kind,
+        ExcelErrorKind::Num
+    );
+    close(
+        irr_solve(&cashflows, -0.83, None).unwrap(),
+        -0.8358845875019987,
+    );
+    close(
+        xirr_solve(&cashflows, &dates, 0.1, None).unwrap(),
+        -0.8358302572412981,
+    );
+}
+
 fn evaluate_slice(name: &str, values: &[f64]) -> LiteralValue {
     let wb = TestWorkbook::new()
         .with_function(Arc::new(PmtFn))

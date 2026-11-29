@@ -237,11 +237,21 @@ impl DependencyGraph {
         definition: NamedDefinition,
         scope: NameScope,
     ) -> Result<(), ExcelError> {
+        self.define_name_with_context(name, definition, scope, false)
+    }
+
+    pub(crate) fn define_name_with_context(
+        &mut self,
+        name: &str,
+        definition: NamedDefinition,
+        scope: NameScope,
+        caller_relative: bool,
+    ) -> Result<(), ExcelError> {
         self.validate_define_name(name, scope)?;
 
         let mut final_definition = definition;
         // Extract dependencies if formula
-        if let NamedDefinition::Formula { ref ast, .. } = final_definition {
+        if !caller_relative && let NamedDefinition::Formula { ref ast, .. } = final_definition {
             let (deps, range_deps, _, _) = self.extract_dependencies(
                 ast,
                 match scope {
@@ -258,6 +268,9 @@ impl DependencyGraph {
 
         // Allocate vertex only after dependency extraction succeeds
         let vertex_id = self.allocate_name_vertex(scope);
+        if caller_relative {
+            self.caller_relative_names.insert(vertex_id);
+        }
 
         let named_range = NamedRange {
             definition: final_definition,
@@ -304,6 +317,14 @@ impl DependencyGraph {
         self.bump_symbol_revision();
 
         Ok(())
+    }
+
+    pub(crate) fn is_caller_relative_name(&self, vertex: VertexId) -> bool {
+        self.caller_relative_names.contains(&vertex)
+    }
+
+    pub(crate) fn has_caller_relative_names(&self) -> bool {
+        !self.caller_relative_names.is_empty()
     }
 
     /// Iterate workbook-scoped named ranges (for bindings/testing)
@@ -443,6 +464,7 @@ impl DependencyGraph {
             }
 
             if let Some((vertex, scope_value, definition_snapshot, is_range)) = update_data {
+                self.caller_relative_names.remove(&vertex);
                 self.detach_vertex_from_names(vertex);
 
                 if is_range {
@@ -499,6 +521,7 @@ impl DependencyGraph {
                 .authority_symbol_readers(named_range.vertex)
                 .into_iter()
                 .collect();
+            self.caller_relative_names.remove(&named_range.vertex);
             let formulas_to_rebuild = affected
                 .iter()
                 .filter(|&&vertex_id| self.get_cell_ref_for_vertex(vertex_id).is_some())
@@ -822,6 +845,11 @@ impl DependencyGraph {
         definition: &NamedDefinition,
         scope: NameScope,
     ) -> Result<Vec<VertexId>, ExcelError> {
+        // A relative defined name has no grid location of its own. The
+        // authority projects its references onto each formula that reads it.
+        if self.is_caller_relative_name(vertex) {
+            return Ok(Vec::new());
+        }
         let formula_dependencies = if let NamedDefinition::Formula { ast, .. } = definition {
             let current_sheet_id = match scope {
                 NameScope::Sheet(id) => id,

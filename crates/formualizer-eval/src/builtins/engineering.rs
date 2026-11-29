@@ -2515,7 +2515,7 @@ impl Function for BesselIFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_bessel(args, transcendental::bessel_i)
+        eval_bessel(args, transcendental::worksheet_i)
     }
 }
 
@@ -2580,7 +2580,7 @@ impl Function for BesselJFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_bessel(args, transcendental::bessel_j)
+        eval_bessel(args, transcendental::worksheet_j)
     }
 }
 
@@ -2643,7 +2643,7 @@ impl Function for BesselKFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_bessel(args, transcendental::bessel_k)
+        eval_bessel(args, transcendental::worksheet_k)
     }
 }
 
@@ -2708,7 +2708,7 @@ impl Function for BesselYFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_bessel(args, transcendental::bessel_y)
+        eval_bessel(args, transcendental::worksheet_y)
     }
 }
 
@@ -5539,22 +5539,17 @@ mod tests {
     }
 
     #[test]
-    fn bessel_functions_match_known_values_and_excel_order_truncation() {
-        assert_number_rel_close(eval("=BESSELI(0.5,1)"), 0.2578943053908963, 1e-14);
-        assert_number_rel_close(eval("=BESSELI(0.5,1.9)"), 0.2578943053908963, 1e-14);
-        assert_number_rel_close(eval("=BESSELJ(0.5,3)"), 0.002563729994587244, 1e-13);
-        assert_number_rel_close(eval("=BESSELK(0.5,1)"), 1.656441120003301, 1e-14);
-        assert_number_rel_close(eval("=BESSELY(0.5,3)"), -42.059494304723883, 1e-13);
-
-        // Issue #596 full double-precision regression cases.
-        assert_number_rel_close(eval("=BESSELI(2,1)"), 1.590636854637329, 1e-14);
-        assert_number_rel_close(eval("=BESSELI(2,2)"), 0.6889484476987382, 1e-14);
-        assert_number_rel_close(eval("=BESSELI(-2,1)"), -1.590636854637329, 1e-14);
-        assert_number_rel_close(eval("=BESSELI(-2,2)"), 0.6889484476987382, 1e-14);
-        assert_number_rel_close(eval("=BESSELK(0.1,0)"), 2.4270690247020163, 1e-14);
-        assert_number_rel_close(eval("=BESSELK(0.5,0)"), 0.9244190712276659, 1e-14);
-        assert_number_rel_close(eval("=BESSELK(2,1)"), 0.13986588181652243, 1e-14);
-        assert_number_rel_close(eval("=BESSELK(2,2)"), 0.2537597545660559, 1e-14);
+    fn bessel_functions_match_excel_worksheet_approximations() {
+        assert_number_rel_close(eval("=BESSELI(1.5,1)"), 0.981666428475166, 1e-12);
+        assert_eq!(eval("=BESSELI(0.5,1.9)"), eval("=BESSELI(0.5,1)"));
+        assert_eq!(
+            eval("=BESSELI(-1.5,1)"),
+            LiteralValue::Number(-0.981666428475166)
+        );
+        assert_number_rel_close(eval("=BESSELJ(1.9,2)"), 0.3299258286697852, 1e-12);
+        assert_number_rel_close(eval("=BESSELJ(0,0)"), 1.00000000283141, 1e-12);
+        assert_number_rel_close(eval("=BESSELK(1.5,1)"), 0.2773878036322587, 1e-12);
+        assert_number_rel_close(eval("=BESSELY(2.5,1)"), 0.14591813750831284, 1e-12);
     }
 
     #[test]

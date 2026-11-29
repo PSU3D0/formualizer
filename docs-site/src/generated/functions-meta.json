@@ -4310,7 +4310,7 @@
     "shortSummary": "Returns accrued interest for a coupon-bearing security.",
     "signature": "=ACCRINT(issue, first_interest, settlement, rate, par, frequency, [basis], [calc_method])",
     "typeName": "AccrintFn",
-    "uniqueShare": 0.6805555555555556,
+    "uniqueShare": 0.7125,
     "variadic": false
   },
   "financial/accrintm": {
@@ -5174,7 +5174,7 @@
     "shortSummary": "Calculates periodic internal rate of return for regularly spaced cash flows.",
     "signature": "=IRR(values, [guess])",
     "typeName": "IrrFn",
-    "uniqueShare": 0.6596638655462185,
+    "uniqueShare": 0.7094017094017094,
     "variadic": false
   },
   "financial/ispmt": {
@@ -5312,7 +5312,7 @@
     "shortSummary": "Calculates modified internal rate of return with separate finance and reinvest rates.",
     "signature": "=MIRR(values, finance_rate, reinvest_rate)",
     "typeName": "MirrFn",
-    "uniqueShare": 0.6650717703349283,
+    "uniqueShare": 0.7272727272727273,
     "variadic": false
   },
   "financial/nominal": {
@@ -6528,7 +6528,7 @@
     "shortSummary": "Calculates annualized internal rate of return for irregularly dated cash flows.",
     "signature": "=XIRR(values, dates, [guess])",
     "typeName": "XirrFn",
-    "uniqueShare": 0.7424242424242424,
+    "uniqueShare": 0.7605633802816901,
     "variadic": false
   },
   "financial/xnpv": {
@@ -6590,7 +6590,7 @@
     "shortSummary": "Calculates annualized net present value for irregularly dated cash flows.",
     "signature": "=XNPV(rate, values, dates)",
     "typeName": "XnpvFn",
-    "uniqueShare": 0.7116279069767442,
+    "uniqueShare": 0.7339055793991416,
     "variadic": false
   },
   "financial/yield": {
@@ -7424,6 +7424,137 @@
     "uniqueShare": 0.656,
     "variadic": false
   },
+  "lambda/bycol": {
+    "argSchema": "array{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": 2,
+    "minArgs": 2,
+    "name": "BYCOL",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Applies a LAMBDA to each column and returns one value per column.",
+    "signature": "=BYCOL(array, lambda)",
+    "typeName": "ByColFn",
+    "uniqueShare": 0.6086956521739131,
+    "variadic": false
+  },
+  "lambda/byrow": {
+    "argSchema": "array{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": 2,
+    "minArgs": 2,
+    "name": "BYROW",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Applies a LAMBDA to each row and returns one value per row.",
+    "signature": "=BYROW(array, lambda)",
+    "typeName": "ByRowFn",
+    "uniqueShare": 0.6086956521739131,
+    "variadic": false
+  },
+  "lambda/isomitted": {
+    "argSchema": "argument{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "argument",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE",
+      "SHORT_CIRCUIT"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda.rs",
+    "maxArgs": 1,
+    "minArgs": 1,
+    "name": "ISOMITTED",
+    "noindex": false,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda.rs",
+    "shortSummary": "Tests whether a LAMBDA parameter was omitted.",
+    "signature": "=ISOMITTED(argument)",
+    "typeName": "IsOmittedFn",
+    "uniqueShare": 0.5375,
+    "variadic": false
+  },
   "lambda/lambda": {
     "argSchema": "parameter1{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; calculation{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
@@ -7470,7 +7601,7 @@
     "shortSummary": "Creates an anonymous callable that can be invoked with spreadsheet arguments.",
     "signature": "=LAMBDA([parameter1, ...], calculation)",
     "typeName": "LambdaFn",
-    "uniqueShare": 0.7937062937062938,
+    "uniqueShare": 0.7992831541218638,
     "variadic": true
   },
   "lambda/let": {
@@ -7563,6 +7694,254 @@
     "typeName": "LetFn",
     "uniqueShare": 0.7609561752988048,
     "variadic": true
+  },
+  "lambda/makearray": {
+    "argSchema": "rows{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; columns{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "rows",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "columns",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": 3,
+    "minArgs": 3,
+    "name": "MAKEARRAY",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Builds an array by calling a LAMBDA with each one-based row and column index.",
+    "signature": "=MAKEARRAY(rows, columns, lambda)",
+    "typeName": "MakeArrayFn",
+    "uniqueShare": 0.6029411764705882,
+    "variadic": false
+  },
+  "lambda/map": {
+    "argSchema": "array1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; array2{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array1",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array2",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": null,
+    "minArgs": 2,
+    "name": "MAP",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Applies a LAMBDA to the corresponding cells of one or more arrays.",
+    "signature": "=MAP(array1, [array2, ...], lambda)",
+    "typeName": "MapFn",
+    "uniqueShare": 0.5142857142857142,
+    "variadic": true
+  },
+  "lambda/reduce": {
+    "argSchema": "initial_value{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; array{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "initial_value",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": 3,
+    "minArgs": 2,
+    "name": "REDUCE",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Applies a LAMBDA in row-major order and returns the final accumulator.",
+    "signature": "=REDUCE([initial_value], array, lambda)",
+    "typeName": "ReduceFn",
+    "uniqueShare": 0.55,
+    "variadic": false
+  },
+  "lambda/scan": {
+    "argSchema": "initial_value{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; array{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "initial_value",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "lambda",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lambda",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "maxArgs": 3,
+    "minArgs": 2,
+    "name": "SCAN",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
+    "shortSummary": "Applies a LAMBDA in row-major order and returns each intermediate accumulator.",
+    "signature": "=SCAN([initial_value], array, lambda)",
+    "typeName": "ScanFn",
+    "uniqueShare": 0.5573770491803278,
+    "variadic": false
   },
   "logical-ext/iferror": {
     "argSchema": "value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; value_if_error{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
@@ -8544,6 +8923,82 @@
     "signature": "=DROP(array, rows, [columns])",
     "typeName": "DropFn",
     "uniqueShare": 0.6612903225806451,
+    "variadic": false
+  },
+  "lookup/expand": {
+    "argSchema": "array{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; rows{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; columns{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; pad_with{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "array"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "rows",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "columns",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "pad_with",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lookup",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "maxArgs": 4,
+    "minArgs": 2,
+    "name": "EXPAND",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "shortSummary": "Pads an array to the given dimensions.",
+    "signature": "=EXPAND(array, rows, [columns], [pad_with])",
+    "typeName": "ExpandFn",
+    "uniqueShare": 0.6142857142857143,
     "variadic": false
   },
   "lookup/filter": {
@@ -9980,6 +10435,130 @@
     "uniqueShare": 0.42328042328042326,
     "variadic": true
   },
+  "lookup/wrapcols": {
+    "argSchema": "vector{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; wrap_count{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; pad_with{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "vector",
+        "repeating": null,
+        "required": true,
+        "shape": "array"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "wrap_count",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "pad_with",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lookup",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "maxArgs": 3,
+    "minArgs": 2,
+    "name": "WRAPCOLS",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "shortSummary": "Wraps a row or column vector into columns.",
+    "signature": "=WRAPCOLS(vector, wrap_count, [pad_with])",
+    "typeName": "WrapColsFn",
+    "uniqueShare": 0.5846153846153846,
+    "variadic": false
+  },
+  "lookup/wraprows": {
+    "argSchema": "vector{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; wrap_count{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; pad_with{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "vector",
+        "repeating": null,
+        "required": true,
+        "shape": "array"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "wrap_count",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "pad_with",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "lookup",
+    "implementationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "maxArgs": 3,
+    "minArgs": 2,
+    "name": "WRAPROWS",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/lookup/array_shape.rs",
+    "shortSummary": "Wraps a row or column vector into rows.",
+    "signature": "=WRAPROWS(vector, wrap_count, [pad_with])",
+    "typeName": "WrapRowsFn",
+    "uniqueShare": 0.5846153846153846,
+    "variadic": false
+  },
   "lookup/xlookup": {
     "argSchema": "lookup_value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lookup_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; return_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; if_not_found{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; search_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}",
     "args": [
@@ -10966,11 +11545,11 @@
     "shortSummary": "Rounds a number up to the nearest multiple of a significance.",
     "signature": "=CEILING(number, significance)",
     "typeName": "CeilingFn",
-    "uniqueShare": 0.34104046242774566,
+    "uniqueShare": 0.3333333333333333,
     "variadic": false
   },
   "math/ceiling-math": {
-    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -10999,6 +11578,20 @@
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
@@ -11006,15 +11599,15 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
-    "maxArgs": 2,
+    "maxArgs": 3,
     "minArgs": 1,
     "name": "CEILING.MATH",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Rounds a number up to the nearest integer or multiple using `CEILING.MATH` rules.",
-    "signature": "=CEILING.MATH(number, [significance])",
+    "signature": "=CEILING.MATH(number, [significance], [mode])",
     "typeName": "CeilingMathFn",
-    "uniqueShare": 0.1724137931034483,
+    "uniqueShare": 0.25882352941176473,
     "variadic": false
   },
   "math/ceiling-precise": {
@@ -11925,11 +12518,11 @@
     "shortSummary": "Rounds a number down to the nearest multiple of a significance.",
     "signature": "=FLOOR(number, significance)",
     "typeName": "FloorFn",
-    "uniqueShare": 0.3837837837837838,
+    "uniqueShare": 0.35555555555555557,
     "variadic": false
   },
   "math/floor-math": {
-    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -11958,6 +12551,20 @@
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
@@ -11965,15 +12572,15 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
-    "maxArgs": 2,
+    "maxArgs": 3,
     "minArgs": 1,
     "name": "FLOOR.MATH",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Rounds a number down to the nearest integer or multiple using `FLOOR.MATH` rules.",
-    "signature": "=FLOOR.MATH(number, [significance])",
+    "signature": "=FLOOR.MATH(number, [significance], [mode])",
     "typeName": "FloorMathFn",
-    "uniqueShare": 0.1724137931034483,
+    "uniqueShare": 0.25882352941176473,
     "variadic": false
   },
   "math/floor-precise": {
@@ -12025,35 +12632,35 @@
     "variadic": false
   },
   "math/gcd": {
-    "argSchema": "number1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; number2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; number2{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number1",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number2",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
@@ -12061,16 +12668,16 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "maxArgs": 2,
+    "maxArgs": null,
     "minArgs": 1,
     "name": "GCD",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "shortSummary": "Returns the greatest common divisor of one or two integers.",
-    "signature": "=GCD(number1, [number2])",
+    "shortSummary": "Returns the greatest common divisor of integers supplied as values or ranges.",
+    "signature": "=GCD(number1, [number2], ...)",
     "typeName": "GcdFn",
-    "uniqueShare": 0.423728813559322,
-    "variadic": false
+    "uniqueShare": 0.4438202247191011,
+    "variadic": true
   },
   "math/int": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -12155,35 +12762,35 @@
     "variadic": false
   },
   "math/lcm": {
-    "argSchema": "number1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; number2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; number2{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number1",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number2",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
@@ -12191,16 +12798,16 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "maxArgs": 2,
+    "maxArgs": null,
     "minArgs": 1,
     "name": "LCM",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "shortSummary": "Returns the least common multiple of one or two integers.",
-    "signature": "=LCM(number1, [number2])",
+    "shortSummary": "Excel returns #NUM! when the least common multiple reaches 2^53. Returns the least common multiple of integers supplied as values or ranges.",
+    "signature": "=LCM(number1, [number2], ...)",
     "typeName": "LcmFn",
-    "uniqueShare": 0.44565217391304346,
-    "variadic": false
+    "uniqueShare": 0.484375,
+    "variadic": true
   },
   "math/ln": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -12281,7 +12888,7 @@
     "shortSummary": "Returns the logarithm of a number for a specified base.",
     "signature": "=LOG(number, [base])",
     "typeName": "LogFn",
-    "uniqueShare": 0.6538461538461539,
+    "uniqueShare": 0.6136363636363636,
     "variadic": false
   },
   "math/log10": {
@@ -12708,7 +13315,7 @@
     "shortSummary": "Raises a base number to a specified power.",
     "signature": "=POWER(number, power)",
     "typeName": "PowerFn",
-    "uniqueShare": 0.6058394160583942,
+    "uniqueShare": 0.64,
     "variadic": false
   },
   "math/quotient": {

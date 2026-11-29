@@ -23,7 +23,7 @@ calculation_name_fixture = _recalc_fixtures().calculation_name_fixture
 
 
 @pytest.mark.parametrize(
-    "definition", ["Missing", "[0]!Macro", "Rate", "{1,2}", "OFFSET(#REF!,0,0,2,1)"]
+    "definition", ["Missing", "[0]!Macro", "Rate", "OFFSET(#REF!,0,0,2,1)"]
 )
 def test_unused_name_does_not_prevent_load(tmp_path, definition):
     payload = calculation_name_fixture(
@@ -40,6 +40,15 @@ def test_unused_name_does_not_prevent_load(tmp_path, definition):
     assert all(entry["name"] != "Rate" for entry in workbook.get_named_ranges())
     workbook.set_formula("Sheet1", 2, 3, "=Rate")
     assert workbook.evaluate_cell("Sheet1", 2, 3) == {"type": "Error", "kind": "Name"}
+
+
+def test_array_constant_defined_name_loads_without_diagnostic():
+    payload = calculation_name_fixture(
+        '<definedName name="Rate">{1,2}</definedName>', "SUM(Rate)"
+    )
+    workbook = fz.load_workbook_bytes(payload, strategy="eager_all")
+    assert workbook.name_import_diagnostics == []
+    assert workbook.evaluate_cell("Sheet1", 1, 3) == 3
 
 
 def test_scoped_omission_keeps_shadowing_and_is_not_exported_as_a_definition():
@@ -63,9 +72,11 @@ def test_scoped_omission_keeps_shadowing_and_is_not_exported_as_a_definition():
         entry["name"] == "Rate" and entry["scope"] == "sheet"
         for entry in workbook.get_named_ranges()
     )
-    # This convenience writer does not serialize any defined names today.
     with ZipFile(BytesIO(workbook.to_xlsx_bytes())) as archive:
-        assert b"definedName" not in archive.read("xl/workbook.xml")
+        workbook_xml = archive.read("xl/workbook.xml")
+        assert b'<definedName name="Rate">7</definedName>' in workbook_xml
+        assert b'localSheetId="0"' not in workbook_xml
+        assert b"could not be evaluated" not in workbook_xml
 
 
 @pytest.mark.parametrize("definition", ["Missing", "Rate", "OFFSET(#REF!,0,0,2,1)"])

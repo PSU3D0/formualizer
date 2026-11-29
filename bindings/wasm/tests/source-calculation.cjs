@@ -33,12 +33,14 @@ for (const name of ["external-array", "external-global"]) {
 const errors = fz.recalculateXlsxBytes(read("errors"), undefined, {profile: "workbook", requireComplete: true});
 assert.equal(errors.coverage, "complete");
 save("errors", errors);
-assert.throws(() => fz.recalculateXlsxBytes(read("iteration"), undefined, {profile: "workbook"}), e => e.kind === "CalculationDeferred" && e.reason === "IterativeInitialStateUnverified");
+const seededIteration = fz.recalculateXlsxBytes(read("iteration"), undefined, {profile: "workbook"});
+assert.equal(seededIteration.calculation.iterationInitialState, "require_verified");
 const iteration = fz.recalculateXlsxBytes(read("iteration"), undefined, {profile: "workbook", calculation: {iterationInitialState: "cold_start"}});
 assert.equal(iteration.calculation.iterationOrigin, "workbook");
 assert.equal(iteration.calculation.maxIterations, 100);
 assert.equal(iteration.calculation.maxChange, 0.001);
 assert.equal(iteration.calculation.iterationInitialState, "cold_start");
+assert.deepEqual(seededIteration.bytes, iteration.bytes);
 save("iteration", iteration);
 const calculation = {workbookSeed: "18446744073709551615", fixedNowUtc: "2024-01-02T03:04:05Z", timezone: "utc"};
 const exact = fz.recalculateXlsxBytes(read("clock"), undefined, {profile: "workbook", calculation});

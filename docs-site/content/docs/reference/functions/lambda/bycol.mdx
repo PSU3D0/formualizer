@@ -1,0 +1,61 @@
+---
+title: "BYCOL"
+seoTitle: "BYCOL function: formula syntax and examples"
+description: "Applies a LAMBDA to each column and returns one value per column. =BYCOL(array, lambda)"
+---
+
+Applies a LAMBDA to each column and returns one value per column.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=BYCOL(array, lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array` | any | Required | — |
+| `lambda` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Return the sum of each column as a row."}
+  formula={"=BYCOL({1,2;3,4},LAMBDA(col_data,SUM(col_data)))"}
+  grid={{}}
+  expected={"{4, 6}"}
+/>
+
+<FunctionExample
+  title={"Find the maximum within each column."}
+  formula={"=BYCOL({1,2;3,4},LAMBDA(col_data,MAX(col_data)))"}
+  grid={{}}
+  expected={"{3, 4}"}
+/>
+
+<FunctionExample
+  title={"Return a single value for a single column."}
+  formula={"=BYCOL({1;2},LAMBDA(col_data,SUM(col_data)))"}
+  grid={{}}
+  expected={"3"}
+/>
+
+<FunctionExample
+  title={"A column result must contain one value."}
+  formula={"=BYCOL({1,2;3,4},LAMBDA(col_data,col_data))"}
+  grid={{}}
+  expected={"#CALC!"}
+/>
+
+<FunctionExample
+  title={""}
+  formula={"=SUM(BYCOL({1,2;3,4},LAMBDA(col_data,MAX(col_data))))"}
+  grid={{}}
+  expected={"7"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)

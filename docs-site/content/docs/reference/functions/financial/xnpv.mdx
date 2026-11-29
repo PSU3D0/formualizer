@@ -23,7 +23,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | `dates` | any | Required | — |
 
 ## Remarks
- - `rate` is an annual discount rate.
+ - `rate` is a positive annual discount rate.
  - Cash-flow sign convention: outflows are negative and inflows are positive.
  - `values` and `dates` are flattened to numeric entries; non-numeric entries are ignored.
 
@@ -49,10 +49,17 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 />
 
 <FunctionExample
-  title={"A zero discount rate leaves the signed cash flows undiscounted."}
+  title={"Use a small positive discount rate for a value close to the sum of the cash flows."}
+  formula={"=XNPV(0.000001,A1:A3,B1:B3)"}
+  grid={{"A1":"-100","A2":"60","A3":"55","B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}}
+  expected={"14.9998866576531"}
+/>
+
+<FunctionExample
+  title={"A zero discount rate is outside the function's domain."}
   formula={"=XNPV(0,A1:A3,B1:B3)"}
   grid={{"A1":"-100","A2":"60","A3":"55","B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}}
-  expected={"15"}
+  expected={"#NUM!"}
 />
 
 <FunctionExample

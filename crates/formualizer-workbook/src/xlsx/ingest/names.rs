@@ -21,6 +21,46 @@ use std::{
 };
 
 use crate::xlsx::ingest::name_analysis::{CalculationNameAnalysis, analyze};
+
+fn has_relative_reference(ast: &ASTNode) -> bool {
+    use formualizer_parse::parser::RefView;
+    let mut relative = false;
+    ast.visit_refs(|reference| {
+        relative |= match reference {
+            RefView::Cell {
+                row_abs, col_abs, ..
+            } => !row_abs || !col_abs,
+            RefView::Range {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                start_row_abs,
+                start_col_abs,
+                end_row_abs,
+                end_col_abs,
+                ..
+            } => {
+                (start_row.is_some() && !start_row_abs)
+                    || (start_col.is_some() && !start_col_abs)
+                    || (end_row.is_some() && !end_row_abs)
+                    || (end_col.is_some() && !end_col_abs)
+            }
+            _ => false,
+        };
+    });
+    relative
+}
+
+fn is_lambda(name: &str) -> bool {
+    name.eq_ignore_ascii_case("LAMBDA") || name.eq_ignore_ascii_case("_xlfn.LAMBDA")
+}
+
+fn lambda_parameter(name: &str) -> String {
+    let folded = name.to_ascii_lowercase();
+    folded.strip_prefix("_xlpm.").unwrap_or(&folded).to_owned()
+}
+
 #[derive(Default)]
 struct CalculationNameCandidates {
     ordinary_first: Option<usize>,
@@ -267,121 +307,183 @@ impl CalculationNames {
             return None;
         }
         let external = |raw: &str| self.external_admitted(raw);
-        fn ground(
-            ast: &mut ASTNode,
-            base: Option<&String>,
-            sheets: &[String],
-            external: &dyn Fn(&str) -> bool,
-        ) -> bool {
-            match &mut ast.node_type {
-                N::Literal(LiteralValue::Number(n)) => n.is_finite(),
-                N::Literal(_) => true,
-                N::Reference { reference, .. } => match reference {
-                    ReferenceType::NamedRange(_) => true,
-                    ReferenceType::Cell {
-                        sheet,
-                        row,
-                        col,
-                        row_abs,
-                        col_abs,
-                    } => {
-                        if sheet.is_none() {
-                            *sheet = base.cloned();
+        struct Grounding<'a> {
+            base: Option<&'a String>,
+            sheets: &'a [String],
+            external: &'a dyn Fn(&str) -> bool,
+            known_name: &'a dyn Fn(&str) -> bool,
+            known_lambda: &'a dyn Fn(&str) -> bool,
+            allow_relative: bool,
+        }
+        impl Grounding<'_> {
+            fn ground(&self, ast: &mut ASTNode, parameters: &[String]) -> bool {
+                match &mut ast.node_type {
+                    N::Literal(LiteralValue::Number(n)) => n.is_finite(),
+                    N::Literal(_) => true,
+                    N::Reference { reference, .. } => match reference {
+                        ReferenceType::NamedRange(name) => {
+                            parameters.contains(&lambda_parameter(name)) || (self.known_name)(name)
                         }
-                        *row_abs
-                            && *col_abs
-                            && *row > 0
-                            && *row <= CalculationNames::EXCEL_MAX_ROWS
-                            && *col > 0
-                            && *col <= CalculationNames::EXCEL_MAX_COLS
-                            && sheet.as_ref().is_some_and(|s| sheets.contains(s))
-                    }
-                    ReferenceType::Range {
-                        sheet,
-                        start_row,
-                        start_col,
-                        end_row,
-                        end_col,
-                        start_row_abs,
-                        start_col_abs,
-                        end_row_abs,
-                        end_col_abs,
-                    } => {
-                        if sheet.is_none() {
-                            *sheet = base.cloned();
+                        ReferenceType::Cell {
+                            sheet,
+                            row,
+                            col,
+                            row_abs,
+                            col_abs,
+                        } => {
+                            if sheet.is_none() {
+                                *sheet = self.base.cloned();
+                            }
+                            (self.allow_relative || (*row_abs && *col_abs))
+                                && *row > 0
+                                && *row <= CalculationNames::EXCEL_MAX_ROWS
+                                && *col > 0
+                                && *col <= CalculationNames::EXCEL_MAX_COLS
+                                && sheet
+                                    .as_ref()
+                                    .map_or(self.allow_relative && (!*row_abs || !*col_abs), |s| {
+                                        self.sheets.contains(s)
+                                    })
                         }
-                        let rows = start_row.zip(*end_row);
-                        let cols = start_col.zip(*end_col);
-                        let rows_ok = rows.is_some_and(|(s, e)| {
-                            *start_row_abs
-                                && *end_row_abs
-                                && s > 0
-                                && s <= e
-                                && e <= CalculationNames::EXCEL_MAX_ROWS
-                        }) || (start_row.is_none() && end_row.is_none());
-                        let cols_ok = cols.is_some_and(|(s, e)| {
-                            *start_col_abs
-                                && *end_col_abs
-                                && s > 0
-                                && s <= e
-                                && e <= CalculationNames::EXCEL_MAX_COLS
-                        }) || (start_col.is_none() && end_col.is_none());
-                        rows_ok && cols_ok && sheet.as_ref().is_some_and(|s| sheets.contains(s))
+                        ReferenceType::Range {
+                            sheet,
+                            start_row,
+                            start_col,
+                            end_row,
+                            end_col,
+                            start_row_abs,
+                            start_col_abs,
+                            end_row_abs,
+                            end_col_abs,
+                        } => {
+                            if sheet.is_none() {
+                                *sheet = self.base.cloned();
+                            }
+                            let rows = start_row.zip(*end_row);
+                            let cols = start_col.zip(*end_col);
+                            let rows_ok = rows.is_some_and(|(s, e)| {
+                                (self.allow_relative || (*start_row_abs && *end_row_abs))
+                                    && s > 0
+                                    && s <= e
+                                    && e <= CalculationNames::EXCEL_MAX_ROWS
+                            }) || (start_row.is_none() && end_row.is_none());
+                            let cols_ok = cols.is_some_and(|(s, e)| {
+                                (self.allow_relative || (*start_col_abs && *end_col_abs))
+                                    && s > 0
+                                    && s <= e
+                                    && e <= CalculationNames::EXCEL_MAX_COLS
+                            }) || (start_col.is_none() && end_col.is_none());
+                            rows_ok
+                                && cols_ok
+                                && sheet
+                                    .as_ref()
+                                    .map_or(self.allow_relative, |s| self.sheets.contains(s))
+                        }
+                        // An absolute reference whose cached value a
+                        // recalculation serves (never on other load paths).
+                        ReferenceType::External(ext) => {
+                            use formualizer_parse::parser::ExternalRefKind as K;
+                            let absolute = match ext.kind {
+                                K::Cell {
+                                    row_abs, col_abs, ..
+                                } => row_abs && col_abs,
+                                K::Range {
+                                    start_row_abs,
+                                    start_col_abs,
+                                    end_row_abs,
+                                    end_col_abs,
+                                    ..
+                                } => start_row_abs && start_col_abs && end_row_abs && end_col_abs,
+                            };
+                            absolute && (self.external)(&ext.raw)
+                        }
+                        _ => false,
+                    },
+                    N::UnaryOp { op, expr } => {
+                        matches!(op.as_str(), "+" | "-" | "%") && self.ground(expr, parameters)
                     }
-                    // An absolute reference whose cached value a
-                    // recalculation serves (never on other load paths).
-                    ReferenceType::External(ext) => {
-                        use formualizer_parse::parser::ExternalRefKind as K;
-                        let absolute = match ext.kind {
-                            K::Cell {
-                                row_abs, col_abs, ..
-                            } => row_abs && col_abs,
-                            K::Range {
-                                start_row_abs,
-                                start_col_abs,
-                                end_row_abs,
-                                end_col_abs,
-                                ..
-                            } => start_row_abs && start_col_abs && end_row_abs && end_col_abs,
-                        };
-                        absolute && external(&ext.raw)
+                    N::BinaryOp { op, left, right } => {
+                        matches!(
+                            op.as_str(),
+                            "+" | "-"
+                                | "*"
+                                | "/"
+                                | "^"
+                                | "&"
+                                | "="
+                                | "<>"
+                                | "<"
+                                | ">"
+                                | "<="
+                                | ">="
+                        ) && self.ground(left, parameters)
+                            && self.ground(right, parameters)
                     }
+                    N::Function { name, args } => {
+                        if is_lambda(name) && self.allow_relative {
+                            let Some((body, bindings)) = args.split_last_mut() else {
+                                return false;
+                            };
+                            let mut scoped = parameters.to_vec();
+                            for arg in bindings {
+                                let N::Reference {
+                                    reference: ReferenceType::NamedRange(name),
+                                    ..
+                                } = &arg.node_type
+                                else {
+                                    return false;
+                                };
+                                scoped.push(lambda_parameter(name));
+                            }
+                            return self.ground(body, &scoped);
+                        }
+                        let name = name.to_ascii_uppercase();
+                        let function = name.strip_prefix("_XLFN.").unwrap_or(&name);
+                        // OFFSET requires a reference as its first argument.
+                        (matches!(
+                            function,
+                            "SUM"
+                                | "AVERAGE"
+                                | "MIN"
+                                | "MAX"
+                                | "COUNT"
+                                | "COUNTA"
+                                | "ABS"
+                                | "ROUND"
+                                | "ROUNDUP"
+                                | "ROUNDDOWN"
+                                | "IF"
+                                | "AND"
+                                | "OR"
+                                | "NOT"
+                                | "INDEX"
+                        ) || (function == "OFFSET"
+                            && args.first().is_some_and(|arg| {
+                                matches!(
+                                    arg.node_type,
+                                    N::Reference {
+                                        reference: ReferenceType::Cell { .. }
+                                            | ReferenceType::Range { .. }
+                                            | ReferenceType::NamedRange(_),
+                                        ..
+                                    }
+                                )
+                            }))
+                            || (self.allow_relative && (self.known_lambda)(&name)))
+                            && args.iter_mut().all(|a| self.ground(a, parameters))
+                    }
+                    N::Array(rows) => {
+                        rows.iter()
+                            .flatten()
+                            .all(|a| matches!(a.node_type, N::Literal(_) | N::UnaryOp { .. }))
+                            && rows
+                                .iter_mut()
+                                .flatten()
+                                .all(|a| self.ground(a, parameters))
+                    }
+                    N::Omitted => true,
                     _ => false,
-                },
-                N::UnaryOp { op, expr } => {
-                    matches!(op.as_str(), "+" | "-" | "%") && ground(expr, base, sheets, external)
                 }
-                N::BinaryOp { op, left, right } => {
-                    matches!(
-                        op.as_str(),
-                        "+" | "-" | "*" | "/" | "^" | "&" | "=" | "<>" | "<" | ">" | "<=" | ">="
-                    ) && ground(left, base, sheets, external)
-                        && ground(right, base, sheets, external)
-                }
-                N::Function { name, args } => {
-                    // Context-dependent/reference-producing functions (INDIRECT,
-                    // OFFSET, ROW(), etc.) require separate name semantics. Admit
-                    // only this explicit pure scalar/aggregation subset.
-                    matches!(
-                        name.to_ascii_uppercase().as_str(),
-                        "SUM"
-                            | "AVERAGE"
-                            | "MIN"
-                            | "MAX"
-                            | "COUNT"
-                            | "COUNTA"
-                            | "ABS"
-                            | "ROUND"
-                            | "ROUNDUP"
-                            | "ROUNDDOWN"
-                            | "IF"
-                            | "AND"
-                            | "OR"
-                            | "NOT"
-                    ) && args.iter_mut().all(|a| ground(a, base, sheets, external))
-                }
-                // Arrays, generic calls and omitted arguments are not supported name literals.
-                _ => false,
             }
         }
         let mut ast = formualizer_parse::parser::parse(format!(
@@ -389,14 +491,9 @@ impl CalculationNames {
             text.trim().strip_prefix('=').unwrap_or(text.trim())
         ))
         .ok()?;
-        let mut names_exist = true;
         let mut reads_linked_range = false;
         ast.visit_refs(|r| {
             if let formualizer_parse::parser::RefView::NamedRange { name } = r {
-                // A linked workbook's name (`[1]!Name`) exists when the link
-                // cache serves it.
-                names_exist &= self.calculation_name_index(name, scope).is_some()
-                    || self.external_admitted(name);
                 reads_linked_range |= self
                     .external_values
                     .as_ref()
@@ -405,15 +502,30 @@ impl CalculationNames {
         });
         // The engine binds a name's dependencies to names and scalar sources,
         // so a name over a linked workbook's range name cannot be defined.
-        (!reads_linked_range
-            && (!self.policy.referenced_only || self.legacy_calculation_name(name) || names_exist)
-            && ground(
-                &mut ast,
-                scope.and_then(|id| sheets.get(id)),
-                sheets,
-                &external,
-            ))
-        .then_some(ast)
+        let legacy = self.legacy_calculation_name(name);
+        let known_name = |name: &str| {
+            legacy
+                || self.calculation_name_index(name, scope).is_some()
+                || self.external_admitted(name)
+        };
+        let known_lambda = |name: &str| {
+            self.calculation_name_index(name, scope)
+                .is_some_and(|index| {
+                    let definition = self.raw[index].1.trim().trim_start_matches('=').trim();
+                    definition
+                        .split_once('(')
+                        .is_some_and(|(name, _)| is_lambda(name.trim()))
+                })
+        };
+        let grounding = Grounding {
+            base: scope.and_then(|id| sheets.get(id)),
+            sheets,
+            external: &external,
+            known_name: &known_name,
+            known_lambda: &known_lambda,
+            allow_relative: !legacy,
+        };
+        (!reads_linked_range && grounding.ground(&mut ast, &[])).then_some(ast)
     }
 
     pub(in crate::xlsx) fn unimported_document_names(&self) -> Vec<String> {
@@ -873,6 +985,25 @@ impl CalculationNames {
     ) -> Result<(), crate::xlsx::types::XlsxReadError> {
         let cancel = self.cancel.clone();
         let scope_names = self.sheet_names.clone();
+        let order = self.calculation_name_order().map_err(|e| {
+            crate::xlsx::types::XlsxReadError::Io(std::io::Error::other(e.to_string()))
+        })?;
+        let mut relative = HashSet::new();
+        let dependencies = &self.calculation_name_analysis().dependencies;
+        for &index in &order {
+            let name = &self.raw[index].0;
+            if !self.legacy_calculation_name(name)
+                && (dependencies[index].iter().any(|i| relative.contains(i))
+                    || self.grounded_calculation_name(index).is_some_and(|ast| {
+                        has_relative_reference(&ast)
+                            || matches!(&ast.node_type,
+                                formualizer_parse::parser::ASTNodeType::Function { name, .. }
+                                if is_lambda(name))
+                    }))
+            {
+                relative.insert(index);
+            }
+        }
         {
             use rustc_hash::FxHashSet;
 
@@ -880,11 +1011,10 @@ impl CalculationNames {
             let mut defined: Vec<_> = if !self.policy.referenced_only {
                 self.defined_names()?
             } else {
-                self.calculation_name_order()
-                    .map_err(|e| {
-                        crate::xlsx::types::XlsxReadError::Io(std::io::Error::other(e.to_string()))
-                    })?
-                    .into_iter()
+                order
+                    .iter()
+                    .copied()
+                    .filter(|i| !relative.contains(i))
                     .filter_map(|i| {
                         let (name, text, scope) = &self.raw_calculation_names()[i];
                         Self::convert_defined_name(name, text, *scope, &scope_names)
@@ -991,15 +1121,13 @@ impl CalculationNames {
             }
         }
 
-        // Formula-valued names remain private to Calamine calculation import;
-        // Engine::define_name owns cell/range/name dependency registration and
-        // rebinds formulas that were ingested before these definitions.
-        for index in self.calculation_name_order().map_err(|e| {
-            crate::xlsx::types::XlsxReadError::Io(std::io::Error::other(e.to_string()))
-        })? {
+        // Name registration rebinds formulas ingested before these definitions.
+        for index in order {
             let (name, text, local) = &self.raw_calculation_names()[index];
             Self::cancellation_checkpoint(cancel.as_ref())?;
-            if Self::convert_defined_name(name, text, *local, &scope_names).is_some() {
+            if !relative.contains(&index)
+                && Self::convert_defined_name(name, text, *local, &scope_names).is_some()
+            {
                 continue;
             }
             let Some(ast) = self.grounded_calculation_name(index) else {
@@ -1020,15 +1148,20 @@ impl CalculationNames {
                 }
                 None => NameScope::Workbook,
             };
-            if let Err(error) = engine.define_name(
-                name,
-                NamedDefinition::Formula {
-                    ast,
-                    dependencies: Vec::new(),
-                    range_deps: Vec::new(),
-                },
-                scope,
-            ) {
+            let registration = if relative.contains(&index) {
+                engine.define_caller_relative_name(name, ast, scope)
+            } else {
+                engine.define_name(
+                    name,
+                    NamedDefinition::Formula {
+                        ast,
+                        dependencies: Vec::new(),
+                        range_deps: Vec::new(),
+                    },
+                    scope,
+                )
+            };
+            if let Err(error) = registration {
                 if self.skippable_name_registration_error(name, &error) {
                     let name = name.to_lowercase();
                     self.unregistrable_names.insert(name);

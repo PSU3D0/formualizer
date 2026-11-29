@@ -1,7 +1,7 @@
 ---
 title: "FLOOR.MATH"
 seoTitle: "FLOOR.MATH function: formula syntax and examples"
-description: "Rounds a number down to the nearest integer or multiple using FLOOR.MATH rules. =FLOOR.MATH(number, [significance])"
+description: "Rounds a number down to the nearest integer or multiple using FLOOR.MATH rules. =FLOOR.MATH(number, [significance], [mode])"
 ---
 
 Rounds a number down to the nearest integer or multiple using `FLOOR.MATH` rules.
@@ -10,7 +10,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Syntax
 
-`=FLOOR.MATH(number, [significance])`
+`=FLOOR.MATH(number, [significance], [mode])`
 
 ## Arguments
 
@@ -18,14 +18,12 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | --- | --- | --- | --- |
 | `number` | number | Required | — |
 | `significance` | number | Optional | — |
+| `mode` | number | Optional | — |
 
 ## Remarks
- - If `significance` is omitted (or passed as `0`), the function uses `1`.
+ - Omitted significance defaults to 1. Zero significance returns zero.
  - `significance` is treated as a positive magnitude.
- - Negative numbers round away from zero.
-
-## Differences from Excel
- Formualizer accepts one or two arguments. Supplying Excel's third argument, `mode`, returns `#VALUE!`.
+ - Negative numbers round away from zero by default. A nonzero `mode` rounds them toward zero.
 
 ## Examples
 
@@ -37,10 +35,10 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 />
 
 <FunctionExample
-  title={"Compare how the default mode rounds negative numbers."}
-  formula={"=FLOOR.MATH(-7.2,2)"}
+  title={"Reverse the default rounding direction for a negative number."}
+  formula={"=FLOOR.MATH(-7.2,2,1)"}
   grid={{}}
-  expected={"-8"}
+  expected={"-6"}
 />
 
 <FunctionExample
@@ -80,7 +78,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## FAQ
 
 ### How are negative numbers rounded?
-With the supported arguments, negative numbers round away from zero.
+They round away from zero with mode zero and toward zero with any nonzero mode.
 
 ## Implementation
 

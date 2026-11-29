@@ -1,0 +1,57 @@
+---
+title: "MAP"
+seoTitle: "MAP function: formula syntax and examples"
+description: "Applies a LAMBDA to the corresponding cells of one or more arrays. =MAP(array1, [array2, ...], lambda)"
+---
+
+Applies a LAMBDA to the corresponding cells of one or more arrays.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MAP(array1, [array2, ...], lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array1` | any | Required | — |
+| `array2` | any | Optional | — |
+| `lambda` | any | Required | — |
+
+Accepts a variable number of arguments. Minimum: 2.
+
+## Examples
+
+<FunctionExample
+  title={"Double each element."}
+  formula={"=MAP({1,2,3},LAMBDA(x,x*2))"}
+  grid={{}}
+  expected={"{2, 4, 6}"}
+/>
+
+<FunctionExample
+  title={"Add corresponding elements from two arrays."}
+  formula={"=MAP({1,2,3},{4,5,6},LAMBDA(x,y,x+y))"}
+  grid={{}}
+  expected={"{5, 7, 9}"}
+/>
+
+<FunctionExample
+  title={"Apply the calculation once to a single value."}
+  formula={"=MAP(2,LAMBDA(x,x*2))"}
+  grid={{}}
+  expected={"4"}
+/>
+
+<FunctionExample
+  title={"Supply one parameter for each input array."}
+  formula={"=MAP({1,2,3},LAMBDA(x,y,x+y))"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)

@@ -42,21 +42,21 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
   title={"Solve for the periodic rate implied by the principal and payment."}
   formula={"=RATE(24,-230,5000)"}
   grid={{}}
-  expected={"0.00807142338523307"}
+  expected={"0.00807142338523396"}
 />
 
 <FunctionExample
   title={"Use beginning-of-period payments and choose a starting guess for the solver."}
   formula={"=RATE(24,-230,5000,0,1,0.02)"}
   grid={{}}
-  expected={"0.00880192023640008"}
+  expected={"0.00880192022912068"}
 />
 
 <FunctionExample
   title={"Infer the interest rate when a 5,017 loan is repaid in a single payment."}
   formula={"=RATE(1,-5275,5017)"}
   grid={{}}
-  expected={"0.0514251544747845"}
+  expected={"0.0514251544747856"}
 />
 
 <FunctionExample
@@ -70,14 +70,14 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
   title={"Infer the monthly mortgage rate from a 300,000 principal and a rounded payment of 1,800."}
   formula={"=RATE(360, -1800, 300000)"}
   grid={{}}
-  expected={"0.00500582500676236"}
+  expected={"0.00500582500676241"}
 />
 
 <FunctionExample
   title={"Infer the periodic rate of a 1,000 loan paid back in twelve payments of 89."}
   formula={"=RATE(12, -89, 1000)"}
   grid={{}}
-  expected={"0.0102692347720166"}
+  expected={"0.0102692347720156"}
 />
 
 ## Related functions
