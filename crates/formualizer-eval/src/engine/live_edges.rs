@@ -757,6 +757,13 @@ impl<'a, R: EvaluationContext, S: ReadSink> EvaluationContext for RecordingConte
     fn named_binding_presence(&self, name: &str, current_sheet: &str) -> Option<bool> {
         self.engine.named_binding_presence(name, current_sheet)
     }
+    fn contextual_formula_name(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<(&formualizer_parse::ASTNode, Option<&str>, bool)> {
+        self.engine.contextual_formula_name(name, current_sheet)
+    }
     fn operation_diagnostic_collector(
         &self,
     ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {

@@ -94,17 +94,6 @@ pub(super) fn ingest_source<'a>(
     checkpoint(&options.cancel)?;
     let mut config = options.eval_config.clone();
     config.date_system = date_system;
-    // Unverified source state must not spend a workbook's iteration budget
-    // before deciding to defer. Runtime/error mode identifies live cycles in
-    // one request while leaving acyclic workbooks fully calculable.
-    if options.calculation.as_ref().is_some_and(|policy| {
-        policy.iteration_initial_state == crate::SourceIterationInitialState::RequireVerified
-    }) && matches!(
-        config.cycle.policy,
-        formualizer_eval::engine::CyclePolicy::Iterate { .. }
-    ) {
-        config.cycle.policy = formualizer_eval::engine::CyclePolicy::Error;
-    }
     let refuse_parse_failures = config.formula_parse_policy == FormulaParsePolicy::Strict;
     if refuse_parse_failures {
         config.formula_parse_policy = FormulaParsePolicy::CoerceToError;
@@ -199,6 +188,24 @@ pub(super) fn ingest_source<'a>(
     ingested?;
     clock.lap("stream into engine");
     refuse_parse_failure(&engine, refuse_parse_failures)?;
+    if options.calculation.as_ref().is_some_and(|policy| {
+        policy.iteration_initial_state == crate::SourceIterationInitialState::RequireVerified
+    }) && matches!(
+        engine.config.cycle.policy,
+        formualizer_eval::engine::CyclePolicy::Iterate { .. }
+    ) {
+        for (sheet, plan) in sheets.iter().zip(&plans) {
+            checkpoint(&options.cancel)?;
+            engine.seed_source_iteration(
+                &sheet.name,
+                plan.cells.iter().filter_map(|cell| {
+                    let value = cell.value.as_ref()?.number;
+                    (matches!(cell.kind.as_deref(), None | Some("n")) && value.is_finite())
+                        .then_some((cell.row, cell.col, value))
+                }),
+            );
+        }
+    }
     for (sheet, plan) in sheets.iter().zip(&plans) {
         for table in &plan.tables {
             if table.header {
@@ -365,6 +372,7 @@ fn stream(
             );
         }
         checkpoint(&options.cancel)?;
+        names.register(engine).map_err(IoError::XlsxRead)?;
         if !batches.replay.is_empty() {
             batches.install_replay(engine).map_err(IoError::XlsxRead)?;
         }
@@ -373,7 +381,6 @@ fn stream(
             batches.install_direct(engine).map_err(IoError::XlsxRead)?;
         }
         checkpoint(&options.cancel)?;
-        names.register(engine).map_err(IoError::XlsxRead)?;
         checkpoint(&options.cancel)?;
         Ok(())
     })();

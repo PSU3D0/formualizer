@@ -1339,6 +1339,8 @@ pub struct Engine<R> {
     /// without iterating or when the vertex is deleted. Empty unless
     /// something iterated — zero cost otherwise.
     iterative_state_values: FxHashMap<VertexId, LiteralValue>,
+    source_iteration_seeds: FxHashMap<CellRef, f64>,
+    source_iteration_zero_seed: bool,
 
     /// Global function-registry semantic epoch last observed.
     function_semantic_epoch_seen: u64,
@@ -3451,6 +3453,8 @@ where
             retained_scc_provider_revision_seen: None,
             retained_scc_dirty_at_begin: Vec::new(),
             iterative_state_values: FxHashMap::default(),
+            source_iteration_seeds: FxHashMap::default(),
+            source_iteration_zero_seed: false,
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
             #[cfg(feature = "tracing")]
@@ -3643,6 +3647,8 @@ where
             retained_scc_provider_revision_seen: None,
             retained_scc_dirty_at_begin: Vec::new(),
             iterative_state_values: FxHashMap::default(),
+            source_iteration_seeds: FxHashMap::default(),
+            source_iteration_zero_seed: false,
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
             #[cfg(feature = "tracing")]
@@ -5532,6 +5538,31 @@ where
 
         self.mark_topology_edited();
 
+        Ok(())
+    }
+
+    /// Import a relative OOXML formula name whose relative offsets are encoded
+    /// against A1 and are applied at each cell that reads the name.
+    #[doc(hidden)]
+    pub fn define_caller_relative_name(
+        &mut self,
+        name: &str,
+        ast: ASTNode,
+        scope: NameScope,
+    ) -> Result<(), ExcelError> {
+        self.ensure_not_poisoned()?;
+        self.graph.define_name_with_context(
+            name,
+            NamedDefinition::Formula {
+                ast,
+                dependencies: Vec::new(),
+                range_deps: Vec::new(),
+            },
+            scope,
+            true,
+        )?;
+        self.record_structural_change(StructuralScope::AllSheets);
+        self.mark_topology_edited();
         Ok(())
     }
 
@@ -14950,6 +14981,7 @@ where
             self.clear_spill_projection_and_mirror(anchor, None);
         }
         self.graph.set_cell_value(sheet, row, col, value.clone())?;
+        self.source_iteration_seeds.remove(&cell_ref);
         if value != LiteralValue::Empty {
             for table in self.graph.empty_tables_at(cell_ref) {
                 self.graph.resize_table(&table.name, table.range)?;
@@ -15239,6 +15271,7 @@ where
             ingested.dep_plan.volatile,
             ingested.dep_plan.dynamic,
         )?;
+        self.source_iteration_seeds.remove(&placement);
         for table in self.graph.empty_tables_at(placement) {
             self.graph.resize_table(&table.name, table.range)?;
         }
@@ -16311,6 +16344,9 @@ where
         vertex_id: VertexId,
         sheet_id: SheetId,
     ) -> Result<LiteralValue, ExcelError> {
+        if self.graph.is_caller_relative_name(vertex_id) {
+            return Ok(LiteralValue::Empty);
+        }
         let named_range = self.graph.named_range_by_vertex(vertex_id).ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::Name)
                 .with_message("Named range metadata missing".to_string())
@@ -16369,19 +16405,10 @@ where
                 // path: refuse one computed across a stop before caching it.
                 self.live_cancellation_after_work(NAME_CANCELLED)?;
                 match evaluated {
-                    Ok(value) => match value {
-                        LiteralValue::Array(_) => {
-                            let err = ExcelError::new(ExcelErrorKind::NImpl)
-                                .with_message("Array result in scalar named range".to_string());
-                            let err_val = LiteralValue::Error(err.clone());
-                            self.graph.update_vertex_value_ref(vertex_id, &err_val);
-                            Ok(err_val)
-                        }
-                        other => {
-                            self.graph.update_vertex_value_ref(vertex_id, &other);
-                            Ok(other)
-                        }
-                    },
+                    Ok(value) => {
+                        self.graph.update_vertex_value_ref(vertex_id, &value);
+                        Ok(value)
+                    }
                     Err(err) => {
                         let err_val = LiteralValue::Error(err.clone());
                         self.graph.update_vertex_value_ref(vertex_id, &err_val);
@@ -17157,6 +17184,32 @@ where
         self.resumable.is_some()
     }
 
+    /// Supply initial values from source formula caches for the iterative
+    /// solver, including after deferred ingest. Missing caches start at zero.
+    #[doc(hidden)]
+    pub fn seed_source_iteration(
+        &mut self,
+        sheet: &str,
+        seeds: impl IntoIterator<Item = (u32, u32, f64)>,
+    ) {
+        if !matches!(self.config.cycle.policy, CyclePolicy::Iterate { .. }) {
+            return;
+        }
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return;
+        };
+        self.source_iteration_zero_seed = true;
+        for (row, col, value) in seeds {
+            if value.is_finite()
+                && value != 0.0
+                && let Ok(coord) = Coord::try_from_excel(row, col, true, true)
+            {
+                self.source_iteration_seeds
+                    .insert(CellRef::new(sheet_id, coord), value);
+            }
+        }
+    }
+
     /// Capture original values before a return or an acyclic installation can
     /// overwrite a member. Match the SCC task's overlay-first snapshot and its
     /// persistence repair for overlays cleared by structural edits.
@@ -17179,6 +17232,16 @@ where
                         self.iterative_state_values
                             .get(&vertex)
                             .cloned()
+                            .or_else(|| {
+                                self.source_iteration_seeds
+                                    .get(&cell)
+                                    .copied()
+                                    .map(LiteralValue::Number)
+                            })
+                            .or_else(|| {
+                                self.source_iteration_zero_seed
+                                    .then_some(LiteralValue::Number(0.0))
+                            })
                             .unwrap_or(current)
                     } else {
                         current
@@ -19305,6 +19368,9 @@ where
                     ExcelError::new(ExcelErrorKind::Name)
                         .with_message("Named range metadata missing".to_string())
                 })?;
+                if self.graph.is_caller_relative_name(vertex_id) {
+                    return Ok(LiteralValue::Empty);
+                }
 
                 return match &named_range.definition {
                     NamedDefinition::Cell(cell_ref) => {
@@ -20348,6 +20414,24 @@ where
             self.resolver.named_binding_presence(name, current_sheet)
         }
     }
+
+    fn contextual_formula_name(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<(&ASTNode, Option<&str>, bool)> {
+        let sheet = self.graph.sheet_id(current_sheet)?;
+        let entry = self.graph.resolve_name_entry(name, sheet)?;
+        let NamedDefinition::Formula { ast, .. } = &entry.definition else {
+            return None;
+        };
+        let relative = self.graph.is_caller_relative_name(entry.vertex);
+        let scope = match entry.scope {
+            NameScope::Sheet(id) => Some(self.graph.sheet_name(id)),
+            NameScope::Workbook => None,
+        };
+        Some((ast, scope, relative))
+    }
     fn operation_diagnostic_collector(
         &self,
     ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {
@@ -21059,8 +21143,12 @@ where
                                 return self.resolve_range_view(external, current_sheet);
                             }
                             if let Some(value) = self.graph.get_value(named.vertex) {
+                                let rows = match value {
+                                    LiteralValue::Array(rows) => rows,
+                                    scalar => vec![vec![scalar]],
+                                };
                                 return Ok(RangeView::from_owned_rows(
-                                    vec![vec![value]],
+                                    rows,
                                     self.config.date_system,
                                 ));
                             }
@@ -21625,18 +21713,30 @@ where
         // the persisted value instead of silently restarting at Empty→0.
         // (Found by the iterate edge corpus: inserting/deleting an unrelated
         // row reset accumulators, violating spec §4/§7.15.)
-        if !self.iterative_state_values.is_empty() {
+        if !self.iterative_state_values.is_empty() || self.source_iteration_zero_seed {
             let restore: Vec<(VertexId, LiteralValue)> = members
                 .iter()
                 .filter_map(|m| {
                     let cell = m.cell?;
-                    let persisted = self.iterative_state_values.get(&m.vertex)?;
+                    let source = self
+                        .source_iteration_seeds
+                        .remove(&cell)
+                        .map(LiteralValue::Number);
+                    let persisted = self
+                        .iterative_state_values
+                        .get(&m.vertex)
+                        .cloned()
+                        .or(source)
+                        .or_else(|| {
+                            self.source_iteration_zero_seed
+                                .then_some(LiteralValue::Number(0.0))
+                        })?;
                     let sheet_name = self.graph.sheet_name(cell.sheet_id);
                     let overlay = self
                         .read_cell_value(sheet_name, cell.coord.row() + 1, cell.coord.col() + 1)
                         .unwrap_or(LiteralValue::Empty);
                     if matches!(overlay, LiteralValue::Empty) {
-                        Some((m.vertex, persisted.clone()))
+                        Some((m.vertex, persisted))
                     } else {
                         None
                     }
@@ -22257,6 +22357,9 @@ where
                     ExcelError::new(ExcelErrorKind::Name)
                         .with_message("Named range metadata missing".to_string())
                 })?;
+                if self.graph.is_caller_relative_name(vertex_id) {
+                    return Ok(LiteralValue::Empty);
+                }
 
                 match &named_range.definition {
                     NamedDefinition::Formula { ast, .. } => {
@@ -23092,6 +23195,11 @@ where
                     d.record_cell(cell.sheet_id, cell.coord.row(), cell.coord.col());
                 }
             }
+        }
+        if !self.source_iteration_seeds.is_empty()
+            && let Some(cell) = self.graph.get_cell_ref_for_vertex(vertex_id)
+        {
+            self.source_iteration_seeds.remove(&cell);
         }
         self.graph.update_vertex_value_ref(vertex_id, value);
         self.record_vertex_value_to_overlay(vertex_id, value, computed_writes)

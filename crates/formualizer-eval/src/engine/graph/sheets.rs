@@ -81,6 +81,7 @@ impl DependencyGraph {
                 |p| p.graph.sheet_reg(),
                 |_, _, _| refs::LocalBindingStyle::None,
                 visit,
+                |_, _| false,
             );
             if probe.hit {
                 out.push(v);

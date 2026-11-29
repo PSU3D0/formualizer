@@ -866,35 +866,15 @@ fn evaluate(
         options.eval_config.formula_parse_policy == FormulaParsePolicy::Strict,
     )?;
     let telemetry = engine.last_cycle_telemetry();
-    let source_state_unverified = options.calculation.as_ref().is_some_and(|policy| {
-        policy.iteration_initial_state == crate::SourceIterationInitialState::RequireVerified
-    }) && matches!(
-        options.eval_config.cycle.policy,
-        formualizer_eval::engine::CyclePolicy::Iterate { .. }
-    );
-    if telemetry.iterated_sccs > 0
-        || (source_state_unverified && telemetry.live_cycles_witnessed > 0)
+    if options.calculation.is_none()
+        && telemetry.iterated_sccs > 0
+        && engine.pending_snapshot_iterative_members() > 0
     {
-        match options
-            .calculation
-            .as_ref()
-            .map(|p| p.iteration_initial_state)
-        {
-            Some(crate::SourceIterationInitialState::RequireVerified) => {
-                return Err(IoError::CalculationDeferred {
-                    reason: crate::CalculationDeferredReason::IterativeInitialStateUnverified,
-                    context: "file settings resolved; no cache values published".into(),
-                });
-            }
-            None if engine.pending_snapshot_iterative_members() > 0 => {
-                // These were Dirty under the historical snapshot contract.
-                return Err(unsupported(
-                    "iterative source initial state was not selected",
-                    "strict source recalculation",
-                ));
-            }
-            _ => {}
-        }
+        // These were Dirty under the historical snapshot contract.
+        return Err(unsupported(
+            "iterative source initial state was not selected",
+            "strict source recalculation",
+        ));
     }
     Ok((now, evaluated.cycle_errors))
 }

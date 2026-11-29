@@ -82,7 +82,7 @@ pub(crate) fn write_workbook_to_xlsx_bytes(workbook: &Workbook) -> Result<Vec<u8
             &mut zip,
             "xl/workbook.xml",
             options,
-            build_workbook_xml(&sheet_names, date_system, &calc_settings).as_bytes(),
+            build_workbook_xml(workbook, &sheet_names, date_system, &calc_settings).as_bytes(),
         )?;
         write_zip_entry(
             &mut zip,
@@ -141,6 +141,7 @@ fn build_content_types_xml(sheet_count: usize) -> String {
 }
 
 fn build_workbook_xml(
+    workbook: &Workbook,
     sheet_names: &[String],
     date_system: DateSystem,
     calc_settings: &crate::traits::CalcSettings,
@@ -162,9 +163,70 @@ fn build_workbook_xml(
         let _ = write!(xml, r#"" sheetId="{sheet_id}" r:id="rId{sheet_id}"/>"#);
     }
     xml.push_str("</sheets>");
+    write_defined_names(&mut xml, workbook);
     xml.push_str(&render_calc_pr(calc_settings, None));
     xml.push_str("</workbook>");
     xml
+}
+
+fn write_defined_names(xml: &mut String, workbook: &Workbook) {
+    use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
+    use formualizer_eval::reference::CellRef;
+    use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
+
+    let engine = workbook.engine();
+    let sheets = workbook.sheet_names();
+    let names = engine.named_ranges_snapshot();
+    if names.is_empty() {
+        return;
+    }
+    let cell = |cell: CellRef| {
+        ReferenceType::cell_with_abs(
+            Some(engine.sheet_name(cell.sheet_id).to_owned()),
+            cell.coord.row() + 1,
+            cell.coord.col() + 1,
+            true,
+            true,
+        )
+    };
+    xml.push_str("<definedNames>");
+    for name in names {
+        let local = match name.scope {
+            NameScope::Workbook => None,
+            NameScope::Sheet(id) => {
+                let Some(index) = sheets
+                    .iter()
+                    .position(|sheet| sheet == engine.sheet_name(id))
+                else {
+                    continue;
+                };
+                Some(index)
+            }
+        };
+        let definition = match name.definition {
+            NamedDefinition::Literal(value) => formualizer_parse::pretty::pretty_print(
+                &ASTNode::new(ASTNodeType::Literal(value), None),
+            ),
+            NamedDefinition::Formula { ast, .. } => formualizer_parse::pretty::pretty_print(&ast),
+            NamedDefinition::Cell(reference) => cell(reference).to_string(),
+            NamedDefinition::Range(range) => format!(
+                "{}:${}${}",
+                cell(range.start),
+                col_to_a1(range.end.coord.col() + 1),
+                range.end.coord.row() + 1,
+            ),
+        };
+        xml.push_str("<definedName name=\"");
+        push_xml_escaped_attr(xml, &name.name);
+        xml.push('"');
+        if let Some(index) = local {
+            let _ = write!(xml, " localSheetId=\"{index}\"");
+        }
+        xml.push('>');
+        push_xml_escaped_text(xml, &definition);
+        xml.push_str("</definedName>");
+    }
+    xml.push_str("</definedNames>");
 }
 
 fn build_workbook_rels_xml(sheet_count: usize) -> String {

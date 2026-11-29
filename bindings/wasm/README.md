@@ -233,7 +233,7 @@ Results forward `calculation` settings/origins/warnings (or null on the legacy r
 
 `physicalTelemetry` is a strict boolean, false by default (undefined is absent). Physical counters are present as null when unmeasured, measured zero as 0, and integers above the JS-safe range as exact decimal strings. Diagnostics retain typed executed function modes and unverified providers independently of bounded display samples. Dependency evidence concerns the `admitted_workbook_and_fixed_cached_sources` source domain; semantic reads remain unattested. Its `work` is `queryWork + publicationMembershipWorkBound`, including the conservative publication membership bound. These budgets do not promise universal CPU time or RSS bounds.
 
-`requireComplete` accepts legitimate Excel errors but rejects known gaps. Rejected promises retain `kind: 'CalculationDeferred'`, `reason`, and `context` for typed source deferral. Live source iteration defers until initial state is verified unless `cold_start` is explicitly selected and recorded. Cancellation, resource exhaustion, corrupt packages and output failures remain errors.
+`requireComplete` accepts legitimate Excel errors but rejects known gaps. Rejected promises retain `kind: 'CalculationDeferred'`, `reason`, and `context` for typed source deferral. Iterative source workbooks use finite numeric formula caches as initial values and start cells without a numeric cache at zero. Select `cold_start` to start with a fresh evaluator state. Cancellation, resource exhaustion, corrupt packages and output failures remain errors.
 
 ### SheetPort: a workbook as a typed function
 

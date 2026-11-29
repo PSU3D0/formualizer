@@ -26,7 +26,8 @@ pub enum SourceIterationPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceIterationInitialState {
-    /// Defer iterative file publication until source-seed semantics are verified.
+    /// Seed circular formulas from finite numeric source caches, using zero
+    /// for cells without a numeric cache.
     #[default]
     RequireVerified,
     /// Explicitly calculate from the engine's fresh zero/cold state. This is an

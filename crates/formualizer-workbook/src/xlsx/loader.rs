@@ -821,6 +821,11 @@ impl NativeXlsxAdapter {
             arrays: Vec::new(),
             values,
             reader_values,
+            iteration_seeds: self
+                .calc_settings
+                .as_ref()
+                .filter(|s| s.iterate)
+                .map(|_| Vec::new()),
             records: Vec::new(),
             record_count: 0,
             emit,
@@ -850,6 +855,7 @@ impl NativeXlsxAdapter {
             records: sink.records,
             arrays: sink.arrays,
             reader_values,
+            iteration_seeds: sink.iteration_seeds,
             scan_ms,
             sinks_ms,
             value_error: sink.value_error,
@@ -973,6 +979,7 @@ struct ParsedSheet {
     values: super::ingest::values::IngestedValues,
     records: Vec<OwnedSpoolFormulaRecord>,
     reader_values: Option<super::ingest::values::IngestedValues>,
+    iteration_seeds: Option<Vec<(u32, u32, f64)>>,
     value_error: Option<DeferredReadError>,
     formula_error: Option<DeferredReadError>,
     stream_error: Option<DeferredReadError>,
@@ -988,6 +995,7 @@ struct LoadSink<'a> {
     record_count: usize,
     emit: Option<&'a mut dyn FnMut(OwnedSpoolFormulaRecord) -> Result<(), IoError>>,
     reader_values: Option<ValueSink<'a>>,
+    iteration_seeds: Option<Vec<(u32, u32, f64)>>,
     last_formula_coord: Option<(u32, u32)>,
     skipped_values: usize,
     value_error: Option<DeferredReadError>,
@@ -1004,6 +1012,12 @@ impl LoadSink<'_> {
         formula: Option<OwnedSpoolFormulaRecord>,
     ) -> Result<(), IoError> {
         if let Some(record) = formula {
+            if let (Some(seeds), worksheet::events::Value::Number(value)) =
+                (&mut self.iteration_seeds, &value)
+                && value.is_finite()
+            {
+                seeds.push((row, col, *value));
+            }
             if self.value_error.is_none() {
                 let result = if let Some(reader) = &mut self.reader_values {
                     reader.push_decoded(row, col, value.clone(), format)
@@ -1297,6 +1311,9 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                 let install_timer = timing::Timer::start(self.debug_load);
                 install_values(engine, &sheet.name, arrow);
                 phases.install_ms += install_timer.elapsed_ms();
+                if let Some(seeds) = parsed.iteration_seeds {
+                    engine.seed_source_iteration(&sheet.name, seeds);
+                }
                 let formula_timer = timing::Timer::start(self.debug_load);
                 usage.bytes += staged.spool_bytes;
                 usage.files += u32::from(staged.spool_spilled);
@@ -1321,13 +1338,13 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                 self.loaded.insert(sheet.name.clone());
             }
             let install_timer = timing::Timer::start(self.debug_load);
+            self.names.register(engine).map_err(IoError::from)?;
             if !engine.config.defer_graph_building && !batches.replay.is_empty() {
                 batches.install_replay(engine).map_err(IoError::from)?;
             }
             if !batches.direct.is_empty() {
                 batches.install_direct(engine).map_err(IoError::from)?;
             }
-            self.names.register(engine).map_err(IoError::from)?;
             if !arrays.is_empty() {
                 // Publish packed load-time coordinate mappings before the
                 // declaration API resolves anchor vertices.
