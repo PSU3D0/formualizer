@@ -6,7 +6,7 @@ description: "Rounds a number down to the nearest multiple of a significance. =F
 
 Rounds a number down to the nearest multiple of a significance.
 
-This implementation defaults significance to `1` and normalizes negative significance to positive.
+This implementation defaults significance to `1`.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -27,11 +27,11 @@ Formualizer defaults the significance to 1 if it is omitted. Excel requires it.
 
 ## Remarks
  - If `significance` is omitted, `1` is used.
- - Negative significance is treated as its absolute value in this fallback behavior.
 
 ## Error cases
 
- - `significance = 0` returns `#DIV/0!`.
+ - Zero significance returns `#DIV/0!` for a nonzero number.
+ - A positive number with negative significance returns `#NUM!`. Two negative arguments round toward zero.
 
 ## Examples
 
@@ -86,7 +86,7 @@ Formualizer defaults the significance to 1 if it is omitted. Excel requires it.
 ## FAQ
 
 ### Why does FLOOR move negative values farther from zero?
-FLOOR rounds down to a lower multiple, which is more negative for negative inputs.
+With positive significance, FLOOR rounds toward negative infinity.
 
 ## Implementation
 

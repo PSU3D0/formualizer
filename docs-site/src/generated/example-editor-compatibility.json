@@ -15,66 +15,94 @@
     },
     {
       "name": "BESSELI",
-      "formula": "=BESSELI(2,1)",
-      "grid": {},
-      "native": "1.59063685463733",
-      "wasm": "1.59063685726331"
-    },
-    {
-      "name": "BESSELI",
       "formula": "=BESSELI(2,2)",
       "grid": {},
       "native": "0.688948447698738",
       "wasm": "0.688948449197763"
     },
     {
-      "name": "BESSELI",
-      "formula": "=BESSELI(0.5,1)",
+      "name": "BESSELJ",
+      "formula": "=BESSELJ(2,1)",
       "grid": {},
-      "native": "0.257894305390896",
-      "wasm": "0.257894303289036"
+      "native": "0.576724807896294",
+      "wasm": "0.576724807756873"
     },
     {
-      "name": "BESSELI",
-      "formula": "=BESSELI(0.5,1.9)",
+      "name": "BESSELJ",
+      "formula": "=BESSELJ(2,2)",
       "grid": {},
-      "native": "0.257894305390896",
-      "wasm": "0.257894303289036"
+      "native": "0.352834207514176",
+      "wasm": "0.352834028615638"
     },
     {
-      "name": "BESSELK",
-      "formula": "=BESSELK(2,1)",
+      "name": "BESSELJ",
+      "formula": "=BESSELJ(0,0)",
       "grid": {},
-      "native": "0.139865881816522",
-      "wasm": "0.13986588"
+      "native": "1.00000000283141",
+      "wasm": "1"
     },
     {
-      "name": "BESSELK",
-      "formula": "=BESSELK(2,2)",
+      "name": "BESSELY",
+      "formula": "=BESSELY(2,1)",
       "grid": {},
-      "native": "0.253759754566056",
-      "wasm": "0.25375976"
+      "native": "-0.107032431648038",
+      "wasm": "-0.107032431540938"
     },
     {
-      "name": "BESSELK",
-      "formula": "=BESSELK(0.1,0)",
+      "name": "BESSELY",
+      "formula": "=BESSELY(2,2)",
       "grid": {},
-      "native": "2.42706902470202",
-      "wasm": "2.42706902485802"
+      "native": "-0.617408098385051",
+      "wasm": "-0.617408104190683"
     },
     {
-      "name": "BESSELK",
-      "formula": "=BESSELK(0.5,1)",
+      "name": "BESSELY",
+      "formula": "=BESSELY(0.1,0)",
       "grid": {},
-      "native": "1.6564411200033",
-      "wasm": "1.65644112801108"
+      "native": "-1.53423866134966",
+      "wasm": "-1.53423865135037"
     },
     {
-      "name": "BESSELK",
-      "formula": "=BESSELK(0.5,0)",
+      "name": "BESSELY",
+      "formula": "=BESSELY(0.5,3)",
       "grid": {},
-      "native": "0.924419071227666",
-      "wasm": "0.924419035021323"
+      "native": "-42.0594942777845",
+      "wasm": "-42.0594943047239"
+    },
+    {
+      "name": "PRICE",
+      "formula": "=PRICE(DATE(2024,2,20),DATE(2027,1,15),0.05,0.06,100,2,3)",
+      "grid": {},
+      "native": "97.3671951911882",
+      "wasm": "97.3674079817956"
+    },
+    {
+      "name": "RATE",
+      "formula": "=RATE(24,-230,5000,0,1,0.02)",
+      "grid": {},
+      "native": "0.00880192022912068",
+      "wasm": "0.00880192023640008"
+    },
+    {
+      "name": "XNPV",
+      "formula": "=XNPV(0,A1:A3,B1:B3)",
+      "grid": {
+        "A1": "-100",
+        "A2": "60",
+        "A3": "55",
+        "B1": "=DATE(2024,1,1)",
+        "B2": "=DATE(2024,9,1)",
+        "B3": "=DATE(2025,5,1)"
+      },
+      "native": "#NUM!",
+      "wasm": "15"
+    },
+    {
+      "name": "YIELD",
+      "formula": "=YIELD(DATE(2024,2,20),DATE(2027,1,15),0.05,98,100,2,3)",
+      "grid": {},
+      "native": "0.0575622012804956",
+      "wasm": "0.0575628142273999"
     },
     {
       "name": "LOOKUP",
@@ -88,6 +116,13 @@
       "wasm": "5"
     },
     {
+      "name": "CEILING.MATH",
+      "formula": "=CEILING.MATH(-7.2,2,1)",
+      "grid": {},
+      "native": "-8",
+      "wasm": "#VALUE!"
+    },
+    {
       "name": "COUNTIF",
       "formula": "=COUNTIF(A1:A3, \"10/26/1999\")",
       "grid": {
@@ -97,6 +132,34 @@
       },
       "native": "2",
       "wasm": "1"
+    },
+    {
+      "name": "FLOOR.MATH",
+      "formula": "=FLOOR.MATH(-7.2,2,1)",
+      "grid": {},
+      "native": "-6",
+      "wasm": "#VALUE!"
+    },
+    {
+      "name": "GCD",
+      "formula": "=GCD({18,24},72)",
+      "grid": {},
+      "native": "6",
+      "wasm": "#VALUE!"
+    },
+    {
+      "name": "LCM",
+      "formula": "=LCM({18,24},72)",
+      "grid": {},
+      "native": "72",
+      "wasm": "#VALUE!"
+    },
+    {
+      "name": "LOG",
+      "formula": "=LOG(100,1)",
+      "grid": {},
+      "native": "#DIV/0!",
+      "wasm": "#NUM!"
     },
     {
       "name": "SINGLE",

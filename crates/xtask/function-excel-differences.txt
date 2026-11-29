@@ -11,13 +11,11 @@ ISFORMULA | Formualizer accepts scalar expressions and returns FALSE for them. E
 MAX MIN | Unparseable text supplied directly, such as `"x"`, is ignored by Formualizer. Excel returns `#VALUE!`.
 AVERAGE | Formualizer ignores unparseable text supplied directly. Excel returns `#VALUE!`. If there are no numbers to average, Formualizer returns `#DIV/0!`.
 AVERAGEA MAXA MINA STDEVA STDEVPA VARA VARPA | Formualizer accepts calls such as `(TRUE,2,"x")`. Excel returns `#VALUE!` for the unparseable text supplied directly.
-LOG | A base of 1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 NPV | A rate of −1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 CHISQ.TEST | An expected count of zero returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 SEC | At `PI()/2`, Formualizer reports `#DIV/0!` and Excel returns a finite approximation of about 1.63312E+16.
 FORMULATEXT | Formualizer returns normalized formula text and can add spaces. Excel preserves the text as entered.
 COMPLEX IMCONJUGATE IMCOS IMCOSH IMCOT IMCSC IMCSCH IMDIV IMEXP IMLN IMLOG10 IMLOG2 IMPOWER IMPRODUCT IMSEC IMSECH IMSIN IMSINH IMSQRT IMSUB IMSUM IMTAN | The raw Formualizer text can contain more significant digits than Excel’s complex-number text. The examples round each coefficient to 15 significant digits for display.
-GCD LCM | Formualizer accepts at most two arguments. Excel accepts up to 255.
 TEXTAFTER TEXTBEFORE | Formualizer supports the arguments through `instance_num`. Excel also accepts `match_mode`, `match_end` and `if_not_found`.
 INDEX | Formualizer does not accept the `area_num` argument from Excel’s reference form.
 GROUPBY | Formualizer accepts a text aggregation name. Excel’s aggregation function argument is unsupported. A filter array also returns `#VALUE!` in Formualizer. Formualizer defaults `total_depth` to 0 (no totals). Excel automatically adds a grand total and, where possible, subtotals.

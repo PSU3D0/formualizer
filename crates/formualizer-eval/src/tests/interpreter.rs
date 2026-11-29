@@ -1051,8 +1051,13 @@ mod tests {
     #[test]
     fn test_zero_power_zero() {
         let wb = create_workbook();
-        let result = evaluate_formula("=0^0", &wb).unwrap();
-        assert_eq!(result, LiteralValue::Number(1.0));
+        for formula in ["=0^0", "=POWER(0,0)"] {
+            let result = evaluate_formula(formula, &wb).unwrap();
+            assert!(
+                matches!(result, LiteralValue::Error(e) if e == "#NUM!"),
+                "{formula}"
+            );
+        }
     }
 
     #[test]

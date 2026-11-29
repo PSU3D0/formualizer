@@ -470,7 +470,22 @@ impl Function for YearFracFn {
             1 => actual_days / actual_actual_year_length(s, e),
             2 => actual_days / 360.0,
             3 => actual_days / 365.0,
-            4 => days_360_between(s, e, true) as f64 / 360.0,
+            4 => {
+                let mut days = days_360_between(s, e, true);
+                // Excel's 1904 YEARFRAC adjusts February month-ends to day
+                // 30. The 1900 variant and DAYS360 keep their usual rule.
+                if system == DateSystem::Excel1904 {
+                    let adjustment = |date: NaiveDate| {
+                        if date.month() == 2 && is_last_day_of_month(date) {
+                            i64::from(30 - date.day())
+                        } else {
+                            0
+                        }
+                    };
+                    days += adjustment(e) - adjustment(s);
+                }
+                days as f64 / 360.0
+            }
             _ => unreachable!(),
         };
 

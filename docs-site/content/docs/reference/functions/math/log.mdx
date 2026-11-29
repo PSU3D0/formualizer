@@ -19,18 +19,13 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | `number` | number | Required | — |
 | `base` | number | Optional | — |
 
-## Differences from Excel
-
-A base of 1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
-
 ## Remarks
  - If `base` is omitted, base 10 is used.
- - `number` must be positive.
- - `base` must be positive and not equal to 1.
 
 ## Error cases
 
- - Invalid domains return `#NUM!`.
+ - A nonpositive number or base returns `#NUM!`.
+ - Base 1 returns `#DIV/0!`.
 
 ## Examples
 
@@ -59,7 +54,7 @@ A base of 1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
   title={"A logarithm with base one is undefined."}
   formula={"=LOG(100,1)"}
   grid={{}}
-  expected={"#NUM!"}
+  expected={"#DIV/0!"}
 />
 
 <FunctionExample
@@ -85,7 +80,7 @@ A base of 1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 ## FAQ
 
 ### Which base values are invalid for LOG?
-Base must be positive and not equal to 1; otherwise LOG returns #NUM!.
+A nonpositive base returns #NUM!. Base 1 returns #DIV/0!.
 
 ## Implementation
 

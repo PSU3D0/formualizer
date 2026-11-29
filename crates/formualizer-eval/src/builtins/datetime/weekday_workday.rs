@@ -29,13 +29,10 @@ fn weekday_index_from_serial(system: DateSystem, serial: i64) -> i64 {
     }
 }
 
-/// Day of year in a standard 365-day (non-leap) year.
-/// Feb 29 dates are clamped to Feb 28 (day 59).
+/// Day of year on a 365-day calendar with February 29 rolled to March 1.
 fn non_leap_day_of_year(month: u32, day: u32) -> i64 {
-    const CUM: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let capped = day.min(DAYS[(month - 1) as usize]);
-    CUM[(month - 1) as usize] + capped as i64
+    const DAYS_BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    DAYS_BEFORE_MONTH[(month - 1) as usize] + i64::from(day)
 }
 
 fn coerce_to_serial(arg: &ArgumentHandle, system: DateSystem) -> Result<f64, ExcelError> {
@@ -510,8 +507,7 @@ impl Function for DatedifFn {
                 months
             }
             "YD" => {
-                // Days ignoring years: use day-of-year in a non-leap context
-                // to match Excel/LibreOffice behavior (consistent 365-day year)
+                // Compare the month and day on a common 365-day calendar.
                 let start_doy = non_leap_day_of_year(start_date.month(), start_date.day());
                 let end_doy = non_leap_day_of_year(end_date.month(), end_date.day());
                 if end_doy >= start_doy {

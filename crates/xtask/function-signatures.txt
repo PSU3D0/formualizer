@@ -111,7 +111,7 @@ AVERAGEIFS: average_range, criteria_range1, criteria1, [(criteria_range2, criter
 BASE: number, radix, [min_length]
 CEILING FLOOR: number, significance
 CEILING.PRECISE FLOOR.PRECISE ISO.CEILING: number, [significance]
-CEILING.MATH FLOOR.MATH: number, [significance]
+CEILING.MATH FLOOR.MATH: number, [significance], [mode]
 COMBIN COMBINA PERMUT: number, number_chosen
 COUNT: value1, [value2], ...
 COUNTA: value1, [value2], ...
@@ -120,7 +120,7 @@ COUNTIF: range, criteria
 COUNTIFS: criteria_range1, criteria1, [(criteria_range2, criteria2), ...]
 DECIMAL: text, radix
 DEGREES RADIANS: angle
-GCD LCM: number1, [number2]
+GCD LCM: number1, [number2], ...
 LOG: number, [base]
 MOD: number, divisor
 MROUND: number, multiple

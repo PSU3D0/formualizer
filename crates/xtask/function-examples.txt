@@ -656,7 +656,7 @@ error | =<FUNCTION>("invalid",2) | The number argument cannot be read from this 
 
 CEILING.MATH FLOOR.MATH:
 ordinary | =<FUNCTION>(7.2,2) | Round a fractional number to a multiple of two.
-alternate | =<FUNCTION>(-7.2,2) | Compare how the default mode rounds negative numbers.
+alternate | =<FUNCTION>(-7.2,2,1) | Reverse the default rounding direction for a negative number.
 boundary | =<FUNCTION>(8,2) | A number already at a multiple of the significance stays at that multiple.
 error | =<FUNCTION>("invalid",2) | The number argument cannot be read from this text.
 
@@ -697,7 +697,7 @@ boundary | =<FUNCTION>(0) | Evaluate the product at zero.
 error | =<FUNCTION>(-3) | A negative input is outside the supported domain.
 
 GCD LCM:
-ordinary | =<FUNCTION>(18,24) | Compute the result for two positive integers with common factors.
+ordinary | =<FUNCTION>({18,24},72) | Compute the result for three integers supplied as an array and a scalar.
 expected-equal | =<FUNCTION>(18.7,24.2) | Use fractional inputs to see the effect of truncation.
 boundary | =<FUNCTION>(0,24) | Include a zero as one of the operands.
 error | =<FUNCTION>(-18,24) | A negative operand falls outside the supported domain.
@@ -928,7 +928,8 @@ XNPV:
 grid {"A1":-100,"A2":60,"A3":55,"B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}
 ordinary | =<FUNCTION>(0.05,A1:A3,B1:B3) | Discount the cash flows according to their actual dates.
 alternate | =<FUNCTION>(0.05,A1:A2,B1:B2) | Recalculate the value with the final cash flow removed.
-boundary | =<FUNCTION>(0,A1:A3,B1:B3) | A zero discount rate leaves the signed cash flows undiscounted.
+boundary | =<FUNCTION>(0.000001,A1:A3,B1:B3) | Use a small positive discount rate for a value close to the sum of the cash flows.
+error | =<FUNCTION>(0,A1:A3,B1:B3) | A zero discount rate is outside the function's domain.
 error | =<FUNCTION>(0.05,A1:A3,B1:B2) | Every cash flow needs a date in the corresponding position.
 
 YIELD:

@@ -6,8 +6,8 @@ description: "Returns accrued interest for a coupon-bearing security. =ACCRINT(i
 
 Returns accrued interest for a coupon-bearing security.
 
-`ACCRINT` calculates interest from either `issue` or the previous coupon date up to
- `settlement`, depending on `calc_method`.
+`ACCRINT` calculates interest up to `settlement`. With basis 1, each partial
+ coupon uses its actual period length.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -29,11 +29,11 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | `calc_method` | number | Optional | — |
 
 ## Remarks
- - Date inputs are spreadsheet serial dates; `settlement` must be after `issue`.
- - `rate` is the annual coupon rate as a decimal (for example, `0.06` for 6%), and `par` is principal amount; both must be positive.
+ - Date inputs are spreadsheet serial dates. `settlement` must be after `issue`.
+ - `rate` is the annual coupon rate as a decimal and `par` is the principal amount. Both must be positive.
  - `frequency` must be `1` (annual), `2` (semiannual), or `4` (quarterly).
  - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
- - `calc_method`: non-zero accrues from `issue`; `0` accrues from the previous coupon date.
+ - A zero `calc_method` accrues from `first_interest` when settlement follows it. Otherwise accrual starts at `issue`.
  - Return value is in the same currency units as `par` and is positive for valid positive inputs.
 
 ## Examples
@@ -74,10 +74,10 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 />
 
 <FunctionExample
-  title={"Accrue from previous coupon (calc_method = 0)"}
-  formula={"=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,10,1), 0.08, 1000, 2, 0, 0)"}
+  title={"Accrue from first interest (calc_method = 0)"}
+  formula={"=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2025,10,1), 0.08, 1000, 2, 0, 0)"}
   grid={{}}
-  expected={"20"}
+  expected={"100"}
 />
 
 ## Related functions
@@ -89,7 +89,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## FAQ
 
 ### When does `calc_method` change the result?
-`calc_method=0` accrues from the previous coupon date; any non-zero value accrues from `issue`.
+With zero, accrual starts at first interest when settlement follows it. Otherwise accrual starts at issue.
 
 ### Which inputs return `#NUM!`?
 Invalid `basis`, non-positive `rate`/`par`, unsupported `frequency`, or `settlement &lt;= issue` return `#NUM!`.

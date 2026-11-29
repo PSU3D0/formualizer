@@ -21,11 +21,12 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Remarks
  - Equivalent to exponentiation (`base^exponent`).
+ - Negative bases allow fractional exponents equal to the reciprocal of an odd integer.
  - Errors are propagated.
 
 ## Error cases
 
- - Negative bases with fractional exponents return `#NUM!`.
+ - Zero raised to zero returns `#NUM!`.
 
 ## Examples
 
@@ -80,7 +81,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## FAQ
 
 ### Why can POWER return #NUM! for negative bases?
-Negative bases with fractional exponents are rejected to avoid complex-number results.
+A fractional exponent on a negative base must describe a real odd root.
 
 ## Implementation
 

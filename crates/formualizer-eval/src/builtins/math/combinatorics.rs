@@ -1,5 +1,5 @@
 use super::super::utils::{ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_TWO, coerce_num};
-use crate::args::ArgSchema;
+use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
@@ -105,14 +105,89 @@ impl Function for FactFn {
     }
 }
 
+const INTEGER_REDUCTION_LIMIT: u64 = 1 << 53;
+
+static INTEGER_REDUCTION_SCHEMA: std::sync::LazyLock<[ArgSchema; 1]> =
+    std::sync::LazyLock::new(|| {
+        let mut schema = ArgSchema::any();
+        schema.shape = ShapeKind::Range;
+        [schema]
+    });
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn lcm(a: u64, b: u64) -> Result<u64, ExcelError> {
+    if a == 0 || b == 0 {
+        return Ok(0);
+    }
+    (a / gcd(a, b))
+        .checked_mul(b)
+        .filter(|&result| result < INTEGER_REDUCTION_LIMIT)
+        .ok_or_else(ExcelError::new_num)
+}
+
+fn integer_reduction<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    combine: impl Fn(u64, u64) -> Result<u64, ExcelError>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let mut result = None;
+    let mut accumulate = |value: &LiteralValue, from_array: bool| {
+        if from_array
+            && matches!(
+                value,
+                LiteralValue::Empty | LiteralValue::Text(_) | LiteralValue::Boolean(_)
+            )
+        {
+            return Ok(());
+        }
+        let number = coerce_num(value)?.trunc();
+        if !(0.0..INTEGER_REDUCTION_LIMIT as f64).contains(&number) {
+            return Err(ExcelError::new_num());
+        }
+        let number = number as u64;
+        result = Some(match result {
+            Some(previous) => combine(previous, number)?,
+            None => number,
+        });
+        Ok(())
+    };
+    let token = ctx.cancellation_token();
+
+    for arg in args {
+        match arg.value()? {
+            CalcValue::Range(range) => range.for_each_row(&mut |row| {
+                crate::engine::cancel::checkpoint(token.as_ref(), row.len() as u64)?;
+                row.iter().try_for_each(|value| accumulate(value, true))
+            })?,
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+                for row in &rows {
+                    crate::engine::cancel::checkpoint(token.as_ref(), row.len() as u64)?;
+                    row.iter().try_for_each(|value| accumulate(value, true))?;
+                }
+            }
+            scalar => accumulate(&scalar.into_literal(), false)?,
+        }
+    }
+    Ok(CalcValue::Scalar(LiteralValue::Number(
+        result.unwrap_or(0) as f64
+    )))
+}
+
 #[derive(Debug)]
 pub struct GcdFn;
-/// Returns the greatest common divisor of one or two integers.
+/// Returns the greatest common divisor of integers supplied as values or ranges.
 ///
 /// `GCD` truncates each argument toward zero before calculating the divisor.
 ///
 /// # Remarks
-/// - Inputs must be between `0` and `9.99999999e9` after truncation, or `#NUM!` is returned.
+/// - Inputs must be non-negative and less than `2^53` after truncation, or `#NUM!` is returned.
 /// - Negative values return `#NUM!`.
 /// - Any argument error propagates immediately.
 ///
@@ -154,8 +229,8 @@ pub struct GcdFn;
 /// Min args: 1
 /// Max args: variadic
 /// Variadic: true
-/// Signature: GCD(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: GCD(arg1...: any@range)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for GcdFn {
@@ -170,44 +245,15 @@ impl Function for GcdFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &INTEGER_REDUCTION_SCHEMA[..]
     }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        fn gcd(a: u64, b: u64) -> u64 {
-            if b == 0 { a } else { gcd(b, a % b) }
-        }
-
-        let mut result: Option<u64> = None;
-
-        for arg in args {
-            let v = arg.value()?.into_literal();
-            let n = match v {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?,
-            };
-
-            // Excel truncates and requires non-negative
-            let n = n.trunc();
-            if !(0.0..=9.99999999e9).contains(&n) {
-                return Ok(CalcValue::Scalar(
-                    LiteralValue::Error(ExcelError::new_num()),
-                ));
-            }
-            let n = n as u64;
-
-            result = Some(match result {
-                None => n,
-                Some(r) => gcd(r, n),
-            });
-        }
-
-        Ok(CalcValue::Scalar(LiteralValue::Number(
-            result.unwrap_or(0) as f64
-        )))
+        integer_reduction(args, ctx, |a, b| Ok(gcd(a, b)))
     }
 }
 
@@ -215,8 +261,7 @@ impl Function for GcdFn {
 pub struct LcmFn;
 
 /// Excel returns #NUM! when the least common multiple reaches 2^53.
-const MAX_LCM_EXCLUSIVE: u64 = 1 << 53;
-/// Returns the least common multiple of one or two integers.
+/// Returns the least common multiple of integers supplied as values or ranges.
 ///
 /// `LCM` truncates fractional arguments toward zero and combines values iteratively.
 ///
@@ -263,8 +308,8 @@ const MAX_LCM_EXCLUSIVE: u64 = 1 << 53;
 /// Min args: 1
 /// Max args: variadic
 /// Variadic: true
-/// Signature: LCM(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: LCM(arg1...: any@range)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for LcmFn {
@@ -279,60 +324,15 @@ impl Function for LcmFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &INTEGER_REDUCTION_SCHEMA[..]
     }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        fn gcd(a: u64, b: u64) -> u64 {
-            if b == 0 { a } else { gcd(b, a % b) }
-        }
-        // Each argument is below 1e10, but the running LCM is not bounded;
-        // Excel returns #NUM! once it reaches 2^53 (checked below), so a
-        // u64 overflow is #NUM! as well.
-        fn lcm(a: u64, b: u64) -> Option<u64> {
-            if a == 0 || b == 0 {
-                Some(0)
-            } else {
-                (a / gcd(a, b)).checked_mul(b)
-            }
-        }
-
-        let mut result: Option<u64> = None;
-
-        for arg in args {
-            let v = arg.value()?.into_literal();
-            let n = match v {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?,
-            };
-
-            let n = n.trunc();
-            if !(0.0..=9.99999999e9).contains(&n) {
-                return Ok(CalcValue::Scalar(
-                    LiteralValue::Error(ExcelError::new_num()),
-                ));
-            }
-            let n = n as u64;
-
-            result = Some(match result {
-                None => n,
-                Some(r) => match lcm(r, n) {
-                    Some(l) if l < MAX_LCM_EXCLUSIVE => l,
-                    _ => {
-                        return Ok(CalcValue::Scalar(
-                            LiteralValue::Error(ExcelError::new_num()),
-                        ));
-                    }
-                },
-            });
-        }
-
-        Ok(CalcValue::Scalar(LiteralValue::Number(
-            result.unwrap_or(0) as f64
-        )))
+        integer_reduction(args, ctx, lcm)
     }
 }
 
@@ -770,6 +770,37 @@ mod tests {
     }
     fn lit(v: LiteralValue) -> ASTNode {
         ASTNode::new(ASTNodeType::Literal(v), None)
+    }
+
+    #[test]
+    fn integer_reductions_visit_all_range_and_scalar_arguments() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        for (row, number) in [(1, 24), (2, 36), (3, 48)] {
+            engine
+                .set_cell_value("Sheet1", row, 1, LiteralValue::Int(number))
+                .unwrap();
+        }
+        let cases = [
+            (1, "=GCD(24,36,48)", 12.0),
+            (2, "=GCD(A1:A3,72)", 12.0),
+            (3, "=LCM(3,4,5)", 60.0),
+            (4, "=LCM(A1:A3,5)", 720.0),
+        ];
+        for (row, formula, _) in cases {
+            engine
+                .set_cell_formula("Sheet1", row, 2, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for (row, _, expected) in cases {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", row, 2),
+                Some(LiteralValue::Number(expected))
+            );
+        }
     }
 
     #[test]
