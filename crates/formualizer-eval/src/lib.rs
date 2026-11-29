@@ -12,6 +12,7 @@ mod guarded_resolver;
 pub mod instant;
 pub mod interpreter;
 pub mod locale;
+pub(crate) mod numeric_cmp;
 pub mod operation_diagnostics;
 pub mod rng;
 pub mod stripes;

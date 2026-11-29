@@ -2829,7 +2829,8 @@ fn fill_numeric_equality_nulls(
                             view.sheet().date_system,
                         )
                     };
-                    let equal = number.is_some_and(|x| (x - n).abs() < 1e-12);
+                    let equal =
+                        number.is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, n).is_eq());
                     out.append_value(equal != ne);
                 } else {
                     out.append_value(ne);
@@ -2879,50 +2880,19 @@ fn compute_criteria_mask(
     } else {
         (view, col_in_view)
     };
-    use crate::compute_prelude::{boolean, cmp, concat_engine_arrays as concat_arrays};
+    use crate::compute_prelude::{boolean, concat_engine_arrays as concat_arrays};
     use arrow_array::{
         Array as _, ArrayRef, BooleanArray, Float64Array, StringArray, builder::BooleanBuilder,
     };
     use arrow_string::like::{ilike, nilike};
 
-    // Helper: apply a numeric predicate to a single Float64Array chunk
+    // Helper: apply a numeric predicate to a single Float64Array chunk using
+    // Excel's 15-significant-digit decimal-rounded comparator (-0.0 == +0.0).
     fn apply_numeric_pred(
         chunk: &Float64Array,
         pred: &crate::args::CriteriaPredicate,
     ) -> Option<BooleanArray> {
-        match pred {
-            crate::args::CriteriaPredicate::Gt(n) => {
-                cmp::gt(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Ge(n) => {
-                cmp::gt_eq(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Lt(n) => {
-                cmp::lt(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Le(n) => {
-                cmp::lt_eq(chunk, &Float64Array::new_scalar(*n)).ok()
-            }
-            crate::args::CriteriaPredicate::Eq(v) => match v {
-                formualizer_common::LiteralValue::Number(x) => {
-                    cmp::eq(chunk, &Float64Array::new_scalar(*x)).ok()
-                }
-                formualizer_common::LiteralValue::Int(i) => {
-                    cmp::eq(chunk, &Float64Array::new_scalar(*i as f64)).ok()
-                }
-                _ => None,
-            },
-            crate::args::CriteriaPredicate::Ne(v) => match v {
-                formualizer_common::LiteralValue::Number(x) => {
-                    cmp::neq(chunk, &Float64Array::new_scalar(*x)).ok()
-                }
-                formualizer_common::LiteralValue::Int(i) => {
-                    cmp::neq(chunk, &Float64Array::new_scalar(*i as f64)).ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        crate::numeric_cmp::eval_numeric_criteria_array(chunk, pred)
     }
 
     // Check if this is a numeric predicate that can be applied per-chunk

@@ -146,7 +146,7 @@ impl Cache {
                 if !serial.is_finite() {
                     return Err(unsupported("non-finite formula cache", "cache-only writer"));
                 }
-                Self::Number(serial)
+                Self::Number(if serial == 0.0 { 0.0 } else { serial })
             }
         })
     }
@@ -160,7 +160,7 @@ impl Cache {
     }
     fn text(&self) -> String {
         match self {
-            Self::Number(n) => n.to_string(),
+            Self::Number(n) => (if *n == 0.0 { 0.0 } else { *n }).to_string(),
             Self::Boolean(b) => if *b { "1" } else { "0" }.into(),
             Self::Text(t) | Self::Error(t) => quick_xml::escape::escape(t).replace('\r', "&#13;"),
             Self::Empty => String::new(),

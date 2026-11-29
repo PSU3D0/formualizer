@@ -362,6 +362,7 @@ pub fn formualizer_parse::parser::ASTNode::contains_volatile(&self) -> bool
 pub fn formualizer_parse::parser::ASTNode::fingerprint(&self) -> u64
 pub fn formualizer_parse::parser::ASTNode::get_dependencies(&self) -> alloc::vec::Vec<&formualizer_parse::parser::ReferenceType>
 pub fn formualizer_parse::parser::ASTNode::get_dependency_strings(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn formualizer_parse::parser::ASTNode::is_parenthesized(&self) -> bool
 pub fn formualizer_parse::parser::ASTNode::new(formualizer_parse::parser::ASTNodeType, core::option::Option<formualizer_parse::tokenizer::Token>) -> Self
 pub fn formualizer_parse::parser::ASTNode::new_with_volatile(formualizer_parse::parser::ASTNodeType, core::option::Option<formualizer_parse::tokenizer::Token>, bool) -> Self
 pub fn formualizer_parse::parser::ASTNode::refs(&self) -> formualizer_parse::parser::RefIter<'_>
@@ -969,6 +970,7 @@ pub fn formualizer_parse::parser::ASTNode::contains_volatile(&self) -> bool
 pub fn formualizer_parse::parser::ASTNode::fingerprint(&self) -> u64
 pub fn formualizer_parse::parser::ASTNode::get_dependencies(&self) -> alloc::vec::Vec<&formualizer_parse::parser::ReferenceType>
 pub fn formualizer_parse::parser::ASTNode::get_dependency_strings(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn formualizer_parse::parser::ASTNode::is_parenthesized(&self) -> bool
 pub fn formualizer_parse::parser::ASTNode::new(formualizer_parse::parser::ASTNodeType, core::option::Option<formualizer_parse::tokenizer::Token>) -> Self
 pub fn formualizer_parse::parser::ASTNode::new_with_volatile(formualizer_parse::parser::ASTNodeType, core::option::Option<formualizer_parse::tokenizer::Token>, bool) -> Self
 pub fn formualizer_parse::parser::ASTNode::refs(&self) -> formualizer_parse::parser::RefIter<'_>

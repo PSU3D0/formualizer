@@ -2539,7 +2539,7 @@ fn ast_equal_relocated(
                     right_id: rb,
                 },
             ) => {
-                if oa != ob {
+                if oa != ob || ds.ast_is_parenthesized(a) != ds.ast_is_parenthesized(b) {
                     return false;
                 }
                 stack.push((*la, *lb));
@@ -2557,7 +2557,8 @@ fn ast_equal_relocated(
                     ..
                 },
             ) => {
-                if fa != fb || ca != cb {
+                if fa != fb || ca != cb || ds.ast_is_parenthesized(a) != ds.ast_is_parenthesized(b)
+                {
                     return false;
                 }
                 let (Some(xa), Some(xb)) = (ds.get_args(a), ds.get_args(b)) else {
@@ -2828,7 +2829,7 @@ pub(crate) fn parsed_equal_relocated<'a>(
                     right_id,
                 },
             ) => {
-                if op != operator {
+                if op != operator || a.is_parenthesized() != ds.ast_is_parenthesized(b) {
                     return false;
                 }
                 stack.push((left, *left_id));
@@ -2844,6 +2845,7 @@ pub(crate) fn parsed_equal_relocated<'a>(
             ) => {
                 if name.as_str() != ds.resolve_ast_string(*name_id)
                     || args.len() != usize::from(*args_count)
+                    || a.is_parenthesized() != ds.ast_is_parenthesized(b)
                 {
                     return false;
                 }

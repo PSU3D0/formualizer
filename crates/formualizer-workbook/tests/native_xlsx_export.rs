@@ -105,12 +105,14 @@ fn roundtrip_sheet_order_special_names_strings_numbers_booleans_and_formulas() {
 
     for (i, &expected) in test_numbers.iter().enumerate() {
         let actual = reopened.get_value(s1, (i + 1) as u32, 2);
+        // Excel never exposes -0.0 in OOXML (<v>0</v>); canonicalize -0.0 -> +0.0 (#564).
+        let expected_canonical = if expected == 0.0 { 0.0 } else { expected };
         match actual {
             Some(LiteralValue::Number(n)) => {
                 assert_eq!(
                     n.to_bits(),
-                    expected.to_bits(),
-                    "exact f64 bit mismatch at row {} ({n:?} vs {expected:?})",
+                    expected_canonical.to_bits(),
+                    "exact f64 bit mismatch at row {} ({n:?} vs {expected_canonical:?})",
                     i + 1
                 );
             }

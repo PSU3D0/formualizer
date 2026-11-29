@@ -570,7 +570,7 @@ fn scalar(v: &[u8], kind: Option<&[u8]>) -> Result<Value<'static>> {
                 Value::Empty
             } else {
                 match fast_float2::parse::<f64, _>(v) {
-                    Ok(n) => Value::Number(n),
+                    Ok(n) => Value::Number(if n == 0.0 { 0.0 } else { n }),
                     Err(_) if kind.is_none() => Value::Text(Cow::Owned(s.to_owned())),
                     Err(_) => {
                         return Err(xlsx(XlsxError::ParseFloat(s.parse::<f64>().unwrap_err())));

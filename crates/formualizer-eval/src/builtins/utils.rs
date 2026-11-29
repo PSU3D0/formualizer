@@ -550,10 +550,18 @@ pub(crate) fn criteria_match_for(
         // Not the complement of `Eq`: Excel's `<>10/26/1999` still counts the
         // text cell `10/26/1999`, because only `=n` reads date text (#576).
         P::Ne(t) => !values_equal_invariant(t, v),
-        P::Gt(n) => criteria_number(v).is_some_and(|x| x > *n),
-        P::Ge(n) => criteria_number(v).is_some_and(|x| x >= *n),
-        P::Lt(n) => criteria_number(v).is_some_and(|x| x < *n),
-        P::Le(n) => criteria_number(v).is_some_and(|x| x <= *n),
+        P::Gt(n) => {
+            criteria_number(v).is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, *n).is_gt())
+        }
+        P::Ge(n) => {
+            criteria_number(v).is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, *n).is_ge())
+        }
+        P::Lt(n) => {
+            criteria_number(v).is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, *n).is_lt())
+        }
+        P::Le(n) => {
+            criteria_number(v).is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, *n).is_le())
+        }
         P::TextLike {
             pattern,
             case_insensitive,
@@ -626,7 +634,8 @@ fn number_equals_date_text(target: &LiteralValue, v: &LiteralValue, system: Date
     let Some(n) = n else {
         return false;
     };
-    criteria_date_text_serial(cell, system).is_some_and(|y| (n - y).abs() < 1e-12)
+    criteria_date_text_serial(cell, system)
+        .is_some_and(|y| crate::numeric_cmp::cmp_f64_excel_15(n, y).is_eq())
 }
 
 /// The serial in `system` of a date or date-time value; `None` for anything
@@ -658,8 +667,12 @@ fn text_compare(v: &LiteralValue, operand: &str) -> Option<std::cmp::Ordering> {
 
 fn values_equal_invariant(a: &LiteralValue, b: &LiteralValue) -> bool {
     match (a, b) {
-        (LiteralValue::Number(x), LiteralValue::Number(y)) => (x - y).abs() < 1e-12,
-        (LiteralValue::Int(x), LiteralValue::Int(y)) => x == y,
+        (LiteralValue::Number(x), LiteralValue::Number(y)) => {
+            crate::numeric_cmp::cmp_f64_excel_15(*x, *y).is_eq()
+        }
+        (LiteralValue::Int(x), LiteralValue::Int(y)) => {
+            crate::numeric_cmp::cmp_f64_excel_15(*x as f64, *y as f64).is_eq()
+        }
         (LiteralValue::Boolean(x), LiteralValue::Boolean(y)) => x == y,
         (LiteralValue::Text(x), LiteralValue::Text(y)) => text_equal(x, y),
         // Treat blank and empty text as equal (Excel semantics)
@@ -674,14 +687,14 @@ fn values_equal_invariant(a: &LiteralValue, b: &LiteralValue) -> bool {
         (x, y) if criteria_number(x).is_some() && criteria_number(y).is_some() => {
             criteria_number(x)
                 .zip(criteria_number(y))
-                .is_some_and(|(sx, sy)| (sx - sy).abs() < 1e-12)
+                .is_some_and(|(sx, sy)| crate::numeric_cmp::cmp_f64_excel_15(sx, sy).is_eq())
         }
         // A number equals numeric text (Excel's criteria coerce text), but never a
         // blank cell, a boolean or an error.
         (LiteralValue::Number(_) | LiteralValue::Int(_), LiteralValue::Text(_)) => {
             criteria_number(a)
                 .zip(value_to_number(b).ok())
-                .is_some_and(|(x, y)| (x - y).abs() < 1e-12)
+                .is_some_and(|(x, y)| crate::numeric_cmp::cmp_f64_excel_15(x, y).is_eq())
         }
         (LiteralValue::Text(_), LiteralValue::Number(_) | LiteralValue::Int(_)) => {
             values_equal_invariant(b, a)
@@ -745,7 +758,9 @@ impl EqualityCounts {
 
     pub(crate) fn add(&mut self, cell: &LiteralValue) {
         match cell {
-            LiteralValue::Number(n) => self.numbers.push(*n),
+            LiteralValue::Number(n) => {
+                self.numbers.push(crate::numeric_cmp::canonicalize_zero(*n));
+            }
             LiteralValue::Int(i) => self.numbers.push(*i as f64),
             LiteralValue::Boolean(true) => self.trues += 1,
             LiteralValue::Boolean(false) => self.falses += 1,
@@ -753,16 +768,19 @@ impl EqualityCounts {
             LiteralValue::Text(t) => {
                 *self.text.entry(text_equality_key(t)).or_default() += 1;
                 if let Some(n) = criteria_numeric_text(t) {
-                    self.numeric_text.push(n);
+                    self.numeric_text
+                        .push(crate::numeric_cmp::canonicalize_zero(n));
                 } else if let Some(serial) = criteria_date_text_serial(t, self.date_system) {
-                    self.date_text.push(serial);
+                    self.date_text
+                        .push(crate::numeric_cmp::canonicalize_zero(serial));
                 }
             }
             other => {
                 if let Some(serial) =
                     date_value_serial(other, self.date_system).or_else(|| criteria_number(other))
                 {
-                    self.serials.push(serial);
+                    self.serials
+                        .push(crate::numeric_cmp::canonicalize_zero(serial));
                 }
             }
         }
@@ -784,16 +802,12 @@ impl EqualityCounts {
 
     /// The cells equal to `pred`; `None` when `answers` is false.
     pub(crate) fn count(&self, pred: &crate::args::CriteriaPredicate) -> Option<u64> {
-        // The tolerance of `values_equal_invariant`, on a sorted lane.
-        fn within(sorted: &[f64], n: f64) -> u64 {
-            let start = sorted.partition_point(|x| x - n <= -1e-12);
-            let end = sorted.partition_point(|x| x - n < 1e-12);
-            (end - start) as u64
-        }
-        // The numeric lane's comparison: Arrow's total order on a sorted lane.
-        fn exactly(sorted: &[f64], n: f64) -> u64 {
-            let start = sorted.partition_point(|x| x.total_cmp(&n).is_lt());
-            let end = sorted.partition_point(|x| x.total_cmp(&n).is_le());
+        // Excel 15-significant-digit equality on a sorted, zero-canonicalized lane.
+        fn equal_15(sorted: &[f64], n: f64) -> u64 {
+            let start =
+                sorted.partition_point(|&x| crate::numeric_cmp::cmp_f64_excel_15(x, n).is_lt());
+            let end =
+                sorted.partition_point(|&x| crate::numeric_cmp::cmp_f64_excel_15(x, n).is_le());
             (end - start) as u64
         }
         let crate::args::CriteriaPredicate::Eq(target) = pred else {
@@ -801,19 +815,19 @@ impl EqualityCounts {
         };
         match target {
             LiteralValue::Number(n) => Some(
-                exactly(&self.numbers, *n)
-                    + within(&self.serials, *n)
-                    + within(&self.numeric_text, *n)
-                    + within(&self.date_text, *n),
+                equal_15(&self.numbers, *n)
+                    + equal_15(&self.serials, *n)
+                    + equal_15(&self.numeric_text, *n)
+                    + equal_15(&self.date_text, *n),
             ),
             LiteralValue::Boolean(true) => Some(self.trues),
             LiteralValue::Boolean(false) => Some(self.falses),
             LiteralValue::Text(t) => {
                 let same_text = self.text.get(&text_equality_key(t)).copied().unwrap_or(0);
                 let blanks = if t.is_empty() { self.blanks } else { 0 };
-                let numbers = value_to_number(target).map_or(0, |n| within(&self.numbers, n));
+                let numbers = value_to_number(target).map_or(0, |n| equal_15(&self.numbers, n));
                 let dates =
-                    criteria_numeric_text_target(t).map_or(0, |n| within(&self.date_text, n));
+                    criteria_numeric_text_target(t).map_or(0, |n| equal_15(&self.date_text, n));
                 Some(same_text + blanks + numbers + dates)
             }
             _ => None,

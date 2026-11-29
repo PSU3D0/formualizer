@@ -1,7 +1,7 @@
 use super::super::utils::{ARG_ANY_ONE, EqualityCounts, coerce_num, criteria_match_for};
 use super::{AggregateArgument, resolve_aggregate_argument};
 use crate::args::ArgSchema;
-use crate::compute_prelude::{boolean, cmp};
+use crate::compute_prelude::boolean;
 use crate::function::Function;
 use crate::function_contract::{CriteriaValueRange, FunctionArityRule, FunctionDependencyContract};
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -686,26 +686,23 @@ fn eval_if_core<'a, 'b>(
                         .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
 
                     let m = match (pred, num_col) {
-                        (crate::args::CriteriaPredicate::Gt(n), Some(nc)) => {
-                            cmp::gt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Ge(n), Some(nc)) => {
-                            cmp::gt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Lt(n), Some(nc)) => {
-                            cmp::lt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Le(n), Some(nc)) => {
-                            cmp::lt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
+                        (
+                            crate::args::CriteriaPredicate::Gt(_)
+                            | crate::args::CriteriaPredicate::Ge(_)
+                            | crate::args::CriteriaPredicate::Lt(_)
+                            | crate::args::CriteriaPredicate::Le(_),
+                            Some(nc),
+                        ) => crate::numeric_cmp::eval_numeric_criteria_array(nc.as_ref(), pred)
+                            .unwrap(),
                         (crate::args::CriteriaPredicate::Eq(v), nc) => {
                             match v {
-                                LiteralValue::Number(x) => {
-                                    let nx = *x;
+                                LiteralValue::Number(_) | LiteralValue::Int(_) => {
                                     if let Some(nc) = nc {
-                                        let m0 =
-                                            cmp::eq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                                .unwrap();
+                                        let m0 = crate::numeric_cmp::eval_numeric_criteria_array(
+                                            nc.as_ref(),
+                                            pred,
+                                        )
+                                        .unwrap();
                                         if m0.null_count() == 0 {
                                             m0
                                         } else {
@@ -748,49 +745,6 @@ fn eval_if_core<'a, 'b>(
                                         bb.finish()
                                     }
                                 }
-                                LiteralValue::Int(x) => {
-                                    let nx = *x as f64;
-                                    if let Some(nc) = nc {
-                                        let m0 =
-                                            cmp::eq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                                .unwrap();
-                                        if m0.null_count() == 0 {
-                                            m0
-                                        } else {
-                                            let view = crit_specs[j].0.as_ref().unwrap();
-                                            let mut bb =
-                                                arrow_array::builder::BooleanBuilder::with_capacity(
-                                                    row_len,
-                                                );
-                                            for i in 0..row_len {
-                                                if m0.is_valid(i) {
-                                                    bb.append_value(m0.value(i));
-                                                } else {
-                                                    bb.append_value(criteria_match_for(
-                                                        pred,
-                                                        &view.get_cell(row_start + i, c),
-                                                        date_system,
-                                                    ));
-                                                }
-                                            }
-                                            bb.finish()
-                                        }
-                                    } else {
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        for i in 0..row_len {
-                                            bb.append_value(criteria_match_for(
-                                                pred,
-                                                &view.get_cell(row_start + i, c),
-                                                date_system,
-                                            ));
-                                        }
-                                        bb.finish()
-                                    }
-                                }
                                 _ => {
                                     // Use fallback for text and other types to ensure Excel parity (e.g. blank matching)
                                     let mut bb =
@@ -810,53 +764,13 @@ fn eval_if_core<'a, 'b>(
                             }
                         }
                         (crate::args::CriteriaPredicate::Ne(v), nc) => match v {
-                            LiteralValue::Number(x) => {
-                                let nx = *x;
+                            LiteralValue::Number(_) | LiteralValue::Int(_) => {
                                 if let Some(nc) = nc {
-                                    let m0 = cmp::neq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                        .unwrap();
-                                    if m0.null_count() == 0 {
-                                        m0
-                                    } else {
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        for i in 0..row_len {
-                                            if m0.is_valid(i) {
-                                                bb.append_value(m0.value(i));
-                                            } else {
-                                                bb.append_value(criteria_match_for(
-                                                    pred,
-                                                    &view.get_cell(row_start + i, c),
-                                                    date_system,
-                                                ));
-                                            }
-                                        }
-                                        bb.finish()
-                                    }
-                                } else {
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match_for(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                            date_system,
-                                        ));
-                                    }
-                                    bb.finish()
-                                }
-                            }
-                            LiteralValue::Int(x) => {
-                                let nx = *x as f64;
-                                if let Some(nc) = nc {
-                                    let m0 = cmp::neq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                        .unwrap();
+                                    let m0 = crate::numeric_cmp::eval_numeric_criteria_array(
+                                        nc.as_ref(),
+                                        pred,
+                                    )
+                                    .unwrap();
                                     if m0.null_count() == 0 {
                                         m0
                                     } else {

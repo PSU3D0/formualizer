@@ -48,22 +48,30 @@ pub(crate) struct FormulaTemplateKey {
 }
 
 impl FormulaTemplateKey {
-    fn new(expr: &CanonicalExpr, labels: &CanonicalTemplateLabels) -> Self {
-        Self::from_writer(expr, labels, write_expr_key)
+    fn new(expr: &CanonicalExpr, labels: &CanonicalTemplateLabels, root_paren: bool) -> Self {
+        Self::from_writer(expr, labels, root_paren, write_expr_key)
     }
 
-    fn new_parameterized(expr: &CanonicalExpr, labels: &CanonicalTemplateLabels) -> Self {
-        Self::from_writer(expr, labels, write_parameterized_expr_key)
+    fn new_parameterized(
+        expr: &CanonicalExpr,
+        labels: &CanonicalTemplateLabels,
+        root_paren: bool,
+    ) -> Self {
+        Self::from_writer(expr, labels, root_paren, write_parameterized_expr_key)
     }
 
     fn from_writer(
         expr: &CanonicalExpr,
         labels: &CanonicalTemplateLabels,
+        root_paren: bool,
         writer: fn(&CanonicalExpr, &mut String),
     ) -> Self {
         let mut payload = String::new();
         payload.push_str("fp4a1:");
         writer(expr, &mut payload);
+        if root_paren {
+            payload.push_str("|root_paren=1");
+        }
         payload.push_str("|labels=");
         write_labels_key(labels, &mut payload);
         let stable_hash = stable_fnv1a64(payload.as_bytes());
@@ -484,8 +492,16 @@ pub(crate) fn canonicalize_template_with_provider(
             .flag(CanonicalTemplateFlag::MixedAnchors);
     }
     let labels = canonicalizer.labels;
-    let key = FormulaTemplateKey::new(&expr, &labels);
-    let parameterized_key = FormulaTemplateKey::new_parameterized(&expr, &labels);
+    let root_paren = ast.is_parenthesized()
+        && matches!(
+            &ast.node_type,
+            ASTNodeType::BinaryOp {
+                op: BinaryOperator::Add | BinaryOperator::Subtract,
+                ..
+            } | ASTNodeType::Function { .. }
+        );
+    let key = FormulaTemplateKey::new(&expr, &labels, root_paren);
+    let parameterized_key = FormulaTemplateKey::new_parameterized(&expr, &labels, root_paren);
 
     CanonicalTemplate {
         key,

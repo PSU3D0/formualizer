@@ -305,7 +305,7 @@ fn write_formula_cell(
         Some(LiteralValue::Int(i)) => CachedEncoding::Int(*i),
         Some(LiteralValue::Number(n)) => {
             if n.is_finite() {
-                CachedEncoding::Number(*n)
+                CachedEncoding::Number(if *n == 0.0 { 0.0 } else { *n })
             } else {
                 CachedEncoding::Error(ExcelErrorKind::Num)
             }
@@ -388,6 +388,7 @@ fn write_value_cell(
         }
         LiteralValue::Number(n) => {
             if n.is_finite() {
+                let n = if *n == 0.0 { 0.0 } else { *n };
                 let _ = write!(out, r#"<c r="{col_a1}{row}"><v>{n}</v></c>"#);
             } else {
                 let _ = write!(
