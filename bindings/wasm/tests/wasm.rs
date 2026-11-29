@@ -714,6 +714,24 @@ fn test_workbook_from_xlsx_bytes_evaluates_formula() {
 }
 
 #[wasm_bindgen_test]
+fn test_workbook_xlsx_empty_data_table_formula_uses_cached_value() {
+    let bytes = build_fixture_with_cells(
+        "Sheet1",
+        r#"<c r="C1"><f t="dataTable" ref="C1:D1" r1="A1"/><v>0.546819</v></c>
+           <c r="D1"><v>0.7</v></c>
+           <c r="E1"><f>ROUND(C1,4)</f><v>0</v></c>"#,
+        "A1:E1",
+    );
+    let wb = Workbook::from_xlsx_bytes(bytes).unwrap();
+    wb.evaluate_all().unwrap();
+
+    let sheet = wb.sheet("Sheet1".into()).unwrap();
+    assert_eq!(sheet.get_formula(1, 3).unwrap(), None);
+    assert_eq!(sheet.get_value(1, 3).unwrap().as_f64(), Some(0.546819));
+    assert_eq!(sheet.get_value(1, 5).unwrap().as_f64(), Some(0.5468));
+}
+
+#[wasm_bindgen_test]
 fn test_workbook_xlsx_backend_option() {
     for backend in ["calamine", "native"] {
         let options = Object::new();

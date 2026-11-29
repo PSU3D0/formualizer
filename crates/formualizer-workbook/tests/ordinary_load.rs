@@ -73,6 +73,35 @@ fn pack(p: &BTreeMap<String, String>, method: CompressionMethod) -> Vec<u8> {
     }
     z.finish().unwrap().into_inner()
 }
+
+#[test]
+fn empty_data_table_formula_uses_cached_value() {
+    use formualizer_workbook::{LiteralValue::Number, LoadStrategy, WorkbookConfig};
+
+    let mut p = parts(false);
+    p.insert(
+        SHEET.into(),
+        format!(
+            r#"<worksheet xmlns="{MAIN}"><sheetData><row r="1">
+                <c r="A1"><f t="dataTable" ref="A1:A2" r1="B1"/><v>0.546819</v></c>
+                <c r="B1"><f>ROUND(A1,4)</f><v>0</v></c>
+            </row><row r="2"><c r="A2"><v>0.7</v></c></row></sheetData></worksheet>"#
+        ),
+    );
+    let bytes = pack(&p, CompressionMethod::Deflated);
+    let mut adapter = NativeXlsxAdapter::open_bytes(bytes).unwrap();
+    let cell = adapter.read_cell("Sheet1", 1, 1).unwrap().unwrap();
+    assert_eq!(cell.formula, None);
+    assert_eq!(cell.value, Some(Number(0.546819)));
+
+    let mut wb =
+        Workbook::from_reader(adapter, LoadStrategy::EagerAll, WorkbookConfig::ephemeral())
+            .unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(wb.get_value("Sheet1", 1, 1), Some(Number(0.546819)));
+    assert_eq!(wb.get_value("Sheet1", 1, 2), Some(Number(0.5468)));
+    assert_eq!(wb.get_value("Sheet1", 2, 1), Some(Number(0.7)));
+}
 fn damage(bytes: &mut [u8], name: &str, size: bool) {
     let mut z = ZipArchive::new(Cursor::new(&*bytes)).unwrap();
     let file = z.by_name(name).unwrap();

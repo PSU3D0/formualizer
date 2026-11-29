@@ -356,8 +356,9 @@ pub(super) fn scan(
                             // `<f ca="1"/>`, and some producers emit `<f t="array"/>` without `ref`
                             // on array follower cells. None of these is a formula: keep the cell's
                             // cached value, which the array formula then fills.
+                            // What-If data table descriptors also have no expression to evaluate.
                             if text.trim().is_empty()
-                                && (matches!(t, None | Some(b"normal"))
+                                && (matches!(t, None | Some(b"normal" | b"dataTable"))
                                     || (t == Some(b"array") && range.is_none()))
                             {
                                 continue;
