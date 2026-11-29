@@ -332,8 +332,11 @@ pub(in crate::xlsx) struct Scan {
     pub cells: Vec<FormulaMark>,
     pub table_ids: Vec<String>,
     pub table_merges: Vec<SourceRect>,
-    /// Sorted rows hidden by `hidden`, a zero height or a collapsed outline.
+    /// Sorted rows explicitly hidden by `<row hidden="1"|"true">` or `ht="0"`.
     pub hidden_rows: Vec<u32>,
+    /// Sorted rows whose visibility cannot be proven from row attributes alone
+    /// (e.g. grouped outline rows on a sheet with a collapsed outline).
+    pub unprovable_hidden_rows: Vec<u32>,
     /// `sheetFormatPr/@zeroHeight`: unlisted rows are hidden by default.
     pub rows_hidden_by_default: bool,
     /// Whether the worksheet declares a `<dimension>`.

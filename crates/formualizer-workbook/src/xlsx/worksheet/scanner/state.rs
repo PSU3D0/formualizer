@@ -227,15 +227,20 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             return Err(unsupported("tablePart count disagreement", "worksheet"));
         }
         // A collapsed outline may hide grouped rows that carry no `hidden` flag:
-        // treat every grouped row as hidden.
-        if self.outline_collapsed && !self.outline_rows.is_empty() {
-            self.hidden_rows.extend(self.outline_rows);
-            self.hidden_rows.sort_unstable();
-            self.hidden_rows.dedup();
-        }
+        // keep them separate as unprovable hidden rows while explicit hidden/ht=0
+        // rows are hydrated as manual row visibility.
+        let unprovable_hidden_rows = if self.outline_collapsed && !self.outline_rows.is_empty() {
+            let mut rows = self.outline_rows;
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        } else {
+            Vec::new()
+        };
         Ok(Scan {
             active_filters: self.active_filters,
             hidden_rows: self.hidden_rows,
+            unprovable_hidden_rows,
             rows_hidden_by_default: self.rows_hidden_by_default,
             has_dimension: self.dimension.is_some(),
             raw_dimension_span: self.raw_dimension_span,

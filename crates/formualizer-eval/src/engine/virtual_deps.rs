@@ -303,6 +303,17 @@ impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> 
         self.engine.resolve_range_view(reference, current_sheet)
     }
 
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<crate::engine::range_view::RangeView<'c>, ExcelError> {
+        let _ = self.resolve_range_view(reference, current_sheet);
+        self.engine
+            .resolve_range_view_at(reference, current_sheet, current_cell)
+    }
+
     fn resolve_spill_reference(
         &self,
         anchor: &ReferenceType,

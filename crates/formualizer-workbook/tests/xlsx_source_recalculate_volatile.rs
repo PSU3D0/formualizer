@@ -74,29 +74,26 @@ fn now_and_today_use_the_request_clock_sample() {
     }
 }
 #[test]
-fn hidden_rows_are_refused_only_when_aggregate_ranges_may_intersect() {
-    for formula in [
-        "SUBTOTAL(9,A1:A2)",
-        "SUBTOTAL(109,A1:A2)",
-        "AGGREGATE(9,0,A1:A2)",
+fn hidden_rows_are_hydrated_as_manual_visibility_for_subtotal_and_aggregate() {
+    // Row 1: A1=2, Row 2 (hidden="1"): A2=3, Row 3: A3=4.
+    // Manually hidden row 2 is included by SUBTOTAL(9) & AGGREGATE(9,0),
+    // and excluded by SUBTOTAL(109) & AGGREGATE(9,1/5/7).
+    for (formula, expected) in [
+        ("SUBTOTAL(9,A1:A2)", "5"),
+        ("SUBTOTAL(109,A1:A2)", "2"),
+        ("AGGREGATE(9,0,A1:A2)", "5"),
+        ("AGGREGATE(9,1,A1:A2)", "2"),
+        ("AGGREGATE(9,5,A1:A2)", "2"),
+        ("SUBTOTAL(109,A3:A3)", "4"),
     ] {
-        let error = recalculate_xlsx_bytes(&source(formula, " hidden=\"1\""), Default::default())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("hidden row") && error.contains("B1"),
-            "{error}"
+        let out = recalculate_xlsx_bytes(&source(formula, " hidden=\"1\""), Default::default())
+            .unwrap_or_else(|e| panic!("{formula}: {e}"));
+        assert_eq!(
+            parse_sheet(&sheet_xml(&out.bytes)).cell("B1").v.as_deref(),
+            Some(expected),
+            "{formula}"
         );
     }
-    let out = recalculate_xlsx_bytes(
-        &source("SUBTOTAL(109,A3:A3)", " hidden=\"1\""),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        parse_sheet(&sheet_xml(&out.bytes)).cell("B1").v.as_deref(),
-        Some("4")
-    );
 }
 
 #[cfg(not(feature = "system-clock"))]
@@ -186,7 +183,9 @@ fn published(bytes: &[u8], context: &str) -> Option<String> {
 }
 #[test]
 fn reducer_spans_through_range_operators_and_bindings_are_proven_or_refused() {
-    let hidden = [(3, "hidden=\"1\"")];
+    // Collapsed outline rows (without explicit `hidden="1"`) remain unprovable
+    // and exercise the visibility guard's static-span and binding checks.
+    let unprovable = [(3, "outlineLevel=\"1\""), (4, "collapsed=\"1\"")];
     for formula in [
         "SUBTOTAL(109,INDEX(A1:A1,1):A5)",
         "SUBTOTAL(109,A1:INDEX(A5:A5,1))",
@@ -197,12 +196,12 @@ fn reducer_spans_through_range_operators_and_bindings_are_proven_or_refused() {
         "SUBTOTAL(109,A1:IF(TRUE,A5))",
         "AGGREGATE(9,5,A1:INDEX(A:A,5))",
     ] {
-        refused(&visibility(formula, &hidden, "", ""), formula);
+        refused(&visibility(formula, &unprovable, "", ""), formula);
     }
     refused(
         &visibility(
             "LET(r,A1:A5,SUBTOTAL(109,r))",
-            &hidden,
+            &unprovable,
             "",
             "<definedName name=\"r\">Sheet1!$A$5</definedName>",
         ),
@@ -212,15 +211,15 @@ fn reducer_spans_through_range_operators_and_bindings_are_proven_or_refused() {
         "LET(r,A4:A5,SUBTOTAL(109,r))",
         "LAMBDA(x,SUBTOTAL(109,x))(A4:A5)",
     ] {
-        refused(&visibility(formula, &hidden, "", ""), formula);
+        refused(&visibility(formula, &unprovable, "", ""), formula);
     }
-    // Static same-sheet spans that avoid the hidden row stay admitted.
+    // Static same-sheet spans that avoid the unprovable row stay admitted.
     for formula in [
         "SUBTOTAL(109,Sheet1!A4:Sheet1!A5)",
         "SUBTOTAL(109,A4:A4:A5)",
     ] {
         assert_eq!(
-            published(&visibility(formula, &hidden, "", ""), formula).as_deref(),
+            published(&visibility(formula, &unprovable, "", ""), formula).as_deref(),
             Some("9"),
             "{formula}"
         );
@@ -238,8 +237,17 @@ fn zero_height_and_collapsed_outline_rows_count_as_hidden() {
     for formula in ["SUBTOTAL(109,A1:A5)", "SUBTOTAL(109,A4:A5)"] {
         refused(&visibility(formula, &listed, zero_height, ""), formula);
     }
+    // Explicit row `ht="0"` hydrates as manual hidden row: excluded by 109 (1+2+4+5=12),
+    // included by 9 (1+2+3+4+5=15).
     let ht0 = [(3, "ht=\"0\" customHeight=\"1\"")];
-    refused(&visibility("SUBTOTAL(109,A1:A5)", &ht0, "", ""), "ht=0");
+    assert_eq!(
+        published(&visibility("SUBTOTAL(109,A1:A5)", &ht0, "", ""), "ht=0 109").as_deref(),
+        Some("12")
+    );
+    assert_eq!(
+        published(&visibility("SUBTOTAL(9,A1:A5)", &ht0, "", ""), "ht=0 9").as_deref(),
+        Some("15")
+    );
     assert_eq!(
         published(
             &visibility("SUBTOTAL(109,A4:A5)", &ht0, "", ""),

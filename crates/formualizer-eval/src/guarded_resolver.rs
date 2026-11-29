@@ -290,6 +290,18 @@ impl<R: EvaluationContext> EvaluationContext for GuardedResolver<R> {
             self.inner.resolve_range_view(_reference, _current_sheet)
         })?
     }
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<RangeView<'c>, ExcelError> {
+        let label = Label("resolve_range_view", None);
+        external_callbacks::callback(&self.callbacks, label, || {
+            self.inner
+                .resolve_range_view_at(reference, current_sheet, current_cell)
+        })?
+    }
     fn resolve_cell_reference_value(
         &self,
         sheet: Option<&str>,

@@ -59,6 +59,7 @@ mod retained_tests {
                 name: "test".into(),
                 data: format!("<worksheet><sheetData><row>{body}</row></sheetData></worksheet>")
                     .into_bytes(),
+                tables: Vec::new(),
                 reader: OnceLock::new(),
                 reader_parsed: OnceLock::new(),
             };
@@ -93,6 +94,7 @@ mod retained_tests {
                 name: "test".into(),
                 data: format!("<worksheet><sheetData><row>{body}</row></sheetData></worksheet>")
                     .into_bytes(),
+                tables: Vec::new(),
                 reader: OnceLock::new(),
                 reader_parsed: OnceLock::new(),
             };
@@ -259,6 +261,7 @@ use std::{
 struct SheetSource {
     name: String,
     data: Vec<u8>,
+    tables: Vec<crate::traits::TableDefinition>,
     reader: OnceLock<SheetData>,
     reader_parsed: OnceLock<ParsedSheet>,
 }
@@ -443,6 +446,29 @@ impl NativeXlsxAdapter {
                         .filter(|s| !s.inert)
                         .map(|s| s.part.clone())
                         .collect();
+                    for sheet in declared.iter_mut().filter(|s| !s.inert) {
+                        let (parent, file) =
+                            sheet.part.rsplit_once('/').unwrap_or(("", &sheet.part));
+                        let rel_part = if parent.is_empty() {
+                            format!("_rels/{file}.rels")
+                        } else {
+                            format!("{parent}/_rels/{file}.rels")
+                        };
+                        if archive.file_names().any(|n| n == rel_part)
+                            && let Ok(sheet_rels) =
+                                package::relationships_read(archive, &sheet.part, &options)
+                        {
+                            for (rel_id, rel) in sheet_rels {
+                                if rel.kind.ends_with("/table")
+                                    && let Some(target) = rel.target
+                                    && archive.file_names().any(|n| n == target)
+                                {
+                                    needed.insert(target.clone());
+                                    sheet.tables.insert(rel_id, target);
+                                }
+                            }
+                        }
+                    }
                     for relation in relationships.values() {
                         if (relation.kind.ends_with("/sharedStrings")
                             || relation.kind.ends_with("/styles")
@@ -455,16 +481,51 @@ impl NativeXlsxAdapter {
                     Ok(((workbook_xml, relationships, declared, has_links), needed))
                 })?;
             let mut sheets = Vec::new();
+            let mut taken_table_parts: HashSet<String> = HashSet::new();
             for sheet in declared.iter().filter(|sheet| !sheet.inert) {
+                let data = package::take_part(
+                    &mut archive,
+                    &sheet.part,
+                    options.limits.max_worksheet_bytes,
+                )?;
+                let mut tables = Vec::new();
+                if !sheet.tables.is_empty() {
+                    let mut rel_ids = Vec::new();
+                    let mut seen_ids = HashSet::new();
+                    let _ = read_source(&data, &options, |path, node| {
+                        if matches!(node.kind, xml::Kind::Open { .. })
+                            && path.len() == 3
+                            && path[0].local == "worksheet"
+                            && path[1].local == "tableParts"
+                            && path[2].local == "tablePart"
+                            && let Some(id) = node.attribute(xml::OFFICE, "id")
+                            && seen_ids.insert(id.value.to_string())
+                        {
+                            rel_ids.push(id.value.to_string());
+                        }
+                        Ok(())
+                    });
+                    for rel_id in rel_ids {
+                        if let Some(target) = sheet.tables.get(&rel_id)
+                            && taken_table_parts.insert(target.clone())
+                            && let Ok(table_bytes) = package::take_part(
+                                &mut archive,
+                                target,
+                                options.limits.max_worksheet_bytes,
+                            )
+                            && let Ok(Some(table_def)) =
+                                super::metadata::tables::parse_compatible(&table_bytes, &options)
+                        {
+                            tables.push(table_def);
+                        }
+                    }
+                }
                 sheets.push(SheetSource {
                     name: sheet.name.clone(),
+                    tables,
                     reader: OnceLock::new(),
                     reader_parsed: OnceLock::new(),
-                    data: package::take_part(
-                        &mut archive,
-                        &sheet.part,
-                        options.limits.max_worksheet_bytes,
-                    )?,
+                    data,
                 });
             }
             // The baseline reports omitted modules first, then other inert
@@ -729,12 +790,12 @@ impl NativeXlsxAdapter {
         let _ = sheet.reader.set(SheetData {
             cells,
             dimensions: Some(dimensions),
-            tables: vec![],
+            tables: sheet.tables.clone(),
             named_ranges: vec![],
             date_system_1904: false,
             merged_cells: vec![],
             hidden: false,
-            row_hidden_manual: vec![],
+            row_hidden_manual: parsed.hidden_rows.clone(),
             row_hidden_filter: vec![],
         });
         Ok(sheet.reader.get().expect("initialized reader sheet"))
@@ -800,6 +861,7 @@ impl NativeXlsxAdapter {
             values,
             reader_values,
             records: Vec::new(),
+            hidden_rows: Vec::new(),
             record_count: 0,
             emit,
             value_error: None,
@@ -823,10 +885,13 @@ impl NativeXlsxAdapter {
             .map(|values| values.finish(bounds))
             .transpose()?;
         let sinks_ms = sinks_timer.elapsed_ms();
+        sink.hidden_rows.sort_unstable();
+        sink.hidden_rows.dedup();
         Ok(ParsedSheet {
             values,
             records: sink.records,
             arrays: sink.arrays,
+            hidden_rows: sink.hidden_rows,
             reader_values,
             scan_ms,
             sinks_ms,
@@ -946,6 +1011,7 @@ impl DeferredReadError {
 
 struct ParsedSheet {
     arrays: Vec<crate::legacy_formula::arrays::ArrayFormula>,
+    hidden_rows: Vec<u32>,
     scan_ms: f64,
     sinks_ms: f64,
     values: super::ingest::values::IngestedValues,
@@ -963,6 +1029,7 @@ struct LoadSink<'a> {
     dynamic: Option<&'a DynamicMetadata>,
     values: ValueSink<'a>,
     records: Vec<OwnedSpoolFormulaRecord>,
+    hidden_rows: Vec<u32>,
     record_count: usize,
     emit: Option<&'a mut dyn FnMut(OwnedSpoolFormulaRecord) -> Result<(), IoError>>,
     reader_values: Option<ValueSink<'a>>,
@@ -973,6 +1040,9 @@ struct LoadSink<'a> {
     stream_error: Option<DeferredReadError>,
 }
 impl LoadSink<'_> {
+    fn record_hidden_row(&mut self, row_1based: u32) {
+        self.hidden_rows.push(row_1based);
+    }
     fn emit_cell(
         &mut self,
         row: u32,
@@ -1069,6 +1139,7 @@ impl SpreadsheetReader for NativeXlsxAdapter {
         BackendCaps {
             read: true,
             formulas: true,
+            tables: true,
             named_ranges: true,
             bytes_input: true,
             ..Default::default()
@@ -1167,6 +1238,33 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
         self.budget.check()?;
         let names = self.sheet_names()?;
         engine.adopt_file_sheets(names.iter().map(String::as_str))?;
+        // Register native worksheet tables before formula staging so structured
+        // references (`Table[Col]`, `Table[[#This Row],[Col]]`, `[@Col]`, etc.)
+        // bind immediately on load.
+        for sheet in &self.sheets {
+            if let Some(sheet_id) = engine.sheet_id(&sheet.name) {
+                for table in &sheet.tables {
+                    let (sr, sc, er, ec) = table.range;
+                    let range = formualizer_eval::reference::RangeRef::new(
+                        formualizer_eval::reference::CellRef::new(
+                            sheet_id,
+                            formualizer_eval::reference::Coord::from_excel(sr, sc, true, true),
+                        ),
+                        formualizer_eval::reference::CellRef::new(
+                            sheet_id,
+                            formualizer_eval::reference::Coord::from_excel(er, ec, true, true),
+                        ),
+                    );
+                    let _ = engine.define_table(
+                        &table.name,
+                        range,
+                        table.header_row,
+                        table.headers.clone(),
+                        table.totals_row,
+                    );
+                }
+            }
+        }
         let previous = LoadConfig::begin(
             engine,
             self.external.is_some(),
@@ -1270,6 +1368,16 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                 values_handed += parsed.values.values_handed_to_engine as u64;
                 let install_timer = timing::Timer::start(self.debug_load);
                 install_values(engine, &sheet.name, arrow);
+                for &row in &parsed.hidden_rows {
+                    engine
+                        .set_row_hidden(
+                            &sheet.name,
+                            row,
+                            true,
+                            formualizer_eval::engine::RowVisibilitySource::Manual,
+                        )
+                        .map_err(|e| IoError::from_backend("xlsx-loader", e))?;
+                }
                 phases.install_ms += install_timer.elapsed_ms();
                 let formula_timer = timing::Timer::start(self.debug_load);
                 usage.bytes += staged.spool_bytes;

@@ -184,6 +184,22 @@ pub(super) fn ingest_source<'a>(
     );
     checkpoint(&options.cancel)?;
     ingested?;
+    // Hydrate explicit `<row hidden="1"|"true">` / `ht="0"` row visibility
+    // into the engine so `SUBTOTAL(101..111)` and hidden-row `AGGREGATE`
+    // evaluate accurately without refusing manually hidden rows.
+    for (sheet, plan) in sheets.iter().zip(&plans) {
+        for &row in &plan.hidden_rows {
+            checkpoint(&options.cancel)?;
+            engine
+                .set_row_hidden(
+                    &sheet.name,
+                    row,
+                    true,
+                    formualizer_eval::engine::RowVisibilitySource::Manual,
+                )
+                .map_err(ingest_error)?;
+        }
+    }
     clock.lap("stream into engine");
     refuse_parse_failure(&engine, refuse_parse_failures)?;
     for (sheet, plan) in sheets.iter().zip(&plans) {

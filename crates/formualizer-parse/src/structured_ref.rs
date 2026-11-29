@@ -514,15 +514,30 @@ fn parse_special_token(token: &str) -> Result<SpecialItem, ParsingError> {
     }
 }
 
-/// Parse `@...` shorthand: `@`, `@Col`, `@[Col Name]` ...
+/// Parse `@...` shorthand: `@`, `@Col`, `@[Col Name]`, `@[Col1]:[Col2]` ...
 fn parse_at_shorthand(rest: &str) -> Result<TableSpecifier, ParsingError> {
     if rest.is_empty() {
         return Ok(TableSpecifier::Row(
             crate::parser::TableRowSpecifier::Current,
         ));
     }
-    // Strip an optional surrounding `[ ... ]` to support `@[Col Name]`.
     let trimmed = rest.trim();
+    // Handle `@[Col1]:[Col2]` (or single `@[Col Name]`) when the remainder starts with `[`.
+    if trimmed.starts_with('[') && strip_outer_brackets(trimmed).is_none() {
+        let item = parse_combination_or_item(trimmed)?;
+        return match item {
+            TableSpecifier::Column(_) | TableSpecifier::ColumnRange(_, _) => {
+                Ok(TableSpecifier::Combination(vec![
+                    Box::new(TableSpecifier::SpecialItem(SpecialItem::ThisRow)),
+                    Box::new(item),
+                ]))
+            }
+            _ => Err(ParsingError::InvalidReference(format!(
+                "Invalid '@' shorthand structured reference: {trimmed:?}"
+            ))),
+        };
+    }
+    // Strip an optional surrounding `[ ... ]` to support `@[Col Name]`.
     let column = if let Some(stripped) = strip_outer_brackets(trimmed) {
         stripped
     } else {

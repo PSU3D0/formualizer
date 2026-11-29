@@ -770,6 +770,15 @@ impl<'a, R: EvaluationContext, S: ReadSink> EvaluationContext for RecordingConte
         reference: &ReferenceType,
         current_sheet: &str,
     ) -> Result<RangeView<'c>, ExcelError> {
+        self.resolve_range_view_at(reference, current_sheet, None)
+    }
+
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        current_cell: Option<CellRef>,
+    ) -> Result<RangeView<'c>, ExcelError> {
         // Named reads can target a name *vertex* that is itself an SCC member
         // (a named formula, spec §7.13). Those resolve to owned-row views with
         // no sheet rect, so they must be recorded by name here in addition to
@@ -777,7 +786,9 @@ impl<'a, R: EvaluationContext, S: ReadSink> EvaluationContext for RecordingConte
         if let ReferenceType::NamedRange(name) = reference {
             self.record_name(name);
         }
-        let view = self.engine.resolve_range_view(reference, current_sheet)?;
+        let view = self
+            .engine
+            .resolve_range_view_at(reference, current_sheet, current_cell)?;
         self.record_view(&view);
         Ok(view)
     }
