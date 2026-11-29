@@ -310,14 +310,14 @@ fn one_ulp_straddles_and_halfway_rounding_match_live_excel() {
             .set_cell_value("Sheet1", r, 2, LiteralValue::Number(*b))
             .unwrap();
         engine
-            .set_cell_formula("Sheet1", r, 3, parse(&format!("=A{r}=B{r}")).unwrap())
+            .set_cell_formula("Sheet1", r, 3, parse(format!("=A{r}=B{r}")).unwrap())
             .unwrap();
         engine
             .set_cell_formula(
                 "Sheet1",
                 r,
                 4,
-                parse(&format!("=COUNTIF(B{r}:B{r},A{r})")).unwrap(),
+                parse(format!("=COUNTIF(B{r}:B{r},A{r})")).unwrap(),
             )
             .unwrap();
     }
@@ -511,7 +511,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                     .unwrap();
                 // Column D: =C-B (snaps for k<=7)
                 engine
-                    .set_cell_formula("Sheet1", row, 4, parse(&format!("=C{row}-B{row}")).unwrap())
+                    .set_cell_formula("Sheet1", row, 4, parse(format!("=C{row}-B{row}")).unwrap())
                     .unwrap();
                 // Column E: =C+(-B) (snaps for k<=7)
                 engine
@@ -519,7 +519,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         5,
-                        parse(&format!("=C{row}+(-B{row})")).unwrap(),
+                        parse(format!("=C{row}+(-B{row})")).unwrap(),
                     )
                     .unwrap();
                 // Column F: =SUM(C,-B) (snaps for k<=7)
@@ -528,7 +528,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         6,
-                        parse(&format!("=SUM(C{row},-B{row})")).unwrap(),
+                        parse(format!("=SUM(C{row},-B{row})")).unwrap(),
                     )
                     .unwrap();
                 // Column G: =(C-B) (parenthesized -> NEVER snaps)
@@ -537,7 +537,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         7,
-                        parse(&format!("=(C{row}-B{row})")).unwrap(),
+                        parse(format!("=(C{row}-B{row})")).unwrap(),
                     )
                     .unwrap();
                 // Column H: =C-B+0 (further arithmetic -> NEVER snaps)
@@ -546,7 +546,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         8,
-                        parse(&format!("=C{row}-B{row}+0")).unwrap(),
+                        parse(format!("=C{row}-B{row}+0")).unwrap(),
                     )
                     .unwrap();
                 // Column I: =(C-B)*2^52 (scaled -> NEVER snaps)
@@ -555,7 +555,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         9,
-                        parse(&format!("=(C{row}-B{row})*2^52")).unwrap(),
+                        parse(format!("=(C{row}-B{row})*2^52")).unwrap(),
                     )
                     .unwrap();
                 // Column J: =(SUM(C,-B)) (parenthesized SUM -> NEVER snaps)
@@ -564,7 +564,7 @@ fn top_level_unparenthesized_snap_to_zero_across_magnitudes_and_families() {
                         "Sheet1",
                         row,
                         10,
-                        parse(&format!("=(SUM(C{row},-B{row}))")).unwrap(),
+                        parse(format!("=(SUM(C{row},-B{row}))")).unwrap(),
                     )
                     .unwrap();
 

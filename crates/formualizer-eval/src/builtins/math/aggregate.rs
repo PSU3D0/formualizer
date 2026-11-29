@@ -57,11 +57,9 @@ fn add_number_columns_tracked(
                 *total += value;
             }
         } else {
-            for value in column.iter() {
-                if let Some(v) = value {
-                    *last_step = (*total, v);
-                    *total += v;
-                }
+            for v in column.iter().flatten() {
+                *last_step = (*total, v);
+                *total += v;
             }
         }
     } else if let Some(first) = columns.first() {
