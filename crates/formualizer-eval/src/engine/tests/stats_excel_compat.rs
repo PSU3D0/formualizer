@@ -980,3 +980,55 @@ fn regression_functions_partial_past_used_region_and_blank_new_x_do_not_panic_is
         assert_value_error_without_panic(got, formula);
     }
 }
+
+#[test]
+fn discrete_and_boundary_distributions_never_return_nan_or_inf() {
+    // BINOM.DIST / BINOMDIST boundary p=0 and p=1 (Excel ground truth: D02b_stats)
+    check("=BINOM.DIST(0,10,0,TRUE)", 1.0, 0.0);
+    check("=BINOM.DIST(0,10,0,FALSE)", 1.0, 0.0);
+    check("=BINOM.DIST(3,10,0,TRUE)", 1.0, 0.0);
+    check("=BINOM.DIST(3,10,0,FALSE)", 0.0, 0.0);
+    check("=BINOM.DIST(10,10,1,TRUE)", 1.0, 0.0);
+    check("=BINOM.DIST(10,10,1,FALSE)", 1.0, 0.0);
+    check("=BINOM.DIST(9,10,1,TRUE)", 0.0, 0.0);
+    check("=BINOM.DIST(9,10,1,FALSE)", 0.0, 0.0);
+    check("=BINOM.DIST(0,0,0,FALSE)", 1.0, 0.0);
+    check("=BINOM.DIST(0,0,1,TRUE)", 1.0, 0.0);
+    check("=BINOMDIST(0,10,0,TRUE)", 1.0, 0.0);
+
+    // BINOM.DIST.RANGE boundary p=0 and p=1
+    check("=BINOM.DIST.RANGE(10,0,0)", 1.0, 0.0);
+    check("=BINOM.DIST.RANGE(10,0,0,5)", 1.0, 0.0);
+    check("=BINOM.DIST.RANGE(10,0,1,5)", 0.0, 0.0);
+    check("=BINOM.DIST.RANGE(10,1,10)", 1.0, 0.0);
+    check("=BINOM.DIST.RANGE(10,1,5,10)", 1.0, 0.0);
+    check("=BINOM.DIST.RANGE(10,1,0,9)", 0.0, 0.0);
+
+    // BINOM.INV boundary p=0 and p=1
+    check("=BINOM.INV(10,0,0.5)", 0.0, 0.0);
+    check("=BINOM.INV(10,1,0.5)", 10.0, 0.0);
+    check("=BINOM.INV(10,1,0)", 0.0, 0.0);
+
+    // POISSON.DIST boundary lambda=0
+    check("=POISSON.DIST(0,0,FALSE)", 1.0, 0.0);
+    check("=POISSON.DIST(0,0,TRUE)", 1.0, 0.0);
+    check("=POISSON.DIST(3,0,FALSE)", 0.0, 0.0);
+    check("=POISSON.DIST(3,0,TRUE)", 1.0, 0.0);
+
+    // HYPGEOM.DIST degenerate boundaries (0 draws or 0 population successes)
+    check("=HYPGEOM.DIST(0,0,0,10,FALSE)", 1.0, 0.0);
+    check("=HYPGEOM.DIST(0,4,0,10,TRUE)", 1.0, 0.0);
+    check("=HYPGEOM.DIST(4,4,10,10,FALSE)", 1.0, 0.0);
+
+    // NEGBINOM.DIST rejects p=0 and p=1 with #NUM! (Excel contract)
+    check_err("=NEGBINOM.DIST(0,1,0,FALSE)", ExcelErrorKind::Num);
+    check_err("=NEGBINOM.DIST(0,1,1,FALSE)", ExcelErrorKind::Num);
+
+    // Continuous distribution PDF boundaries must not return NaN or +Inf
+    check("=GAMMA.DIST(0,1,2,FALSE)", 0.5, 1e-15);
+    check("=GAMMA.DIST(0,2,2,FALSE)", 0.0, 0.0);
+    check_err("=GAMMA.DIST(0,0.5,2,FALSE)", ExcelErrorKind::Num);
+    check_err("=WEIBULL.DIST(0,0.5,2,FALSE)", ExcelErrorKind::Num);
+    check_err("=BETA.DIST(0,0.5,2,FALSE)", ExcelErrorKind::Num);
+    check_err("=BETA.DIST(1,2,0.5,FALSE)", ExcelErrorKind::Num);
+}

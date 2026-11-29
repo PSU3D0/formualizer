@@ -11,7 +11,7 @@
 use super::super::geom::{Cell, MAX_COL, MAX_ROW};
 use crate::engine::graph::DependencyGraph;
 use crate::engine::named_range::NamedDefinition;
-use crate::engine::refs::{self, LocalBindingStyle, SemanticReference};
+use crate::engine::refs::{self, SemanticReference};
 use formualizer_common::ExcelError;
 use formualizer_parse::parser::ASTNode;
 use rustc_hash::FxHashSet;
@@ -45,9 +45,7 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
             }
         }
         SemanticReference::FiniteRange(rg) | SemanticReference::OpenRange(rg) => {
-            if rg.is_reversed() {
-                return Ok(());
-            }
+            let rg = rg.normalized();
             if let Some(s) = sheet_of(ctx, rg.sheet.name()) {
                 let lo = |v: Option<u32>| v.filter(|&x| x >= 1).map_or(0, |x| x - 1);
                 let hi = |v: Option<u32>, max: u32| v.filter(|&x| x >= 1).map_or(max, |x| x - 1);
@@ -95,7 +93,7 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
                         let _ = refs::visit_tree_references(
                             &ast,
                             &mut inner,
-                            |_, _, _| LocalBindingStyle::None,
+                            |_, name, _| refs::builtin_local_binding_style(name),
                             visit,
                         );
                         for mut x in inner.out {
@@ -150,7 +148,7 @@ impl Naive {
             let _ = refs::visit_tree_references(
                 &ast,
                 &mut ctx,
-                |_, _, _| LocalBindingStyle::None,
+                |_, name, _| refs::builtin_local_binding_style(name),
                 visit,
             );
             formulas.push(((cr.sheet_id, cr.coord.row(), cr.coord.col()), ctx.out));

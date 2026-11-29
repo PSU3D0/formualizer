@@ -4692,6 +4692,15 @@ fn discrete_sum_too_long<'b>() -> Result<crate::traits::CalcValue<'b>, ExcelErro
     )))
 }
 
+/// Helper: Return a finite numeric `CalcValue`, or `#NUM!` for non-finite (`NaN`/`Inf`) results.
+fn finite_number_or_num<'b>(result: f64) -> crate::traits::CalcValue<'b> {
+    if result.is_finite() {
+        crate::traits::CalcValue::Scalar(LiteralValue::Number(result))
+    } else {
+        crate::traits::CalcValue::Scalar(LiteralValue::Error(ExcelError::new_num()))
+    }
+}
+
 /// Helper: Log of binomial coefficient (n choose k)
 fn ln_binom(n: i64, k: i64) -> f64 {
     if k < 0 || k > n {
@@ -4703,6 +4712,22 @@ fn ln_binom(n: i64, k: i64) -> f64 {
     // `+ 1.0` in f64: n may be a saturated cast of a user number. 0 < k < n,
     // so `n - k` cannot overflow.
     ln_gamma(n as f64 + 1.0) - ln_gamma(k as f64 + 1.0) - ln_gamma((n - k) as f64 + 1.0)
+}
+
+/// Helper: Binomial PMF P(X = k) for `0 <= k <= n` and `0.0 <= p <= 1.0`,
+/// handling boundary probabilities `p == 0.0` and `p == 1.0` without `0 * ln(0) = NaN`.
+fn binom_pmf(k: i64, n: i64, p: f64) -> f64 {
+    if k < 0 || k > n {
+        return 0.0;
+    }
+    if p == 0.0 {
+        return if k == 0 { 1.0 } else { 0.0 };
+    }
+    if p == 1.0 {
+        return if k == n { 1.0 } else { 0.0 };
+    }
+    let ln_prob = ln_binom(n, k) + (k as f64) * p.ln() + ((n - k) as f64) * (1.0 - p).ln();
+    ln_prob.exp()
 }
 
 /// Returns the binomial probability for a count of successes across independent trials.
@@ -4770,18 +4795,36 @@ impl Function for BinomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let k = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let n = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64;
+        let k_raw = coerce_num(&scalar_like_value(&args[0])?)?;
+        let n_raw = coerce_num(&scalar_like_value(&args[1])?)?;
         let p = coerce_num(&scalar_like_value(&args[2])?)?;
         let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
 
-        if n < 0 || k < 0 || k > n || !(0.0..=1.0).contains(&p) {
+        if !k_raw.is_finite()
+            || !n_raw.is_finite()
+            || k_raw < 0.0
+            || n_raw < 0.0
+            || !(0.0..=1.0).contains(&p)
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
         }
+        let k_trunc = k_raw.trunc();
+        let n_trunc = n_raw.trunc();
+        if k_trunc > n_trunc || n_trunc > (i64::MAX as f64) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_num(),
+            )));
+        }
+        let k = k_trunc as i64;
+        let n = n_trunc as i64;
 
-        let result = if cumulative {
+        let result = if p == 0.0 {
+            if cumulative || k == 0 { 1.0 } else { 0.0 }
+        } else if p == 1.0 {
+            if k == n { 1.0 } else { 0.0 }
+        } else if cumulative {
             // CDF: sum from i=0 to k of P(X=i)
             if k >= MAX_DISCRETE_SUM_TERMS {
                 if k == n {
@@ -4792,20 +4835,15 @@ impl Function for BinomDistFn {
             }
             let mut sum = 0.0;
             for i in 0..=k {
-                let ln_prob =
-                    ln_binom(n, i) + (i as f64) * p.ln() + ((n - i) as f64) * (1.0 - p).ln();
-                sum += ln_prob.exp();
+                sum += binom_pmf(i, n, p);
             }
             sum
         } else {
             // PMF: P(X=k)
-            let ln_prob = ln_binom(n, k) + (k as f64) * p.ln() + ((n - k) as f64) * (1.0 - p).ln();
-            ln_prob.exp()
+            binom_pmf(k, n, p)
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -4872,17 +4910,25 @@ impl Function for PoissonDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let k = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
+        let k_raw = coerce_num(&scalar_like_value(&args[0])?)?;
         let lambda = coerce_num(&scalar_like_value(&args[1])?)?;
         let cumulative = coerce_num(&scalar_like_value(&args[2])?)? != 0.0;
 
-        if k < 0 || lambda < 0.0 {
+        if !k_raw.is_finite()
+            || !lambda.is_finite()
+            || k_raw < 0.0
+            || lambda < 0.0
+            || k_raw.trunc() > (i64::MAX as f64)
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
         }
+        let k = k_raw.trunc() as i64;
 
-        let result = if cumulative {
+        let result = if lambda == 0.0 {
+            if cumulative || k == 0 { 1.0 } else { 0.0 }
+        } else if cumulative {
             // CDF: sum from i=0 to k of P(X=i) = 1 - Q(k+1, lambda)
             // Using the regularized incomplete gamma function
             1.0 - gamma_p(k as f64 + 1.0, lambda)
@@ -4893,9 +4939,7 @@ impl Function for PoissonDistFn {
             ln_prob.exp()
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -5055,7 +5099,13 @@ impl Function for GammaDistFn {
         let beta = coerce_num(&scalar_like_value(&args[2])?)?; // scale
         let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
 
-        if x < 0.0 || alpha <= 0.0 || beta <= 0.0 {
+        if !x.is_finite()
+            || !alpha.is_finite()
+            || !beta.is_finite()
+            || x < 0.0
+            || alpha <= 0.0
+            || beta <= 0.0
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
@@ -5064,15 +5114,23 @@ impl Function for GammaDistFn {
         let result = if cumulative {
             // CDF: P(alpha, x/beta) where P is the regularized lower incomplete gamma
             gamma_p(alpha, x / beta)
+        } else if x == 0.0 {
+            if alpha < 1.0 {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new_num(),
+                )));
+            } else if alpha == 1.0 {
+                1.0 / beta
+            } else {
+                0.0
+            }
         } else {
             // PDF: x^(alpha-1) * e^(-x/beta) / (beta^alpha * Gamma(alpha))
             let ln_pdf = (alpha - 1.0) * x.ln() - x / beta - alpha * beta.ln() - ln_gamma(alpha);
             ln_pdf.exp()
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -5158,7 +5216,9 @@ impl Function for WeibullDistFn {
             // PDF: (alpha/beta) * (x/beta)^(alpha-1) * e^(-(x/beta)^alpha)
             if x == 0.0 {
                 if alpha < 1.0 {
-                    f64::INFINITY
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_num(),
+                    )));
                 } else if alpha == 1.0 {
                     alpha / beta
                 } else {
@@ -5169,9 +5229,7 @@ impl Function for WeibullDistFn {
             }
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -5282,7 +5340,9 @@ impl Function for BetaDistFn {
             let ln_beta = ln_gamma(alpha) + ln_gamma(beta_param) - ln_gamma(alpha + beta_param);
             let scale = b - a;
             if (x_std == 0.0 && alpha < 1.0) || (x_std == 1.0 && beta_param < 1.0) {
-                f64::INFINITY
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new_num(),
+                )));
             } else if x_std == 0.0 {
                 if alpha == 1.0 {
                     (1.0 - x_std).powf(beta_param - 1.0) / (scale * ln_beta.exp())
@@ -5302,9 +5362,7 @@ impl Function for BetaDistFn {
             }
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -5368,16 +5426,27 @@ impl Function for NegbinomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let number_f = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64; // number of failures
-        let number_s = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64; // number of successes
+        let nf_raw = coerce_num(&scalar_like_value(&args[0])?)?; // number of failures
+        let ns_raw = coerce_num(&scalar_like_value(&args[1])?)?; // number of successes
         let prob_s = coerce_num(&scalar_like_value(&args[2])?)?; // probability of success
         let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
 
-        if number_f < 0 || number_s < 1 || prob_s <= 0.0 || prob_s >= 1.0 {
+        if !nf_raw.is_finite()
+            || !ns_raw.is_finite()
+            || !prob_s.is_finite()
+            || nf_raw < 0.0
+            || ns_raw < 1.0
+            || prob_s <= 0.0
+            || prob_s >= 1.0
+            || nf_raw.trunc() > (i64::MAX as f64)
+            || ns_raw.trunc() > (i64::MAX as f64)
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
         }
+        let number_f = nf_raw.trunc() as i64;
+        let number_s = ns_raw.trunc() as i64;
 
         let result = if cumulative {
             // CDF: sum from i=0 to number_f of P(X=i)
@@ -5398,9 +5467,7 @@ impl Function for NegbinomDistFn {
             ln_prob.exp()
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -5465,11 +5532,29 @@ impl Function for HypgeomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let sample_s = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64; // successes in sample
-        let number_sample = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64; // sample size
-        let population_s = coerce_num(&scalar_like_value(&args[2])?)?.trunc() as i64; // successes in population
-        let number_pop = coerce_num(&scalar_like_value(&args[3])?)?.trunc() as i64; // population size
+        let sample_s_raw = coerce_num(&scalar_like_value(&args[0])?)?; // successes in sample
+        let number_sample_raw = coerce_num(&scalar_like_value(&args[1])?)?; // sample size
+        let population_s_raw = coerce_num(&scalar_like_value(&args[2])?)?; // successes in population
+        let number_pop_raw = coerce_num(&scalar_like_value(&args[3])?)?; // population size
         let cumulative = coerce_num(&scalar_like_value(&args[4])?)? != 0.0;
+
+        if !sample_s_raw.is_finite()
+            || !number_sample_raw.is_finite()
+            || !population_s_raw.is_finite()
+            || !number_pop_raw.is_finite()
+            || number_pop_raw.trunc() > (i64::MAX as f64)
+            || population_s_raw.trunc() > (i64::MAX as f64)
+            || number_sample_raw.trunc() > (i64::MAX as f64)
+            || sample_s_raw.trunc() > (i64::MAX as f64)
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_num(),
+            )));
+        }
+        let sample_s = sample_s_raw.trunc() as i64;
+        let number_sample = number_sample_raw.trunc() as i64;
+        let population_s = population_s_raw.trunc() as i64;
+        let number_pop = number_pop_raw.trunc() as i64;
 
         // Validation
         if number_pop <= 0
@@ -5518,9 +5603,7 @@ impl Function for HypgeomDistFn {
             hypgeom_pmf(sample_s, number_sample, population_s, number_pop)
         };
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -9233,18 +9316,47 @@ impl Function for BinomDistRangeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let n = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
+        let n_raw = coerce_num(&scalar_like_value(&args[0])?)?;
         let p = coerce_num(&scalar_like_value(&args[1])?)?;
-        let s = coerce_num(&scalar_like_value(&args[2])?)?.trunc() as i64;
-        let s2 = if args.len() > 3 {
-            coerce_num(&scalar_like_value(&args[3])?)?.trunc() as i64
+        let s_raw = coerce_num(&scalar_like_value(&args[2])?)?;
+        let s2_raw = if args.len() > 3 {
+            coerce_num(&scalar_like_value(&args[3])?)?
         } else {
-            s
+            s_raw
         };
 
-        if n < 0 || !(0.0..=1.0).contains(&p) || s < 0 || s > n || s2 < s || s2 > n {
+        if !n_raw.is_finite()
+            || !s_raw.is_finite()
+            || !s2_raw.is_finite()
+            || n_raw < 0.0
+            || !(0.0..=1.0).contains(&p)
+            || s_raw < 0.0
+            || n_raw.trunc() > (i64::MAX as f64)
+            || s_raw.trunc() > (i64::MAX as f64)
+            || s2_raw.trunc() > (i64::MAX as f64)
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
+            )));
+        }
+        let n = n_raw.trunc() as i64;
+        let s = s_raw.trunc() as i64;
+        let s2 = s2_raw.trunc() as i64;
+
+        if s > n || s2 < s || s2 > n {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_num(),
+            )));
+        }
+
+        if p == 0.0 {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+                if s == 0 { 1.0 } else { 0.0 },
+            )));
+        }
+        if p == 1.0 {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+                if s2 == n { 1.0 } else { 0.0 },
             )));
         }
 
@@ -9254,10 +9366,9 @@ impl Function for BinomDistRangeFn {
         }
         let mut sum = 0.0;
         for k in s..=s2 {
-            let ln_prob = ln_binom(n, k) + (k as f64) * p.ln() + ((n - k) as f64) * (1.0 - p).ln();
-            sum += ln_prob.exp();
+            sum += binom_pmf(k, n, p);
         }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(sum)))
+        Ok(finite_number_or_num(sum))
     }
 }
 
@@ -9325,14 +9436,28 @@ impl Function for BinomInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let n = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
+        let n_raw = coerce_num(&scalar_like_value(&args[0])?)?;
         let p = coerce_num(&scalar_like_value(&args[1])?)?;
         let alpha = coerce_num(&scalar_like_value(&args[2])?)?;
 
-        if n < 0 || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
+        if !n_raw.is_finite()
+            || n_raw < 0.0
+            || n_raw.trunc() > (i64::MAX as f64)
+            || !(0.0..=1.0).contains(&p)
+            || !(0.0..=1.0).contains(&alpha)
+        {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
+        }
+        let n = n_raw.trunc() as i64;
+
+        if p == 0.0 {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
+        }
+        if p == 1.0 {
+            let res = if alpha == 0.0 { 0.0 } else { n as f64 };
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(res)));
         }
 
         // Find smallest k such that BINOM.DIST(k, n, p, TRUE) >= alpha
@@ -9341,8 +9466,7 @@ impl Function for BinomInvFn {
             if k >= MAX_DISCRETE_SUM_TERMS {
                 return discrete_sum_too_long();
             }
-            let ln_prob = ln_binom(n, k) + (k as f64) * p.ln() + ((n - k) as f64) * (1.0 - p).ln();
-            cum += ln_prob.exp();
+            cum += binom_pmf(k, n, p);
             if cum >= alpha {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
                     k as f64,

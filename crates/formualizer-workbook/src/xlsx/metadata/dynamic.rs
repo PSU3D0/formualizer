@@ -69,6 +69,10 @@ struct Section {
     count: Option<Range<usize>>,
 }
 impl DynamicMetadata {
+    /// Whether the metadata part declares the `XLDAPR` dynamic-array type.
+    pub fn has_xldapr(&self) -> bool {
+        self.xldapr_type.is_some()
+    }
     /// Expanded size of the source part.
     pub fn source_len(&self) -> usize {
         self.source.len()
