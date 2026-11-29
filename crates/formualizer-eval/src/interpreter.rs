@@ -3014,6 +3014,9 @@ pub(crate) fn cmp_f64(a: f64, b: f64, op: BinaryOperator) -> bool {
 /// fractional exponent (`(-8)^(2/3)`, `(-8)^(1/2)`) is `#NUM!`. Shared by
 /// `^` and `POWER`.
 pub(crate) fn excel_pow(base: f64, exponent: f64) -> Result<f64, ExcelError> {
+    if base == 0.0 && exponent == 0.0 {
+        return Err(ExcelError::new_num());
+    }
     if base < 0.0 && exponent.fract() != 0.0 {
         let root = 1.0 / exponent;
         // 15 significant digits, as Excel displays and compares numbers.

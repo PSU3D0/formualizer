@@ -161,94 +161,33 @@ fn year_fraction(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> f6
 }
 
 /// Find the coupon date before settlement date
-fn coupon_date_before(settlement: &NaiveDate, maturity: &NaiveDate, frequency: i32) -> NaiveDate {
-    let months_between_coupons = 12 / frequency;
-    let mut coupon_date = *maturity;
-
-    // Work backwards from maturity to find the coupon date just before settlement
-    while coupon_date >= *settlement {
-        coupon_date = add_months(&coupon_date, -months_between_coupons);
-    }
-    coupon_date
-}
-
-/// Find the coupon date after settlement date
-fn coupon_date_after(settlement: &NaiveDate, maturity: &NaiveDate, frequency: i32) -> NaiveDate {
-    let months_between_coupons = 12 / frequency;
-    let prev_coupon = coupon_date_before(settlement, maturity, frequency);
-    add_months(&prev_coupon, months_between_coupons)
-}
-
-/// Add months to a date, handling end-of-month adjustments
-fn add_months(date: &NaiveDate, months: i32) -> NaiveDate {
-    let total_months = date.year() * 12 + date.month() as i32 - 1 + months;
-    let new_year = total_months / 12;
-    let new_month = (total_months % 12 + 1) as u32;
-
-    // Try to keep the same day, but cap at month's end
-    let mut new_day = date.day();
-    loop {
-        if let Some(d) = NaiveDate::from_ymd_opt(new_year, new_month, new_day) {
-            return d;
-        }
-        new_day -= 1;
-        if new_day == 0 {
-            // Fallback - should never reach here
-            return NaiveDate::from_ymd_opt(new_year, new_month, 1).unwrap();
-        }
+// All coupon dates are relative to the original anchor. Stepping from a
+// previously clamped February date loses the anchor's day or end-of-month rule.
+fn coupon_date(anchor: NaiveDate, months: i32) -> NaiveDate {
+    let target_month = anchor.year() * 12 + anchor.month0() as i32 + months;
+    let year = target_month.div_euclid(12);
+    let month = target_month.rem_euclid(12) as u32 + 1;
+    let next_month = NaiveDate::from_ymd_opt(year, month, 1)
+        .unwrap()
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap();
+    let month_end = next_month.pred_opt().unwrap();
+    if is_last_day_of_month(&anchor) || anchor.day() >= month_end.day() {
+        month_end
+    } else {
+        month_end.with_day(anchor.day()).unwrap()
     }
 }
 
-/// Count the number of coupons remaining
-fn coupons_remaining(settlement: &NaiveDate, maturity: &NaiveDate, frequency: i32) -> i32 {
-    let months_between_coupons = 12 / frequency;
-    let mut count = 0;
-    let mut coupon_date = coupon_date_after(settlement, maturity, frequency);
-
-    while coupon_date <= *maturity {
-        count += 1;
-        coupon_date = add_months(&coupon_date, months_between_coupons);
-    }
-    count
+// Periods from the previous coupon (on or before the date) to the anchor.
+// Negative counts allow ACCRINT to use the schedule after first interest.
+fn coupon_period_index(date: NaiveDate, anchor: NaiveDate, months: i32) -> i32 {
+    let month_difference =
+        (anchor.year() - date.year()) * 12 + anchor.month() as i32 - date.month() as i32;
+    let periods = month_difference.div_euclid(months);
+    periods + i32::from(coupon_date(anchor, -periods * months) > date)
 }
 
-/// Returns accrued interest for a coupon-bearing security.
-///
-/// `ACCRINT` calculates interest from either `issue` or the previous coupon date up to
-/// `settlement`, depending on `calc_method`.
-///
-/// # Remarks
-/// - Date inputs are spreadsheet serial dates; `settlement` must be after `issue`.
-/// - `rate` is the annual coupon rate as a decimal (for example, `0.06` for 6%), and `par` is principal amount; both must be positive.
-/// - `frequency` must be `1` (annual), `2` (semiannual), or `4` (quarterly).
-/// - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
-/// - `calc_method`: non-zero accrues from `issue`; `0` accrues from the previous coupon date.
-/// - Return value is in the same currency units as `par` and is positive for valid positive inputs.
-///
-/// # Examples
-///
-/// ```yaml,sandbox
-/// title: "Accrue from issue date (default calc_method)"
-/// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,7,1), 0.06, 1000, 2, 0)"
-/// expected: 30
-/// ```
-///
-/// ```yaml,sandbox
-/// title: "Accrue from previous coupon (calc_method = 0)"
-/// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,10,1), 0.08, 1000, 2, 0, 0)"
-/// expected: 20
-/// ```
-/// ```yaml,docs
-/// related:
-///   - ACCRINTM
-///   - PRICE
-///   - YIELD
-/// faq:
-///   - q: "When does `calc_method` change the result?"
-///     a: "`calc_method=0` accrues from the previous coupon date; any non-zero value accrues from `issue`."
-///   - q: "Which inputs return `#NUM!`?"
-///     a: "Invalid `basis`, non-positive `rate`/`par`, unsupported `frequency`, or `settlement <= issue` return `#NUM!`."
-/// ```
 #[derive(Debug)]
 pub struct AccrintFn;
 
@@ -344,24 +283,31 @@ impl Function for AccrintFn {
             ));
         }
 
-        // Calculate accrued interest
-        // If calc_method is TRUE (or 1), calculate from issue to settlement
-        // If calc_method is FALSE (or 0), calculate from last coupon to settlement
-        let accrued_interest = if calc_method != 0 {
-            // Calculate from issue date to settlement date
-            // ACCRINT = par * rate * year_fraction(issue, settlement)
-            let yf = year_fraction(&issue, &settlement, basis);
-            par * rate * yf
+        let months = 12 / frequency;
+        let settlement_period = coupon_period_index(settlement, first_interest, months);
+        let start = if calc_method == 0 && settlement > first_interest {
+            first_interest.max(issue)
         } else {
-            // Calculate from last coupon date to settlement
-            let prev_coupon = coupon_date_before(&settlement, &first_interest, frequency);
-            let start_date = if prev_coupon < issue {
-                issue
-            } else {
-                prev_coupon
-            };
-            let yf = year_fraction(&start_date, &settlement, basis);
-            par * rate * yf
+            issue
+        };
+
+        let accrued_interest = if basis == DayCountBasis::ActualActual {
+            // Prorate each partial coupon using its own actual period length.
+            let mut period = coupon_period_index(start, first_interest, months);
+            let mut previous = coupon_date(first_interest, -period * months);
+            let mut fraction = 0.0;
+            let token = ctx.cancellation_token();
+            while period >= settlement_period {
+                crate::engine::cancel::checkpoint(token.as_ref(), 1)?;
+                let next = coupon_date(first_interest, -(period - 1) * months);
+                let accrued_days = (settlement.min(next) - start.max(previous)).num_days();
+                fraction += accrued_days as f64 / (next - previous).num_days() as f64;
+                previous = next;
+                period -= 1;
+            }
+            par * rate / f64::from(frequency) * fraction
+        } else {
+            par * rate * year_fraction(&start, &settlement, basis)
         };
 
         Ok(CalcValue::Scalar(LiteralValue::Number(accrued_interest)))
@@ -638,29 +584,26 @@ fn calculate_price(
     frequency: i32,
     basis: DayCountBasis,
 ) -> f64 {
-    let n = coupons_remaining(settlement, maturity, frequency);
-    let coupon = 100.0 * rate / frequency as f64;
-
-    // Find previous and next coupon dates
-    let next_coupon = coupon_date_after(settlement, maturity, frequency);
-    let prev_coupon = coupon_date_before(settlement, maturity, frequency);
-
-    // Calculate fraction of period from settlement to next coupon
-    let days_to_next = days_between(settlement, &next_coupon, basis) as f64;
-    let days_in_period = days_between(&prev_coupon, &next_coupon, basis) as f64;
-
-    let dsn = if days_in_period > 0.0 {
-        days_to_next / days_in_period
-    } else {
-        0.0
+    let months = 12 / frequency;
+    let n = coupon_period_index(*settlement, *maturity, months);
+    let coupon = 100.0 * rate / f64::from(frequency);
+    let previous = coupon_date(*maturity, -n * months);
+    let next = coupon_date(*maturity, -(n - 1) * months);
+    let elapsed = f64::from(days_between(&previous, settlement, basis));
+    let period_days = match basis {
+        DayCountBasis::ActualActual => (next - previous).num_days() as f64,
+        DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
+        _ => 360.0 / f64::from(frequency),
     };
+    let accrued = coupon * (elapsed / period_days);
+    let dsn = (period_days - elapsed) / period_days;
 
     let yld_per_period = yld / frequency as f64;
 
     if n == 1 {
         // Short first period (single coupon remaining)
         // Price = (redemption + coupon) / (1 + dsn * yld_per_period) - (1 - dsn) * coupon
-        (redemption + coupon) / (1.0 + dsn * yld_per_period) - (1.0 - dsn) * coupon
+        (redemption + coupon) / (1.0 + dsn * yld_per_period) - accrued
     } else {
         // Multiple coupons remaining
         // Price = sum of discounted coupons + discounted redemption - accrued interest
@@ -678,9 +621,6 @@ fn calculate_price(
 
         // Present value of redemption
         let pv_redemption = redemption / (first_discount * discount_factor.powi(n - 1));
-
-        // Accrued interest (negative because we subtract it)
-        let accrued = (1.0 - dsn) * coupon;
 
         pv_coupons + pv_redemption - accrued
     }

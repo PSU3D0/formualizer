@@ -159,12 +159,13 @@ fn ceiling_supported_sign_fraction_zero_and_error_controls() {
         ("=CEILING(-0.0,2)", 0.),
         ("=CEILING(-0.0,-2)", 0.),
         // Retain the existing positive-number/negative-significance behavior.
-        ("=CEILING(2.5,-2)", 4.),
+        // ERROR.TYPE encodes Excel's #NUM! as 6.
+        ("=ERROR.TYPE(CEILING(2.5,-2))", 6.),
+        ("=CEILING(2,0)", 0.),
+        ("=CEILING(2,-0.0)", 0.),
     ] {
         assert_grid(formula, &[&[expected]]);
     }
-    assert_error("=CEILING(2,0)", ExcelErrorKind::Div);
-    assert_error("=CEILING(2,-0.0)", ExcelErrorKind::Div);
     assert_error("=CEILING(\"bad\",2)", ExcelErrorKind::Value);
     assert_error("=CEILING(2,\"bad\")", ExcelErrorKind::Value);
     assert_error("=CEILING(1/0,-2)", ExcelErrorKind::Div);

@@ -6,6 +6,7 @@ mod tests;
 
 use crate::args::ArgSchema;
 use crate::coercion::to_serial_strict;
+use crate::engine::cancel::{CancelToken, checkpoint};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
@@ -774,7 +775,7 @@ impl Function for RateFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
         let nper = coerce_num(&args[0])?;
         let pmt = coerce_num(&args[1])?;
@@ -795,48 +796,45 @@ impl Function for RateFn {
             0.1
         };
 
-        // Newton-Raphson iteration to find rate
+        if nper <= 0.0 || !valid_return_rate(guess) {
+            return Err(ExcelError::new_num());
+        }
+
+        let token = ctx.cancellation_token();
         let mut rate = guess;
-        let max_iter = 100;
-        let tolerance = 1e-10;
+        const TOLERANCE: f64 = 1e-10;
+        for _ in 0..100 {
+            checkpoint(token.as_ref(), 1)?;
+            let base = 1.0 + rate;
+            let type_adj = if pmt_type == 0 { 1.0 } else { base };
+            let factor_minus_one = (nper * rate.ln_1p()).exp_m1();
+            let factor = factor_minus_one + 1.0;
+            let factor_prime = nper * factor / base;
+            let (annuity, annuity_prime) = if rate.abs() < 1e-8 {
+                // Limit of ((1+r)^n - 1)/r and its derivative at r=0.
+                let slope = nper * (nper - 1.0) / 2.0;
+                (nper + slope * rate, slope)
+            } else {
+                let annuity = factor_minus_one / rate;
+                (annuity, (factor_prime - annuity) / rate)
+            };
 
-        for _ in 0..max_iter {
-            let type_adj = if pmt_type != 0 { 1.0 + rate } else { 1.0 };
-
-            if rate.abs() < 1e-10 {
-                // Special case for very small rate
-                let f = pv + pmt * nper + fv;
-                if f.abs() < tolerance {
-                    return Ok(CalcValue::Scalar(LiteralValue::Number(rate)));
-                }
-                rate = 0.01; // Nudge away from zero
-                continue;
+            let f = pv * factor + pmt * type_adj * annuity + fv;
+            let mut df = pv * factor_prime + pmt * type_adj * annuity_prime;
+            if pmt_type != 0 {
+                df += pmt * annuity;
             }
-
-            let factor = (1.0 + rate).powf(nper);
-            let f = pv * factor + pmt * type_adj * (factor - 1.0) / rate + fv;
-
-            // Derivative
-            let factor_prime = nper * (1.0 + rate).powf(nper - 1.0);
-            let df = pv * factor_prime
-                + pmt * type_adj * (factor_prime / rate - (factor - 1.0) / (rate * rate));
-
-            if df.abs() < 1e-20 {
+            if f == 0.0 {
+                return Ok(CalcValue::Scalar(LiteralValue::Number(rate)));
+            }
+            let next = rate - f / df;
+            if !valid_return_rate(next) {
                 break;
             }
-
-            let new_rate = rate - f / df;
-
-            if (new_rate - rate).abs() < tolerance {
-                return Ok(CalcValue::Scalar(LiteralValue::Number(new_rate)));
+            if (next - rate).abs() < TOLERANCE {
+                return Ok(CalcValue::Scalar(LiteralValue::Number(next)));
             }
-
-            rate = new_rate;
-
-            // Prevent rate from going too negative
-            if rate < -0.99 {
-                rate = -0.99;
-            }
+            rate = next;
         }
 
         // If we didn't converge, return error
@@ -1188,176 +1186,120 @@ impl Function for NominalFn {
     }
 }
 
-/// Compute NPV at a given rate.
-fn irr_npv(cashflows: &[f64], rate: f64) -> f64 {
-    let mut npv = 0.0;
-    for (i, &cf) in cashflows.iter().enumerate() {
-        npv += cf / (1.0 + rate).powi(i as i32);
-    }
-    npv
+const CASH_FLOW_CHECKPOINT_CELLS: usize = 4096;
+
+fn valid_return_rate(rate: f64) -> bool {
+    rate.is_finite() && rate > -1.0
 }
 
-/// Compute NPV and its derivative w.r.t. rate.
-fn irr_npv_deriv(cashflows: &[f64], rate: f64) -> (f64, f64) {
-    let mut npv = 0.0;
-    let mut d_npv = 0.0;
-    for (i, &cf) in cashflows.iter().enumerate() {
-        let factor = (1.0 + rate).powi(i as i32);
-        npv += cf / factor;
-        if i > 0 {
-            d_npv -= (i as f64) * cf / (factor * (1.0 + rate));
-        }
-    }
-    (npv, d_npv)
-}
-
-/// Solve for IRR using Newton-Raphson with Brent's method fallback.
-///
-/// Strategy:
-/// 1. Try Newton-Raphson from the user's guess (fast when it works).
-/// 2. If Newton diverges, bracket the root by scanning probe points,
-///    then use Brent's method (superlinear convergence with guaranteed
-///    bracketing) to find the root precisely.
-fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
-    const MAX_NR: usize = 100;
-    const MAX_BRENT: usize = 200;
-    const TOL: f64 = 1e-12;
-    const MACH_EPS: f64 = f64::EPSILON;
-
-    // --- Phase 1: Newton-Raphson from the given guess ---
-    let mut rate = guess;
-    for _ in 0..MAX_NR {
-        let (npv, d_npv) = irr_npv_deriv(cashflows, rate);
-        if d_npv.abs() < TOL {
-            break; // flat derivative, fall through to Brent
-        }
-        let new_rate = rate - npv / d_npv;
-        // Accept if converged and rate > -1 (pole at -1)
-        if (new_rate - rate).abs() < TOL && new_rate > -1.0 {
-            return Some(new_rate);
-        }
-        // If Newton shoots below -1 or to NaN/Inf, bail out
-        if new_rate <= -1.0 || !new_rate.is_finite() {
-            break;
-        }
-        rate = new_rate;
-    }
-
-    // --- Phase 2: Bracket the root, then apply Brent's method ---
-    // Search for a sign change in NPV across a wide range of rates.
-    let probes: &[f64] = &[
-        -0.99, -0.9, -0.5, -0.1, -0.01, 0.0, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3,
-        0.5, 1.0, 2.0, 5.0, 10.0,
-    ];
-    let mut lo = f64::NAN;
-    let mut hi = f64::NAN;
-    let mut npv_lo = f64::NAN;
-
-    for &r in probes {
-        let npv = irr_npv(cashflows, r);
-        if !npv.is_finite() {
-            continue;
-        }
-        if lo.is_nan() {
-            lo = r;
-            npv_lo = npv;
-            continue;
-        }
-        if npv_lo * npv < 0.0 {
-            hi = r;
-            break;
-        }
-        lo = r;
-        npv_lo = npv;
-    }
-
-    if hi.is_nan() {
-        return None; // no sign change found — no real IRR
-    }
-
-    // Brent's method (following scipy's brentq / Brent's zeroin algorithm).
-    // Combines inverse quadratic interpolation, secant, and bisection.
-    // xpre/xcur maintain the bracket; xblk is the contrapoint.
-    let mut xpre = lo;
-    let mut xcur = hi;
-    let mut fpre = irr_npv(cashflows, xpre);
-    let mut fcur = irr_npv(cashflows, xcur);
-
-    if fpre == 0.0 {
-        return Some(xpre);
-    }
-    if fcur == 0.0 {
-        return Some(xcur);
-    }
-
-    let mut xblk = 0.0;
-    let mut fblk = 0.0;
-    let mut spre = 0.0;
-    let mut scur = 0.0;
-
-    for _ in 0..MAX_BRENT {
-        // If xpre and xcur bracket the root, reset the contrapoint
-        if fpre * fcur < 0.0 {
-            xblk = xpre;
-            fblk = fpre;
-            spre = xcur - xpre;
-            scur = spre;
-        }
-
-        // Ensure xcur is the best approximation (|fcur| <= |fblk|)
-        if fblk.abs() < fcur.abs() {
-            xpre = xcur;
-            xcur = xblk;
-            xblk = xpre;
-            fpre = fcur;
-            fcur = fblk;
-            fblk = fpre;
-        }
-
-        let delta = (MACH_EPS * xcur.abs() + 0.5 * TOL).max(MACH_EPS);
-        let sbis = (xblk - xcur) * 0.5;
-
-        if fcur == 0.0 || sbis.abs() < delta {
-            return Some(xcur);
-        }
-
-        if spre.abs() >= delta && fcur.abs() < fpre.abs() {
-            // Try interpolation
-            let stry = if (xpre - xblk).abs() < MACH_EPS {
-                // Secant step
-                -fcur * (xcur - xpre) / (fcur - fpre)
-            } else {
-                // Inverse quadratic interpolation
-                let dpre = (fpre - fcur) / (xpre - xcur);
-                let dblk = (fblk - fcur) / (xblk - xcur);
-                -fcur * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
-            };
-
-            // Accept if step is small enough
-            if 2.0 * stry.abs() < spre.abs().min(3.0 * sbis.abs() - delta) {
-                spre = scur;
-                scur = stry;
-            } else {
-                spre = sbis;
-                scur = sbis;
+fn cash_flow_signs(values: &[f64], token: Option<&CancelToken>) -> Result<bool, ExcelError> {
+    let mut has_positive = false;
+    let mut has_negative = false;
+    for chunk in values.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+        checkpoint(token, chunk.len() as u64)?;
+        for &value in chunk {
+            has_positive |= value > 0.0;
+            has_negative |= value < 0.0;
+            if has_positive && has_negative {
+                return Ok(true);
             }
-        } else {
-            // Bisection
-            spre = sbis;
-            scur = sbis;
         }
-
-        xpre = xcur;
-        fpre = fcur;
-
-        if scur.abs() > delta {
-            xcur += scur;
-        } else {
-            xcur += if sbis > 0.0 { delta } else { -delta };
-        }
-        fcur = irr_npv(cashflows, xcur);
     }
-    Some(xcur)
+    Ok(false)
+}
+
+fn extend_cash_flows(
+    rows: &[Vec<LiteralValue>],
+    date_system: DateSystem,
+    token: Option<&CancelToken>,
+    values: &mut Vec<f64>,
+) -> Result<(), ExcelError> {
+    for row in rows {
+        for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+            checkpoint(token, chunk.len() as u64)?;
+            values.extend(
+                chunk
+                    .iter()
+                    .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn range_cash_flows(
+    range: &crate::engine::range_view::RangeView<'_>,
+    date_system: DateSystem,
+    token: Option<&CancelToken>,
+    values: &mut Vec<f64>,
+) -> Result<(), ExcelError> {
+    if let Some(error) = range.materialization_error() {
+        return Err(error);
+    }
+    range.for_each_row(&mut |row| {
+        checkpoint(token, row.len() as u64)?;
+        values.extend(
+            row.iter()
+                .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
+        );
+        Ok(())
+    })
+}
+
+/// Solve the periodic NPV equation from the user's guess. Excel returns
+/// #NUM! when its iteration diverges even if another starting rate converges.
+fn irr_solve(
+    cashflows: &[f64],
+    guess: f64,
+    token: Option<&CancelToken>,
+) -> Result<f64, ExcelError> {
+    let mut rate = guess;
+    let mut previous = None;
+    for _ in 0..20 {
+        if !valid_return_rate(rate) {
+            break;
+        }
+        let base = 1.0 + rate;
+        let mut npv = 0.0;
+        let mut derivative = 0.0;
+        let mut period = 0_i32;
+        for chunk in cashflows.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+            checkpoint(token, chunk.len() as u64)?;
+            for &value in chunk {
+                let factor = base.powi(period);
+                npv += value / factor;
+                if period > 0 {
+                    derivative -= f64::from(period) * value / (factor * base);
+                }
+                period += 1;
+            }
+        }
+        if npv == 0.0 {
+            return Ok(rate);
+        }
+        // Long schedules can have very steep discount curves. Shorten a
+        // Newton step that worsens the residual before taking a new one.
+        if let Some((prior_rate, prior_residual)) = previous
+            && (!npv.is_finite() || npv.abs() > prior_residual)
+        {
+            rate = (prior_rate + rate) / 2.0;
+            continue;
+        }
+        let next = rate - npv / derivative;
+        if !next.is_finite() {
+            break;
+        }
+        if next > -1.0 && (next - rate).abs() < 1e-12 {
+            return Ok(next);
+        }
+        previous = Some((rate, npv.abs()));
+        rate = if next <= -1.0 {
+            (rate - 1.0) / 2.0
+        } else {
+            next
+        };
+    }
+    Err(ExcelError::new_num())
 }
 
 /// Calculates periodic internal rate of return for regularly spaced cash flows.
@@ -1367,9 +1309,9 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
 /// # Remarks
 /// - Output is a rate per cash-flow period (not automatically annualized).
 /// - Cash-flow sign convention: outflows are negative and inflows are positive.
-/// - Non-numeric cells in arrays/ranges are ignored; direct scalar errors are propagated.
+/// - Non-numeric cells in arrays and ranges are ignored. A scalar first argument returns `#VALUE!`.
 /// - A callable value input returns `#CALC!`.
-/// - Returns `#NUM!` if fewer than two numeric cash flows are available, if derivative is near zero, or if iteration does not converge.
+/// - Returns `#NUM!` if cash flows lack both signs or the solver fails to converge in 20 iterations.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1426,65 +1368,33 @@ impl Function for IrrFn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
-        // Collect cash flows
+        let token = ctx.cancellation_token();
         let mut cashflows = Vec::new();
-        let val = args[0].value()?;
-        match val {
-            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                cashflows.push(n);
-                            }
-                        }
-                    }
-                }
-                other => cashflows.push(to_serial_strict(&other, date_system)?),
-            },
+        match args[0].value()? {
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+                extend_cash_flows(&rows, date_system, token.as_ref(), &mut cashflows)?;
+            }
             CalcValue::Range(range) => {
-                // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            cashflows.push(n);
-                        }
-                    }
-                }
+                range_cash_flows(&range, date_system, token.as_ref(), &mut cashflows)?;
             }
             CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
+                return Err(ExcelError::new(ExcelErrorKind::Calc)
+                    .with_message("LAMBDA value must be invoked"));
             }
+            _ => return Err(ExcelError::new_value()),
         }
 
-        if cashflows.len() < 2 {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
+        if cashflows.len() < 2 || !cash_flow_signs(&cashflows, token.as_ref())? {
+            return Err(ExcelError::new_num());
         }
-
-        // Initial guess
         let guess = if args.len() > 1 {
             coerce_num(&args[1])?
         } else {
             0.1
         };
-
-        match irr_solve(&cashflows, guess) {
-            Some(rate) => Ok(CalcValue::Scalar(LiteralValue::Number(rate))),
-            None => Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            )),
-        }
+        let rate = irr_solve(&cashflows, guess, token.as_ref())?;
+        Ok(CalcValue::Scalar(LiteralValue::Number(rate)))
     }
 }
 
@@ -1879,7 +1789,7 @@ impl Function for CumprincFn {
 /// Discounting uses an actual-day offset divided by 365 from the first provided date.
 ///
 /// # Remarks
-/// - `rate` is an annual discount rate.
+/// - `rate` is a positive annual discount rate.
 /// - Cash-flow sign convention: outflows are negative and inflows are positive.
 /// - `values` and `dates` are flattened to numeric entries; non-numeric entries are ignored.
 /// - Scalar error inputs are propagated; callable inputs return `#CALC!`.
@@ -1943,6 +1853,9 @@ impl Function for XnpvFn {
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
         let rate = coerce_num(&args[0])?;
+        if rate <= 0.0 {
+            return Err(ExcelError::new_num());
+        }
 
         // Collect values
         let mut values = Vec::new();
@@ -2048,39 +1961,109 @@ impl Function for XnpvFn {
 }
 
 /// Helper function to calculate XNPV given rate, values, and dates
-fn calculate_xnpv(rate: f64, values: &[f64], dates: &[f64]) -> f64 {
-    if values.is_empty() || dates.is_empty() {
-        return 0.0;
-    }
+fn xirr_npv(
+    rate: f64,
+    values: &[f64],
+    dates: &[f64],
+    token: Option<&CancelToken>,
+) -> Result<(f64, f64), ExcelError> {
+    let base = 1.0 + rate;
     let first_date = dates[0];
-    let mut xnpv = 0.0;
-    for (i, &value) in values.iter().enumerate() {
-        let days_from_start = dates[i] - first_date;
-        let years = days_from_start / 365.0;
-        xnpv += value / (1.0 + rate).powf(years);
+    let mut npv = 0.0;
+    let mut derivative = 0.0;
+    for (values, dates) in values
+        .chunks(CASH_FLOW_CHECKPOINT_CELLS)
+        .zip(dates.chunks(CASH_FLOW_CHECKPOINT_CELLS))
+    {
+        checkpoint(token, values.len() as u64)?;
+        for (&value, &date) in values.iter().zip(dates) {
+            let years = (date - first_date) / 365.0;
+            let discounted = value / base.powf(years);
+            npv += discounted;
+            if years != 0.0 {
+                derivative -= years * discounted / base;
+            }
+        }
     }
-    xnpv
+    Ok((npv, derivative))
 }
 
-/// Helper function to calculate the derivative of XNPV with respect to rate
-fn calculate_xnpv_derivative(rate: f64, values: &[f64], dates: &[f64]) -> f64 {
-    if values.is_empty() || dates.is_empty() {
-        return 0.0;
+fn xirr_solve(
+    values: &[f64],
+    dates: &[f64],
+    guess: f64,
+    token: Option<&CancelToken>,
+) -> Result<f64, ExcelError> {
+    if !valid_return_rate(guess) {
+        return Err(ExcelError::new_num());
     }
-    let first_date = dates[0];
-    let mut d_xnpv = 0.0;
-    for (i, &value) in values.iter().enumerate() {
-        let days_from_start = dates[i] - first_date;
-        let years = days_from_start / 365.0;
-        // d/dr [value / (1+r)^years] = -years * value / (1+r)^(years+1)
-        d_xnpv -= years * value / (1.0 + rate).powf(years + 1.0);
+    let mut rate = guess;
+    const TOLERANCE: f64 = 1e-12;
+    let mut attempts = 0..100;
+    for _ in attempts.by_ref() {
+        let (npv, derivative) = xirr_npv(rate, values, dates, token)?;
+        if npv == 0.0 {
+            return Ok(rate);
+        }
+        let next = rate - npv / derivative;
+        if !valid_return_rate(next) {
+            break;
+        }
+        if (next - rate).abs() < TOLERANCE {
+            return Ok(next);
+        }
+        rate = next;
     }
-    d_xnpv
+
+    // A valid XIRR can lie deep in the negative domain even when Newton
+    // runs away from the root at the default guess. Bracket a sign change
+    // above the pole at -1, then refine it without crossing the pole.
+    const PROBES: [f64; 13] = [
+        -0.9999, -0.999, -0.99, -0.95, -0.9, -0.75, -0.5, 0.0, 0.1, 0.25, 0.5, 1.0, 10.0,
+    ];
+    let mut previous = None;
+    for rate in PROBES {
+        attempts.next().ok_or_else(ExcelError::new_num)?;
+        let (npv, _) = xirr_npv(rate, values, dates, token)?;
+        if npv.is_nan() {
+            continue;
+        }
+        if npv == 0.0 {
+            return Ok(rate);
+        }
+        if let Some((mut lo, lo_sign)) = previous
+            && npv.signum() != lo_sign
+        {
+            let mut hi = rate;
+            for _ in attempts {
+                let mid = (lo + hi) / 2.0;
+                if hi - lo <= TOLERANCE {
+                    return Ok(mid);
+                }
+                let (value, _) = xirr_npv(mid, values, dates, token)?;
+                if value == 0.0 {
+                    return Ok(mid);
+                }
+                if value.is_nan() {
+                    return Err(ExcelError::new_num());
+                }
+                if value.signum() == lo_sign {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            break;
+        }
+        previous = Some((rate, npv.signum()));
+    }
+    Err(ExcelError::new_num())
 }
 
 /// Calculates annualized internal rate of return for irregularly dated cash flows.
 ///
-/// The solver uses Newton-Raphson on `XNPV(rate, values, dates) = 0` with day-count basis 365.
+/// The solver finds a zero of the dated present-value equation on a 365-day basis.
+/// It starts from the guessed rate and brackets a root if Newton iteration diverges.
 ///
 /// # Remarks
 /// - Output is an annualized rate.
@@ -2149,37 +2132,20 @@ impl Function for XirrFn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
+        let token = ctx.cancellation_token();
         // Collect values
         let mut values = Vec::new();
         let val = args[0].value()?;
         match val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                values.push(n);
-                            }
-                        }
-                    }
+                LiteralValue::Array(rows) => {
+                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut values)?;
                 }
                 other => values.push(to_serial_strict(&other, date_system)?),
             },
             CalcValue::Range(range) => {
-                // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            values.push(n);
-                        }
-                    }
-                }
+                range_cash_flows(&range, date_system, token.as_ref(), &mut values)?;
             }
             CalcValue::Callable(_) => {
                 return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -2195,31 +2161,13 @@ impl Function for XirrFn {
         match date_val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                dates.push(n);
-                            }
-                        }
-                    }
+                LiteralValue::Array(rows) => {
+                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut dates)?;
                 }
                 other => dates.push(to_serial_strict(&other, date_system)?),
             },
             CalcValue::Range(range) => {
-                // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            dates.push(n);
-                        }
-                    }
-                }
+                range_cash_flows(&range, date_system, token.as_ref(), &mut dates)?;
             }
             CalcValue::Callable(_) => {
                 return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -2238,54 +2186,25 @@ impl Function for XirrFn {
             ));
         }
 
-        // Check that we have at least one positive and one negative cash flow
-        let has_positive = values.iter().any(|&v| v > 0.0);
-        let has_negative = values.iter().any(|&v| v < 0.0);
-        if !has_positive || !has_negative {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
+        if !cash_flow_signs(&values, token.as_ref())? {
+            return Err(ExcelError::new_num());
+        }
+        let mut dates_vary = false;
+        for chunk in dates.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+            checkpoint(token.as_ref(), chunk.len() as u64)?;
+            dates_vary |= chunk.iter().any(|&date| date != dates[0]);
+        }
+        if !dates_vary {
+            return Err(ExcelError::new_num());
         }
 
-        // Initial guess
         let guess = if args.len() > 2 {
             coerce_num(&args[2])?
         } else {
             0.1
         };
-
-        // Newton-Raphson iteration to find XIRR
-        let mut rate = guess;
-        const MAX_ITER: i32 = 100;
-        const EPSILON: f64 = 1e-10;
-
-        for _ in 0..MAX_ITER {
-            let xnpv = calculate_xnpv(rate, &values, &dates);
-            let d_xnpv = calculate_xnpv_derivative(rate, &values, &dates);
-
-            if d_xnpv.abs() < EPSILON {
-                return Ok(CalcValue::Scalar(
-                    LiteralValue::Error(ExcelError::new_num()),
-                ));
-            }
-
-            let new_rate = rate - xnpv / d_xnpv;
-
-            if (new_rate - rate).abs() < EPSILON {
-                return Ok(CalcValue::Scalar(LiteralValue::Number(new_rate)));
-            }
-
-            rate = new_rate;
-
-            // Prevent rate from going too negative (would make (1+rate) negative)
-            if rate <= -1.0 {
-                rate = -0.99;
-            }
-        }
-
-        Ok(CalcValue::Scalar(
-            LiteralValue::Error(ExcelError::new_num()),
-        ))
+        let rate = xirr_solve(&values, &dates, guess, token.as_ref())?;
+        Ok(CalcValue::Scalar(LiteralValue::Number(rate)))
     }
 }
 

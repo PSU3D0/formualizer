@@ -741,7 +741,9 @@ impl Function for Atan2Fn {
                     "#DIV/0!",
                 )))
             } else {
-                Ok(LiteralValue::Number(y.atan2(x)))
+                Ok(LiteralValue::Number(
+                    if y == 0.0 { 0.0_f64 } else { y }.atan2(x),
+                ))
             }
         })
     }

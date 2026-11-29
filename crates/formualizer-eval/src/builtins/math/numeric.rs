@@ -929,8 +929,8 @@ pub struct CeilingFn; // CEILING(number, [significance]) legacy rounding
 ///
 /// # Remarks
 /// - If `significance` is omitted, `1` is used.
-/// - `significance = 0` returns `#DIV/0!`.
-/// - When both arguments are negative, rounds away from zero; positive significance rounds toward positive infinity.
+/// - Zero significance returns zero. A positive number with negative significance returns `#NUM!`.
+/// - Two negative arguments round away from zero. Positive significance rounds toward positive infinity.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -952,7 +952,7 @@ pub struct CeilingFn; // CEILING(number, [significance]) legacy rounding
 ///   - ROUNDUP
 /// faq:
 ///   - q: "What happens if CEILING significance is 0?"
-///     a: "It returns #DIV/0! because a zero multiple is invalid."
+///     a: "It returns zero."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: CEILING
@@ -1005,9 +1005,10 @@ impl Function for CeilingFn {
             1.0
         };
         if sig == 0.0 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::from_error_string("#DIV/0!"),
-            )));
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
+        }
+        if n > 0.0 && sig < 0.0 {
+            return Err(ExcelError::new_num());
         }
         let away_from_zero = n < 0.0 && sig < 0.0;
         sig = sig.abs();
@@ -1067,12 +1068,9 @@ pub struct CeilingMathFn; // CEILING.MATH(number,[significance],[mode])
 /// Rounds a number up to the nearest integer or multiple using `CEILING.MATH` rules.
 ///
 /// # Remarks
-/// - If `significance` is omitted (or passed as `0`), the function uses `1`.
+/// - Omitted significance defaults to 1. Zero significance returns zero.
 /// - `significance` is treated as a positive magnitude.
-/// - Negative numbers round toward positive infinity.
-///
-/// # Differences from Excel
-/// Formualizer accepts one or two arguments. Supplying Excel's third argument, `mode`, returns `#VALUE!`.
+/// - Negative numbers round toward zero by default. A nonzero `mode` rounds them away from zero.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1094,7 +1092,7 @@ pub struct CeilingMathFn; // CEILING.MATH(number,[significance],[mode])
 ///   - ROUNDUP
 /// faq:
 ///   - q: "How are negative numbers rounded?"
-///     a: "With the supported arguments, negative numbers round toward positive infinity."
+///     a: "They round toward zero with mode zero and away from zero with any nonzero mode."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: CEILING.MATH
@@ -1102,8 +1100,8 @@ pub struct CeilingMathFn; // CEILING.MATH(number,[significance],[mode])
 /// Min args: 1
 /// Max args: variadic
 /// Variadic: true
-/// Signature: CEILING.MATH(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: CEILING.MATH(arg1: number@scalar, arg2: number@scalar, arg3...: number@scalar)
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for CeilingMathFn {
@@ -1118,8 +1116,11 @@ impl Function for CeilingMathFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
-    } // allow up to 3 handled manually
+        static SCHEMA: std::sync::LazyLock<[ArgSchema; 3]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|_| ArgSchema::number_lenient_scalar())
+        });
+        &SCHEMA[..]
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -1136,15 +1137,12 @@ impl Function for CeilingMathFn {
             }
             other => coerce_num(&other)?,
         };
-        let sig = if args.len() >= 2 {
-            match args[1].value()?.into_literal() {
+        let sig = if let Some(significance) = args.get(1).filter(|arg| !arg.is_omitted()) {
+            match significance.value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => {
-                    let v = coerce_num(&other)?;
-                    if v == 0.0 { 1.0 } else { v.abs() }
-                }
+                other => coerce_num(&other)?.abs(),
             }
         } else {
             1.0
@@ -1159,7 +1157,9 @@ impl Function for CeilingMathFn {
         } else {
             false
         };
-        let result = if n >= 0.0 {
+        let result = if sig == 0.0 {
+            0.0
+        } else if n >= 0.0 {
             (n / sig).ceil() * sig
         } else if mode_nonzero {
             (n / sig).floor() * sig /* away from zero */
@@ -1176,12 +1176,12 @@ impl Function for CeilingMathFn {
 pub struct FloorFn; // FLOOR(number,[significance])
 /// Rounds a number down to the nearest multiple of a significance.
 ///
-/// This implementation defaults significance to `1` and normalizes negative significance to positive.
+/// This implementation defaults significance to `1`.
 ///
 /// # Remarks
 /// - If `significance` is omitted, `1` is used.
-/// - `significance = 0` returns `#DIV/0!`.
-/// - Negative significance is treated as its absolute value in this fallback behavior.
+/// - Zero significance returns `#DIV/0!` for a nonzero number.
+/// - A positive number with negative significance returns `#NUM!`. Two negative arguments round toward zero.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1203,7 +1203,7 @@ pub struct FloorFn; // FLOOR(number,[significance])
 ///   - ROUNDDOWN
 /// faq:
 ///   - q: "Why does FLOOR move negative values farther from zero?"
-///     a: "FLOOR rounds down to a lower multiple, which is more negative for negative inputs."
+///     a: "With positive significance, FLOOR rounds toward negative infinity."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: FLOOR
@@ -1245,7 +1245,7 @@ impl Function for FloorFn {
             }
             other => coerce_num(&other)?,
         };
-        let mut sig = if args.len() == 2 {
+        let sig = if args.len() == 2 {
             match args[1].value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1255,13 +1255,16 @@ impl Function for FloorFn {
         } else {
             1.0
         };
+        if n == 0.0 && sig == 0.0 {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
+        }
+        if n > 0.0 && sig < 0.0 {
+            return Err(ExcelError::new_num());
+        }
         if sig == 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::from_error_string("#DIV/0!"),
             )));
-        }
-        if sig < 0.0 {
-            sig = sig.abs();
         }
         let k = (n / sig).floor();
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
@@ -1275,12 +1278,9 @@ pub struct FloorMathFn; // FLOOR.MATH(number,[significance],[mode])
 /// Rounds a number down to the nearest integer or multiple using `FLOOR.MATH` rules.
 ///
 /// # Remarks
-/// - If `significance` is omitted (or passed as `0`), the function uses `1`.
+/// - Omitted significance defaults to 1. Zero significance returns zero.
 /// - `significance` is treated as a positive magnitude.
-/// - Negative numbers round away from zero.
-///
-/// # Differences from Excel
-/// Formualizer accepts one or two arguments. Supplying Excel's third argument, `mode`, returns `#VALUE!`.
+/// - Negative numbers round away from zero by default. A nonzero `mode` rounds them toward zero.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1302,7 +1302,7 @@ pub struct FloorMathFn; // FLOOR.MATH(number,[significance],[mode])
 ///   - ROUNDDOWN
 /// faq:
 ///   - q: "How are negative numbers rounded?"
-///     a: "With the supported arguments, negative numbers round away from zero."
+///     a: "They round away from zero with mode zero and toward zero with any nonzero mode."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: FLOOR.MATH
@@ -1310,8 +1310,8 @@ pub struct FloorMathFn; // FLOOR.MATH(number,[significance],[mode])
 /// Min args: 1
 /// Max args: variadic
 /// Variadic: true
-/// Signature: FLOOR.MATH(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: FLOOR.MATH(arg1: number@scalar, arg2: number@scalar, arg3...: number@scalar)
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for FloorMathFn {
@@ -1326,7 +1326,10 @@ impl Function for FloorMathFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        static SCHEMA: std::sync::LazyLock<[ArgSchema; 3]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|_| ArgSchema::number_lenient_scalar())
+        });
+        &SCHEMA[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
@@ -1344,15 +1347,12 @@ impl Function for FloorMathFn {
             }
             other => coerce_num(&other)?,
         };
-        let sig = if args.len() >= 2 {
-            match args[1].value()?.into_literal() {
+        let sig = if let Some(significance) = args.get(1).filter(|arg| !arg.is_omitted()) {
+            match significance.value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => {
-                    let v = coerce_num(&other)?;
-                    if v == 0.0 { 1.0 } else { v.abs() }
-                }
+                other => coerce_num(&other)?.abs(),
             }
         } else {
             1.0
@@ -1367,7 +1367,9 @@ impl Function for FloorMathFn {
         } else {
             false
         };
-        let result = if n >= 0.0 {
+        let result = if sig == 0.0 {
+            0.0
+        } else if n >= 0.0 {
             (n / sig).floor() * sig
         } else if mode_nonzero {
             (n / sig).ceil() * sig
@@ -1461,7 +1463,8 @@ pub struct PowerFn; // POWER(number, power)
 ///
 /// # Remarks
 /// - Equivalent to exponentiation (`base^exponent`).
-/// - Negative bases with fractional exponents return `#NUM!`.
+/// - Zero raised to zero returns `#NUM!`.
+/// - Negative bases allow fractional exponents equal to the reciprocal of an odd integer.
 /// - Errors are propagated.
 ///
 /// # Examples
@@ -1484,7 +1487,7 @@ pub struct PowerFn; // POWER(number, power)
 ///   - LN
 /// faq:
 ///   - q: "Why can POWER return #NUM! for negative bases?"
-///     a: "Negative bases with fractional exponents are rejected to avoid complex-number results."
+///     a: "A fractional exponent on a negative base must describe a real odd root."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: POWER
@@ -1702,9 +1705,8 @@ pub struct LogFn; // LOG(number,[base]) default base 10
 ///
 /// # Remarks
 /// - If `base` is omitted, base 10 is used.
-/// - `number` must be positive.
-/// - `base` must be positive and not equal to 1.
-/// - Invalid domains return `#NUM!`.
+/// - A nonpositive number or base returns `#NUM!`.
+/// - Base 1 returns `#DIV/0!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1726,7 +1728,7 @@ pub struct LogFn; // LOG(number,[base]) default base 10
 ///   - EXP
 /// faq:
 ///   - q: "Which base values are invalid for LOG?"
-///     a: "Base must be positive and not equal to 1; otherwise LOG returns #NUM!."
+///     a: "A nonpositive base returns #NUM!. Base 1 returns #DIV/0!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: LOG
@@ -1778,10 +1780,13 @@ impl Function for LogFn {
         } else {
             10.0
         };
-        if n <= 0.0 || base <= 0.0 || (base - 1.0).abs() < 1e-12 {
+        if n <= 0.0 || base <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
+        }
+        if base == 1.0 {
+            return Err(ExcelError::from_error_string("#DIV/0!"));
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             n.log(base),
