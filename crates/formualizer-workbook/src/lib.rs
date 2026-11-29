@@ -73,8 +73,8 @@ pub use builtins::{ensure_builtins_loaded, register_function_dynamic, try_load_b
 pub use cache_recalculate::recalculate_xlsx_file;
 #[cfg(feature = "xlsx-recalc")]
 pub use cache_recalculate::{
-    ExternalLinkPolicy, XlsxRecalculateLimits, XlsxRecalculateOptions, XlsxRecalculateProfile,
-    XlsxRecalculateResult, recalculate_xlsx_bytes,
+    ExternalLinkPolicy, LegacyFormulaEvidence, XlsxRecalculateLimits, XlsxRecalculateOptions,
+    XlsxRecalculateProfile, XlsxRecalculateResult, recalculate_xlsx_bytes,
 };
 pub use error::{CalculationDeferredReason, IoError, with_cell_context};
 #[cfg(any(feature = "umya", feature = "xlsx-recalc"))]

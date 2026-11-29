@@ -73,3 +73,37 @@ fn rows_and_cells_without_addresses_take_their_place_from_order() {
     assert!(xml.contains("<c><f>A1*3</f><v>6</v></c>"), "{xml}");
     assert!(xml.contains("<c><f>B1+1</f><v>7</v></c>"), "{xml}");
 }
+
+#[test]
+fn legacy_formula_evidence_always_reads_every_formula_as_excel_does() {
+    // No calc chain, as from a template writer: B2 =IFERROR(A1:A2,0) is a
+    // legacy formula to Excel, which intersects A1:A2 with row 2.
+    let source = package(
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>5</v></c><c r=\"B2\"><f>IFERROR(A1:A2,0)</f><v>0</v></c></row>",
+        false,
+    );
+    let options = XlsxRecalculateOptions {
+        legacy_formulas: formualizer_workbook::LegacyFormulaEvidence::Always,
+        ..Default::default()
+    };
+    let out = recalculate_xlsx_bytes(&source, options).unwrap();
+    assert_eq!(
+        values(&out.bytes).get_value((1, 1)),
+        Some(&Data::Float(5.0))
+    );
+}
+
+#[test]
+fn without_legacy_evidence_the_same_formula_is_read_as_dynamic() {
+    let source = package(
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>5</v></c><c r=\"B2\"><f>IFERROR(A1:A2,0)</f><v>0</v></c></row>",
+        false,
+    );
+    let out = recalculate_xlsx_bytes(&source, XlsxRecalculateOptions::default()).unwrap();
+    // Read as a dynamic formula, the result is the whole of A1:A2 and the
+    // single cell keeps its top-left value.
+    assert_eq!(
+        values(&out.bytes).get_value((1, 1)),
+        Some(&Data::Float(1.0))
+    );
+}

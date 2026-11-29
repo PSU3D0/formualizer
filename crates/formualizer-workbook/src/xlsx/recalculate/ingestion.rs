@@ -31,13 +31,17 @@ pub(super) fn ingest_source<'a>(
     //   metadata (`xl/metadata.xml`), dynamic-array formulas carry `cm`, so every
     //   ordinary non-array, non-`cm` formula uses Excel-compatible legacy implicit
     //   intersection even without `xl/calcChain.xml`.
+    // - Under `LegacyFormulaEvidence::Always`, likewise for every package: a
+    //   workbook from a writer that keeps neither a calc chain nor dynamic-array
+    //   metadata is read as Excel reads such a file.
     // - Otherwise, preserve the calc-chain / shared-family evidence rule so
     //   unadorned agent/openpyxl workbooks without `XLDAPR` metadata keep dynamic
     //   spilling.
-    let lower_all_ordinary = options.profile == crate::XlsxRecalculateProfile::Workbook
-        && metadata
-            .as_ref()
-            .is_some_and(dynamic_metadata::DynamicMetadata::has_xldapr);
+    let lower_all_ordinary = options.legacy_formulas == crate::LegacyFormulaEvidence::Always
+        || (options.profile == crate::XlsxRecalculateProfile::Workbook
+            && metadata
+                .as_ref()
+                .is_some_and(dynamic_metadata::DynamicMetadata::has_xldapr));
     let calc_chain = if !lower_all_ordinary
         && legacy_intersection::needs_calc_chain(&plans, options)?
     {
