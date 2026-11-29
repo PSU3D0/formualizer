@@ -14685,7 +14685,7 @@
     "maxArgs": 1,
     "minArgs": 1,
     "name": "AREAS",
-    "noindex": false,
+    "noindex": true,
     "registrationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
     "shortSummary": "Reference for the AREAS function.",
     "signature": "=AREAS(reference)",
