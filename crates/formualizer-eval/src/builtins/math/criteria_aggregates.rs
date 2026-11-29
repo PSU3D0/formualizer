@@ -376,6 +376,59 @@ fn eval_if_family<'a, 'b>(
     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(out)))
 }
 
+/// The rows and columns a range argument was written with; `None` on an axis a
+/// whole column or row leaves open, or where the size is not known.
+pub(crate) type WrittenShape = (Option<usize>, Option<usize>);
+
+/// A whole column (or row) as a name holds it: Excel's full grid.
+const WHOLE_AXIS: (usize, usize) = (1_048_576, 16_384);
+
+pub(crate) fn written_shape(
+    arg: &ArgumentHandle<'_, '_>,
+    view: Option<&crate::engine::range_view::RangeView<'_>>,
+) -> WrittenShape {
+    use formualizer_parse::parser::ReferenceType;
+    let span = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.abs_diff(b) as usize + 1),
+        _ => None,
+    };
+    let open = |n: usize, whole: usize| (n < whole).then_some(n);
+    match arg.as_reference_or_eval() {
+        Ok(ReferenceType::Cell { .. }) => (Some(1), Some(1)),
+        Ok(ReferenceType::Range {
+            start_row,
+            end_row,
+            start_col,
+            end_col,
+            ..
+        }) => (span(start_row, end_row), span(start_col, end_col)),
+        Ok(ReferenceType::NamedRange(name)) => match arg.named_range_dims(&name) {
+            Some((rows, cols)) => (
+                open(rows as usize, WHOLE_AXIS.0),
+                open(cols as usize, WHOLE_AXIS.1),
+            ),
+            None => (None, None),
+        },
+        // An array or computed range has the size it has; a plain value has
+        // no size to compare.
+        Err(_) => view.map_or((None, None), |v| {
+            let (r, c) = v.dims();
+            (Some(r), Some(c))
+        }),
+        Ok(_) => (None, None),
+    }
+}
+
+/// Whether two arguments differ in size on an axis both of them fix.
+pub(crate) fn shapes_differ(shapes: &[WrittenShape]) -> bool {
+    shapes.iter().enumerate().any(|(i, a)| {
+        shapes[i + 1..].iter().any(|b| {
+            matches!((a.0, b.0), (Some(x), Some(y)) if x != y)
+                || matches!((a.1, b.1), (Some(x), Some(y)) if x != y)
+        })
+    })
+}
+
 /// One aggregate for one predicate per criteria pair (`preds`, in argument
 /// order; a criterion's parse error is reported where the walk reaches it).
 fn eval_if_core<'a, 'b>(
@@ -390,6 +443,9 @@ fn eval_if_core<'a, 'b>(
     let mut sum_scalar: Option<LiteralValue> = None;
     let mut crit_specs = Vec::new();
     let mut logical_count_cells = None;
+    // Dimensions of every range argument of a multi-criteria call, which Excel
+    // requires to be equal.
+    let mut ifs_dims: Vec<WrittenShape> = Vec::new();
 
     macro_rules! resolve_range_or_scalar {
         ($arg:expr) => {
@@ -458,6 +514,7 @@ fn eval_if_core<'a, 'b>(
             }
             for (k, i) in (0..args.len()).step_by(2).enumerate() {
                 let (mut rv, mut val) = resolve_range_or_scalar!(&args[i]);
+                ifs_dims.push(written_shape(&args[i], rv.as_ref()));
 
                 // Broadcast semantics: treat 1x1 criteria ranges as scalar criteria.
                 if let Some(ref view) = rv {
@@ -481,8 +538,10 @@ fn eval_if_core<'a, 'b>(
                 )));
             }
             (sum_view, sum_scalar) = resolve_range_or_scalar!(&args[0]);
+            ifs_dims.push(written_shape(&args[0], sum_view.as_ref()));
             for (k, i) in (1..args.len()).step_by(2).enumerate() {
                 let (mut rv, mut val) = resolve_range_or_scalar!(&args[i]);
+                ifs_dims.push(written_shape(&args[i], rv.as_ref()));
 
                 // Broadcast semantics: treat 1x1 criteria ranges as scalar criteria.
                 if let Some(ref view) = rv {
@@ -497,6 +556,16 @@ fn eval_if_core<'a, 'b>(
                 crit_specs.push((rv, pred, val));
             }
         }
+    }
+
+    // SUMIFS, COUNTIFS and AVERAGEIFS need every range the same size
+    // (`SUMIFS(C1:C3,B1:B2,"a")` and `SUMIFS(C1:C3,B1,"a")` are #VALUE!);
+    // only SUMIF resizes its sum range to the criteria range.
+    if multi && shapes_differ(&ifs_dims) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value()
+                .with_message("Criteria ranges and the target range differ in size"),
+        )));
     }
 
     // Determine union dimensions
@@ -2429,7 +2498,7 @@ mod tests {
     }
 
     #[test]
-    fn sumifs_mismatched_ranges_now_pad_with_empty() {
+    fn sumifs_mismatched_ranges_are_value_error() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumIfsFn));
         let ctx = interp(&wb);
         // sum_range: 2x2
@@ -2451,17 +2520,15 @@ mod tests {
             ArgumentHandle::new(&crit, &ctx),
         ];
         let f = ctx.context.get_function("", "SUMIFS").unwrap();
-        // With padding, sum_range gets padded with empties for row 3
-        // Rows 1-2 match criteria (all 1s), row 3 has empties which don't match =1
-        // So we sum: 1 + 2 + 3 + 4 = 10
-        assert_eq!(
-            f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(10.0)
-        );
+        // Excel: ranges of different sizes are #VALUE!.
+        assert!(matches!(
+            f.dispatch(&args, &ctx.function_context(None)).unwrap().into_literal(),
+            LiteralValue::Error(e) if e.kind == formualizer_common::ExcelErrorKind::Value
+        ));
     }
 
     #[test]
-    fn countifs_mismatched_ranges_pad_and_broadcast() {
+    fn countifs_mismatched_ranges_are_value_error() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(CountIfsFn));
         let ctx = interp(&wb);
         // criteria_range1: 2x1 -> [1,1]
@@ -2486,15 +2553,15 @@ mod tests {
             ArgumentHandle::new(&c2, &ctx),
         ];
         let f = ctx.context.get_function("", "COUNTIFS").unwrap();
-        // Union rows = 3; row3 has r1=Empty (padded), which doesn't match =1; expect 2
-        assert_eq!(
-            f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(2.0)
-        );
+        // Excel: ranges of different sizes are #VALUE!.
+        assert!(matches!(
+            f.dispatch(&args, &ctx.function_context(None)).unwrap().into_literal(),
+            LiteralValue::Error(e) if e.kind == formualizer_common::ExcelErrorKind::Value
+        ));
     }
 
     #[test]
-    fn averageifs_mismatched_ranges_pad() {
+    fn averageifs_mismatched_ranges_are_value_error() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AverageIfsFn));
         let ctx = interp(&wb);
         // avg_range: 2x1 -> [10,20]
@@ -2515,11 +2582,11 @@ mod tests {
             ArgumentHandle::new(&c1, &ctx),
         ];
         let f = ctx.context.get_function("", "AVERAGEIFS").unwrap();
-        // Only first two rows match; expect (10+20)/2 = 15
-        assert_eq!(
-            f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(15.0)
-        );
+        // Excel: ranges of different sizes are #VALUE!.
+        assert!(matches!(
+            f.dispatch(&args, &ctx.function_context(None)).unwrap().into_literal(),
+            LiteralValue::Error(e) if e.kind == formualizer_common::ExcelErrorKind::Value
+        ));
     }
 
     #[test]

@@ -2364,6 +2364,26 @@ fn eval_maxminifs<'a, 'b>(
         predicates.push(pred);
     }
 
+    // Every criteria range must be the target range's size, as in Excel.
+    let shapes: Vec<_> = std::iter::once(
+        crate::builtins::math::criteria_aggregates::written_shape(&args[0], Some(&target_view)),
+    )
+    .chain(
+        (1..args.len())
+            .step_by(2)
+            .zip(&criteria_ranges)
+            .map(|(i, view)| {
+                crate::builtins::math::criteria_aggregates::written_shape(&args[i], view.as_ref())
+            }),
+    )
+    .collect();
+    if crate::builtins::math::criteria_aggregates::shapes_differ(&shapes) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value()
+                .with_message("Criteria ranges and the target range differ in size"),
+        )));
+    }
+
     // Iterate through all cells and find max/min where all criteria match
     let mut result: Option<f64> = None;
 

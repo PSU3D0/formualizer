@@ -457,6 +457,25 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         self.interp.context.date_system()
     }
 
+    /// Rows and columns of the cell or range the defined name `name` refers to.
+    pub(crate) fn named_range_dims(&self, name: &str) -> Option<(u32, u32)> {
+        match self
+            .interp
+            .context
+            .named_reference(name, self.interp.current_sheet())?
+        {
+            ReferenceType::Cell { .. } => Some((1, 1)),
+            ReferenceType::Range {
+                start_row: Some(sr),
+                start_col: Some(sc),
+                end_row: Some(er),
+                end_col: Some(ec),
+                ..
+            } => Some((er.abs_diff(sr) + 1, ec.abs_diff(sc) + 1)),
+            _ => None,
+        }
+    }
+
     /// Returns whether this handle represents an explicitly omitted argument slot.
     ///
     /// This is false for absent arguments, explicit empty text, and blank references.

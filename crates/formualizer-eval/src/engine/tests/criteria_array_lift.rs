@@ -319,8 +319,8 @@ fn distinct_count_idiom_over_a_long_column() {
     assert!(close(&got, &n(1_000.0)), "{got:?}");
 }
 
-/// A criteria range narrower than another in the same formula: its masks for the wider
-/// columns must not read the cells beside it.
+/// A criteria range narrower than another in the same formula is #VALUE!, as in Excel:
+/// no mask is read beside it.
 #[test]
 fn criteria_masks_stay_inside_their_range() {
     let mut e = Engine::new(TestWorkbook::default(), EvalConfig::default());
@@ -332,8 +332,12 @@ fn criteria_masks_stay_inside_their_range() {
     e.set_cell_formula("Sheet1", 3, 2, parse("=SUMIFS(A1:C1,A1:B1,1)").unwrap())
         .unwrap();
     e.evaluate_all().unwrap();
-    assert_eq!(e.get_cell_value("Sheet1", 3, 1), Some(n(2.0)));
-    assert_eq!(e.get_cell_value("Sheet1", 3, 2), Some(n(2.0)));
+    for col in [1, 2] {
+        assert!(matches!(
+            e.get_cell_value("Sheet1", 3, col),
+            Some(LiteralValue::Error(err)) if err.kind == formualizer_common::ExcelErrorKind::Value
+        ));
+    }
 }
 
 /// Over a range along a row, COUNTIF and SUMIF give the sum of what they give over each of its
