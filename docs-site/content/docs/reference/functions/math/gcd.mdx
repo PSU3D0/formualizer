@@ -1,10 +1,10 @@
 ---
 title: "GCD"
 seoTitle: "GCD function: formula syntax and examples"
-description: "Returns the greatest common divisor of one or two integers. =GCD(number1, [number2])"
+description: "Returns the greatest common divisor of integers supplied as values or ranges. =GCD(number1, [number2], ...)"
 ---
 
-Returns the greatest common divisor of one or two integers.
+Returns the greatest common divisor of integers supplied as values or ranges.
 
 `GCD` truncates each argument toward zero before calculating the divisor.
 
@@ -12,21 +12,19 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Syntax
 
-`=GCD(number1, [number2])`
+`=GCD(number1, [number2], ...)`
 
 ## Arguments
 
 | Argument | Type | Required | Default |
 | --- | --- | --- | --- |
-| `number1` | number | Required | — |
-| `number2` | number | Optional | — |
+| `number1` | any (range) | Required | — |
+| `number2` | any (range) | Optional | — |
 
-## Differences from Excel
-
-Formualizer accepts at most two arguments. Excel accepts up to 255.
+Accepts a variable number of arguments. Minimum: 1.
 
 ## Remarks
- - Inputs must be between `0` and `9.99999999e9` after truncation, or `#NUM!` is returned.
+ - Inputs must be non-negative and less than `2^53` after truncation, or `#NUM!` is returned.
  - Any argument error propagates immediately.
 
 ## Error cases
@@ -36,8 +34,8 @@ Formualizer accepts at most two arguments. Excel accepts up to 255.
 ## Examples
 
 <FunctionExample
-  title={"Compute the result for two positive integers with common factors."}
-  formula={"=GCD(18,24)"}
+  title={"Compute the result for three integers supplied as an array and a scalar."}
+  formula={"=GCD({18,24},72)"}
   grid={{}}
   expected={"6"}
 />

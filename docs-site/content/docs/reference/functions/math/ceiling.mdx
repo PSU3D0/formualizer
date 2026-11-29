@@ -27,11 +27,11 @@ Formualizer defaults the significance to 1 if it is omitted. Excel requires it.
 
 ## Remarks
  - If `significance` is omitted, `1` is used.
- - When both arguments are negative, rounds away from zero; positive significance rounds toward positive infinity.
+ - Two negative arguments round away from zero. Positive significance rounds toward positive infinity.
 
 ## Error cases
 
- - `significance = 0` returns `#DIV/0!`.
+ - Zero significance returns zero. A positive number with negative significance returns `#NUM!`.
 
 ## Examples
 
@@ -86,7 +86,7 @@ Formualizer defaults the significance to 1 if it is omitted. Excel requires it.
 ## FAQ
 
 ### What happens if CEILING significance is 0?
-It returns #DIV/0! because a zero multiple is invalid.
+It returns zero.
 
 ## Implementation
 

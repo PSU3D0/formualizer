@@ -6,7 +6,7 @@ description: "Returns the fractional-day serial for a time built from hour, minu
 
 Returns the fractional-day serial for a time built from hour, minute, and second.
 
-`TIME` normalizes overflowing and negative components by wrapping across day boundaries.
+`TIME` wraps positive overflow across day boundaries and rejects a negative total.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 

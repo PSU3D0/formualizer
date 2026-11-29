@@ -1,10 +1,10 @@
 ---
 title: "LCM"
 seoTitle: "LCM function: formula syntax and examples"
-description: "Returns the least common multiple of one or two integers. =LCM(number1, [number2])"
+description: "Excel returns #NUM! when the least common multiple reaches 2^53. Returns the least common multiple of integers supplied as values or ranges. LCM"
 ---
 
-Returns the least common multiple of one or two integers.
+Excel returns #NUM! when the least common multiple reaches 2^53. Returns the least common multiple of integers supplied as values or ranges.
 
 `LCM` truncates fractional arguments toward zero and combines values iteratively.
 
@@ -12,18 +12,16 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Syntax
 
-`=LCM(number1, [number2])`
+`=LCM(number1, [number2], ...)`
 
 ## Arguments
 
 | Argument | Type | Required | Default |
 | --- | --- | --- | --- |
-| `number1` | number | Required | — |
-| `number2` | number | Optional | — |
+| `number1` | any (range) | Required | — |
+| `number2` | any (range) | Optional | — |
 
-## Differences from Excel
-
-Formualizer accepts at most two arguments. Excel accepts up to 255.
+Accepts a variable number of arguments. Minimum: 1.
 
 ## Remarks
  - Inputs must be non-negative and within the supported Excel-compatible range.
@@ -33,8 +31,8 @@ Formualizer accepts at most two arguments. Excel accepts up to 255.
 ## Examples
 
 <FunctionExample
-  title={"Compute the result for two positive integers with common factors."}
-  formula={"=LCM(18,24)"}
+  title={"Compute the result for three integers supplied as an array and a scalar."}
+  formula={"=LCM({18,24},72)"}
   grid={{}}
   expected={"72"}
 />

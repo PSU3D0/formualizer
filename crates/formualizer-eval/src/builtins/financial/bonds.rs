@@ -188,6 +188,43 @@ fn coupon_period_index(date: NaiveDate, anchor: NaiveDate, months: i32) -> i32 {
     periods + i32::from(coupon_date(anchor, -periods * months) > date)
 }
 
+/// Returns accrued interest for a coupon-bearing security.
+///
+/// `ACCRINT` calculates interest up to `settlement`. With basis 1, each partial
+/// coupon uses its actual period length.
+///
+/// # Remarks
+/// - Date inputs are spreadsheet serial dates. `settlement` must be after `issue`.
+/// - `rate` is the annual coupon rate as a decimal and `par` is the principal amount. Both must be positive.
+/// - `frequency` must be `1` (annual), `2` (semiannual), or `4` (quarterly).
+/// - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
+/// - A zero `calc_method` accrues from `first_interest` when settlement follows it. Otherwise accrual starts at `issue`.
+/// - Return value is in the same currency units as `par` and is positive for valid positive inputs.
+///
+/// # Examples
+///
+/// ```yaml,sandbox
+/// title: "Accrue from issue date (default calc_method)"
+/// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,7,1), 0.06, 1000, 2, 0)"
+/// expected: 30
+/// ```
+///
+/// ```yaml,sandbox
+/// title: "Accrue from first interest (calc_method = 0)"
+/// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2025,10,1), 0.08, 1000, 2, 0, 0)"
+/// expected: 100
+/// ```
+/// ```yaml,docs
+/// related:
+///   - ACCRINTM
+///   - PRICE
+///   - YIELD
+/// faq:
+///   - q: "When does `calc_method` change the result?"
+///     a: "With zero, accrual starts at first interest when settlement follows it. Otherwise accrual starts at issue."
+///   - q: "Which inputs return `#NUM!`?"
+///     a: "Invalid `basis`, non-positive `rate`/`par`, unsupported `frequency`, or `settlement <= issue` return `#NUM!`."
+/// ```
 #[derive(Debug)]
 pub struct AccrintFn;
 

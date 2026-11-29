@@ -4310,7 +4310,7 @@
     "shortSummary": "Returns accrued interest for a coupon-bearing security.",
     "signature": "=ACCRINT(issue, first_interest, settlement, rate, par, frequency, [basis], [calc_method])",
     "typeName": "AccrintFn",
-    "uniqueShare": 0.6805555555555556,
+    "uniqueShare": 0.7125,
     "variadic": false
   },
   "financial/accrintm": {
@@ -5174,7 +5174,7 @@
     "shortSummary": "Calculates periodic internal rate of return for regularly spaced cash flows.",
     "signature": "=IRR(values, [guess])",
     "typeName": "IrrFn",
-    "uniqueShare": 0.6596638655462185,
+    "uniqueShare": 0.7094017094017094,
     "variadic": false
   },
   "financial/ispmt": {
@@ -5312,7 +5312,7 @@
     "shortSummary": "Calculates modified internal rate of return with separate finance and reinvest rates.",
     "signature": "=MIRR(values, finance_rate, reinvest_rate)",
     "typeName": "MirrFn",
-    "uniqueShare": 0.6650717703349283,
+    "uniqueShare": 0.7272727272727273,
     "variadic": false
   },
   "financial/nominal": {
@@ -6528,7 +6528,7 @@
     "shortSummary": "Calculates annualized internal rate of return for irregularly dated cash flows.",
     "signature": "=XIRR(values, dates, [guess])",
     "typeName": "XirrFn",
-    "uniqueShare": 0.7424242424242424,
+    "uniqueShare": 0.7605633802816901,
     "variadic": false
   },
   "financial/xnpv": {
@@ -6590,7 +6590,7 @@
     "shortSummary": "Calculates annualized net present value for irregularly dated cash flows.",
     "signature": "=XNPV(rate, values, dates)",
     "typeName": "XnpvFn",
-    "uniqueShare": 0.7116279069767442,
+    "uniqueShare": 0.7339055793991416,
     "variadic": false
   },
   "financial/yield": {
@@ -10966,11 +10966,11 @@
     "shortSummary": "Rounds a number up to the nearest multiple of a significance.",
     "signature": "=CEILING(number, significance)",
     "typeName": "CeilingFn",
-    "uniqueShare": 0.34104046242774566,
+    "uniqueShare": 0.3333333333333333,
     "variadic": false
   },
   "math/ceiling-math": {
-    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -10999,6 +10999,20 @@
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
@@ -11006,15 +11020,15 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
-    "maxArgs": 2,
+    "maxArgs": 3,
     "minArgs": 1,
     "name": "CEILING.MATH",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Rounds a number up to the nearest integer or multiple using `CEILING.MATH` rules.",
-    "signature": "=CEILING.MATH(number, [significance])",
+    "signature": "=CEILING.MATH(number, [significance], [mode])",
     "typeName": "CeilingMathFn",
-    "uniqueShare": 0.1724137931034483,
+    "uniqueShare": 0.25882352941176473,
     "variadic": false
   },
   "math/ceiling-precise": {
@@ -11925,11 +11939,11 @@
     "shortSummary": "Rounds a number down to the nearest multiple of a significance.",
     "signature": "=FLOOR(number, significance)",
     "typeName": "FloorFn",
-    "uniqueShare": 0.3837837837837838,
+    "uniqueShare": 0.35555555555555557,
     "variadic": false
   },
   "math/floor-math": {
-    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; significance{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -11958,6 +11972,20 @@
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
@@ -11965,15 +11993,15 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
-    "maxArgs": 2,
+    "maxArgs": 3,
     "minArgs": 1,
     "name": "FLOOR.MATH",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Rounds a number down to the nearest integer or multiple using `FLOOR.MATH` rules.",
-    "signature": "=FLOOR.MATH(number, [significance])",
+    "signature": "=FLOOR.MATH(number, [significance], [mode])",
     "typeName": "FloorMathFn",
-    "uniqueShare": 0.1724137931034483,
+    "uniqueShare": 0.25882352941176473,
     "variadic": false
   },
   "math/floor-precise": {
@@ -12025,35 +12053,35 @@
     "variadic": false
   },
   "math/gcd": {
-    "argSchema": "number1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; number2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; number2{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number1",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number2",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
@@ -12061,16 +12089,16 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "maxArgs": 2,
+    "maxArgs": null,
     "minArgs": 1,
     "name": "GCD",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "shortSummary": "Returns the greatest common divisor of one or two integers.",
-    "signature": "=GCD(number1, [number2])",
+    "shortSummary": "Returns the greatest common divisor of integers supplied as values or ranges.",
+    "signature": "=GCD(number1, [number2], ...)",
     "typeName": "GcdFn",
-    "uniqueShare": 0.423728813559322,
-    "variadic": false
+    "uniqueShare": 0.4438202247191011,
+    "variadic": true
   },
   "math/int": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -12155,35 +12183,35 @@
     "variadic": false
   },
   "math/lcm": {
-    "argSchema": "number1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; number2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "number1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; number2{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number1",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "number2",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
@@ -12191,16 +12219,16 @@
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "maxArgs": 2,
+    "maxArgs": null,
     "minArgs": 1,
     "name": "LCM",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "shortSummary": "Returns the least common multiple of one or two integers.",
-    "signature": "=LCM(number1, [number2])",
+    "shortSummary": "Excel returns #NUM! when the least common multiple reaches 2^53. Returns the least common multiple of integers supplied as values or ranges.",
+    "signature": "=LCM(number1, [number2], ...)",
     "typeName": "LcmFn",
-    "uniqueShare": 0.44565217391304346,
-    "variadic": false
+    "uniqueShare": 0.484375,
+    "variadic": true
   },
   "math/ln": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -12281,7 +12309,7 @@
     "shortSummary": "Returns the logarithm of a number for a specified base.",
     "signature": "=LOG(number, [base])",
     "typeName": "LogFn",
-    "uniqueShare": 0.6538461538461539,
+    "uniqueShare": 0.6136363636363636,
     "variadic": false
   },
   "math/log10": {
@@ -12708,7 +12736,7 @@
     "shortSummary": "Raises a base number to a specified power.",
     "signature": "=POWER(number, power)",
     "typeName": "PowerFn",
-    "uniqueShare": 0.6058394160583942,
+    "uniqueShare": 0.64,
     "variadic": false
   },
   "math/quotient": {
