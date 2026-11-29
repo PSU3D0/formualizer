@@ -140,6 +140,22 @@ pub(crate) enum SemanticReference<'a> {
     Unsupported(&'a ReferenceType),
 }
 
+pub(crate) fn three_dimensional_sheets(reference: &ReferenceType) -> Option<[&str; 2]> {
+    match reference {
+        ReferenceType::Cell3D {
+            sheet_first,
+            sheet_last,
+            ..
+        }
+        | ReferenceType::Range3D {
+            sheet_first,
+            sheet_last,
+            ..
+        } => Some([sheet_first, sheet_last]),
+        _ => None,
+    }
+}
+
 pub(crate) fn classify(reference: &ReferenceType) -> SemanticReference<'_> {
     match reference {
         ReferenceType::Cell {

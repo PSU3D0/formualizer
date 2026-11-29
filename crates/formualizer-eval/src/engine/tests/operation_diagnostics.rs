@@ -81,12 +81,12 @@ fn recalc_contract_diagnostics_registered_partial_modes_report_at_leaf() {
     ]);
     e.evaluate_all().unwrap();
     let report = e.operation_diagnostics().unwrap().unwrap();
-    assert_eq!(report.logical_cell_reason_count, 3, "{report:?}");
+    assert_eq!(report.logical_cell_reason_count, 2, "{report:?}");
     for root in &report.roots {
         assert!(
             matches!(root.operation.as_ref(),
             crate::operation_diagnostics::UnavailableOperation::UnimplementedFunction { name }
-            if name == "AGGREGATE" || name == "INDIRECT"),
+            if name == "INDIRECT"),
             "{root:?}"
         );
     }

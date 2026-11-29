@@ -32,6 +32,10 @@ pub struct DataStore {
 }
 
 impl DataStore {
+    pub(crate) fn has_three_dimensional_refs(&self) -> bool {
+        self.asts.has_three_dimensional_refs()
+    }
+
     pub fn new() -> Self {
         Self {
             scalars: ScalarArena::new(),
