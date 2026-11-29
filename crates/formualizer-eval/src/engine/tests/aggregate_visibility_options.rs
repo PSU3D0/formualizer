@@ -109,7 +109,7 @@ fn aggregate_options_apply_hidden_and_error_policies() {
 }
 
 #[test]
-fn aggregate_phase1_unsupported_paths_surface_expected_errors() {
+fn aggregate_median_and_invalid_option() {
     let mut engine = Engine::new(TestWorkbook::new(), arrow_eval_config());
 
     engine
@@ -129,7 +129,7 @@ fn aggregate_phase1_unsupported_paths_surface_expected_errors() {
     engine.evaluate_all().unwrap();
 
     assert_num(engine.get_cell_value("Sheet1", 1, 1), 10.0);
-    assert_error_kind(engine.get_cell_value("Sheet1", 1, 2), ExcelErrorKind::NImpl);
+    assert_num(engine.get_cell_value("Sheet1", 1, 2), 10.0);
     assert_error_kind(engine.get_cell_value("Sheet1", 1, 3), ExcelErrorKind::Value);
 }
 
@@ -186,5 +186,49 @@ fn aggregate_all_phase1_function_and_option_codes_match_matrix() {
             assert_num(engine.get_cell_value("Sheet1", 1, verify_col), expected);
             verify_col += 1;
         }
+    }
+}
+
+#[test]
+fn aggregate_order_statistics_share_visibility_error_and_nested_policies() {
+    let mut engine = Engine::new(TestWorkbook::new(), arrow_eval_config());
+    for (i, value) in [10, 20, 20, 40].into_iter().enumerate() {
+        engine
+            .set_cell_value("Sheet1", i as u32 + 1, 1, LiteralValue::Int(value))
+            .unwrap();
+    }
+    for (row, formula) in [
+        (5, "=SUBTOTAL(9,A1:A4)"),
+        (6, "=AGGREGATE(9,4,A1:A4)"),
+        (7, "=1/0"),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", row, 1, parse(formula).unwrap())
+            .unwrap();
+    }
+    engine
+        .set_row_hidden("Sheet1", 4, true, RowVisibilitySource::Manual)
+        .unwrap();
+    let cases = [
+        ("=AGGREGATE(12,2,A1:A7)", 20.0),
+        ("=AGGREGATE(12,6,A1:A7)", 30.0),
+        ("=AGGREGATE(13,3,A1:A7)", 20.0),
+        ("=AGGREGATE(14,3,A1:A7,1)", 20.0),
+        ("=AGGREGATE(14,7,A1:A7,2)", 90.0),
+        ("=AGGREGATE(15,2,A1:A7,2)", 20.0),
+        ("=AGGREGATE(16,2,A1:A7,0.75)", 25.0),
+        ("=AGGREGATE(17,2,A1:A7,3)", 25.0),
+        ("=AGGREGATE(18,2,A1:A7,0.75)", 35.0),
+        ("=AGGREGATE(19,2,A1:A7,3)", 35.0),
+        ("=AGGREGATE(14,6,A1:A4*2,1)", 80.0),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        engine
+            .set_cell_formula("Sheet1", i as u32 + 1, 2, parse(formula).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    for (i, (_, expected)) in cases.into_iter().enumerate() {
+        assert_num(engine.get_cell_value("Sheet1", i as u32 + 1, 2), expected);
     }
 }

@@ -32,7 +32,7 @@ use formualizer_macros::func_caps;
 mod legacy;
 mod regression;
 
-fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
+pub(crate) fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
         crate::traits::CalcValue::Scalar(v) | crate::traits::CalcValue::AnnotatedScalar(v, _) => v,
         crate::traits::CalcValue::Range(rv) => rv.get_cell(0, 0),
@@ -135,7 +135,7 @@ fn cmp_f64_nan_last(a: &f64, b: &f64) -> std::cmp::Ordering {
 }
 
 /// k-th order statistic (0-based, ascending). Reorders `nums` in place.
-fn nth_smallest(nums: &mut [f64], k: usize) -> f64 {
+pub(crate) fn nth_smallest(nums: &mut [f64], k: usize) -> f64 {
     let (_, kth, _) = nums.select_nth_unstable_by(k, cmp_f64_nan_last);
     *kth
 }
@@ -159,7 +159,7 @@ fn adjacent_smallest(nums: &mut [f64], k: usize) -> (f64, f64) {
 /// the ascending order needs at most the two adjacent order statistics
 /// around the rank. The interpolation formula is unchanged from the old
 /// full-sort implementation.
-fn percentile_inc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
+pub(crate) fn percentile_inc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
     if nums.is_empty() {
         return Err(ExcelError::new_num());
     }
@@ -185,7 +185,7 @@ fn percentile_inc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
 /// PERCENTILE.EXC over unsorted data (reorders `nums`); (n+1) rank basis,
 /// invalid when rank < 1 or > n. Same selection strategy as
 /// [`percentile_inc`]; interpolation formula unchanged.
-fn percentile_exc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
+pub(crate) fn percentile_exc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
     if nums.is_empty() {
         return Err(ExcelError::new_num());
     }
@@ -207,6 +207,20 @@ fn percentile_exc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError> {
     let lo_idx = (lo as usize) - 1;
     let (lo_v, hi_v) = adjacent_smallest(nums, lo_idx);
     Ok(lo_v + (hi_v - lo_v) * frac)
+}
+
+pub(crate) fn median(nums: &mut [f64]) -> Result<f64, ExcelError> {
+    let n = nums.len();
+    if n == 0 {
+        return Err(ExcelError::new_num());
+    }
+    let mid = n / 2;
+    if n % 2 == 1 {
+        Ok(nth_smallest(nums, mid))
+    } else {
+        let (lo, hi) = adjacent_smallest(nums, mid - 1);
+        Ok((lo + hi) / 2.0)
+    }
 }
 
 /// Returns the rank position of a number within a data set, with ties sharing the same rank.
@@ -288,7 +302,11 @@ impl Function for RankEqFn {
                 ExcelError::new_na(),
             )));
         }
-        let target = match coerce_num(&args[0].value()?.into_literal()) {
+        let t0 = args[0].value()?.into_literal();
+        if let LiteralValue::Error(error) = t0 {
+            return Err(error);
+        }
+        let target = match coerce_num(&t0) {
             Ok(n) => n,
             Err(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -405,6 +423,9 @@ impl Function for RankAvgFn {
             )));
         }
         let t0 = scalar_like_value(&args[0])?;
+        if let LiteralValue::Error(error) = t0 {
+            return Err(error);
+        }
         let target = match coerce_num(&t0) {
             Ok(n) => n,
             Err(_) => {
@@ -719,21 +740,9 @@ impl Function for MEDIAN {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut nums = collect_numeric_stats(args)?;
-        if nums.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-        // Middle one/two order statistics: quickselect instead of full sort.
-        let n = nums.len();
-        let mid = n / 2;
-        let med = if n % 2 == 1 {
-            nth_smallest(&mut nums, mid)
-        } else {
-            let (lo, hi) = adjacent_smallest(&mut nums, mid - 1);
-            (lo + hi) / 2.0
-        };
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(med)))
+        Ok(crate::traits::CalcValue::Scalar(
+            median(&mut nums).map_or_else(LiteralValue::Error, LiteralValue::Number),
+        ))
     }
 }
 
@@ -1167,41 +1176,39 @@ impl Function for ModeSingleFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut nums = collect_numeric_stats(args)?;
-        if nums.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        nums.sort_by(cmp_f64_nan_last);
-        let mut best_val = nums[0];
-        let mut best_cnt = 1usize;
-        let mut cur_val = nums[0];
-        let mut cur_cnt = 1usize;
-        for &v in &nums[1..] {
-            if (v - cur_val).abs() < 1e-12 {
-                cur_cnt += 1;
-            } else {
-                if cur_cnt > best_cnt {
-                    best_cnt = cur_cnt;
-                    best_val = cur_val;
-                }
-                cur_val = v;
-                cur_cnt = 1;
-            }
-        }
-        if cur_cnt > best_cnt {
-            best_cnt = cur_cnt;
-            best_val = cur_val;
-        }
-        if best_cnt <= 1 {
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )))
+        Ok(crate::traits::CalcValue::Scalar(
+            mode_single(&mut nums).map_or_else(LiteralValue::Error, LiteralValue::Number),
+        ))
+    }
+}
+
+pub(crate) fn mode_single(nums: &mut [f64]) -> Result<f64, ExcelError> {
+    if nums.is_empty() {
+        return Err(ExcelError::new_na());
+    }
+    nums.sort_by(cmp_f64_nan_last);
+    let mut best_val = nums[0];
+    let mut best_cnt = 1;
+    let mut cur_val = nums[0];
+    let mut cur_cnt = 1;
+    for &value in &nums[1..] {
+        if (value - cur_val).abs() < 1e-12 {
+            cur_cnt += 1;
         } else {
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                best_val,
-            )))
+            if cur_cnt > best_cnt {
+                best_cnt = cur_cnt;
+                best_val = cur_val;
+            }
+            cur_val = value;
+            cur_cnt = 1;
         }
+    }
+    if cur_cnt > best_cnt {
+        Ok(cur_val)
+    } else if best_cnt > 1 {
+        Ok(best_val)
+    } else {
+        Err(ExcelError::new_na())
     }
 }
 
@@ -2319,49 +2326,20 @@ fn eval_maxminifs<'a, 'b>(
         )));
     }
 
-    // Get target range
-    let target_view = match args[0].range_view() {
-        Ok(v) => v,
-        Err(_) => {
-            // Single value case - if criteria match, return that value
-            let target_val = args[0].value()?.into_literal();
-            if let LiteralValue::Error(e) = target_val {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            // Check all criteria against empty/scalar
-            let mut all_match = true;
-            for i in (1..args.len()).step_by(2) {
-                let crit_val = args[i].value()?.into_literal();
-                let pred = crate::args::parse_criteria_for(
-                    &args[i + 1].value()?.into_literal(),
-                    date_system,
-                )?;
-                if !criteria_match_for(&pred, &crit_val, date_system) {
-                    all_match = false;
-                    break;
-                }
-            }
-            if all_match {
-                return match coerce_num(&target_val) {
-                    Ok(n) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n))),
-                    Err(_) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0))),
-                };
-            }
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
-        }
-    };
+    use crate::builtins::math::criteria_aggregates::criteria_range_dims;
 
+    let target_view = args[0].range_view_or_scalar()?;
+    let expected = criteria_range_dims(&args[0], Some(&target_view));
     let (rows, cols) = target_view.dims();
-
-    // Parse all criteria
-    let mut criteria_ranges = Vec::new();
-    let mut predicates = Vec::new();
-    for i in (1..args.len()).step_by(2) {
-        let crit_view = args[i].range_view().ok();
-        let pred =
-            crate::args::parse_criteria_for(&args[i + 1].value()?.into_literal(), date_system)?;
-        criteria_ranges.push(crit_view);
-        predicates.push(pred);
+    let mut criteria = Vec::new();
+    for pair in args[1..].as_chunks::<2>().0 {
+        let view = pair[0].range_view_or_scalar()?;
+        if criteria_range_dims(&pair[0], Some(&view)) != expected {
+            return Err(ExcelError::new_value());
+        }
+        let predicate =
+            crate::args::parse_criteria_for(&pair[1].value()?.into_literal(), date_system)?;
+        criteria.push((view, predicate));
     }
 
     // Iterate through all cells and find max/min where all criteria match
@@ -2369,27 +2347,10 @@ fn eval_maxminifs<'a, 'b>(
 
     for r in 0..rows {
         for c in 0..cols {
-            // Check all criteria
-            let mut all_match = true;
-            for (crit_idx, pred) in predicates.iter().enumerate() {
-                let crit_val = match &criteria_ranges[crit_idx] {
-                    Some(view) => {
-                        let (cr, cc) = view.dims();
-                        if r < cr && c < cc {
-                            view.get_cell(r, c)
-                        } else {
-                            LiteralValue::Empty
-                        }
-                    }
-                    None => LiteralValue::Empty,
-                };
-                if !criteria_match_for(pred, &crit_val, date_system) {
-                    all_match = false;
-                    break;
-                }
-            }
-
-            if all_match {
+            if criteria
+                .iter()
+                .all(|(view, pred)| criteria_match_for(pred, &view.get_cell(r, c), date_system))
+            {
                 let target_val = target_view.get_cell(r, c);
                 match target_val {
                     LiteralValue::Error(e) => {
@@ -6437,14 +6398,7 @@ impl Function for ForecastLinearFn {
         // args[0] = x value to forecast
         // args[1] = known_y's
         // args[2] = known_x's
-        let x = match coerce_num(&scalar_like_value(&args[0])?) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-        };
+        let x = coerce_num(&scalar_like_value(&args[0])?)?;
 
         let (y_vals, x_vals) = match collect_pairs(&args[1], &args[2]) {
             Ok(v) => v,
@@ -8064,8 +8018,8 @@ impl Function for ChisqTestFn {
             )));
         }
 
-        // P-value = 1 - CHISQ.DIST(chi_sq, df, TRUE) = right-tail probability
-        let p = 1.0 - chisq_cdf(chi_sq, df);
+        // Compute the right tail directly to retain precision for small p-values.
+        let p = legacy::gamma_q(df / 2.0, chi_sq / 2.0);
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(p)))
     }

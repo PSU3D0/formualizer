@@ -186,6 +186,50 @@ fn resolve_reference_bounds<'b>(
 }
 
 #[derive(Debug)]
+struct AreasFn;
+
+impl Function for AreasFn {
+    fn name(&self) -> &'static str {
+        "AREAS"
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        &crate::builtins::utils::ARG_ANY_ONE
+    }
+
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        self.eval(args, ctx)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.len() != 1 {
+            return Err(ExcelError::new_value());
+        }
+        let count = if let Some(areas) = args[0].operator_areas() {
+            areas?.len()
+        } else {
+            args[0].as_reference_or_eval()?;
+            1
+        };
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            count as f64,
+        )))
+    }
+}
+
+#[derive(Debug)]
 pub struct IndexFn;
 
 impl IndexFn {
@@ -198,6 +242,20 @@ impl IndexFn {
             | crate::traits::CalcValue::Scalar(LiteralValue::Array(_)) => Ok(None),
             value => position_argument(&value.into_literal()).map(Some),
         }
+    }
+
+    fn area_argument(args: &[ArgumentHandle<'_, '_>]) -> Result<usize, ExcelError> {
+        if args.len() > 4 {
+            return Err(ExcelError::new_value());
+        }
+        let Some(area) = args.get(3).filter(|area| !area.is_omitted()) else {
+            return Ok(0);
+        };
+        let value = position_argument(&area.value()?.into_literal())?;
+        value
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
     }
 
     fn bounded_dimensions(base: &ReferenceType) -> Option<(u32, u32)> {
@@ -271,6 +329,7 @@ impl IndexFn {
             None
         };
 
+        let base = crate::reference::bounded_whole_axis(&base, None).unwrap_or(base);
         let (sheet, sr, sc, er, ec) = match resolve_reference_bounds(ctx, &base) {
             Ok(Some(bounds)) => bounds,
             // A name bound to a value rather than a sheet region: let `eval`
@@ -487,6 +546,9 @@ impl Function for IndexFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.first().is_some_and(|arg| arg.has_reference_operator()) || args.len() == 4 {
+            return self.eval(args, ctx);
+        }
         if let Some(value) = Self::precise_dispatch(self, args, ctx) {
             return Ok(value);
         }
@@ -500,6 +562,27 @@ impl Function for IndexFn {
     ) -> Option<Result<ReferenceType, ExcelError>> {
         if args.len() < 2 {
             return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
+        }
+        if let Some(areas) = args[0].operator_areas() {
+            let base = (|| {
+                let areas = areas?;
+                let area = Self::area_argument(args)?;
+                areas
+                    .into_iter()
+                    .nth(area)
+                    .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
+            })();
+            return match base {
+                Ok(base) => Self::reference_from_base(args, ctx, base),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        if args.len() == 4 {
+            match Self::area_argument(args) {
+                Ok(0) => {}
+                Ok(_) => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
+                Err(error) => return Some(Err(error)),
+            }
         }
         let base = match args[0].resolve_reference_or_value() {
             Ok(FunctionResolution::Reference(reference)) => reference,
@@ -1559,6 +1642,7 @@ fn hyperlink_text<'a, 'b>(
 }
 
 pub fn register_builtins() {
+    crate::function_registry::register_builtin(std::sync::Arc::new(AreasFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(IndexFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(OffsetFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(IndirectFn));

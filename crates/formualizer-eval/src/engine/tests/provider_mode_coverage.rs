@@ -246,12 +246,7 @@ fn provider_mode_aggregate_validation_precedes_report() {
                 14..=19 => ",1",
                 _ => "",
             };
-            exercised(
-                &format!("=AGGREGATE({function},{option},C1:C3{k})"),
-                &[Op::UnimplementedFunction {
-                    name: "AGGREGATE".into(),
-                }],
-            );
+            exercised(&format!("=AGGREGATE({function},{option},C1:C3{k})"), &[]);
         }
         for option in ["8", "-1", "0.5", "1/0"] {
             check(&format!("=AGGREGATE({function},{option},C1:C3,1)"), &[]);
@@ -753,12 +748,7 @@ fn provider_mode_review_aggregate_domains_and_errors() {
         "=AGGREGATE(19,0,C1:C3,2)",
         "=AGGREGATE(14,6,{1;1/0;2},1)",
     ] {
-        exercised(
-            formula,
-            &[Op::UnimplementedFunction {
-                name: "AGGREGATE".into(),
-            }],
-        );
+        exercised(formula, &[]);
     }
 }
 
@@ -775,9 +765,9 @@ fn provider_mode_review_indirect_reference_arity() {
 }
 
 #[test]
-fn provider_mode_review_aggregate_uncertainty_and_error_kinds() {
+fn provider_mode_review_aggregate_coercion_and_error_kinds() {
     for formula in ["=AGGREGATE(12,0,\"5\")", "=AGGREGATE(14,0,C1:C3,{1,2})"] {
-        exercised(formula, &[unknown("AGGREGATE", "data_or_k_domain")]);
+        exercised(formula, &[]);
     }
     for (formula, kind) in [
         (

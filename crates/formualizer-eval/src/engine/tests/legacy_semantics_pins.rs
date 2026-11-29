@@ -45,13 +45,13 @@ fn three_d_engine() -> Engine<TestWorkbook> {
 }
 
 /// OQ-S1-1: a row insert on a member sheet leaves 3-D reference text as is.
-/// 3-D references are not evaluated today (`#N/IMPL!`).
+/// The fixed coordinate on the edited sheet reads its new value.
 #[test]
 fn oq_s1_1_three_d_reference_text_ignores_member_row_insert() {
     let mut engine = three_d_engine();
     assert_eq!(
-        error_kind(engine.get_cell_value("Sheet4", 1, 1)),
-        ExcelErrorKind::NImpl
+        engine.get_cell_value("Sheet4", 1, 1),
+        Some(LiteralValue::Number(3.0))
     );
     engine.insert_rows("Sheet2", 1, 1).unwrap();
     engine.evaluate_all().unwrap();
@@ -60,8 +60,8 @@ fn oq_s1_1_three_d_reference_text_ignores_member_row_insert() {
         "=SUM(Sheet1:Sheet3!A5)"
     );
     assert_eq!(
-        error_kind(engine.get_cell_value("Sheet4", 1, 1)),
-        ExcelErrorKind::NImpl
+        engine.get_cell_value("Sheet4", 1, 1),
+        Some(LiteralValue::Number(2.0))
     );
 }
 
@@ -80,7 +80,7 @@ fn oq_3d_1_endpoint_sheet_delete_keeps_three_d_text() {
         );
         assert_eq!(
             error_kind(engine.get_cell_value("Sheet4", 1, 1)),
-            ExcelErrorKind::NImpl,
+            ExcelErrorKind::Ref,
             "{endpoint}"
         );
     }

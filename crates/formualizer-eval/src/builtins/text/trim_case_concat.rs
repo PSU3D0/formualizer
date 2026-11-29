@@ -194,12 +194,23 @@ impl Function for TrimFn {
     }
 }
 
+// Excel uses one-to-one case mappings, leaving characters whose mappings
+// expand to multiple code points unchanged.
+fn single_case_mapping(original: char, mut mapping: impl Iterator<Item = char>) -> char {
+    let mapped = mapping.next().unwrap_or(original);
+    if mapping.next().is_some() {
+        original
+    } else {
+        mapped
+    }
+}
+
 #[derive(Debug)]
 pub struct UpperFn;
 /// Converts text to uppercase.
 ///
 /// # Remarks
-/// - Uses ASCII uppercasing semantics in this implementation.
+/// - Uses single-character Unicode uppercase mappings.
 /// - Numbers and booleans are first converted to text.
 /// - Errors are propagated unchanged.
 ///
@@ -224,7 +235,7 @@ pub struct UpperFn;
 ///   - EXACT
 /// faq:
 ///   - q: "Is uppercasing fully Unicode-aware?"
-///     a: "This implementation uses ASCII uppercasing semantics, so non-ASCII case rules are limited."
+///     a: "Accented letters are uppercased, and letters such as ß with multi-character uppercase mappings are preserved."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: UPPER
@@ -253,7 +264,10 @@ impl Function for UpperFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?.to_ascii_uppercase(),
+            to_text(&args[0])?
+                .chars()
+                .map(|ch| single_case_mapping(ch, ch.to_uppercase()))
+                .collect(),
         )))
     }
 }
@@ -262,7 +276,7 @@ pub struct LowerFn;
 /// Converts text to lowercase.
 ///
 /// # Remarks
-/// - Uses ASCII lowercasing semantics in this implementation.
+/// - Uses single-character Unicode lowercase mappings.
 /// - Numbers and booleans are first converted to text.
 /// - Errors are propagated unchanged.
 ///
@@ -316,16 +330,19 @@ impl Function for LowerFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?.to_ascii_lowercase(),
+            to_text(&args[0])?
+                .chars()
+                .map(|ch| single_case_mapping(ch, ch.to_lowercase()))
+                .collect(),
         )))
     }
 }
 #[derive(Debug)]
 pub struct ProperFn;
-/// Capitalizes the first letter of each alphanumeric word.
+/// Capitalizes the first letter of each word.
 ///
 /// # Remarks
-/// - Word boundaries are reset by non-alphanumeric characters.
+/// - Word boundaries are reset by non-letter characters.
 /// - Internal letters in each word are lowercased.
 /// - Non-text inputs are coerced to text.
 /// - Errors are propagated unchanged.
@@ -351,7 +368,7 @@ pub struct ProperFn;
 ///   - TRIM
 /// faq:
 ///   - q: "How are word boundaries determined?"
-///     a: "Any non-alphanumeric character starts a new word boundary for capitalization."
+///     a: "Any non-letter character starts a new word boundary for capitalization."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: PROPER
@@ -383,21 +400,12 @@ impl Function for ProperFn {
         let mut out = String::new();
         let mut new_word = true;
         for ch in s.chars() {
-            if ch.is_alphanumeric() {
-                if new_word {
-                    for c in ch.to_uppercase() {
-                        out.push(c);
-                    }
-                } else {
-                    for c in ch.to_lowercase() {
-                        out.push(c);
-                    }
-                }
-                new_word = false;
+            out.push(if new_word {
+                single_case_mapping(ch, ch.to_uppercase())
             } else {
-                out.push(ch);
-                new_word = true;
-            }
+                single_case_mapping(ch, ch.to_lowercase())
+            });
+            new_word = !ch.is_alphabetic();
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
     }

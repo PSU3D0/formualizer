@@ -25,24 +25,20 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 The complex tangent is sin(z) / cos(z). It is undefined at the zeros of cos(z), which occur at π/2 plus integer multiples of π.
 
-## Differences from Excel
-
-The raw Formualizer text can contain more significant digits than Excel’s complex-number text. The examples round each coefficient to 15 significant digits for display.
-
 ## Examples
 
 <FunctionExample
   title={"Divide the complex sine of 3 + 4i by its cosine."}
   formula={"=IMTAN(\"3+4i\")"}
   grid={{}}
-  expected={"-0.000187346204629488+0.999355987381473i"}
+  expected={"-0.000187346204629478+0.999355987381473i"}
 />
 
 <FunctionExample
   title={"Reflect the input to flip the imaginary sign of the tangent."}
   formula={"=IMTAN(\"3-4j\")"}
   grid={{}}
-  expected={"-0.000187346204629488-0.999355987381473j"}
+  expected={"-0.000187346204629478-0.999355987381473j"}
 />
 
 <FunctionExample

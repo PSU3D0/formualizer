@@ -569,7 +569,7 @@ fn out_of_range_metadata_type_and_block_indexes_are_rejected() {
 }
 
 #[test]
-fn legacy_cse_is_admitted_but_data_tables_are_rejected() {
+fn legacy_cse_requires_its_own_extent() {
     let bytes = pack(&edit(
         producer(),
         SHEET,
@@ -582,20 +582,6 @@ fn legacy_cse_is_admitted_but_data_tables_are_rejected() {
             .binding
             .is_none()
     );
-    let table = edit(
-        producer(),
-        SHEET,
-        C2_ANCHOR,
-        "<c r=\"C2\"><f t=\"dataTable\" ref=\"C2:C4\" dt2D=\"0\" dtr=\"0\" r1=\"B1\"/><v>1</v></c>",
-    );
-    rejects(&table, "data-table");
-    let marked_table = edit(
-        producer(),
-        SHEET,
-        C2_ANCHOR,
-        "<c r=\"C2\" cm=\"1\"><f t=\"dataTable\" ref=\"C2:C4\" dt2D=\"0\" dtr=\"0\" r1=\"B1\"/><v>1</v></c>",
-    );
-    rejects(&marked_table, "data-table");
     rejects(
         &edit(
             producer(),
@@ -623,6 +609,35 @@ fn legacy_cse_is_admitted_but_data_tables_are_rejected() {
         ),
         "non-shared formula extent",
     );
+}
+
+#[test]
+fn data_tables_have_distinct_source_ownership_from_arrays() {
+    // The frozen strict scanner oracle predates data-table admission.
+    super::scan_differential::exclusive(|| {
+        let table = edit(
+            producer(),
+            SHEET,
+            C2_ANCHOR,
+            "<c r=\"C2\"><f t=\"dataTable\" ref=\"C2:C4\" dt2D=\"0\" dtr=\"0\" r1=\"B1\"/><v>1</v></c>",
+        );
+        let data = pack(&table);
+        let admitted = admit_source(&data, &XlsxRecalculateOptions::default()).unwrap();
+        assert!(!admitted.plans[0].ownership.anchors.contains_key(&(2, 3)));
+        assert!(
+            admitted.plans[0]
+                .cells
+                .iter()
+                .any(|cell| cell.data_table_ref().is_some())
+        );
+        let marked_table = edit(
+            producer(),
+            SHEET,
+            C2_ANCHOR,
+            "<c r=\"C2\" cm=\"1\"><f t=\"dataTable\" ref=\"C2:C4\" dt2D=\"0\" dtr=\"0\" r1=\"B1\"/><v>1</v></c>",
+        );
+        rejects(&marked_table, "non-dynamic-array cell");
+    });
 }
 
 #[test]

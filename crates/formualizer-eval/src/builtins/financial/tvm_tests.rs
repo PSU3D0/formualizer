@@ -45,6 +45,24 @@ fn periodic_and_dated_returns_have_distinct_convergence() {
     );
 }
 
+#[test]
+fn xirr_rounds_a_unique_solution_consistently_across_guesses() {
+    let flows = [-1000.0, 250.0, 300.0, 350.0, 400.0];
+    let dates = [45658.0, 45748.0, 45839.0, 45931.0, 46023.0];
+    for guess in [0.1, 0.2] {
+        let actual = xirr_solve(&flows, &dates, guess, None).unwrap();
+        assert!((actual - 0.4922218382358551).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn xirr_uses_guess_to_select_among_multiple_solutions() {
+    let flows = [-100.0, 230.0, -132.0];
+    let dates = [0.0, 365.0, 730.0];
+    close(xirr_solve(&flows, &dates, 0.05, None).unwrap(), 0.1);
+    close(xirr_solve(&flows, &dates, 0.25, None).unwrap(), 0.2);
+}
+
 fn evaluate_slice(name: &str, values: &[f64]) -> LiteralValue {
     let wb = TestWorkbook::new()
         .with_function(Arc::new(PmtFn))

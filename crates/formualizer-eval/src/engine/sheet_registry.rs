@@ -122,6 +122,70 @@ impl SheetRegistry {
         Some(a.abs_diff(b) + 1)
     }
 
+    /// Expand a 3D reference in workbook order, preserving each area's coordinates.
+    pub(crate) fn reference_areas(
+        &self,
+        reference: &formualizer_parse::parser::ReferenceType,
+    ) -> Result<Vec<formualizer_parse::parser::ReferenceType>, ExcelError> {
+        use formualizer_parse::parser::ReferenceType;
+        let Some([first, last]) = crate::engine::refs::three_dimensional_sheets(reference) else {
+            return Ok(vec![reference.clone()]);
+        };
+        let id = |name: &str| {
+            self.get_id(name).ok_or_else(|| {
+                ExcelError::new(ExcelErrorKind::Ref)
+                    .with_message(format!("Sheet not found: {name}"))
+            })
+        };
+        let (first, last) = (id(first)?, id(last)?);
+        Ok((first.min(last)..=first.max(last))
+            .filter_map(|id| {
+                let name = self.name(id);
+                if name.is_empty() {
+                    return None;
+                }
+                let sheet = Some(name.to_owned());
+                Some(match reference {
+                    ReferenceType::Cell3D {
+                        row,
+                        col,
+                        row_abs,
+                        col_abs,
+                        ..
+                    } => ReferenceType::Cell {
+                        sheet,
+                        row: *row,
+                        col: *col,
+                        row_abs: *row_abs,
+                        col_abs: *col_abs,
+                    },
+                    ReferenceType::Range3D {
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        start_row_abs,
+                        start_col_abs,
+                        end_row_abs,
+                        end_col_abs,
+                        ..
+                    } => ReferenceType::Range {
+                        sheet,
+                        start_row: *start_row,
+                        start_col: *start_col,
+                        end_row: *end_row,
+                        end_col: *end_col,
+                        start_row_abs: *start_row_abs,
+                        start_col_abs: *start_col_abs,
+                        end_row_abs: *end_row_abs,
+                        end_col_abs: *end_col_abs,
+                    },
+                    _ => unreachable!("reference has sheet endpoints"),
+                })
+            })
+            .collect())
+    }
+
     /// Get all sheet IDs and names (excluding removed sheets)
     pub fn all_sheets(&self) -> Vec<(SheetId, String)> {
         self.name_by_id

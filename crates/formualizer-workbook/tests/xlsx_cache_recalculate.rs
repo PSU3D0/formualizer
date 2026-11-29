@@ -644,22 +644,26 @@ fn workbook_partial_invalidates_caught_gap_and_dependent_caches() {
 }
 
 #[test]
-fn workbook_partial_data_table_preserves_descriptor_and_independent_result() {
+fn workbook_data_table_preserves_descriptor_and_independent_result() {
     use formualizer_workbook::SourceCalculationCoverage;
-    let input = pack(&parts(
-        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/><v>123</v></c><c r=\"C1\"><f>SUM(B1:B2)</f><v>999</v></c><c r=\"D1\"><f>2+2</f><v>0</v></c></row><row r=\"2\"><c r=\"B2\"><v>456</v></c></row>",
-    ));
-    assert!(recalculate_xlsx_bytes(&input, Default::default()).is_err());
-    let out = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
-    let xml = member(&out.bytes, SHEET);
-    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
-    assert!(xml.contains("<f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/>"));
-    assert!(
-        !xml.contains("123") && !xml.contains("456") && !xml.contains("999"),
-        "{xml}"
-    );
-    assert!(xml.contains("<c r=\"D1\"><f>2+2</f><v>4</v></c>"));
-    assert_eq!(out.caches_invalidated, 3);
+    let input = pack(&parts(concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>99</v></c><c r="C1"><f>SUM(B2:B3)</f><v>999</v></c><c r="D1"><f>2+2</f><v>0</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><f t="dataTable" ref="B2:B3" r1="A1"/><v>123</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>5</v></c><c r="B3"><v>456</v></c></row>"#,
+    )));
+    for options in [
+        XlsxRecalculateOptions::default(),
+        XlsxRecalculateOptions::workbook(),
+    ] {
+        let out = recalculate_xlsx_bytes(&input, options).unwrap();
+        let xml = member(&out.bytes, SHEET);
+        assert_eq!(out.coverage, SourceCalculationCoverage::Complete);
+        assert!(xml.contains(r#"<f t="dataTable" ref="B2:B3" r1="A1"/><v>6</v>"#));
+        assert!(xml.contains(r#"<c r="B3"><v>10</v></c>"#));
+        assert!(xml.contains(r#"<c r="C1"><f>SUM(B2:B3)</f><v>16</v></c>"#));
+        assert!(xml.contains(r#"<c r="D1"><f>2+2</f><v>4</v></c>"#));
+        assert_eq!(out.caches_invalidated, 0);
+    }
 }
 
 #[test]
@@ -683,19 +687,21 @@ fn workbook_partial_uses_executed_roots_and_published_error_totals() {
     );
     assert!(out.summary.unknown_functions.is_empty());
     assert_eq!(out.operation_diagnostics.logical_cell_reason_count, 0);
-    let input = pack(&parts(
-        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/><v>123</v></c><c r=\"C1\"><f>IF(B2=456,GAP_STALE(1),42)</f><v>999</v></c><c r=\"D1\"><f>1/0</f><v>0</v></c></row><row r=\"2\"><c r=\"B2\"><v>456</v></c></row>",
-    ));
+    let input = pack(&parts(concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f></c><c r="C1"><f>IF(B3=456,GAP_STALE(1),42)</f><v>999</v></c><c r="D1"><f>1/0</f><v>0</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="dataTable" ref="B2:B3" r1="A1"/><v>123</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>456</v></c></row>"#,
+    )));
     let out = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
-    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
+    assert_eq!(out.coverage, SourceCalculationCoverage::Complete);
     assert_eq!(
         out.operation_diagnostics.logical_cell_reason_count, 0,
         "saved generated cache must not select GAP_STALE"
     );
-    assert_eq!(out.operation_diagnostics.source_regions, 1);
+    assert_eq!(out.operation_diagnostics.source_regions, 0);
     assert_eq!(
-        out.summary.evaluated, 2,
-        "synthetic data-table sentinel is not a source calculation"
+        out.summary.evaluated, 4,
+        "the generated data-table child is not a separate serialized formula"
     );
     assert_eq!(
         out.summary.errors, 1,
@@ -786,6 +792,37 @@ fn workbook_partial_internal_cycle_and_zero_sample_scope_are_truthful() {
 /// #570: loops that never execute recalculate. `CELL("filename",A1)` in A1
 /// reads no value, and A4 reads B4 only through an `IF` branch not taken.
 /// Under `Static` both loops were #CIRC!, which has no cache encoding.
+#[test]
+fn workbook_publishes_proven_formula_errors_alongside_an_unrelated_cycle() {
+    use formualizer_workbook::SourceCalculationCoverage;
+    let mut input = parts(concat!(
+        r#"<row r="1"><c r="A1"><f>A5:A6 B5:B6</f><v>99</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><f>MissingName</f><v>99</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><f>IFERROR(A2,7)+ERROR.TYPE(A1)</f><v>99</v></c></row>"#,
+        r#"<row r="4"><c r="A4"><f>A4+1</f><v>99</v></c><c r="B4"><f>IFERROR(A4,5)</f><v>99</v></c></row>"#,
+        r#"<row r="5"><c r="A5"><f>BoundName</f><v>99</v></c></row>"#,
+    ));
+    let workbook = input.get_mut("xl/workbook.xml").unwrap();
+    *workbook = workbook.replace(
+        "</workbook>",
+        r#"<definedNames><definedName name="BoundName" localSheetId="0">42</definedName></definedNames></workbook>"#,
+    );
+    let out = recalculate_xlsx_bytes(&pack(&input), XlsxRecalculateOptions::workbook()).unwrap();
+    let xml = member(&out.bytes, SHEET);
+    for expected in [
+        r#"<f>A5:A6 B5:B6</f><v>#NULL!</v>"#,
+        r#"<f>MissingName</f><v>#NAME?</v>"#,
+        r#"<f>IFERROR(A2,7)+ERROR.TYPE(A1)</f><v>8</v>"#,
+        r#"<f>A4+1</f></c>"#,
+        r#"<f>IFERROR(A4,5)</f></c>"#,
+        r#"<f>BoundName</f><v>42</v>"#,
+    ] {
+        assert!(xml.contains(expected), "missing {expected} in {xml}");
+    }
+    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
+    assert_eq!(out.caches_invalidated, 2);
+}
+
 #[test]
 fn loops_that_never_execute_recalculate() {
     use formualizer_workbook::{SourceCalculationCoverage, SourceModeVerification};
@@ -1893,8 +1930,8 @@ fn nonportable_literal_errors_are_refused_and_empty_table_parts_are_inert() {
 }
 #[test]
 fn engine_specific_errors_are_unsupported_results_not_invented_excel_tokens() {
-    let error = recalculate_xlsx_bytes(&fixture("AGGREGATE(12,0,1)", "99"), Default::default())
-        .unwrap_err();
+    let error =
+        recalculate_xlsx_bytes(&fixture("Sheet1:Sheet1!B1", "99"), Default::default()).unwrap_err();
     assert!(
         matches!(&error,formualizer_workbook::IoError::Unsupported{feature,context}
             if feature=="formula result is not current"
@@ -2215,4 +2252,62 @@ fn source_policy_boundary_function_panic_is_partial_and_require_complete_refuses
             ..
         })
     ));
+}
+
+#[test]
+fn reference_operators_and_three_dimensional_ranges_publish_current_values() {
+    use formualizer_common::LiteralValue;
+    use formualizer_workbook::Workbook;
+
+    let mut wb = Workbook::new();
+    for (sheet, value) in [("Q1", 2), ("Middle", 3), ("Q3", 5), ("After", 11)] {
+        wb.add_sheet(sheet).unwrap();
+        wb.set_value(sheet, 1, 1, LiteralValue::Int(value)).unwrap();
+        wb.set_value(sheet, 2, 1, LiteralValue::Int(value * 2))
+            .unwrap();
+    }
+    wb.set_formula("Middle", 1, 1, "=Q1!A1+1").unwrap();
+    let cases = [
+        ("=SUM('Q1':'Q3'!A1:A2)", Data::Float(30.0)),
+        ("=SUM(Q3:Q1!A1)", Data::Float(10.0)),
+        ("=COUNT(Q1:Q3!A1:B2)", Data::Float(6.0)),
+        ("=COUNTA(Q1:Q3!A1:B2)", Data::Float(6.0)),
+        ("=AVERAGE(Q1:Q3!A1:A2)", Data::Float(5.0)),
+        ("=PRODUCT(Q1:Q3!A1)", Data::Float(30.0)),
+        ("=MIN(Q1:Q3!A1)", Data::Float(2.0)),
+        ("=MAX(Q1:Q3!A1)", Data::Float(5.0)),
+        ("=VAR.P(Q1:Q3!A1:A2)", Data::Float(40.0 / 6.0)),
+        ("=SUM(Q1!A1:B2 Q1!A2:B3)", Data::Float(4.0)),
+        (
+            "=SUM(Q1!A1:A2 Q1!B1:B2)",
+            Data::Error(cached_reader::CellErrorType::Null),
+        ),
+        ("=SUM((Q1!A1:A2,Q1!A2))", Data::Float(10.0)),
+        ("=COUNT((Q1!A1:A2,Q1!A2))", Data::Float(3.0)),
+        ("=AREAS((Q1!A1:A2,Q1!A2))", Data::Float(2.0)),
+        ("=INDEX((Q1!A1:A2,Q1!A2),1,1,2)", Data::Float(4.0)),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        wb.set_formula("Sheet1", i as u32 + 1, 1, formula).unwrap();
+    }
+    let options = XlsxRecalculateOptions {
+        require_complete: true,
+        ..XlsxRecalculateOptions::workbook()
+    };
+    let output = recalculate_xlsx_bytes(&wb.to_xlsx_bytes().unwrap(), options).unwrap();
+    for (i, (formula, expected)) in cases.iter().enumerate() {
+        assert_eq!(data(&output.bytes, i as u32), *expected, "{formula}");
+    }
+
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Sheet1", 1, 1).unwrap(),
+        LiteralValue::Number(30.0)
+    );
+    wb.set_value("Q1", 1, 1, LiteralValue::Int(8)).unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Sheet1", 1, 1).unwrap(),
+        LiteralValue::Number(42.0)
+    );
 }

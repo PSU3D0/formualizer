@@ -139,15 +139,19 @@ fn index_whole_column_out_of_range_is_ref_error() {
     engine
         .set_cell_value("Sheet1", 2, 2, LiteralValue::Int(42))
         .unwrap();
-    // Used region of column B ends at row 2; asking for row 5 is out of range.
+    // The final worksheet row can be addressed even if it is blank.
     engine
-        .set_cell_formula("Sheet1", 1, 4, parse("=INDEX(B:B,5,1)").unwrap())
+        .set_cell_formula("Sheet1", 3, 4, parse("=INDEX(B:B,1048576,1)").unwrap())
+        .unwrap();
+    engine
+        .set_cell_formula("Sheet1", 1, 4, parse("=INDEX(B:B,1048577,1)").unwrap())
         .unwrap();
     // Negative index is always #REF!.
     engine
         .set_cell_formula("Sheet1", 2, 4, parse("=INDEX(B:B,-1,1)").unwrap())
         .unwrap();
     engine.evaluate_all().unwrap();
+    assert_number(&engine, "Sheet1", 3, 4, 0.0);
     for row in [1u32, 2u32] {
         match engine.get_cell_value("Sheet1", row, 4) {
             Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Ref),

@@ -347,6 +347,9 @@ pub(super) fn scan(
                 }
                 let mut value = Value::Empty;
                 let mut formula = None;
+                let mut data_table = None;
+                let table_member = sink.reader_values.is_none()
+                    && sink.data_table_children.contains(pos.0 + 1, pos.1 + 1);
                 loop {
                     match xml.read_event()? {
                         Event::Start(e) if e.local_name().as_ref() == b"f" => {
@@ -354,6 +357,60 @@ pub(super) fn scan(
                             let (t, si, range) =
                                 get_attrs!(e, b"t" => t, b"si" => si, b"ref" => range)
                                     .map_err(|e| xml_error(quick_xml::Error::InvalidAttr(e)))?;
+
+                            if t == Some(b"dataTable") && sink.reader_values.is_none() {
+                                let mut attributes =
+                                    [const { None }; super::super::data_table::ATTRIBUTES.len()];
+                                for (name, value) in super::super::data_table::ATTRIBUTES
+                                    .iter()
+                                    .zip(&mut attributes)
+                                {
+                                    *value = e
+                                        .try_get_attribute(*name)
+                                        .map_err(|e| xml_error(quick_xml::Error::InvalidAttr(e)))?
+                                        .map(|attr| {
+                                            attr.decoded_and_normalized_value(
+                                                quick_xml::XmlVersion::Implicit1_0,
+                                                xml.reader.decoder(),
+                                            )
+                                            .map(Cow::into_owned)
+                                        })
+                                        .transpose()
+                                        .map_err(xml_error)?;
+                                }
+                                let table = super::super::data_table::DataTable::parse(
+                                    pos.0 + 1,
+                                    pos.1 + 1,
+                                    |name| {
+                                        super::super::data_table::ATTRIBUTES
+                                            .iter()
+                                            .position(|key| *key == name)
+                                            .and_then(|index| attributes[index].as_deref())
+                                    },
+                                )?;
+                                if table.rect.last_col > options.limits.max_columns {
+                                    return Err(super::super::options::resource(
+                                        options,
+                                        "data-table width limit",
+                                        "worksheet XML",
+                                    ));
+                                }
+                                sink.data_table_members = table
+                                    .rect
+                                    .cell_count()
+                                    .and_then(|area| sink.data_table_members.checked_add(area - 1))
+                                    .filter(|count| *count <= options.limits.max_cells as u64)
+                                    .ok_or_else(|| {
+                                        super::super::options::resource(
+                                            options,
+                                            "data-table extent cell limit",
+                                            "worksheet XML",
+                                        )
+                                    })?;
+                                formula = Some(table.anchor_record(sink.record_count as u64));
+                                data_table = Some(table);
+                                continue;
+                            }
 
                             // Excel saves the other cells of a volatile array formula as an empty
                             // `<f ca="1"/>`, and some producers emit `<f t="array"/>` without `ref`
@@ -471,6 +528,12 @@ pub(super) fn scan(
                                 }
                             }
                         }
+                        Event::Start(e)
+                            if (table_member || data_table.is_some())
+                                && matches!(e.local_name().as_ref(), b"is" | b"v") =>
+                        {
+                            xml.read_to_end(e.name())?;
+                        }
                         Event::Start(e) if e.local_name().as_ref() == b"is" => {
                             value = Value::Text(Cow::Owned(read_string(xml, e.name())?));
                         }
@@ -493,7 +556,19 @@ pub(super) fn scan(
                 } else {
                     None
                 };
-                sink.emit_cell(pos.0 + 1, pos.1 + 1, value, format, formula)?;
+                if table_member && formula.is_some() {
+                    return Err(super::super::options::unsupported(
+                        "formula inside data-table owned outputs",
+                        "worksheet",
+                    ));
+                }
+                if let Some(table) = data_table {
+                    sink.data_table_children.observe(table.rect);
+                    sink.data_tables.push(table);
+                }
+                if !table_member {
+                    sink.emit_cell(pos.0 + 1, pos.1 + 1, value, format, formula)?;
+                }
                 col_index += 1;
             }
             Event::End(e) if e.local_name().as_ref() == b"sheetData" => {

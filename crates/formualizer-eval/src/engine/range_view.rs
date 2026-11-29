@@ -256,6 +256,7 @@ fn tail_type_tags_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::UI
 #[derive(Clone)]
 pub struct RangeView<'a> {
     backing: RangeBacking<'a>,
+    source_sheet: bool,
     sr: usize,
     sc: usize,
     er: usize,
@@ -583,6 +584,7 @@ impl<'a> RangeView<'a> {
         cols: usize,
     ) -> Self {
         Self {
+            source_sheet: matches!(backing, RangeBacking::Borrowed(_)),
             backing,
             sr,
             sc,
@@ -614,6 +616,7 @@ impl<'a> RangeView<'a> {
         if rows == 0 || cols == 0 {
             return RangeView {
                 backing: RangeBacking::Owned(core_sheet),
+                source_sheet: false,
                 sr: 1,
                 sc: 1,
                 er: 0,
@@ -645,6 +648,7 @@ impl<'a> RangeView<'a> {
         };
         RangeView {
             backing: RangeBacking::Owned(core_sheet),
+            source_sheet: false,
             sr: 0,
             sc: 0,
             er: rows - 1,
@@ -750,6 +754,7 @@ impl<'a> RangeView<'a> {
         let (ar, ac) = self.active_dims();
         if ar == 0 || ac == 0 {
             return RangeView {
+                source_sheet: self.source_sheet,
                 backing: match &self.backing {
                     RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                     RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -766,6 +771,7 @@ impl<'a> RangeView<'a> {
             };
         }
         RangeView {
+            source_sheet: self.source_sheet,
             backing: match &self.backing {
                 RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                 RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -874,6 +880,11 @@ impl<'a> RangeView<'a> {
         Ok(())
     }
 
+    pub(crate) fn with_owned_sheet(mut self, sheet: arrow_store::ArrowSheet) -> Self {
+        self.backing = RangeBacking::Owned(Arc::new(sheet));
+        self
+    }
+
     pub fn sheet(&self) -> &arrow_store::ArrowSheet {
         match &self.backing {
             RangeBacking::Borrowed(s) => s,
@@ -940,6 +951,7 @@ impl<'a> RangeView<'a> {
         if nrows == 0 || ncols == 0 {
             return Ok(RangeView {
                 backing: RangeBacking::Owned(sheet),
+                source_sheet: false,
                 sr: 1,
                 sc: 1,
                 er: 0,
@@ -954,6 +966,7 @@ impl<'a> RangeView<'a> {
 
         Ok(RangeView {
             backing: RangeBacking::Owned(sheet),
+            source_sheet: false,
             sr: 0,
             sc: 0,
             er: nrows - 1,
@@ -1029,6 +1042,7 @@ impl<'a> RangeView<'a> {
                     }))
                 };
                 return RangeView {
+                    source_sheet: ov.source_sheet,
                     backing: match &ov.backing {
                         RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                         RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -1101,6 +1115,7 @@ impl<'a> RangeView<'a> {
         let er = self.sr + rows.saturating_sub(1);
         let ec = self.sc + cols.saturating_sub(1);
         RangeView {
+            source_sheet: self.source_sheet,
             backing: match &self.backing {
                 RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                 RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -1120,6 +1135,7 @@ impl<'a> RangeView<'a> {
     pub fn sub_view(&self, rs: usize, cs: usize, rows: usize, cols: usize) -> RangeView<'a> {
         if rows == 0 || cols == 0 {
             return RangeView {
+                source_sheet: self.source_sheet,
                 backing: match &self.backing {
                     RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                     RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -1175,6 +1191,7 @@ impl<'a> RangeView<'a> {
             }))
         });
         RangeView {
+            source_sheet: self.source_sheet,
             backing: match &self.backing {
                 RangeBacking::Borrowed(s) => RangeBacking::Borrowed(s),
                 RangeBacking::Owned(s) => RangeBacking::Owned(s.clone()),
@@ -1216,7 +1233,7 @@ impl<'a> RangeView<'a> {
     /// the view itself (array results, and names bound to a constant or a
     /// formula), whose backing is a temporary sheet with no cell addresses.
     pub(crate) fn is_sheet_backed(&self) -> bool {
-        matches!(self.backing, RangeBacking::Borrowed(_))
+        self.source_sheet
     }
 
     /// Owning sheet name.

@@ -763,14 +763,14 @@ impl Function for IsRefFn {
 ///
 /// # Remarks
 /// - Returns `#N/A` if the reference does not point at a formula cell.
-/// - Staged formula text is preferred when present; otherwise canonical formula text is returned.
+/// - Staged formula text is preferred when present; otherwise normalized formula text is returned.
 ///
 /// ```yaml,sandbox
 /// title: "Formula text"
 /// grid:
 ///   A1: "=1+2"
 /// formula: "=FORMULATEXT(A1)"
-/// expected: "=1 + 2"
+/// expected: "=1+2"
 /// ```
 ///
 /// ```yaml,docs

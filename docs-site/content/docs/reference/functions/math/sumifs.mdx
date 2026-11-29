@@ -35,7 +35,7 @@ Formualizer accepts array constants as ranges. Excel requires references. An inv
    matches text cells holding that date; `&lt;&gt;` and ordering criteria do not read date text.
  - The first argument is always the sum target range.
  - Criteria are supplied in `(criteria_range, criteria)` pairs.
- - Criteria ranges are broadcast/padded according to engine matching rules.
+ - The target and criteria ranges must have the same dimensions.
 
 ## Examples
 
@@ -80,7 +80,7 @@ Formualizer accepts array constants as ranges. Excel requires references. An inv
 All criteria pairs are applied with logical AND; every condition must match.
 
 ### What if criteria range sizes differ?
-Ranges are broadcast/padded under engine rules instead of strict Excel-size rejection.
+SUMIFS returns `#VALUE!` when range dimensions differ.
 
 ## Implementation
 

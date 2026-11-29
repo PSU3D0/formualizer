@@ -466,6 +466,15 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         handle
     }
 
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        }
+    }
+
     /// Workbook date system in force for the evaluation this argument belongs to.
     ///
     /// Lets value-collecting helpers resolve date literals to serials without
@@ -550,6 +559,169 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             return None;
         }
         self.as_reference_or_eval().ok()
+    }
+
+    pub(crate) fn has_reference_operator(&self) -> bool {
+        use crate::engine::arena::AstNodeData;
+        use formualizer_parse::BinaryOperator::{Intersection, Union};
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::BinaryOp {
+                    op: Intersection | Union,
+                    ..
+                }
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(AstNodeData::BinaryOp {
+                    operator: Intersection | Union,
+                    ..
+                })
+            ),
+        }
+    }
+
+    /// Resolve explicit reference operators without materializing their areas.
+    pub(crate) fn operator_areas(&self) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        use crate::engine::arena::AstNodeData;
+        use formualizer_parse::BinaryOperator::{Intersection, Union};
+        let (op, left, right) = match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::BinaryOp {
+                    op: op @ (Intersection | Union),
+                    left,
+                    right,
+                } => (
+                    *op,
+                    Self::new(left, self.interp),
+                    Self::new(right, self.interp),
+                ),
+                _ => return None,
+            },
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => {
+                let AstNodeData::BinaryOp {
+                    operator: op @ (Intersection | Union),
+                    left_id,
+                    right_id,
+                } = data_store.get_node(*id)?
+                else {
+                    return None;
+                };
+                (
+                    *op,
+                    Self::new_arena(*left_id, self.interp, data_store, sheet_registry),
+                    Self::new_arena(*right_id, self.interp, data_store, sheet_registry),
+                )
+            }
+        };
+        Some(Self::apply_reference_operator(op, &left, &right))
+    }
+
+    pub(crate) fn apply_reference_operator(
+        op: formualizer_parse::BinaryOperator,
+        left: &Self,
+        right: &Self,
+    ) -> Result<Vec<ReferenceType>, ExcelError> {
+        let resolve = |arg: &Self| {
+            arg.operator_areas()
+                .unwrap_or_else(|| arg.as_reference_or_eval().map(|reference| vec![reference]))
+        };
+        let mut left_areas = resolve(left)?;
+        let right_areas = resolve(right)?;
+        let budget = left.interp.context.materialized_array_cells();
+        if op == formualizer_parse::BinaryOperator::Union {
+            if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+                left_areas.len().saturating_add(right_areas.len()),
+                1,
+                budget,
+            ) {
+                return Err(error);
+            }
+            left_areas.extend(right_areas);
+            return Ok(left_areas);
+        }
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            left_areas.len(),
+            right_areas.len(),
+            budget,
+        ) {
+            return Err(error);
+        }
+        let mut intersections = Vec::new();
+        for a in &left_areas {
+            for b in &right_areas {
+                if let Some(area) =
+                    crate::reference::intersect_references(a, b, left.interp.current_sheet())?
+                {
+                    intersections.push(area);
+                }
+            }
+        }
+        if intersections.is_empty() {
+            return Err(ExcelError::new(ExcelErrorKind::Null));
+        }
+        Ok(intersections)
+    }
+
+    pub(crate) fn reduction_areas(&self) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        if let Some(areas) = self.operator_areas() {
+            return Some(areas.and_then(|areas| {
+                let mut expanded = Vec::new();
+                for reference in areas {
+                    if let Some(areas) = self.three_dimensional_areas(&reference) {
+                        expanded.extend(areas?);
+                    } else {
+                        expanded.push(reference);
+                    }
+                }
+                Ok(expanded)
+            }));
+        }
+        let is_3d = match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::Cell3D { .. } | ReferenceType::Range3D { .. },
+                    ..
+                }
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => {
+                use crate::engine::arena::{AstNodeData, CompactRefType};
+                matches!(data_store.get_node(*id),
+                    Some(AstNodeData::Reference { ref_type, .. })
+                        if matches!(data_store.compact_ref(*ref_type), CompactRefType::Cell3D { .. } | CompactRefType::Range3D { .. }))
+            }
+        };
+        if is_3d {
+            Some(self.as_reference_or_eval().and_then(|reference| {
+                self.three_dimensional_areas(&reference)
+                    .expect("3D reference")
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn three_dimensional_areas(
+        &self,
+        reference: &ReferenceType,
+    ) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        match reference {
+            ReferenceType::Cell3D { .. } | ReferenceType::Range3D { .. } => {
+                Some(match &self.expr {
+                    ArgumentExpr::Arena { sheet_registry, .. } => {
+                        sheet_registry.reference_areas(reference)
+                    }
+                    ArgumentExpr::Ast(_) => self.interp.three_dimensional_areas(reference),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Inspect an actual registered function reference in a higher-order value
@@ -671,7 +843,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     }
                     _ => true,
                 },
-                ASTNodeType::BinaryOp { op, .. } => *op == formualizer_parse::BinaryOperator::Range,
+                ASTNodeType::BinaryOp { op, .. } => matches!(
+                    *op,
+                    formualizer_parse::BinaryOperator::Range
+                        | formualizer_parse::BinaryOperator::Intersection
+                ),
                 ASTNodeType::UnaryOp { op, .. } => *op == formualizer_parse::UnaryOperator::Spill,
                 ASTNodeType::Function { name, .. } => self
                     .interp
@@ -700,7 +876,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     }
                 }
                 Some(crate::engine::arena::AstNodeData::BinaryOp { operator, .. }) => {
-                    *operator == formualizer_parse::BinaryOperator::Range
+                    matches!(
+                        *operator,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    )
                 }
                 Some(crate::engine::arena::AstNodeData::UnaryOp { operator, .. }) => {
                     *operator == formualizer_parse::UnaryOperator::Spill
@@ -866,7 +1046,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     self.interp.reference_for_current_offset(reference).ok()
                 }
                 ASTNodeType::BinaryOp { op, .. }
-                    if *op == formualizer_parse::BinaryOperator::Range =>
+                    if matches!(
+                        *op,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
                 {
                     self.interp
                         .with_local_env(env.clone())
@@ -906,7 +1090,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     self.interp.reference_for_current_offset(&reference).ok()
                 }
                 Some(crate::engine::arena::AstNodeData::BinaryOp { operator, .. })
-                    if *operator == formualizer_parse::BinaryOperator::Range =>
+                    if matches!(
+                        *operator,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
                 {
                     self.interp
                         .with_local_env(env.clone())
@@ -1170,7 +1358,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     Some(self.interp.reference_for_current_offset(reference))
                 }
                 ASTNodeType::BinaryOp { op, .. }
-                    if *op == formualizer_parse::BinaryOperator::Range =>
+                    if matches!(
+                        *op,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
                 {
                     Some(self.interp.evaluate_ast_as_reference(node))
                 }
@@ -1220,7 +1412,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         Some(self.interp.reference_for_current_offset(&reference))
                     }
                     crate::engine::arena::AstNodeData::BinaryOp { operator, .. }
-                        if *operator == formualizer_parse::BinaryOperator::Range =>
+                        if matches!(
+                            *operator,
+                            formualizer_parse::BinaryOperator::Range
+                                | formualizer_parse::BinaryOperator::Intersection
+                        ) =>
                     {
                         Some(self.interp.evaluate_arena_ast_as_reference(
                             *id,
@@ -1603,6 +1799,29 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     .with_message("Argument cannot be interpreted as a range."))
             }
         }
+    }
+
+    /// Resolve an array argument whose shape must align with the result of
+    /// an elementwise expression, including the blank tail of a whole axis.
+    pub(crate) fn range_view_or_scalar_with_sheet_bounds(
+        &self,
+    ) -> Result<RangeView<'b>, ExcelError> {
+        if self.may_return_reference()
+            && let crate::function::FunctionResolution::Reference(reference) =
+                self.resolve_reference_or_value()?
+            && let Some(bounded) = crate::reference::bounded_whole_axis(
+                &reference,
+                Some(self.interp.context.materialized_array_cells()),
+            )
+        {
+            let view = self.interp.context.resolve_range_view_at(
+                &bounded,
+                self.interp.current_sheet(),
+                self.interp.current_cell(),
+            )?;
+            return Ok(self.with_context_cancel_token(view));
+        }
+        self.range_view_or_scalar()
     }
 
     pub fn value_or_range(&self) -> Result<EvaluatedArg<'_>, ExcelError> {
@@ -2222,6 +2441,17 @@ pub trait FunctionProvider: Send + Sync {
 }
 
 pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
+    /// Evaluator hook for scenarios generated by the native XLSX loader.
+    #[doc(hidden)]
+    fn evaluate_what_if_table(
+        &self,
+        _current_sheet: &str,
+        _header: &ReferenceType,
+        _substitutions: &[(ReferenceType, ReferenceType)],
+    ) -> Result<LiteralValue, ExcelError> {
+        Err(ExcelError::new(ExcelErrorKind::Name))
+    }
+
     /// Optional request-event collector; does not certify retained-result coverage.
     fn operation_diagnostic_collector(
         &self,

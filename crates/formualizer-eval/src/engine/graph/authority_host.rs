@@ -798,6 +798,7 @@ impl DependencyGraph {
             .into_iter()
             .filter_map(|c| self.authority_vertex_of_cell(c))
             .collect();
+        out.extend(self.readers_of_sheet_spans(sheet));
         out.sort_unstable();
         out.dedup();
         out

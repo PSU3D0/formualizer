@@ -95,6 +95,11 @@ impl Function for ValueFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // An empty cell is 0 (`VALUE(A1)` with A1 empty); empty text is not a
+        // number (`VALUE("")` is #VALUE!).
+        if matches!(scalar_text_value(&args[0])?, LiteralValue::Empty) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
+        }
         let s = to_text(&args[0])?;
         // Text in a date or time format is a number too (`VALUE("12/31/00")`
         // is 36891).
@@ -630,6 +635,27 @@ mod tests {
             .unwrap()
             .into_literal();
         assert_eq!(out, LiteralValue::Number(12.5));
+    }
+
+    #[test]
+    fn value_of_an_empty_cell_is_zero_but_empty_text_is_not_a_number() {
+        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(ValueFn));
+        let ctx = wb.interpreter();
+        let f = ctx.context.get_function("", "VALUE").unwrap();
+        let value = |v: LiteralValue| {
+            let node = lit(v);
+            f.dispatch(
+                &[ArgumentHandle::new(&node, &ctx)],
+                &ctx.function_context(None),
+            )
+            .unwrap()
+            .into_literal()
+        };
+        assert_eq!(value(LiteralValue::Empty), LiteralValue::Number(0.0));
+        assert!(matches!(
+            value(LiteralValue::Text(String::new())),
+            LiteralValue::Error(e) if e.kind == ExcelErrorKind::Value
+        ));
     }
 
     #[test]

@@ -880,6 +880,9 @@ impl NativeXlsxAdapter {
             dynamic: self.dynamic.as_ref(),
             lowerer: lower_legacy.then(crate::legacy_formula::Lowerer::default),
             arrays: Vec::new(),
+            data_tables: Vec::new(),
+            data_table_children: Default::default(),
+            data_table_members: 0,
             values,
             reader_values,
             iteration_seeds: self
@@ -918,6 +921,8 @@ impl NativeXlsxAdapter {
             values,
             records: sink.records,
             arrays: sink.arrays,
+            data_tables: sink.data_tables,
+            data_table_members: sink.data_table_members,
             hidden_rows: sink.hidden_rows,
             reader_values,
             iteration_seeds: sink.iteration_seeds,
@@ -1039,6 +1044,8 @@ impl DeferredReadError {
 
 struct ParsedSheet {
     arrays: Vec<crate::legacy_formula::arrays::ArrayFormula>,
+    data_tables: Vec<super::data_table::DataTable>,
+    data_table_members: u64,
     hidden_rows: Vec<u32>,
     scan_ms: f64,
     sinks_ms: f64,
@@ -1053,6 +1060,9 @@ struct ParsedSheet {
 struct LoadSink<'a> {
     lowerer: Option<crate::legacy_formula::Lowerer>,
     arrays: Vec<crate::legacy_formula::arrays::ArrayFormula>,
+    data_tables: Vec<super::data_table::DataTable>,
+    data_table_children: worksheet::scanner::generated::GeneratedChildren,
+    data_table_members: u64,
     strings: &'a SharedStringTable,
     styles: &'a Styles,
     dynamic: Option<&'a DynamicMetadata>,
@@ -1319,6 +1329,7 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
         let result = (|| {
             let mut batches = FormulaBatches::default();
             let mut arrays = Vec::new();
+            let mut data_tables = Vec::new();
             let mut usage = WorkbookSpoolUsage::default();
             let mut values_observed = 0;
             let mut values_handed = 0;
@@ -1389,7 +1400,11 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     engine.workbook_load_limits(),
                 )?;
                 let populated = (parsed.values.values_observed as u64)
-                    .saturating_add(staged.formulas_observed as u64);
+                    .saturating_add(staged.formulas_observed as u64)
+                    .saturating_add(parsed.data_table_members);
+                if !parsed.data_tables.is_empty() {
+                    data_tables.push((&sheet.name, parsed.data_tables));
+                }
                 if populated > engine.workbook_load_limits().max_sheet_logical_cells {
                     return Err(IoError::XlsxRead(super::ingest::staging::engine_error(
                         format!(
@@ -1452,6 +1467,17 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
             }
             if !batches.direct.is_empty() {
                 batches.install_direct(engine).map_err(IoError::from)?;
+            }
+            if !data_tables.is_empty() {
+                engine.set_first_load_assume_new(false);
+                for (sheet, tables) in data_tables {
+                    super::data_table::install_members(
+                        engine,
+                        sheet,
+                        tables,
+                        &self.options.cancel,
+                    )?;
+                }
             }
             if !arrays.is_empty() {
                 // Publish packed load-time coordinate mappings before the
