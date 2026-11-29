@@ -164,6 +164,63 @@ impl Coord {
 
 type SheetBounds = (Option<String>, (u32, u32, u32, u32));
 
+/// Resolve a space intersection pair on the current worksheet. Keeping open
+/// bounds open avoids expanding a whole row or column into stored cells.
+pub(crate) fn intersect_references(
+    a: &ReferenceType,
+    b: &ReferenceType,
+    current_sheet: &str,
+) -> Result<Option<ReferenceType>, ExcelError> {
+    type Bounds<'a> = (Option<&'a str>, (u32, u32, u32, u32));
+    fn bounds(reference: &ReferenceType) -> Result<Bounds<'_>, ExcelError> {
+        match reference {
+            ReferenceType::Cell {
+                sheet, row, col, ..
+            } => Ok((sheet.as_deref(), (*row, *col, *row, *col))),
+            ReferenceType::Range {
+                sheet,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                ..
+            } => {
+                let (r1, r2) = (start_row.unwrap_or(1), end_row.unwrap_or(1_048_576));
+                let (c1, c2) = (start_col.unwrap_or(1), end_col.unwrap_or(16_384));
+                Ok((
+                    sheet.as_deref(),
+                    (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)),
+                ))
+            }
+            _ => Err(ExcelError::new_value()),
+        }
+    }
+
+    let (a_sheet, (ar1, ac1, ar2, ac2)) = bounds(a)?;
+    let (b_sheet, (br1, bc1, br2, bc2)) = bounds(b)?;
+    if a_sheet.unwrap_or(current_sheet).to_lowercase()
+        != b_sheet.unwrap_or(current_sheet).to_lowercase()
+    {
+        return Ok(None);
+    }
+    let (r1, c1, r2, c2) = (ar1.max(br1), ac1.max(bc1), ar2.min(br2), ac2.min(bc2));
+    if r1 > r2 || c1 > c2 {
+        return Ok(None);
+    }
+    let sheet = a_sheet.or(b_sheet).map(str::to_owned);
+    Ok(Some(ReferenceType::Range {
+        sheet,
+        start_row: (r1 != 1 || r2 != 1_048_576).then_some(r1),
+        start_col: (c1 != 1 || c2 != 16_384).then_some(c1),
+        end_row: (r1 != 1 || r2 != 1_048_576).then_some(r2),
+        end_col: (c1 != 1 || c2 != 16_384).then_some(c2),
+        start_row_abs: true,
+        start_col_abs: true,
+        end_row_abs: true,
+        end_col_abs: true,
+    }))
+}
+
 /// Combine two references with the range operator ':'
 /// Supports combining Cell:Cell, Cell:Range (and Range:Cell), and Range:Range on the same sheet.
 /// Returns #REF! for cross-sheet combinations or incompatible shapes, and

@@ -20149,6 +20149,13 @@ impl<R> crate::traits::Resolver for Engine<R> where R: EvaluationContext {}
 
 // The Engine provides functions by delegating to its internal resolver.
 impl<R: EvaluationContext> crate::interpreter::ArenaCellResolver for Engine<R> {
+    fn three_dimensional_areas(
+        &self,
+        reference: &ReferenceType,
+    ) -> Result<Vec<ReferenceType>, ExcelError> {
+        self.graph.sheet_reg().reference_areas(reference)
+    }
+
     fn resolve_arena_range(
         &self,
         reference: &crate::engine::arena::CompactRefType,

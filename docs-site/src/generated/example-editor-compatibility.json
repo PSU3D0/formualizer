@@ -10,6 +10,7 @@
     "EXPAND",
     "WRAPCOLS",
     "WRAPROWS",
+    "AREAS",
     "SINGLE"
   ],
   "mismatches": [
@@ -362,41 +363,59 @@
       "native": "9",
       "wasm": "5"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1,2,3,4,5},2,0)",
       "grid": {},
       "native": "{1, 3, 5; 2, 4, 0}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1;2;3},2,\"x\")",
       "grid": {},
       "native": "{1, 3; 2, \"x\"}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPCOLS",
+    {
+      "name": "WRAPCOLS",
       "formula": "=WRAPCOLS({1,2,3},5)",
       "grid": {},
       "native": "{1; 2; 3}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1,2,3,4,5},2,0)",
       "grid": {},
       "native": "{1, 2; 3, 4; 5, 0}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1;2;3},2,\"x\")",
       "grid": {},
       "native": "{1, 2; 3, \"x\"}",
       "wasm": "#NAME?"
     },
-    { "name": "WRAPROWS",
+    {
+      "name": "WRAPROWS",
       "formula": "=WRAPROWS({1,2,3},5)",
       "grid": {},
       "native": "{1, 2, 3}",
       "wasm": "#NAME?"
+    },
+    {
+      "name": "AGGREGATE",
+      "formula": "=AGGREGATE(14,6,A1:A4,2)",
+      "grid": {
+        "A1": "20",
+        "A2": "=1/0",
+        "A3": "10",
+        "A4": "30"
+      },
+      "native": "20",
+      "wasm": "#N/IMPL!"
     },
     {
       "name": "CEILING.MATH",
@@ -443,6 +462,34 @@
       "grid": {},
       "native": "#DIV/0!",
       "wasm": "#NUM!"
+    },
+    {
+      "name": "AREAS",
+      "formula": "=AREAS(A1:B2)",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "AREAS",
+      "formula": "=AREAS((A1:A2,C1:C2))",
+      "grid": {},
+      "native": "2",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "AREAS",
+      "formula": "=AREAS(A1)",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "AREAS",
+      "formula": "=AREAS(1)",
+      "grid": {},
+      "native": "#REF!",
+      "wasm": "#NAME?"
     },
     {
       "name": "SINGLE",

@@ -225,7 +225,14 @@ fn collect_plan_reference(
             *context.flags |= F_HAS_TABLES;
             context.per_tables.push(table.name.clone());
         }
-        SemanticReference::ThreeDimensional(_) | SemanticReference::Unsupported(_) => {}
+        SemanticReference::ThreeDimensional(reference) => {
+            if let Ok(areas) = context.sheet_reg.reference_areas(reference) {
+                for area in &areas {
+                    collect_plan_reference(context, crate::engine::refs::classify(area))?;
+                }
+            }
+        }
+        SemanticReference::Unsupported(_) => {}
     }
     Ok(())
 }

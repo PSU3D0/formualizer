@@ -120,6 +120,66 @@ fn assert_chain(bytes: &[u8], cell: &str, expected: (u32, u32), relationship: &s
 }
 
 #[test]
+fn volatile_cse_array_keeps_empty_follower_formula_markers() {
+    let raw = |address: &str, cell: &str| (address.to_owned(), cell.to_owned());
+    let cells = vec![
+        num("A1", 10.0),
+        num("A2", 1.0),
+        num("A3", 0.0),
+        raw(
+            "A4",
+            r#"<c r="A4"><f t="array" aca="1" ref="A4:C4" ca="1">-TRANSPOSE(OFFSET(A1,0,0,3,1))</f><v>99</v></c>"#,
+        ),
+        raw("B4", r#"<c r="B4"><f ca="1"/><v>99</v></c>"#),
+        raw("C4", r#"<c r="C4"><f ca="1"/><v>99</v></c>"#),
+        raw(
+            "A6",
+            r#"<c r="A6"><f t="array" ref="A6:A7">A1:A2*3</f></c>"#,
+        ),
+        raw("A7", r#"<c r="A7"><f/></c>"#),
+        formula("B7", "SUM(A4:C4)+A7"),
+    ];
+    let source = book(&[Ws::new("Sheet1", cells.clone())], "");
+    let out = run(&source);
+    assert_numbers(
+        &out.bytes,
+        &[
+            ("A4", -10.0),
+            ("B4", -1.0),
+            ("C4", 0.0),
+            ("A6", 30.0),
+            ("A7", 3.0),
+            ("B7", -8.0),
+        ],
+    );
+    assert_counts(&out, 3, 6);
+    let xml = sheet_xml(&out.bytes);
+    for expected in [
+        r#"<f t="array" aca="1" ref="A4:C4" ca="1">-TRANSPOSE(OFFSET(A1,0,0,3,1))</f>"#,
+        r#"<c r="B4"><f ca="1"/><v>-1</v></c>"#,
+        r#"<c r="C4"><f ca="1"/><v>0</v></c>"#,
+        r#"<c r="A7"><f/><v>3</v></c>"#,
+    ] {
+        assert!(xml.contains(expected), "{expected}");
+    }
+    assert_other_parts_unchanged(&source, &out.bytes);
+    assert_rerun_is_noop(&out);
+
+    for (address, cell) in [
+        ("D4", r#"<c r="D4"><f ca="1"/></c>"#),
+        ("A5", r#"<c r="A5"><f ca="1"/></c>"#),
+    ] {
+        let mut outside = cells.clone();
+        outside.push(raw(address, cell));
+        let source = book(&[Ws::new("Sheet1", outside)], "");
+        refused(
+            recalculate_xlsx_bytes(&source, Default::default()),
+            "empty ordinary formula",
+        );
+    }
+}
+
+#[test]
 fn new_vertical_spill_gets_a_complete_metadata_chain() {
     let source = pack(&new_vertical());
     let out = run(&source);
@@ -311,6 +371,26 @@ fn existing_spill_shrinks_5_to_2_keeping_styled_and_commented_shells() {
     assert_other_parts_unchanged(&source, &out.bytes);
     assert!(unpack(&out.bytes)["xl/comments1.xml"].contains("ref=\"C4\""));
     assert_counts(&out, 3, 5);
+    assert_rerun_is_noop(&out);
+}
+
+#[test]
+fn resized_spill_keeps_only_follower_markers_within_the_new_extent() {
+    let mut source = shrink(2);
+    for (address, cache) in [("C3", 2), ("C4", 3)] {
+        source = edit(
+            source,
+            SHEET,
+            &format!(r#"<c r="{address}" s="1"><v>{cache}</v></c>"#),
+            &format!(r#"<c r="{address}" s="1"><f ca="1"/><v>{cache}</v></c>"#),
+        );
+    }
+    let out = run(&pack(&source));
+    let xml = sheet_xml(&out.bytes);
+    let sheet = parse_sheet(&xml);
+    assert_anchor(&sheet, "C2", "C2:C3", Some("1"));
+    assert!(xml.contains(r#"<c r="C3" s="1"><f ca="1"/><v>2</v></c>"#));
+    assert_cleared(&sheet, "C4", Some("1"));
     assert_rerun_is_noop(&out);
 }
 

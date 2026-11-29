@@ -643,6 +643,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value: None,
                     inline: None,
                     formula: None,
+                    array_follower_formula: None,
                     literal_refusal: None,
                 });
                 index.rows.last_mut().expect("open row").cells.end = index.cells.len();
@@ -651,7 +652,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 emit.literal(emission::Literal {
                     row: r,
                     col: c,
-                    generated_child_hint: STRICT && self.generated_children.contains(r, c),
+                    generated_child_hint: STRICT && self.generated_child_hint(r, c),
                     style: self.open_cell.style.take(),
                     raw_coordinate_span: self.open_cell.raw_coordinate.take(),
                     raw_type_span: self.open_cell.raw_type.take(),
@@ -911,13 +912,27 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value,
                 })?;
             }
-            if STRICT && !cell.has_formula && cell.dynamic.as_ref().is_some_and(|d| d.vm.is_some())
+            let array_follower = STRICT
+                && cell.has_formula
+                && self.open_cell.formula.kind == "normal"
+                && self.open_cell.formula.text.trim().is_empty()
+                && self.generated_arrays.contains(cell.row, cell.col);
+            if STRICT
+                && (!cell.has_formula || array_follower)
+                && cell.dynamic.as_ref().is_some_and(|d| d.vm.is_some())
             {
                 return Err(unsupported("rich value metadata (vm)", "worksheet"));
             }
-            let emitted_value = (!cell.has_formula).then(|| {
+            let emitted_value = (!cell.has_formula || array_follower).then(|| {
                 cell.decode(
-                    std::mem::take(&mut self.open_cell.literal_text),
+                    if array_follower {
+                        cell.value
+                            .as_ref()
+                            .map(|value| value.text.clone())
+                            .unwrap_or_default()
+                    } else {
+                        std::mem::take(&mut self.open_cell.literal_text)
+                    },
                     std::mem::take(&mut self.open_cell.inline_text),
                 )
             });
@@ -939,15 +954,15 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             if STRICT
                 && cell.has_formula
                 && matches!(self.open_cell.formula.kind, "array" | "dataTable")
-                && let Some(extent) = cell.dynamic.as_ref().and_then(|d| {
-                    d.array_ref
-                        .or_else(|| d.data_table.as_ref().map(|table| table.rect))
-                })
+                && let Some(dynamic) = &cell.dynamic
             {
-                // cm/XLDAPR and legacy array anchors share the same
-                // validated top-left source extent. Do not resolve
-                // metadata or check overlap/ownership here.
-                self.generated_children.observe(extent);
+                // Do not resolve metadata or check overlap/ownership here.
+                if let Some(extent) = dynamic.array_ref {
+                    self.generated_arrays.observe(extent);
+                }
+                if let Some(table) = &dynamic.data_table {
+                    self.generated_data_tables.observe(table.rect);
+                }
             }
             if let Some(index) = self.index.as_mut() {
                 // Ownership decides later whether a refused literal
@@ -963,7 +978,9 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     cm: cell.cm(),
                     value: cell.value.as_ref().map(|v| v.span.clone()),
                     inline: cell.inline.clone(),
-                    formula: cell.has_formula.then_some(self.formulas),
+                    formula: (cell.has_formula && !array_follower).then_some(self.formulas),
+                    array_follower_formula: array_follower
+                        .then_some(self.open_cell.formula.open.start..self.open_cell.formula.end),
                     literal_refusal: refusal,
                 });
                 index.rows.last_mut().expect("open row").cells.end = index.cells.len();
@@ -976,7 +993,8 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                         row: cell.row,
                         col: cell.col,
                         generated_child_hint: STRICT
-                            && self.generated_children.contains(cell.row, cell.col),
+                            && (self.generated_arrays.contains(cell.row, cell.col)
+                                || self.generated_data_tables.contains(cell.row, cell.col)),
                         style: self.open_cell.style.take(),
                         raw_coordinate_span: self.open_cell.raw_coordinate.take(),
                         raw_type_span: self.open_cell.raw_type.take(),
@@ -986,6 +1004,9 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     })?;
                 }
                 self.open_cell.cell = None;
+                if array_follower {
+                    self.open_cell.formula = FormulaState::default();
+                }
             } else {
                 if STRICT
                     && self.open_cell.formula.kind == "normal"

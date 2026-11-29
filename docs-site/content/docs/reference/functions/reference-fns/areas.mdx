@@ -1,0 +1,51 @@
+---
+title: "AREAS"
+seoTitle: "AREAS function: formula syntax and examples"
+description: "Reference for the AREAS function. =AREAS(reference)"
+---
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=AREAS(reference)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `reference` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Count the number of areas in a single contiguous range reference."}
+  formula={"=AREAS(A1:B2)"}
+  grid={{}}
+  expected={"1"}
+/>
+
+<FunctionExample
+  title={"Count the number of areas in a multi-area union reference."}
+  formula={"=AREAS((A1:A2,C1:C2))"}
+  grid={{}}
+  expected={"2"}
+/>
+
+<FunctionExample
+  title={"A single cell reference contains one area."}
+  formula={"=AREAS(A1)"}
+  grid={{}}
+  expected={"1"}
+/>
+
+<FunctionExample
+  title={"Passing a non-reference literal returns a value error."}
+  formula={"=AREAS(1)"}
+  grid={{}}
+  expected={"#REF!"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/reference_fns.rs)

@@ -142,18 +142,21 @@ fn lower(
         // #This Row is defined in the table's data body rows on the same sheet:
         // unnamed `[@Col]` must also reside inside the table's columns, while
         // named `Table[[#This Row],[Col]]` / `Table[@Col]` is valid anywhere on
-        // the same sheet on a data-body row. Header/totals/out-of-body placements
-        // remain refused rather than guessed.
+        // the same sheet on a data-body row.
         let body_first = r.first_row + u32::from(table.header);
         let body_last = r.last_row - u32::from(table.totals);
         let in_table_cols =
             !reference.name.is_empty() || (cell.col >= r.first_col && cell.col <= r.last_col);
-        if sheet.name != sheet_name
-            || !in_table_cols
-            || body_first > body_last
-            || cell.row < body_first
-            || cell.row > body_last
-        {
+        if sheet.name != sheet_name || !in_table_cols {
+            return Err(err(table, spelling));
+        }
+        if cell.row < body_first || cell.row > body_last {
+            // Excel returns a value error when there is no current body row.
+            // A shared anchor cannot replace a relative reference for some
+            // followers with a literal error for others.
+            if cell.formula_kind == "normal" {
+                return Ok("#VALUE!".into());
+            }
             return Err(err(table, spelling));
         }
         if let Some(span) = cell.shared_rect() {
