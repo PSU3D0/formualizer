@@ -10994,7 +10994,7 @@
     "shortSummary": "Aggregates references with options for hidden rows, errors and nested totals.",
     "signature": "=AGGREGATE(function_num, options, ref1, [ref2], ...)",
     "typeName": "AggregateFn",
-    "uniqueShare": 0.7379310344827587,
+    "uniqueShare": 0.7265625,
     "variadic": true
   },
   "math/arabic": {
@@ -14191,7 +14191,7 @@
     "shortSummary": "Adds values that satisfy multiple criteria.",
     "signature": "=SUMIFS(sum_range, criteria_range1, criteria1, [(criteria_range2, criteria2), ...])",
     "typeName": "SumIfsFn",
-    "uniqueShare": 0.3055555555555556,
+    "uniqueShare": 0.2857142857142857,
     "variadic": true
   },
   "math/sumproduct": {
@@ -14657,6 +14657,40 @@
     "signature": "=ANCHORARRAY(anchor)",
     "typeName": "AnchorArrayFn",
     "uniqueShare": 0.7770034843205574,
+    "variadic": false
+  },
+  "reference-fns/areas": {
+    "argSchema": "reference{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "reference",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "reference_fns",
+    "implementationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
+    "maxArgs": 1,
+    "minArgs": 1,
+    "name": "AREAS",
+    "noindex": false,
+    "registrationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
+    "shortSummary": "Reference for the AREAS function.",
+    "signature": "=AREAS(reference)",
+    "typeName": "AreasFn",
+    "uniqueShare": 0.5846153846153846,
     "variadic": false
   },
   "reference-fns/hyperlink": {

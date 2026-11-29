@@ -4,6 +4,7 @@
   "pages": [
     "index",
     "anchorarray",
+    "areas",
     "hyperlink",
     "index-fn",
     "indirect",

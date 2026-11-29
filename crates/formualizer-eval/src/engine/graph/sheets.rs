@@ -58,6 +58,7 @@ impl DependencyGraph {
                     }
                     Ok(())
                 },
+                |_, _| false,
             );
             if probe.2 {
                 readers.push(vertex);

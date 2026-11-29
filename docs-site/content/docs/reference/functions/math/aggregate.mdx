@@ -24,11 +24,10 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 Accepts a variable number of arguments. Minimum: 3.
 
 ## Remarks
- - Function numbers `1` through `11` select the same operations as SUBTOTAL.
- - Options `0` through `7` control whether to include hidden rows, errors, and nested SUBTOTAL or AGGREGATE results.
-
-## Differences from Excel
- Excel's function numbers `12` through `19`, including the array form that takes a rank or percentile, return `#N/IMPL!` in Formualizer for otherwise valid inputs.
+ - Function numbers 1–11 select the same operations as SUBTOTAL.
+ - Function numbers 12 and 13 select MEDIAN and MODE.SNGL.
+ - Function numbers 14–19 take a fourth argument for the rank, percentile, or quartile.
+ - Options 0–7 control whether to include hidden rows, errors, and nested totals.
 
 ## Examples
 
@@ -61,10 +60,10 @@ Accepts a variable number of arguments. Minimum: 3.
 />
 
 <FunctionExample
-  title={"Excel supports a rank argument for operation 14. That operation is currently unavailable in Formualizer."}
+  title={"Return the second-largest value while ignoring error cells."}
   formula={"=AGGREGATE(14,6,A1:A4,2)"}
   grid={{"A1":"20","A2":"=1/0","A3":"10","A4":"30"}}
-  expected={"#N/IMPL!"}
+  expected={"20"}
 />
 
 ## Implementation
