@@ -43,6 +43,18 @@ fn sheet(body: &str) -> Vec<u8> {
 }
 
 #[test]
+fn unaddressed_rows_and_cells_are_admitted_by_both_policies() {
+    // `r` is optional: order gives the place, under either policy.
+    let bytes = sheet("<row><c><v>1</v></c></row>");
+    for policy in [ReadPolicy::Strict, ReadPolicy::Compatible] {
+        let (Scanned::Done(_), result) = collect(&bytes, policy).unwrap() else {
+            panic!("{policy:?} must scan an unaddressed cell")
+        };
+        assert_eq!(result.values.len(), 1, "{policy:?}");
+    }
+}
+
+#[test]
 fn publication_only_refusals_are_not_loading_admission() {
     let cases = [
         (
@@ -55,7 +67,6 @@ fn publication_only_refusals_are_not_loading_admission() {
             2,
             0,
         ),
-        ("<row><c><v>1</v></c></row>", 1, 0),
         ("<row r=\"1\"><c r=\"$A$1\"><v>1</v></c></row>", 1, 0),
         ("<row r=\"1\"><c r=\"A1\" vm=\"7\"><v>1</v></c></row>", 1, 0),
         ("<row r=\"1\"><c r=\"A1\" cm=\"0\"><v>1</v></c></row>", 1, 0),
@@ -114,7 +125,6 @@ fn publication_only_refusals_are_not_loading_admission() {
         &[(1, 1, ONE)],
         &[(1, 1, ONE)],
         &[(1, 1, ONE)],
-        &[(1, 1, ONE)],
         &[(1, 1, "Unreadable")],
         &[(1, 1, "Boolean(true)")],
         &[(1, 1, "Text(\"text\")")],
@@ -128,7 +138,6 @@ fn publication_only_refusals_are_not_loading_admission() {
         &[(1, 1, "Text(\"b\")")],
     ];
     let expected_formulas = [
-        None,
         None,
         None,
         None,

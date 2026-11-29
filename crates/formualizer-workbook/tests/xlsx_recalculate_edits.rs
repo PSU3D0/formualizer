@@ -60,3 +60,16 @@ fn parts_beginning_with_a_byte_order_mark_are_recalculated() {
         Some(&Data::Float(6.0))
     );
 }
+
+#[test]
+fn rows_and_cells_without_addresses_take_their_place_from_order() {
+    // Row 1: A1=2, B1=A1*3; row 2: A2=B1+1. No `r` anywhere.
+    let source = package(
+        "<row><c><v>2</v></c><c><f>A1*3</f><v>0</v></c></row><row><c><f>B1+1</f><v>0</v></c></row>",
+        false,
+    );
+    let out = recalculate_xlsx_bytes(&source, XlsxRecalculateOptions::default()).unwrap();
+    let xml = sheet_xml(&out.bytes);
+    assert!(xml.contains("<c><f>A1*3</f><v>6</v></c>"), "{xml}");
+    assert!(xml.contains("<c><f>B1+1</f><v>7</v></c>"), "{xml}");
+}
