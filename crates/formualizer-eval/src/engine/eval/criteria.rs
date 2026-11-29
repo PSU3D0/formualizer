@@ -60,6 +60,21 @@ pub(super) struct CriteriaPlan {
     criteria: smallvec::SmallVec<[(AstNodeId, AstNodeId); 4]>,
 }
 
+fn column_height(ds: &DataStore, arg: AstNodeId) -> Option<u32> {
+    let AstNodeData::Reference {
+        ref_type: CompactRefType::Range {
+            start_row, end_row, ..
+        },
+        ..
+    } = ds.expanded_node(arg)?
+    else {
+        return None;
+    };
+    let start = start_row.max(1);
+    let end = end_row.min(1_048_576);
+    Some(end.abs_diff(start) + 1)
+}
+
 /// Whether `arg` is an absolute single-column range, bounded (of at least
 /// two rows) or open (`$F:$F`, `$F$2:$F`: its view is the used extent, the
 /// same for every member).
@@ -139,7 +154,8 @@ impl CriteriaPlan {
             }
             _ => return None,
         };
-        let mut criteria = smallvec::SmallVec::new();
+        let mut criteria: smallvec::SmallVec<[(AstNodeId, AstNodeId); 4]> =
+            smallvec::SmallVec::new();
         for pair in pairs.chunks(2) {
             if !invariant_column(ds, pair[0]) {
                 return None;
@@ -160,6 +176,14 @@ impl CriteriaPlan {
             && !invariant_column(ds, t)
         {
             return None;
+        }
+        if !single {
+            let expected = column_height(ds, criteria[0].0)?;
+            for range in criteria.iter().map(|&(range, _)| range).chain(target) {
+                if column_height(ds, range)? != expected {
+                    return None;
+                }
+            }
         }
         Some(Self {
             agg,

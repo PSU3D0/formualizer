@@ -186,6 +186,11 @@ pub(crate) type InvariantValues =
 
 /// Internal fast path; recording contexts deliberately retain their read hooks.
 pub(crate) trait ArenaCellResolver {
+    fn three_dimensional_areas(
+        &self,
+        reference: &ReferenceType,
+    ) -> Result<Vec<ReferenceType>, ExcelError>;
+
     fn resolve_arena_range(
         &self,
         reference: &CompactRefType,
@@ -442,6 +447,14 @@ impl ResolvedFunction<'_> {
             }
         }
     }
+    fn is_sealed_builtin(&self) -> bool {
+        match self {
+            Self::Borrowed(_, reporting) | Self::Owned(_, reporting) => {
+                *reporting == ProviderReporting::SealedBuiltin
+            }
+        }
+    }
+
     fn owned(name: &str, function: std::sync::Arc<dyn crate::function::Function>) -> Self {
         let reporting = crate::function_registry::operation_reporting_contract("", name, &function);
         Self::Owned(function, reporting)
@@ -1014,6 +1027,148 @@ impl<'a> Interpreter<'a> {
             .map(|view| view.with_cell_budget(self.context.materialized_array_cells()))
     }
 
+    pub(crate) fn three_dimensional_areas(
+        &self,
+        reference: &ReferenceType,
+    ) -> Result<Vec<ReferenceType>, ExcelError> {
+        self.arena_cells
+            .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))?
+            .three_dimensional_areas(reference)
+    }
+
+    fn single_reference_area(
+        areas: Result<Vec<ReferenceType>, ExcelError>,
+    ) -> Result<ReferenceType, ExcelError> {
+        let mut areas = areas?;
+        if areas.len() != 1 {
+            return Err(ExcelError::new_value());
+        }
+        Ok(areas.remove(0))
+    }
+
+    /// Variadic reducers already stream every argument as its own range.
+    /// Pass each area as a separate range so errors, blanks, text and
+    /// repeated cells follow the same rules as ordinary references.
+    fn with_reduction_areas<'h>(
+        &self,
+        args: &[ArgumentHandle<'h, 'a>],
+        evaluate: impl FnOnce(
+            &[ArgumentHandle<'_, 'a>],
+        ) -> Result<crate::traits::CalcValue<'a>, ExcelError>,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let mut replacements = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            if let Some(areas) = arg.reduction_areas() {
+                let nodes: Vec<_> = areas?
+                    .into_iter()
+                    .map(|reference| {
+                        // Areas have already been rebased. Mark every axis absolute
+                        // so a compressed formula's offset isn't applied twice.
+                        let reference = match reference {
+                            ReferenceType::Cell {
+                                sheet, row, col, ..
+                            } => ReferenceType::Range {
+                                sheet,
+                                start_row: Some(row),
+                                start_col: Some(col),
+                                end_row: Some(row),
+                                end_col: Some(col),
+                                start_row_abs: true,
+                                start_col_abs: true,
+                                end_row_abs: true,
+                                end_col_abs: true,
+                            },
+                            ReferenceType::Range {
+                                sheet,
+                                start_row,
+                                start_col,
+                                end_row,
+                                end_col,
+                                ..
+                            } => ReferenceType::Range {
+                                sheet,
+                                start_row,
+                                start_col,
+                                end_row,
+                                end_col,
+                                start_row_abs: true,
+                                start_col_abs: true,
+                                end_row_abs: true,
+                                end_col_abs: true,
+                            },
+                            other => other,
+                        };
+                        ASTNode::new(
+                            ASTNodeType::Reference {
+                                original: String::new(),
+                                reference,
+                            },
+                            None,
+                        )
+                    })
+                    .collect();
+                replacements.push((index, nodes));
+            }
+        }
+        if replacements.is_empty() {
+            return evaluate(args);
+        }
+        let mut expanded = Vec::with_capacity(args.len());
+        let mut replacements = replacements.iter().peekable();
+        for (index, arg) in args.iter().enumerate() {
+            if replacements.peek().is_some_and(|(idx, _)| *idx == index) {
+                let (_, nodes) = replacements.next().expect("peeked replacement");
+                expanded.extend(nodes.iter().map(|node| ArgumentHandle::new(node, self)));
+            } else {
+                expanded.push(arg.duplicate());
+            }
+        }
+        evaluate(&expanded)
+    }
+
+    fn dispatch_reference_aware(
+        &self,
+        fun: &ResolvedFunction<'_>,
+        args: &[ArgumentHandle<'_, 'a>],
+        ctx: &dyn crate::traits::FunctionContext<'a>,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if fun.is_sealed_builtin()
+            && matches!(
+                fun.name(),
+                "SUM"
+                    | "AVERAGE"
+                    | "AVERAGEA"
+                    | "COUNT"
+                    | "COUNTA"
+                    | "MIN"
+                    | "MAX"
+                    | "MINA"
+                    | "MAXA"
+                    | "PRODUCT"
+                    | "STDEV"
+                    | "STDEV.S"
+                    | "STDEVP"
+                    | "STDEV.P"
+                    | "STDEVA"
+                    | "STDEVPA"
+                    | "VAR"
+                    | "VAR.S"
+                    | "VARP"
+                    | "VAR.P"
+                    | "VARA"
+                    | "VARPA"
+                    | "MEDIAN"
+                    | "SUMSQ"
+                    | "GEOMEAN"
+                    | "HARMEAN"
+            )
+        {
+            self.with_reduction_areas(args, |args| fun.dispatch(args, ctx))
+        } else {
+            fun.dispatch(args, ctx)
+        }
+    }
+
     /// Evaluate an AST node in a reference context and return a ReferenceType.
     /// This is used for range combinators (e.g., ":"), by-ref argument flows,
     /// and spill planning. Functions that can return references must set
@@ -1057,6 +1212,14 @@ impl<'a> Interpreter<'a> {
                         .with_message(format!("Unknown function: {name}")))
                 }
             }
+            ASTNodeType::BinaryOp {
+                op: BinaryOperator::Intersection | BinaryOperator::Union,
+                ..
+            } => Self::single_reference_area(
+                ArgumentHandle::new(node, self)
+                    .operator_areas()
+                    .expect("reference operator"),
+            ),
             ASTNodeType::BinaryOp { op, left, right } if *op == BinaryOperator::Range => {
                 let lref = self.evaluate_ast_as_reference(left)?;
                 let rref = self.evaluate_ast_as_reference(right)?;
@@ -1177,6 +1340,13 @@ impl<'a> Interpreter<'a> {
                 right_id,
             } => {
                 let op = *operator;
+                if matches!(op, BinaryOperator::Intersection | BinaryOperator::Union) {
+                    return Self::single_reference_area(
+                        ArgumentHandle::new_arena(node_id, self, data_store, sheet_registry)
+                            .operator_areas()
+                            .expect("reference operator"),
+                    );
+                }
                 if op != BinaryOperator::Range {
                     return Err(ExcelError::new(ExcelErrorKind::Ref)
                         .with_message("Expression cannot be used as a reference"));
@@ -1346,7 +1516,11 @@ impl<'a> Interpreter<'a> {
                             name,
                             &*fun,
                             fun.reports_known_limitations(),
-                            || crate::builtins::math::aggregate::eval_sum_snapped(&handles, &fctx),
+                            || {
+                                self.with_reduction_areas(&handles, |args| {
+                                    crate::builtins::math::aggregate::eval_sum_snapped(args, &fctx)
+                                })
+                            },
                             crate::operation_diagnostics::is_unimplemented,
                         );
                     }
@@ -1981,7 +2155,11 @@ impl<'a> Interpreter<'a> {
                             data_store.resolve_ast_string(*name_id),
                             &*fun,
                             fun.reports_known_limitations(),
-                            || crate::builtins::math::aggregate::eval_sum_snapped(&handles, &fctx),
+                            || {
+                                self.with_reduction_areas(&handles, |args| {
+                                    crate::builtins::math::aggregate::eval_sum_snapped(args, &fctx)
+                                })
+                            },
                             crate::operation_diagnostics::is_unimplemented,
                         );
                     }
@@ -2117,6 +2295,11 @@ impl<'a> Interpreter<'a> {
                 right_id,
             } => {
                 let op = *operator;
+                if matches!(op, BinaryOperator::Intersection | BinaryOperator::Union) {
+                    let reference =
+                        self.evaluate_arena_ast_as_reference(node_id, data_store, sheet_registry)?;
+                    return self.eval_reference_to_calc(&reference);
+                }
                 if op == BinaryOperator::Range {
                     let lref =
                         self.evaluate_arena_ast_as_reference(*left_id, data_store, sheet_registry)?;
@@ -2214,7 +2397,7 @@ impl<'a> Interpreter<'a> {
                         data_store.resolve_ast_string(*name_id),
                         &*fun,
                         fun.reports_known_limitations(),
-                        || fun.dispatch(&handles, &fctx),
+                        || self.dispatch_reference_aware(&fun, &handles, &fctx),
                         crate::operation_diagnostics::is_unimplemented,
                     );
                 }
@@ -2735,6 +2918,14 @@ impl<'a> Interpreter<'a> {
         left_node: &ASTNode,
         right_node: &ASTNode,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if matches!(op, BinaryOperator::Intersection | BinaryOperator::Union) {
+            let left = ArgumentHandle::new(left_node, self);
+            let right = ArgumentHandle::new(right_node, self);
+            let reference = Self::single_reference_area(ArgumentHandle::apply_reference_operator(
+                op, &left, &right,
+            ))?;
+            return self.eval_reference_to_calc(&reference);
+        }
         if op == BinaryOperator::Range {
             let left_ref = self.evaluate_ast_as_reference(left_node)?;
             let right_ref = self.evaluate_ast_as_reference(right_node)?;
@@ -2768,7 +2959,7 @@ impl<'a> Interpreter<'a> {
                 name,
                 &*fun,
                 fun.reports_known_limitations(),
-                || fun.dispatch(&handles, &fctx),
+                || self.dispatch_reference_aware(&fun, &handles, &fctx),
                 crate::operation_diagnostics::is_unimplemented,
             );
         }

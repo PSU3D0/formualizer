@@ -15,7 +15,7 @@
 use super::common::arrow_eval_config;
 use crate::engine::{Engine, EvalConfig};
 use crate::test_workbook::TestWorkbook;
-use formualizer_common::LiteralValue;
+use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_parse::parser::parse;
 
 fn engine(family: bool) -> Engine<TestWorkbook> {
@@ -880,5 +880,63 @@ mod date_text_cells {
         // The family runs built the criteria index, so they reached it and it
         // declined; the values above show the decline gave the walk's answer.
         assert!(lifted, "no run used the criteria index");
+    }
+}
+
+#[test]
+fn criteria_numeric_text_and_range_shapes() {
+    let mut e = engine(true);
+    for (i, value) in [
+        LiteralValue::Int(5),
+        LiteralValue::Text("5".into()),
+        LiteralValue::Text("005".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        e.set_cell_value("Sheet1", i as u32 + 1, 1, value).unwrap();
+        e.set_cell_value("Sheet1", i as u32 + 1, 2, LiteralValue::Int(i as i64 + 1))
+            .unwrap();
+    }
+    let cases = [
+        ("=COUNTIF(A1:A3,\"005\")", LiteralValue::Number(3.0)),
+        ("=SUMIF(A1:A3,\"005\",B1:B3)", LiteralValue::Number(6.0)),
+        ("=SUMIFS(B1:B3,A1:A3,\"005\")", LiteralValue::Number(6.0)),
+        (
+            "=SUMIFS(B1:B2,A1:A3,5)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=COUNTIFS(A1:A3,5,B1:B2,1)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=COUNTIFS(A1:A3,5,A1:C1,5)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=AVERAGEIFS(B1:B3,A1,5)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=MINIFS(B1:B3,A1:A2,5)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=MAXIFS(B1:B3,A1:A2,5)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        (
+            "=COUNTIFS(A:A,5,B1:B3,1)",
+            LiteralValue::Error(ExcelError::new_value()),
+        ),
+        ("=SUMIFS(B:B,A:A,5)", LiteralValue::Number(6.0)),
+    ];
+    let formulas: Vec<_> = cases
+        .iter()
+        .map(|(formula, _)| formula.to_string())
+        .collect();
+    for ((formula, expected), actual) in cases.into_iter().zip(eval_all(&mut e, &formulas)) {
+        assert_eq!(actual, expected, "{formula}");
     }
 }

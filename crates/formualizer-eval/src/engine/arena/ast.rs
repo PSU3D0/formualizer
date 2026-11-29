@@ -356,6 +356,7 @@ pub struct AstArena {
     /// Canonical metadata is absent for raw interning, the common path.
     metadata: FxHashMap<AstNodeId, AstNodeMetadata>,
     references: Vec<CompactRefType>,
+    has_three_dimensional_refs: bool,
 
     /// Hash -> node index for deduplication
     dedup_map: FxHashMap<u64, AstNodeId>,
@@ -383,6 +384,7 @@ impl AstArena {
             nodes: Vec::new(),
             metadata: FxHashMap::default(),
             references: Vec::new(),
+            has_three_dimensional_refs: false,
             dedup_map: FxHashMap::default(),
             function_args: Vec::new(),
             array_elements: Vec::new(),
@@ -401,6 +403,7 @@ impl AstArena {
             nodes: Vec::with_capacity(node_cap),
             metadata: FxHashMap::default(),
             references: Vec::new(),
+            has_three_dimensional_refs: false,
             dedup_map: FxHashMap::with_capacity_and_hasher(node_cap, Default::default()),
             function_args: Vec::with_capacity(node_cap * 2), // Assume avg 2 args
             array_elements: Vec::with_capacity(node_cap),
@@ -491,6 +494,10 @@ impl AstArena {
         }
         let data = node.map_reference(|reference| {
             let id = RefId(self.references.len() as u32);
+            self.has_three_dimensional_refs |= matches!(
+                reference,
+                CompactRefType::Cell3D { .. } | CompactRefType::Range3D { .. }
+            );
             self.references.push(reference);
             id
         });
@@ -1037,6 +1044,12 @@ impl AstArena {
         self.nodes = nodes;
         self.metadata = metadata;
         references.shrink_to_fit();
+        self.has_three_dimensional_refs = references.iter().any(|reference| {
+            matches!(
+                reference,
+                CompactRefType::Cell3D { .. } | CompactRefType::Range3D { .. }
+            )
+        });
         self.references = references;
         self.dedup_map = dedup_map;
         self.function_args = function_args;
@@ -1075,6 +1088,10 @@ impl AstArena {
             + self.table_spec_dedup.capacity() * (8 + 4)
     }
 
+    pub(crate) fn has_three_dimensional_refs(&self) -> bool {
+        self.has_three_dimensional_refs
+    }
+
     /// Clear all nodes from the arena
     pub fn clear(&mut self) {
         self.function_names.clear();
@@ -1083,6 +1100,7 @@ impl AstArena {
         self.nodes.clear();
         self.metadata.clear();
         self.references.clear();
+        self.has_three_dimensional_refs = false;
         self.dedup_map.clear();
         self.function_args.clear();
         self.array_elements.clear();

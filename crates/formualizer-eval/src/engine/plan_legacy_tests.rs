@@ -561,7 +561,6 @@ mod differential {
             "=SUM(A1:A1,A1:B2,Sheet2!C3:D4,A1:A,A1:1,A:A,1:1)",
             "=SUM(Sheet2!A1,NamedThing,Table1[#Data])",
             "=SUM([book]Sheet!A1,[book]Sheet!A1:B2)",
-            "=SUM(Sheet1:Sheet2!A1,Sheet1:Sheet2!B2:C3)",
             "=SUM({A1,B2;C3,D4},IF(D4,,E5))",
             // Existing planner behavior: with expansion enabled this reversed
             // range contributes no cells rather than returning #REF!.
@@ -598,7 +597,6 @@ mod differential {
             Just("Sheet2!A1:C3"),
             Just("NamedThing"),
             Just("Table1[#Data]"),
-            Just("Sheet1:Sheet2!A1"),
             Just("IF(A1,,B2)"),
             Just("SUM(A1,SUM(B2,SUM(C3,D4)))"),
             Just("SUM({A1,B2;C3,D4})"),

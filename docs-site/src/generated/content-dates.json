@@ -185,7 +185,7 @@
   },
   "docs-site/content/docs/reference/functions/a-z.mdx": {
     "date": "2026-11-29",
-    "sha256": "189bfc874e2d5091afec98b14aca59d6c32044cf2b1924301dcf1e129af58454"
+    "sha256": "740f9bf169599ef92533538c09ef099b71d3f7e41bb4781b514111ec944db67f"
   },
   "docs-site/content/docs/reference/functions/database/daverage.mdx": {
     "date": "2026-11-28",
@@ -1068,8 +1068,8 @@
     "sha256": "69db228d108171495a49a2240bbe737a0ea1c8d973550839c7bf346eac4536e2"
   },
   "docs-site/content/docs/reference/functions/math/aggregate.mdx": {
-    "date": "2026-11-28",
-    "sha256": "18d4bd472931ae02eb9770ac8f8718a97983d854ef54d39543de907e821cd5f7"
+    "date": "2026-11-29",
+    "sha256": "4ea36d8faf3c7961c4e7d60213f20217aed29ea6c8766ae9a1ce98195167e66f"
   },
   "docs-site/content/docs/reference/functions/math/arabic.mdx": {
     "date": "2026-11-28",
@@ -1352,8 +1352,8 @@
     "sha256": "dd3fe746e68ad6eb93752e5ba3c8ae155c41809b3c093157f43ff5170f33817c"
   },
   "docs-site/content/docs/reference/functions/math/sumifs.mdx": {
-    "date": "2026-11-28",
-    "sha256": "741f887fd7bea2703ef1636a72348ba516dbce0519e77845a929c098df051689"
+    "date": "2026-11-29",
+    "sha256": "52a91ca3a233bd9be4f86e478ca7edf3fe22f00696131c6283a255aba7fd5669"
   },
   "docs-site/content/docs/reference/functions/math/sumproduct.mdx": {
     "date": "2026-11-28",
@@ -1411,6 +1411,10 @@
     "date": "2026-11-28",
     "sha256": "12368bda652745fe04a32d15d2a704535296a290f818e3bd7ee01b9394e01fc3"
   },
+  "docs-site/content/docs/reference/functions/reference-fns/areas.mdx": {
+    "date": "2026-11-29",
+    "sha256": "e169a3998e27ed928998ca0a2fb6e0c07f78fb0315ed6b3bec9d5078cdd2b284"
+  },
   "docs-site/content/docs/reference/functions/reference-fns/hyperlink.mdx": {
     "date": "2026-11-28",
     "sha256": "17c4a831a225ad20c0aef23220f19e6e1962bbcbbc6376d07b36c36a21c53e67"
@@ -1420,16 +1424,16 @@
     "sha256": "adac3067b61ae54709689a2ad73b72c137eb442f8c7f9198204539cad9cfb272"
   },
   "docs-site/content/docs/reference/functions/reference-fns/index.mdx": {
-    "date": "2026-11-18",
-    "sha256": "e9075a564e5e9af7ea31da92f7f17f206c887cc16e3bb3a989bc6cc77ff7afc2"
+    "date": "2026-11-29",
+    "sha256": "5afd83613616f4599d9856d97aa947bf0465e5cf9d352c3d65bd5651f231ad86"
   },
   "docs-site/content/docs/reference/functions/reference-fns/indirect.mdx": {
     "date": "2026-11-28",
     "sha256": "d48c58fa31a6a2cc8763c93ee6e9e95d465287e56a09494c84786c67012127f1"
   },
   "docs-site/content/docs/reference/functions/reference-fns/meta.json": {
-    "date": "2026-11-18",
-    "sha256": "b0a869847bdd7af2d44b9aec0c77913acf2946eea1e7ecce1dad01e18f61a909"
+    "date": "2026-11-29",
+    "sha256": "b5e1f4ce9607e67921022bc56bbb04c5dacf916b1f4f7675c57147949a141958"
   },
   "docs-site/content/docs/reference/functions/reference-fns/offset.mdx": {
     "date": "2026-11-28",

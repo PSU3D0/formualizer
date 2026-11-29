@@ -1167,6 +1167,12 @@ alternate | =<FUNCTION>(7,3,4,FALSE,"Data") | Choose relative R1C1 notation and 
 boundary | =<FUNCTION>(1,1) | Build the address at the first row and first column.
 error | =<FUNCTION>(0,3) | Row zero is outside the worksheet.
 
+AREAS:
+ordinary | =<FUNCTION>(A1:B2) | Count the number of areas in a single contiguous range reference.
+alternate | =<FUNCTION>((A1:A2,C1:C2)) | Count the number of areas in a multi-area union reference.
+boundary | =<FUNCTION>(A1) | A single cell reference contains one area.
+error | =<FUNCTION>(1) | Passing a non-reference literal returns a value error.
+
 CHOOSE:
 ordinary | =<FUNCTION>(2,"Low","Medium","High") | Select the second member of a list.
 alternate | =<FUNCTION>(3,10,20,30) | Select a numeric value from a longer choice list.
@@ -1373,7 +1379,7 @@ ordinary | =<FUNCTION>(9,6,A1:A4) | Sum a range while ignoring its error cell.
 alternate | =<FUNCTION>(1,6,A1:A4) | Calculate the average over the same range while ignoring error cells.
 boundary | =<FUNCTION>(9,6,A3,A1) | Add the values of two individual references.
 error | =<FUNCTION>(99,6,A1:A4) | An unknown function number cannot select an aggregation.
-error | =<FUNCTION>(14,6,A1:A4,2) | Excel supports a rank argument for operation 14. That operation is currently unavailable in Formualizer.
+alternate | =<FUNCTION>(14,6,A1:A4,2) | Return the second-largest value while ignoring error cells.
 
 AVERAGE:
 ordinary | =<FUNCTION>(4,8,12) | Find the arithmetic mean of 4, 8 and 12.

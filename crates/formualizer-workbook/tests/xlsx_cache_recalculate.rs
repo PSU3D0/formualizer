@@ -1893,8 +1893,8 @@ fn nonportable_literal_errors_are_refused_and_empty_table_parts_are_inert() {
 }
 #[test]
 fn engine_specific_errors_are_unsupported_results_not_invented_excel_tokens() {
-    let error = recalculate_xlsx_bytes(&fixture("AGGREGATE(12,0,1)", "99"), Default::default())
-        .unwrap_err();
+    let error =
+        recalculate_xlsx_bytes(&fixture("Sheet1:Sheet1!B1", "99"), Default::default()).unwrap_err();
     assert!(
         matches!(&error,formualizer_workbook::IoError::Unsupported{feature,context}
             if feature=="formula result is not current"
@@ -2215,4 +2215,62 @@ fn source_policy_boundary_function_panic_is_partial_and_require_complete_refuses
             ..
         })
     ));
+}
+
+#[test]
+fn reference_operators_and_three_dimensional_ranges_publish_current_values() {
+    use formualizer_common::LiteralValue;
+    use formualizer_workbook::Workbook;
+
+    let mut wb = Workbook::new();
+    for (sheet, value) in [("Q1", 2), ("Middle", 3), ("Q3", 5), ("After", 11)] {
+        wb.add_sheet(sheet).unwrap();
+        wb.set_value(sheet, 1, 1, LiteralValue::Int(value)).unwrap();
+        wb.set_value(sheet, 2, 1, LiteralValue::Int(value * 2))
+            .unwrap();
+    }
+    wb.set_formula("Middle", 1, 1, "=Q1!A1+1").unwrap();
+    let cases = [
+        ("=SUM('Q1':'Q3'!A1:A2)", Data::Float(30.0)),
+        ("=SUM(Q3:Q1!A1)", Data::Float(10.0)),
+        ("=COUNT(Q1:Q3!A1:B2)", Data::Float(6.0)),
+        ("=COUNTA(Q1:Q3!A1:B2)", Data::Float(6.0)),
+        ("=AVERAGE(Q1:Q3!A1:A2)", Data::Float(5.0)),
+        ("=PRODUCT(Q1:Q3!A1)", Data::Float(30.0)),
+        ("=MIN(Q1:Q3!A1)", Data::Float(2.0)),
+        ("=MAX(Q1:Q3!A1)", Data::Float(5.0)),
+        ("=VAR.P(Q1:Q3!A1:A2)", Data::Float(40.0 / 6.0)),
+        ("=SUM(Q1!A1:B2 Q1!A2:B3)", Data::Float(4.0)),
+        (
+            "=SUM(Q1!A1:A2 Q1!B1:B2)",
+            Data::Error(cached_reader::CellErrorType::Null),
+        ),
+        ("=SUM((Q1!A1:A2,Q1!A2))", Data::Float(10.0)),
+        ("=COUNT((Q1!A1:A2,Q1!A2))", Data::Float(3.0)),
+        ("=AREAS((Q1!A1:A2,Q1!A2))", Data::Float(2.0)),
+        ("=INDEX((Q1!A1:A2,Q1!A2),1,1,2)", Data::Float(4.0)),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        wb.set_formula("Sheet1", i as u32 + 1, 1, formula).unwrap();
+    }
+    let options = XlsxRecalculateOptions {
+        require_complete: true,
+        ..XlsxRecalculateOptions::workbook()
+    };
+    let output = recalculate_xlsx_bytes(&wb.to_xlsx_bytes().unwrap(), options).unwrap();
+    for (i, (formula, expected)) in cases.iter().enumerate() {
+        assert_eq!(data(&output.bytes, i as u32), *expected, "{formula}");
+    }
+
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Sheet1", 1, 1).unwrap(),
+        LiteralValue::Number(30.0)
+    );
+    wb.set_value("Q1", 1, 1, LiteralValue::Int(8)).unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Sheet1", 1, 1).unwrap(),
+        LiteralValue::Number(42.0)
+    );
 }
