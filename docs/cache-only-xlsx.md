@@ -34,6 +34,7 @@ Recalculated, with formula text and untouched package content preserved:
 - Chart/dialog/empty-module sheets and unused unevaluable names no longer prevent recalculation; their source content remains untouched.
 - Dynamic arrays: new multi-cell spills from ordinary formulas, and existing dynamic-array anchors that grow, shrink, collapse or become blocked. `A1#` and `_xlfn.ANCHORARRAY(A1)` read the current spill. A spill blocked by existing content publishes `#SPILL!` as a formula result.
 - Legacy fixed-extent (CSE) array formulas, including elementwise `IF` such as `SUM(IF(A1:A3>0,A1:A3))`.
+- One-input row and column What-If data tables and two-input What-If data tables. Recalculation preserves the `t="dataTable"` descriptor and writes the result caches across its declared range.
 - Legacy implicit intersection in formulas Excel calculated (listed in `xl/calcChain.xml`) and in shared formula families; see [Legacy implicit intersection](#legacy-implicit-intersection).
 - Excel tables: structured references, bare table names and calculated columns whose every row carries a worksheet formula.
 - External workbook links (`[1]Sheet!A1`, `'[2]My Sheet'!$A$1:$C$9`): formulas read the values Excel cached in the workbook for each linked file. Links are never refreshed; see [External links](#external-links).
@@ -45,7 +46,7 @@ Recalculated, with formula text and untouched package content preserved:
 
 Refused as a whole, with nothing written (CLI exit 2):
 
-- What-If data tables, rich values, metadata other than dynamic-array metadata, and digitally signed packages.
+- Rich values, metadata other than dynamic-array metadata, and digitally signed packages.
 - External references that cannot be read exactly from the link cache: DDE/OLE links, links or sheets without cached values, whole-row/column external ranges, names defined in the linked workbook (`[1]!Name`), position-dependent functions over external references and `INDIRECT` text that might name another workbook (see [External links](#external-links)).
 - `SUBTOTAL`/`AGGREGATE` ranges over hidden or filtered rows, or whose hidden-row intersection cannot be proved.
 - Multi-cell shared formulas whose sheet qualifiers look like cell references (`'Q1'!`, `'FY2024'!`).
@@ -233,7 +234,7 @@ Common refusals:
 
 | `feature` (`context`) | Meaning |
 | --- | --- |
-| `data-table formula` (`worksheet`) | A What-If data table (`t="dataTable"`). Data tables are never evaluated. |
+| `data-table formula` (`worksheet`) | A What-If data table descriptor has no declared output range. |
 | `rich value data` (`XLSX package`) | The package has rich values (`xl/richData/`). |
 | `external link values` (`Sheet1!B2: [1]Data!A1 (recalculating would use the values cached in the workbook for n external links; ...)`) | Only under the `Refuse` external link policy (`--external-links refuse`): formulas read values cached for external links. Use the default `cached` policy to recalculate with them. |
 | `DDE external link`, `OLE external link` (`external link [n]`) | A dynamic data exchange or OLE link has no workbook cache to read. |

@@ -186,6 +186,16 @@ pub(super) fn ingest_source<'a>(
     );
     checkpoint(&options.cancel)?;
     ingested?;
+    for (sheet, plan) in sheets.iter().zip(&plans) {
+        crate::xlsx::data_table::install_members(
+            &mut engine,
+            &sheet.name,
+            plan.cells
+                .iter()
+                .filter_map(|cell| cell.data_table().cloned()),
+            &options.cancel,
+        )?;
+    }
     // Hydrate explicit `<row hidden="1"|"true">` / `ht="0"` row visibility
     // into the engine so `SUBTOTAL(101..111)` and hidden-row `AGGREGATE`
     // evaluate accurately without refusing manually hidden rows.

@@ -218,7 +218,8 @@ pub(super) fn plan(
                             "worksheet",
                         ));
                     }
-                    let owned = ownership.owner_of(row, col).is_some();
+                    let owned = plan.cells[anchor.formula].data_table().is_some()
+                        || ownership.owner_of(row, col).is_some();
                     if !owned && (cell.value.is_some() || cell.inline.is_some()) {
                         return Err(unsupported(
                             "dynamic spill over an unowned source value",
@@ -346,6 +347,11 @@ pub(super) fn plan(
     for anchor in anchors {
         checkpoint(cancel)?;
         let cell = &plan.cells[anchor.formula];
+        // Data-table anchors take the scalar cache path. Their source
+        // descriptor has fixed geometry and needs no formula/metadata edit.
+        if cell.data_table().is_some() {
+            continue;
+        }
         if anchor.cache.matches(cell, data) {
             // No cache edit.
         } else {

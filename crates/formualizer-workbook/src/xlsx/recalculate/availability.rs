@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Coverage {
     pub has_gaps: bool,
-    pub regions: Vec<(String, sheet::SourceRect)>,
     witnessed: Vec<RegionPiece>,
     uncertain: Vec<RegionPiece>,
     pub diagnostics: SourceOperationDiagnostics,
@@ -267,38 +266,6 @@ pub(super) fn collect(
             },
         )
         .collect();
-    for (sheet, plan) in sheets.iter().zip(plans) {
-        let id = engine
-            .sheet_id(&sheet.name)
-            .ok_or_else(|| unsupported("missing admitted engine sheet", &sheet.name))?;
-        for cell in &plan.cells {
-            if let Some(rect) = cell.data_table_ref() {
-                push_root(
-                    &mut roots,
-                    AffectedRoot::Region(RegionPiece {
-                        sheet: id,
-                        rect: formualizer_eval::engine::authority::geom::Rect::new(
-                            rect.first_row - 1,
-                            rect.first_col - 1,
-                            rect.last_row - 1,
-                            rect.last_col - 1,
-                        ),
-                    }),
-                    options,
-                )?;
-                out.regions.push((sheet.name.clone(), rect));
-                if out.diagnostics.samples.len() < options.error_location_limit {
-                    out.diagnostics.samples.push(SourceOperationSample {
-                        operation: SourceUnavailableOperation::SourceFeature {
-                            name: "data_table".into(),
-                        },
-                        location: Some(format!("{}!{}", sheet.name, cell.address())),
-                    });
-                }
-            }
-        }
-    }
-    out.diagnostics.source_regions = out.regions.len();
     let mut internal = 0;
     if cycle_errors > 0 && options.profile == crate::XlsxRecalculateProfile::Workbook {
         for (sheet, plan) in sheets.iter().zip(plans) {
@@ -348,8 +315,7 @@ pub(super) fn collect(
             });
         }
     }
-    let total =
-        events.roots.len() + internal + out.regions.len() + usize::from(precision_gap.is_some());
+    let total = events.roots.len() + internal + usize::from(precision_gap.is_some());
     out.has_gaps = total > 0;
     out.diagnostics.samples_truncated = total.saturating_sub(out.diagnostics.samples.len());
     if out.has_gaps && options.require_complete {

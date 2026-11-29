@@ -5,6 +5,7 @@ mod criteria;
 mod criteria_mask_cache;
 #[cfg(test)]
 mod criteria_mask_cache_tests;
+pub(in crate::engine) mod data_table;
 mod exact;
 mod family;
 mod kernels;
@@ -20421,6 +20422,15 @@ where
         &self,
     ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {
         self.operation_diagnostic_collector.as_deref()
+    }
+
+    fn evaluate_what_if_table(
+        &self,
+        current_sheet: &str,
+        header: &ReferenceType,
+        substitutions: &[(ReferenceType, ReferenceType)],
+    ) -> Result<LiteralValue, ExcelError> {
+        self.evaluate_what_if(current_sheet, header, substitutions, None)
     }
 
     fn clock(&self) -> &dyn crate::timezone::ClockProvider {
