@@ -430,7 +430,10 @@ fn should_fix5_row_major_error_precedence_on_2d_tailed_ranges() {
         (2, "=OR(IF(Left!A1:D10=\"\", 1/0, Left!A1:D10))"),
         (3, "=XOR(IF(Left!A1:D10=\"\", 1/0, Left!A1:D10))"),
         (4, "=SUMPRODUCT(IF(Left!A1:D10=\"\", 1/0, Left!A1:D10))"),
-        (5, "=SUMPRODUCT(IF(Left!A1:D10=\"\", 1/0, Left!A1:D10), 1)"),
+        (
+            5,
+            "=SUMPRODUCT(IF(Left!A1:D10=\"\", 1/0, Left!A1:D10), IF(Left!A1:D10=\"\", 1, 1))",
+        ),
     ] {
         engine
             .set_cell_formula("Out", row, 1, parse(formula).unwrap())

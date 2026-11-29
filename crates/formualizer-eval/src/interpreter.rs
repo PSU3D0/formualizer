@@ -1692,7 +1692,7 @@ impl<'a> Interpreter<'a> {
 
         let target = match broadcast_shape(&[left_op.dims(), right_op.dims()]) {
             Ok(s) => s,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            Err(_) => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
         };
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
             target.0,
@@ -1733,6 +1733,51 @@ impl<'a> Interpreter<'a> {
             },
         )?;
         Ok(crate::traits::CalcValue::Range(view))
+    }
+
+    /// Operands of different sizes: Excel sizes the result to the larger
+    /// extent on each axis, repeats a single row or column, and gives `#N/A`
+    /// where an operand has no value.
+    fn padded_binary(
+        &self,
+        op: BinaryOperator,
+        left: &crate::engine::range_view::TailedOperand<'_>,
+        right: &crate::engine::range_view::TailedOperand<'_>,
+        snap_to_zero: bool,
+    ) -> Result<crate::traits::CalcValue<'static>, ExcelError> {
+        let (ls, rs) = (left.dims(), right.dims());
+        let target = crate::broadcast::padded_shape(&[ls, rs]);
+        if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
+            target.0,
+            target.1,
+            self.context.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
+        let na = || LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na));
+        let mut rows = Vec::with_capacity(target.0);
+        for r in 0..target.0 {
+            let mut row = Vec::with_capacity(target.1);
+            for c in 0..target.1 {
+                let value = match (
+                    crate::broadcast::padded_index((r, c), ls),
+                    crate::broadcast::padded_index((r, c), rs),
+                ) {
+                    (Some((lr, lc)), Some((rr, rc))) => self
+                        .eval_binary_scalar_with_snap(
+                            op,
+                            left.get_core(lr, lc),
+                            right.get_core(rr, rc),
+                            snap_to_zero,
+                        )
+                        .unwrap_or_else(LiteralValue::Error),
+                    _ => na(),
+                };
+                row.push(value);
+            }
+            rows.push(row);
+        }
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)))
     }
 
     fn eval_binary_scalar_with_snap(
@@ -2999,13 +3044,11 @@ impl<'a> Interpreter<'a> {
     where
         F: Fn(LiteralValue, LiteralValue) -> Result<LiteralValue, ExcelError> + Copy,
     {
-        // Use strict broadcasting across dimensions
+        // Excel pads operands of different sizes: a single row or column
+        // repeats, and positions past an operand's extent are #N/A.
         let l_shape = (l.len(), l.first().map(|r| r.len()).unwrap_or(0));
         let r_shape = (r.len(), r.first().map(|r| r.len()).unwrap_or(0));
-        let target = match broadcast_shape(&[l_shape, r_shape]) {
-            Ok(s) => s,
-            Err(e) => return Ok(LiteralValue::Error(e)),
-        };
+        let target = crate::broadcast::padded_shape(&[l_shape, r_shape]);
         // A column and a row broadcast to their product: check it before
         // allocating (the inputs were checked when they were materialised).
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
@@ -3020,8 +3063,13 @@ impl<'a> Interpreter<'a> {
         for i in 0..target.0 {
             let mut row = Vec::with_capacity(target.1);
             for j in 0..target.1 {
-                let (li, lj) = project_index((i, j), l_shape);
-                let (ri, rj) = project_index((i, j), r_shape);
+                let (Some((li, lj)), Some((ri, rj))) = (
+                    crate::broadcast::padded_index((i, j), l_shape),
+                    crate::broadcast::padded_index((i, j), r_shape),
+                ) else {
+                    row.push(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)));
+                    continue;
+                };
                 let lv = l
                     .get(li)
                     .and_then(|r| r.get(lj))

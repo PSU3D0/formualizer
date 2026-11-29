@@ -654,7 +654,6 @@ impl Function for SumProductFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        use crate::broadcast::broadcast_shape;
         use crate::engine::range_view::{TailedOperand, combined_active_dims};
 
         if args.is_empty() {
@@ -682,15 +681,25 @@ impl Function for SumProductFn {
             operands.push(op);
         }
 
-        // Compute broadcast target shape across all args
-        let target = match broadcast_shape(&shapes) {
-            Ok(s) => s,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-        };
+        // An argument that is itself an error is the result, whatever the
+        // sizes of the others.
+        if let Some(TailedOperand::Scalar(LiteralValue::Error(e))) = operands
+            .iter()
+            .find(|op| matches!(op, TailedOperand::Scalar(LiteralValue::Error(_))))
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                e.clone(),
+            )));
+        }
+        // Excel multiplies arguments of exactly one size: a single row, column
+        // or value is not repeated to meet the others, so any difference is
+        // #VALUE!.
+        if shapes.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let target = shapes[0];
 
         // SUMPRODUCT does not allocate the broadcast shape, but a column and a
         // row broadcast to their product: bound the walk like a dense array.
@@ -858,10 +867,11 @@ mod tests_sumproduct {
     }
 
     #[test]
-    fn sumproduct_broadcast_scalar_over_array() {
+    fn sumproduct_does_not_repeat_a_scalar_over_an_array() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumProductFn));
         let ctx = interp(&wb);
-        // {1,2,3} * 10 => (1*10 + 2*10 + 3*10) = 60
+        // Measured in Excel 16: a single value is not repeated over the
+        // array, so {1,2,3} with 10 is #VALUE!.
         let a = arr(vec![vec![
             LiteralValue::Int(1),
             LiteralValue::Int(2),
@@ -874,17 +884,16 @@ mod tests_sumproduct {
             f.dispatch(&args, &ctx.function_context(None))
                 .unwrap()
                 .into_literal(),
-            LiteralValue::Number(60.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
     #[test]
-    fn sumproduct_2d_arrays_broadcast_rows_cols() {
+    fn sumproduct_does_not_repeat_a_row_over_rows() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumProductFn));
         let ctx = interp(&wb);
-        // A is 2x2, B is 1x2 -> broadcast B across rows
-        // A = [[1,2],[3,4]], B = [[10,20]]
-        // sum = 1*10 + 2*20 + 3*10 + 4*20 = 10 + 40 + 30 + 80 = 160
+        // Measured in Excel 16: a 2x2 and a 1x2 argument are #VALUE!; the
+        // row is not repeated.
         let a = arr(vec![
             vec![LiteralValue::Int(1), LiteralValue::Int(2)],
             vec![LiteralValue::Int(3), LiteralValue::Int(4)],
@@ -896,7 +905,7 @@ mod tests_sumproduct {
             f.dispatch(&args, &ctx.function_context(None))
                 .unwrap()
                 .into_literal(),
-            LiteralValue::Number(160.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
