@@ -30,8 +30,9 @@ fn hidden_row_guard_only_reconstructs_reducer_formulas() {
         ("_XLL._XLWS._XLFN.SUBTOTAL(109,A1:A2)", 1, true),
         ("FOO.SUBTOTAL(9,A1:A2)", 1, true),
     ] {
+        // Use a collapsed outline (unprovable hidden row) to exercise the visibility guard.
         let rows = format!(
-            "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>{formula}</f><v>99</v></c><c r=\"C1\"><f>B1+1</f><v>99</v></c></row><row r=\"2\" hidden=\"1\"><c r=\"A2\"><v>3</v></c></row><row r=\"3\"><c r=\"A3\"><v>4</v></c></row>"
+            "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>{formula}</f><v>99</v></c><c r=\"C1\"><f>B1+1</f><v>99</v></c></row><row r=\"2\" outlineLevel=\"1\"><c r=\"A2\"><v>3</v></c></row><row r=\"3\" collapsed=\"1\"><c r=\"A3\"><v>4</v></c></row>"
         );
         take_inspections();
         let result =
@@ -47,8 +48,9 @@ fn hidden_row_guard_only_reconstructs_reducer_formulas() {
 
 #[test]
 fn deferred_hidden_reducers_keep_the_existing_refusal() {
-    let rows = "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>SUBTOTAL(9,A1:A2)</f><v>99</v></c></row><row r=\"2\" hidden=\"1\"><c r=\"A2\"><v>3</v></c></row>";
-    let bytes = pack(&package("A1:B2", rows, ""));
+    // Unprovable collapsed outline still refuses even with deferred graph building.
+    let rows = "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>SUBTOTAL(9,A1:A2)</f><v>99</v></c></row><row r=\"2\" outlineLevel=\"1\"><c r=\"A2\"><v>3</v></c></row><row r=\"3\" collapsed=\"1\"><c r=\"A3\"><v>4</v></c></row>";
+    let bytes = pack(&package("A1:B3", rows, ""));
     let mut options = XlsxRecalculateOptions::default();
     options.eval_config.defer_graph_building = true;
     let error = recalculate_xlsx_bytes(&bytes, options)
@@ -58,6 +60,20 @@ fn deferred_hidden_reducers_keep_the_existing_refusal() {
         error.contains("hidden row") && error.contains("B1"),
         "{error}"
     );
+
+    // Explicit `<row hidden="1">` hydrates cleanly under deferred graph building too.
+    let explicit_rows = "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>SUBTOTAL(109,A1:A2)</f><v>99</v></c></row><row r=\"2\" hidden=\"1\"><c r=\"A2\"><v>3</v></c></row>";
+    let explicit_bytes = pack(&package("A1:B2", explicit_rows, ""));
+    let mut options = XlsxRecalculateOptions::default();
+    options.eval_config.defer_graph_building = true;
+    let out = recalculate_xlsx_bytes(&explicit_bytes, options).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&out.bytes)).unwrap();
+    let mut sheet_xml = String::new();
+    zip.by_name(SHEET)
+        .unwrap()
+        .read_to_string(&mut sheet_xml)
+        .unwrap();
+    assert!(sheet_xml.contains("<v>2</v>"), "{sheet_xml}");
 }
 
 fn sheet_xml(bytes: &[u8]) -> String {

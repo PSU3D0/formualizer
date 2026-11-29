@@ -229,6 +229,22 @@ impl RowVisibilityState {
             .collect()
     }
 
+    /// Collect all 0-based row indices marked hidden under `source` (or either
+    /// source when `None`), sorted in ascending order without duplicates.
+    pub(crate) fn collect_hidden_rows0(&self, source: Option<RowVisibilitySource>) -> Vec<u32> {
+        match source {
+            Some(RowVisibilitySource::Manual) => self.manual_hidden.collect_set_rows(),
+            Some(RowVisibilitySource::Filter) => self.filter_hidden.collect_set_rows(),
+            None => {
+                let mut rows = self.manual_hidden.collect_set_rows();
+                rows.extend(self.filter_hidden.collect_set_rows());
+                rows.sort_unstable();
+                rows.dedup();
+                rows
+            }
+        }
+    }
+
     pub fn insert_rows(&mut self, before0: u32, count: u32) -> bool {
         let changed = self.manual_hidden.insert_rows(before0, count)
             | self.filter_hidden.insert_rows(before0, count);

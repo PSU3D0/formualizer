@@ -740,6 +740,10 @@ impl<'a> Interpreter<'a> {
         self.current_sheet
     }
 
+    pub(crate) fn current_cell(&self) -> Option<crate::CellRef> {
+        self.current_cell
+    }
+
     pub fn local_env(&self) -> &LocalEnv {
         &self.local_env
     }
@@ -866,7 +870,7 @@ impl<'a> Interpreter<'a> {
         current_sheet: &str,
     ) -> Result<crate::engine::range_view::RangeView<'c>, ExcelError> {
         self.context
-            .resolve_range_view(reference, current_sheet)
+            .resolve_range_view_at(reference, current_sheet, self.current_cell)
             .map(|view| view.with_cell_budget(self.context.materialized_array_cells()))
     }
 
@@ -2163,9 +2167,11 @@ impl<'a> Interpreter<'a> {
                             match &arg.node_type {
                                 ASTNodeType::Reference { reference, .. } => {
                                     if let Ok(reference) = self.effective_reference(reference) {
-                                        let _ = self
-                                            .context
-                                            .resolve_range_view(&reference, self.current_sheet);
+                                        let _ = self.context.resolve_range_view_at(
+                                            &reference,
+                                            self.current_sheet,
+                                            self.current_cell,
+                                        );
                                     }
                                 }
                                 _ => {
@@ -2241,7 +2247,7 @@ impl<'a> Interpreter<'a> {
 
         let view = self
             .context
-            .resolve_range_view(reference, self.current_sheet)?
+            .resolve_range_view_at(reference, self.current_sheet, self.current_cell)?
             .with_cancel_token(self.context.cancellation_token())
             .with_cell_budget(self.context.materialized_array_cells());
         Ok(crate::traits::CalcValue::Range(view))

@@ -139,22 +139,29 @@ fn lower(
     let (first_row, last_row) = if rows == 16 {
         (r.first_row, r.last_row)
     } else if rows == 8 {
-        // #This Row is defined only in the data body: header and totals
-        // placements are refused rather than guessed.
+        // #This Row is defined in the table's data body rows on the same sheet:
+        // unnamed `[@Col]` must also reside inside the table's columns, while
+        // named `Table[[#This Row],[Col]]` / `Table[@Col]` is valid anywhere on
+        // the same sheet on a data-body row. Header/totals/out-of-body placements
+        // remain refused rather than guessed.
+        let body_first = r.first_row + u32::from(table.header);
+        let body_last = r.last_row - u32::from(table.totals);
+        let in_table_cols =
+            !reference.name.is_empty() || (cell.col >= r.first_col && cell.col <= r.last_col);
         if sheet.name != sheet_name
-            || !r.contains(cell.row, cell.col)
-            || (table.header && cell.row == r.first_row)
-            || (table.totals && cell.row == r.last_row)
+            || !in_table_cols
+            || body_first > body_last
+            || cell.row < body_first
+            || cell.row > body_last
         {
             return Err(err(table, spelling));
         }
-        if let Some(span) = cell.shared_rect()
-            && (!r.contains(span.first_row, span.first_col)
-                || !r.contains(span.last_row, span.last_col)
-                || (table.header && span.first_row == r.first_row)
-                || (table.totals && span.last_row == r.last_row))
-        {
-            return Err(err(table, spelling));
+        if let Some(span) = cell.shared_rect() {
+            let span_cols_ok = !reference.name.is_empty()
+                || (span.first_col >= r.first_col && span.last_col <= r.last_col);
+            if !span_cols_ok || span.first_row < body_first || span.last_row > body_last {
+                return Err(err(table, spelling));
+            }
         }
         (cell.row, cell.row)
     } else {

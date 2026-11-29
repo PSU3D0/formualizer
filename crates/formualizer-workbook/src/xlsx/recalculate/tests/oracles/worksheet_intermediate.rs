@@ -706,16 +706,17 @@ fn scan_inner(
     if table_count.is_some_and(|n| n != table_ids.len()) {
         return Err(unsupported("tablePart count disagreement", "worksheet"));
     }
-    // A collapsed outline may hide grouped rows that carry no `hidden` flag:
-    // treat every grouped row as hidden.
-    if outline_collapsed && !outline_rows.is_empty() {
-        hidden_rows.extend(outline_rows);
-        hidden_rows.sort_unstable();
-        hidden_rows.dedup();
-    }
+    let unprovable_hidden_rows = if outline_collapsed && !outline_rows.is_empty() {
+        outline_rows.sort_unstable();
+        outline_rows.dedup();
+        outline_rows
+    } else {
+        Vec::new()
+    };
     Ok(Scan {
         active_filters,
         hidden_rows,
+        unprovable_hidden_rows,
         rows_hidden_by_default,
         has_dimension: dimension.is_some(),
         raw_dimension_span: None,

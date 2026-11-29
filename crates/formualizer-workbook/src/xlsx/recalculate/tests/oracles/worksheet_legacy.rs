@@ -198,6 +198,7 @@ pub(in crate::xlsx) fn normalize(scan: crate::xlsx::worksheet::Scanned, bytes: &
         table_ids: scan.table_ids,
         table_merges: scan.table_merges,
         hidden_rows: scan.hidden_rows,
+        unprovable_hidden_rows: scan.unprovable_hidden_rows,
         rows_hidden_by_default: scan.rows_hidden_by_default,
         has_dimension: scan.has_dimension,
         active_filters: scan.active_filters,
@@ -878,16 +879,17 @@ fn scan_inner(
     if table_count.is_some_and(|n| n != table_ids.len()) {
         return Err(unsupported("tablePart count disagreement", "worksheet"));
     }
-    // A collapsed outline may hide grouped rows that carry no `hidden` flag:
-    // treat every grouped row as hidden.
-    if outline_collapsed && !outline_rows.is_empty() {
-        hidden_rows.extend(outline_rows);
-        hidden_rows.sort_unstable();
-        hidden_rows.dedup();
-    }
+    let unprovable_hidden_rows = if outline_collapsed && !outline_rows.is_empty() {
+        outline_rows.sort_unstable();
+        outline_rows.dedup();
+        outline_rows
+    } else {
+        Vec::new()
+    };
     Ok(Scan {
         active_filters,
         hidden_rows,
+        unprovable_hidden_rows,
         rows_hidden_by_default,
         has_dimension: dimension.is_some(),
         table_merges,

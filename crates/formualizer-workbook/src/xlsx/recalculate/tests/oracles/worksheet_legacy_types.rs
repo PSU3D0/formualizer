@@ -54,6 +54,7 @@ pub(crate) struct Scan {
     pub table_ids: Vec<String>,
     pub table_merges: Vec<SourceRect>,
     pub hidden_rows: Vec<u32>,
+    pub unprovable_hidden_rows: Vec<u32>,
     pub rows_hidden_by_default: bool,
     pub has_dimension: bool,
     pub active_filters: Vec<SourceRect>,
@@ -83,7 +84,7 @@ record_debug!(Cell: row, col, address, span, open_end, qualified, kind, kind_spa
     formula_end, formula_text, value, inline, formula_kind, shared_id, shared_range,
     has_formula, formula_open, formula_kind_span, dynamic);
 record_debug!(DynamicAttributes: cm, cm_span, array_ref, array_ref_span, vm, vm_span);
-record_debug!(Scan: cells, table_ids, table_merges, hidden_rows, rows_hidden_by_default,
+record_debug!(Scan: cells, table_ids, table_merges, hidden_rows, unprovable_hidden_rows, rows_hidden_by_default,
     has_dimension, active_filters, index, serialized, bounds);
 impl std::fmt::Debug for Scanned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

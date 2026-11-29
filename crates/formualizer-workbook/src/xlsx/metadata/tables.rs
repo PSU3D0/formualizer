@@ -165,8 +165,9 @@ pub(in crate::xlsx) fn parse(
                 if number(&node, "id", None)? == 0 {
                     return Err(unsupported("invalid table ID", part));
                 }
-                let n = node.required("name")?;
-                if !name(n) || node.required("displayName")? != n {
+                let n = unescape_ooxml_xstring(node.required("name")?);
+                let display = unescape_ooxml_xstring(node.required("displayName")?);
+                if !name(&n) || display != n {
                     return Err(unsupported("invalid/ambiguous table name", part));
                 }
                 if !matches!(node.value("tableType"), None | Some("worksheet")) {
@@ -204,7 +205,7 @@ pub(in crate::xlsx) fn parse(
                     return Err(unsupported("table area/column limit", part));
                 }
                 table = Some(Table {
-                    name: n.to_owned(),
+                    name: n,
                     rect,
                     header: header == 1,
                     totals: totals == 1,
@@ -279,7 +280,7 @@ pub(in crate::xlsx) fn parse(
                     return Err(unsupported("table column count limit", part));
                 }
                 let id = number(&node, "id", None)?;
-                let n = node.required("name")?;
+                let n = unescape_ooxml_xstring(node.required("name")?);
                 if id == 0 || n.is_empty() || !ids.insert(id) || !names.insert(n.to_lowercase()) {
                     return Err(unsupported("duplicate/invalid table column", part));
                 }
@@ -295,7 +296,7 @@ pub(in crate::xlsx) fn parse(
                     return Err(unsupported("totals formula without totals row", part));
                 }
                 t.columns.push(Column {
-                    name: n.to_owned(),
+                    name: n,
                     calculated: false,
                     total,
                 });
@@ -411,4 +412,122 @@ pub(in crate::xlsx) fn validate(
         }
     }
     Ok(())
+}
+
+/// Decode OOXML `ST_Xstring` hex escapes (`_xHHHH_`, including `_x005F_` escaping
+/// a literal `_xHHHH_` sequence) per ECMA-376 §22.9.2.19.
+pub(in crate::xlsx) fn unescape_ooxml_xstring(original: &str) -> String {
+    if !original.contains("_x") {
+        return original.to_owned();
+    }
+    let bytes = original.as_bytes();
+    let mut out = String::with_capacity(original.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && bytes[i] == b'_'
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(code) = u32::from_str_radix(hex, 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            out.push(ch);
+            i += 7;
+            continue;
+        }
+        if let Some(ch) = original[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Permissive, bounded ListObject metadata parser for ordinary `NativeXlsxAdapter`
+/// loads (`Workbook::from_bytes` / `load_workbook`). Ignores unknown Excel
+/// extension attributes/elements while respecting XML safety limits.
+pub(in crate::xlsx) fn parse_compatible(
+    bytes: &[u8],
+    options: &crate::xlsx::options::ReadOptions,
+) -> Result<Option<crate::traits::TableDefinition>, IoError> {
+    let mut table_name: Option<String> = None;
+    let mut range: Option<(u32, u32, u32, u32)> = None;
+    let mut header_row = true;
+    let mut totals_row = false;
+    let mut headers: Vec<String> = Vec::new();
+    let mut in_table_columns = false;
+
+    read_source(bytes, options, |path, node| {
+        match &node.kind {
+            xml::Kind::Open { empty, .. } => {
+                let Some(e) = path.last() else {
+                    return Ok(());
+                };
+                if path.len() == 1 && e.local == "table" {
+                    let chosen = node
+                        .value("displayName")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| node.value("name").filter(|s| !s.is_empty()));
+                    if let Some(n) = chosen {
+                        table_name = Some(unescape_ooxml_xstring(n));
+                    }
+                    if let Some(ref_str) = node.value("ref")
+                        && let Ok(rect) = sheet::SourceRect::parse(ref_str)
+                    {
+                        let r0 = rect.first_row.min(rect.last_row);
+                        let r1 = rect.first_row.max(rect.last_row);
+                        let c0 = rect.first_col.min(rect.last_col);
+                        let c1 = rect.first_col.max(rect.last_col);
+                        if r0 >= 1 && r1 <= 1_048_576 && c0 >= 1 && c1 <= 16_384 {
+                            range = Some((r0, c0, r1, c1));
+                        }
+                    }
+                    if let Some(hc) = node.value("headerRowCount")
+                        && let Ok(n) = hc.trim().parse::<u32>()
+                    {
+                        header_row = n > 0;
+                    }
+                    if let Some(tc) = node.value("totalsRowCount")
+                        && let Ok(n) = tc.trim().parse::<u32>()
+                    {
+                        totals_row = n > 0;
+                    }
+                } else if path.len() == 2 && e.local == "tableColumns" {
+                    in_table_columns = !empty;
+                } else if in_table_columns
+                    && path.len() == 3
+                    && e.local == "tableColumn"
+                    && let Some(col_name) = node.value("name")
+                {
+                    headers.push(unescape_ooxml_xstring(col_name));
+                }
+            }
+            xml::Kind::Close
+                if path.len() == 2 && path.last().is_some_and(|e| e.local == "tableColumns") =>
+            {
+                in_table_columns = false;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+
+    let (Some(name), Some(rect)) = (table_name, range) else {
+        return Ok(None);
+    };
+    let width = (rect.3 - rect.1 + 1) as usize;
+    if width == 0 || headers.len() != width {
+        return Ok(None);
+    }
+    Ok(Some(crate::traits::TableDefinition {
+        name,
+        range: rect,
+        header_row,
+        headers,
+        totals_row,
+    }))
 }
