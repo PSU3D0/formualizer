@@ -272,6 +272,8 @@ pub fn formualizer_eval::arrow_store::map_error_code(formualizer_common::error::
 pub fn formualizer_eval::arrow_store::unmap_error_code(u8) -> formualizer_common::error::ExcelErrorKind
 pub mod formualizer_eval::broadcast
 pub fn formualizer_eval::broadcast::broadcast_shape(&[formualizer_eval::broadcast::Shape2D]) -> core::result::Result<formualizer_eval::broadcast::Shape2D, formualizer_common::error::ExcelError>
+pub fn formualizer_eval::broadcast::padded_index((usize, usize), formualizer_eval::broadcast::Shape2D) -> core::option::Option<(usize, usize)>
+pub fn formualizer_eval::broadcast::padded_shape(&[formualizer_eval::broadcast::Shape2D]) -> formualizer_eval::broadcast::Shape2D
 pub fn formualizer_eval::broadcast::project_index((usize, usize), formualizer_eval::broadcast::Shape2D) -> (usize, usize)
 pub type formualizer_eval::broadcast::Shape2D = (usize, usize)
 pub mod formualizer_eval::builtins
