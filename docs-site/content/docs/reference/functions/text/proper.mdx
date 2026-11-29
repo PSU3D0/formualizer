@@ -1,10 +1,10 @@
 ---
 title: "PROPER"
 seoTitle: "PROPER function: formula syntax and examples"
-description: "Capitalizes the first letter of each alphanumeric word. =PROPER(text)"
+description: "Capitalizes the first letter of each word. =PROPER(text)"
 ---
 
-Capitalizes the first letter of each alphanumeric word.
+Capitalizes the first letter of each word.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -23,7 +23,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 Can return text.
 
 ## Remarks
- - Word boundaries are reset by non-alphanumeric characters.
+ - Word boundaries are reset by non-letter characters.
  - Internal letters in each word are lowercased.
  - Non-text inputs are coerced to text.
  - Errors are propagated unchanged.
@@ -81,7 +81,7 @@ Can return text.
 ## FAQ
 
 ### How are word boundaries determined?
-Any non-alphanumeric character starts a new word boundary for capitalization.
+Any non-letter character starts a new word boundary for capitalization.
 
 ## Implementation
 

@@ -29,16 +29,12 @@ Can return text.
 
 Dividing z by w is equivalent to multiplying z by the conjugate of w and dividing by |w|². A zero denominator is undefined.
 
-## Differences from Excel
-
-The raw Formualizer text can contain more significant digits than Excel’s complex-number text. The examples round each coefficient to 15 significant digits for display.
-
 ## Remarks
  - Inputs are coerced to complex-number text before parsing.
 
 ## Error cases
 
- - Returns `#DIV/0!` when the divisor is `0+0i`.
+ - Returns `#NUM!` when the divisor is `0+0i`.
  - Invalid complex text returns `#NUM!`.
 
 ## Examples
@@ -68,7 +64,7 @@ The raw Formualizer text can contain more significant digits than Excel’s comp
   title={"A zero complex divisor is undefined."}
   formula={"=IMDIV(\"3+4i\",\"0\")"}
   grid={{}}
-  expected={"#DIV/0!"}
+  expected={"#NUM!"}
 />
 
 <FunctionExample
@@ -82,7 +78,7 @@ The raw Formualizer text can contain more significant digits than Excel’s comp
   title={"Division by zero complex"}
   formula={"=IMDIV(\"2+i\",\"0\")"}
   grid={{}}
-  expected={"#DIV/0!"}
+  expected={"#NUM!"}
 />
 
 ## Related functions
@@ -93,8 +89,8 @@ The raw Formualizer text can contain more significant digits than Excel’s comp
 
 ## FAQ
 
-### When does `IMDIV` return `#DIV/0!`?
-If the divisor is `0+0i` (denominator magnitude near zero), division is undefined and returns `#DIV/0!`.
+### When does `IMDIV` return `#NUM!`?
+If both coefficients of the divisor are zero, division is undefined and returns `#NUM!`.
 
 ## Implementation
 

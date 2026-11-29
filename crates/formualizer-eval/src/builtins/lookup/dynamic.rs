@@ -3201,8 +3201,8 @@ impl Function for FilterFn {
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        let array_view = args[0].range_view_or_scalar()?;
-        let include_view = args[1].range_view_or_scalar()?;
+        let array_view = args[0].range_view_or_scalar_with_sheet_bounds()?;
+        let include_view = args[1].range_view_or_scalar_with_sheet_bounds()?;
 
         let (array_rows, array_cols) = array_view.dims();
         if let Some(e) = array_view.materialization_error() {

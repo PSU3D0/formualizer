@@ -20791,7 +20791,24 @@ where
         let Some((Some(ast), _)) = self.get_cell(sheet_name, row, col) else {
             return Ok(None);
         };
-        Ok(Some(formualizer_parse::pretty::canonical_formula(&ast)))
+        // Source text is unavailable for an AST-backed formula. Reconstruct it
+        // in worksheet form, preserving whitespace in literals and intersections.
+        use formualizer_parse::tokenizer::{TokenStream, TokenSubType, TokenType};
+        let text = formualizer_parse::pretty::canonical_formula(&ast);
+        let Ok(tokens) = TokenStream::new(&text) else {
+            return Ok(Some(text));
+        };
+        let mut formula = String::with_capacity(text.len());
+        formula.push('=');
+        for token in &tokens.spans {
+            let value = &text[token.start..token.end];
+            match (token.token_type, token.subtype) {
+                (TokenType::Whitespace, _) => {}
+                (_, TokenSubType::Logical) => formula.push_str(&value.to_ascii_uppercase()),
+                _ => formula.push_str(value),
+            }
+        }
+        Ok(Some(formula))
     }
 
     fn used_rows_for_columns(

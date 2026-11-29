@@ -2546,7 +2546,7 @@
     "shortSummary": "Builds a complex number text value from real and imaginary coefficients.",
     "signature": "=COMPLEX(real_num, i_num, [suffix])",
     "typeName": "ComplexFn",
-    "uniqueShare": 0.5915492957746479,
+    "uniqueShare": 0.6810810810810811,
     "variadic": false
   },
   "engineering/convert": {
@@ -3264,7 +3264,7 @@
     "shortSummary": "Returns the complex conjugate of a complex number.",
     "signature": "=IMCONJUGATE(inumber)",
     "typeName": "ImConjugateFn",
-    "uniqueShare": 0.5190476190476191,
+    "uniqueShare": 0.5989010989010989,
     "variadic": false
   },
   "engineering/imcos": {
@@ -3298,7 +3298,7 @@
     "shortSummary": "Returns the cosine of a complex number.",
     "signature": "=IMCOS(inumber)",
     "typeName": "ImCosFn",
-    "uniqueShare": 0.5342465753424658,
+    "uniqueShare": 0.612565445026178,
     "variadic": false
   },
   "engineering/imcosh": {
@@ -3332,7 +3332,7 @@
     "shortSummary": "Returns the hyperbolic cosine of a complex number.",
     "signature": "=IMCOSH(inumber)",
     "typeName": "ImCoshFn",
-    "uniqueShare": 0.5172413793103449,
+    "uniqueShare": 0.6,
     "variadic": false
   },
   "engineering/imcot": {
@@ -3366,7 +3366,7 @@
     "shortSummary": "Returns the cotangent of a complex number.",
     "signature": "=IMCOT(inumber)",
     "typeName": "ImCotFn",
-    "uniqueShare": 0.5536723163841808,
+    "uniqueShare": 0.6577181208053692,
     "variadic": false
   },
   "engineering/imcsc": {
@@ -3400,7 +3400,7 @@
     "shortSummary": "Returns the cosecant of a complex number.",
     "signature": "=IMCSC(inumber)",
     "typeName": "ImCscFn",
-    "uniqueShare": 0.5536723163841808,
+    "uniqueShare": 0.6577181208053692,
     "variadic": false
   },
   "engineering/imcsch": {
@@ -3434,7 +3434,7 @@
     "shortSummary": "Returns the hyperbolic cosecant of a complex number.",
     "signature": "=IMCSCH(inumber)",
     "typeName": "ImCschFn",
-    "uniqueShare": 0.5240963855421686,
+    "uniqueShare": 0.6304347826086957,
     "variadic": false
   },
   "engineering/imdiv": {
@@ -3482,7 +3482,7 @@
     "shortSummary": "Returns the quotient of two complex numbers.",
     "signature": "=IMDIV(inumber1, inumber2)",
     "typeName": "ImDivFn",
-    "uniqueShare": 0.5410628019323671,
+    "uniqueShare": 0.6235955056179775,
     "variadic": false
   },
   "engineering/imexp": {
@@ -3516,7 +3516,7 @@
     "shortSummary": "Returns the complex exponential of a complex number.",
     "signature": "=IMEXP(inumber)",
     "typeName": "ImExpFn",
-    "uniqueShare": 0.5023255813953489,
+    "uniqueShare": 0.5775401069518716,
     "variadic": false
   },
   "engineering/imln": {
@@ -3550,7 +3550,7 @@
     "shortSummary": "Returns the natural logarithm of a complex number.",
     "signature": "=IMLN(inumber)",
     "typeName": "ImLnFn",
-    "uniqueShare": 0.547085201793722,
+    "uniqueShare": 0.6256410256410256,
     "variadic": false
   },
   "engineering/imlog10": {
@@ -3584,7 +3584,7 @@
     "shortSummary": "Returns the base-10 logarithm of a complex number.",
     "signature": "=IMLOG10(inumber)",
     "typeName": "ImLog10Fn",
-    "uniqueShare": 0.30837004405286345,
+    "uniqueShare": 0.35175879396984927,
     "variadic": false
   },
   "engineering/imlog2": {
@@ -3618,7 +3618,7 @@
     "shortSummary": "Returns the base-2 logarithm of a complex number.",
     "signature": "=IMLOG2(inumber)",
     "typeName": "ImLog2Fn",
-    "uniqueShare": 0.29596412556053814,
+    "uniqueShare": 0.3384615384615385,
     "variadic": false
   },
   "engineering/impower": {
@@ -3666,7 +3666,7 @@
     "shortSummary": "Raises a complex number to a real power.",
     "signature": "=IMPOWER(inumber, number)",
     "typeName": "ImPowerFn",
-    "uniqueShare": 0.5660377358490566,
+    "uniqueShare": 0.6521739130434783,
     "variadic": false
   },
   "engineering/improduct": {
@@ -3714,7 +3714,7 @@
     "shortSummary": "Returns the product of one or more complex numbers.",
     "signature": "=IMPRODUCT(inumber1, [inumber2], ...)",
     "typeName": "ImProductFn",
-    "uniqueShare": 0.41818181818181815,
+    "uniqueShare": 0.4791666666666667,
     "variadic": true
   },
   "engineering/imreal": {
@@ -3782,7 +3782,7 @@
     "shortSummary": "Returns the secant of a complex number.",
     "signature": "=IMSEC(inumber)",
     "typeName": "ImSecFn",
-    "uniqueShare": 0.5325443786982249,
+    "uniqueShare": 0.6382978723404256,
     "variadic": false
   },
   "engineering/imsech": {
@@ -3816,7 +3816,7 @@
     "shortSummary": "Returns the hyperbolic secant of a complex number.",
     "signature": "=IMSECH(inumber)",
     "typeName": "ImSechFn",
-    "uniqueShare": 0.5511363636363636,
+    "uniqueShare": 0.6554054054054054,
     "variadic": false
   },
   "engineering/imsin": {
@@ -3850,7 +3850,7 @@
     "shortSummary": "Returns the sine of a complex number.",
     "signature": "=IMSIN(inumber)",
     "typeName": "ImSinFn",
-    "uniqueShare": 0.5342465753424658,
+    "uniqueShare": 0.612565445026178,
     "variadic": false
   },
   "engineering/imsinh": {
@@ -3884,7 +3884,7 @@
     "shortSummary": "Returns the hyperbolic sine of a complex number.",
     "signature": "=IMSINH(inumber)",
     "typeName": "ImSinhFn",
-    "uniqueShare": 0.5108695652173914,
+    "uniqueShare": 0.6025641025641025,
     "variadic": false
   },
   "engineering/imsqrt": {
@@ -3918,7 +3918,7 @@
     "shortSummary": "Returns the principal square root of a complex number.",
     "signature": "=IMSQRT(inumber)",
     "typeName": "ImSqrtFn",
-    "uniqueShare": 0.5491071428571429,
+    "uniqueShare": 0.6275510204081632,
     "variadic": false
   },
   "engineering/imsub": {
@@ -3966,7 +3966,7 @@
     "shortSummary": "Returns the difference between two complex numbers.",
     "signature": "=IMSUB(inumber1, inumber2)",
     "typeName": "ImSubFn",
-    "uniqueShare": 0.5491071428571429,
+    "uniqueShare": 0.6275510204081632,
     "variadic": false
   },
   "engineering/imsum": {
@@ -4014,7 +4014,7 @@
     "shortSummary": "Returns the sum of one or more complex numbers.",
     "signature": "=IMSUM(inumber1, [inumber2], ...)",
     "typeName": "ImSumFn",
-    "uniqueShare": 0.4260089686098655,
+    "uniqueShare": 0.48717948717948717,
     "variadic": true
   },
   "engineering/imtan": {
@@ -4048,7 +4048,7 @@
     "shortSummary": "Returns the tangent of a complex number.",
     "signature": "=IMTAN(inumber)",
     "typeName": "ImTanFn",
-    "uniqueShare": 0.6157894736842106,
+    "uniqueShare": 0.7222222222222222,
     "variadic": false
   },
   "engineering/oct2bin": {
@@ -6528,7 +6528,7 @@
     "shortSummary": "Calculates annualized internal rate of return for irregularly dated cash flows.",
     "signature": "=XIRR(values, dates, [guess])",
     "typeName": "XirrFn",
-    "uniqueShare": 0.7605633802816901,
+    "uniqueShare": 0.7743362831858407,
     "variadic": false
   },
   "financial/xnpv": {
@@ -6824,7 +6824,7 @@
     "shortSummary": "Returns the formula text stored in the referenced cell.",
     "signature": "=FORMULATEXT(reference)",
     "typeName": "FormulaTextFn",
-    "uniqueShare": 0.6968085106382979,
+    "uniqueShare": 0.703125,
     "variadic": false
   },
   "info/isblank": {
@@ -21153,10 +21153,10 @@
     "name": "ASC",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
-    "shortSummary": "Converts full-width Latin and ASCII characters to half-width text.",
+    "shortSummary": "Converts full-width ASCII and katakana characters to half-width text.",
     "signature": "=ASC(text)",
     "typeName": "AscFn",
-    "uniqueShare": 0.6159420289855072,
+    "uniqueShare": 0.656441717791411,
     "variadic": false
   },
   "text/char": {
@@ -21834,7 +21834,7 @@
     "shortSummary": "Converts text to lowercase.",
     "signature": "=LOWER(text)",
     "typeName": "LowerFn",
-    "uniqueShare": 0.26277372262773724,
+    "uniqueShare": 0.25735294117647056,
     "variadic": false
   },
   "text/mid": {
@@ -22051,10 +22051,10 @@
     "name": "PROPER",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
-    "shortSummary": "Capitalizes the first letter of each alphanumeric word.",
+    "shortSummary": "Capitalizes the first letter of each word.",
     "signature": "=PROPER(text)",
     "typeName": "ProperFn",
-    "uniqueShare": 0.3150684931506849,
+    "uniqueShare": 0.3103448275862069,
     "variadic": false
   },
   "text/replace": {
@@ -23038,7 +23038,7 @@
     "shortSummary": "Converts text to uppercase.",
     "signature": "=UPPER(text)",
     "typeName": "UpperFn",
-    "uniqueShare": 0.25735294117647056,
+    "uniqueShare": 0.26811594202898553,
     "variadic": false
   },
   "text/value": {

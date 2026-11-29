@@ -24,11 +24,61 @@ use core::fmt;
 
 use crate::engine::sheet_registry::SheetRegistry; // `no_std`‑friendly; swap for `std::fmt` if you prefer
 use formualizer_common::{
-    ExcelError, ExcelErrorKind, RelativeCoord, SheetCellRef as CommonSheetCellRef,
+    ExcelError, ExcelErrorKind, PackedSheetCell, RelativeCoord, SheetCellRef as CommonSheetCellRef,
     SheetId as CommonSheetId, SheetLocator as CommonSheetLocator,
     SheetRangeRef as CommonSheetRangeRef, SheetRef as CommonSheetRef,
 };
 use formualizer_parse::parser::ReferenceType;
+
+/// Give a written whole row or column its worksheet bounds for value
+/// operations that need the coordinates of the trailing blank cells.
+pub(crate) fn bounded_whole_axis(
+    reference: &ReferenceType,
+    array_cell_budget: Option<u64>,
+) -> Option<ReferenceType> {
+    let ReferenceType::Range {
+        sheet,
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        start_row_abs,
+        start_col_abs,
+        end_row_abs,
+        end_col_abs,
+    } = reference
+    else {
+        return None;
+    };
+    let (sr, sc, er, ec) = match (*start_row, *start_col, *end_row, *end_col) {
+        (None, Some(sc), None, Some(ec)) => (1, sc, PackedSheetCell::MAX_ROW0 + 1, ec),
+        (Some(sr), None, Some(er), None) => (sr, 1, er, PackedSheetCell::MAX_COL0 + 1),
+        _ => return None,
+    };
+    // Oversized whole-axis arrays can still use the compatibility view of the
+    // used region. Reference-only operations such as INDEX pass no array budget.
+    if let Some(budget) = array_cell_budget
+        && crate::engine::resource_ledger::materialized_cells_exceed(
+            er.abs_diff(sr).saturating_add(1) as usize,
+            ec.abs_diff(sc).saturating_add(1) as usize,
+            budget,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    Some(ReferenceType::Range {
+        sheet: sheet.clone(),
+        start_row: Some(sr),
+        start_col: Some(sc),
+        end_row: Some(er),
+        end_col: Some(ec),
+        start_row_abs: *start_row_abs,
+        start_col_abs: *start_col_abs,
+        end_row_abs: *end_row_abs,
+        end_col_abs: *end_col_abs,
+    })
+}
 
 //------------------------------------------------------------------------------
 // Shared ref aliases (Phase 3.2 staging)

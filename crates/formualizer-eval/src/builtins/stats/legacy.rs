@@ -60,7 +60,7 @@ fn scalar_schema(n: usize) -> Vec<ArgSchema> {
 
 /// Upper regularized incomplete gamma `Q(a, x) = 1 - P(a, x)`, computed on the
 /// side that does not cancel.
-fn gamma_q(a: f64, x: f64) -> f64 {
+pub(super) fn gamma_q(a: f64, x: f64) -> f64 {
     if x <= 0.0 {
         1.0
     } else if x < a + 1.0 {

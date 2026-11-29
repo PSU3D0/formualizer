@@ -302,7 +302,11 @@ impl Function for RankEqFn {
                 ExcelError::new_na(),
             )));
         }
-        let target = match coerce_num(&args[0].value()?.into_literal()) {
+        let t0 = args[0].value()?.into_literal();
+        if let LiteralValue::Error(error) = t0 {
+            return Err(error);
+        }
+        let target = match coerce_num(&t0) {
             Ok(n) => n,
             Err(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -419,6 +423,9 @@ impl Function for RankAvgFn {
             )));
         }
         let t0 = scalar_like_value(&args[0])?;
+        if let LiteralValue::Error(error) = t0 {
+            return Err(error);
+        }
         let target = match coerce_num(&t0) {
             Ok(n) => n,
             Err(_) => {
@@ -6391,14 +6398,7 @@ impl Function for ForecastLinearFn {
         // args[0] = x value to forecast
         // args[1] = known_y's
         // args[2] = known_x's
-        let x = match coerce_num(&scalar_like_value(&args[0])?) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-        };
+        let x = coerce_num(&scalar_like_value(&args[0])?)?;
 
         let (y_vals, x_vals) = match collect_pairs(&args[1], &args[2]) {
             Ok(v) => v,
@@ -8018,8 +8018,8 @@ impl Function for ChisqTestFn {
             )));
         }
 
-        // P-value = 1 - CHISQ.DIST(chi_sq, df, TRUE) = right-tail probability
-        let p = 1.0 - chisq_cdf(chi_sq, df);
+        // Compute the right tail directly to retain precision for small p-values.
+        let p = legacy::gamma_q(df / 2.0, chi_sq / 2.0);
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(p)))
     }
