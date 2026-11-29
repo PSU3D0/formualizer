@@ -28,8 +28,6 @@ pub(in crate::xlsx) struct SheetOwnership {
     pub anchors: BTreeMap<(u32, u32), DynamicAnchor>,
     /// Child cell -> owning anchor.
     pub children: BTreeMap<(u32, u32), (u32, u32)>,
-    /// Serialized literal cache indices owned by unsupported data tables.
-    pub unavailable_children: Vec<usize>,
 }
 impl SheetOwnership {
     pub fn owner_of(&self, row: u32, col: u32) -> Option<(u32, u32)> {
@@ -129,6 +127,7 @@ pub(in crate::xlsx) fn own_sheet(
         active.insert(rect.first_col, (rect.last_col, *key));
         expiry.push(Reverse((rect.last_row, rect.first_col, *key)));
     }
+    let data_table_children = data_table_children(index, cells, &own, options)?;
     // One row-major pass over serialized cells with the same sweep.
     let mut active: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut expiry = BinaryHeap::new();
@@ -176,13 +175,14 @@ pub(in crate::xlsx) fn own_sheet(
                 own.children.insert((cell.row, cell.col), key);
             }
             None => {
-                if let Some(refusal) = cell.literal_refusal {
+                if let Some(refusal) = cell.literal_refusal
+                    && data_table_children.binary_search(&n).is_err()
+                {
                     return Err(unsupported(refusal, "worksheet"));
                 }
             }
         }
     }
-    own.unavailable_children = data_table_children(index, cells, &own, options)?;
     Ok(own)
 }
 

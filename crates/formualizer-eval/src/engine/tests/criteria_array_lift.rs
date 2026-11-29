@@ -322,7 +322,7 @@ fn distinct_count_idiom_over_a_long_column() {
 /// A criteria range narrower than another in the same formula: its masks for the wider
 /// columns must not read the cells beside it.
 #[test]
-fn criteria_masks_stay_inside_their_range() {
+fn criteria_masks_reject_unequal_range_widths() {
     let mut e = Engine::new(TestWorkbook::default(), EvalConfig::default());
     for col in 1..=6 {
         e.set_cell_value("Sheet1", 1, col, n(1.0)).unwrap();
@@ -332,16 +332,24 @@ fn criteria_masks_stay_inside_their_range() {
     e.set_cell_formula("Sheet1", 3, 2, parse("=SUMIFS(A1:C1,A1:B1,1)").unwrap())
         .unwrap();
     e.evaluate_all().unwrap();
-    assert_eq!(e.get_cell_value("Sheet1", 3, 1), Some(n(2.0)));
-    assert_eq!(e.get_cell_value("Sheet1", 3, 2), Some(n(2.0)));
+    assert_eq!(
+        e.get_cell_value("Sheet1", 3, 1),
+        Some(LiteralValue::Error(
+            formualizer_common::ExcelError::new_value()
+        ))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 3, 2),
+        Some(LiteralValue::Error(
+            formualizer_common::ExcelError::new_value()
+        ))
+    );
 }
 
 /// Over a range along a row, COUNTIF and SUMIF give the sum of what they give over each of its
 /// cells alone, for every kind of cell and criterion, as ingested and over edits still in the
-/// user overlay; COUNTIFS and
-/// SUMIFS over the row agree with them. A one-cell range is one column, so this compares a mask
-/// built for a column of a wide view with one built for that column's own view. (The *IFS
-/// functions take a one-cell criteria range as a scalar, so they are compared row with row.)
+/// user overlay. COUNTIFS and SUMIFS over the row agree with them. This compares a mask
+/// built for a column of a wide view with one built for that column's own view.
 #[test]
 fn criteria_along_a_row_add_up_cell_by_cell() {
     use chrono::NaiveDate;

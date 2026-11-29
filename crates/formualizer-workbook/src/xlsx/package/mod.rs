@@ -545,11 +545,25 @@ pub(super) fn admit_retaining<'a, T>(
     Ok((archive, metadata))
 }
 
+/// A part's XML without a leading UTF-8 byte order mark. Some writers begin
+/// every part with one; readers locate cells by byte offset, so the mark is
+/// removed once, where the part is read.
+fn without_bom(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+    }
+    bytes
+}
+
 pub(crate) fn read_part(
     archive: &mut Archive<'_>,
     name: &str,
     limit: usize,
 ) -> Result<Vec<u8>, IoError> {
+    read_part_raw(archive, name, limit).map(without_bom)
+}
+
+fn read_part_raw(archive: &mut Archive<'_>, name: &str, limit: usize) -> Result<Vec<u8>, IoError> {
     if let Some((options, budget)) = &mut archive.ordinary {
         let mut options = options.clone();
         options.limits.max_worksheet_bytes = options.limits.max_worksheet_bytes.min(limit);
@@ -605,7 +619,7 @@ pub(super) fn take_part(
         if part.bytes.len() > limit {
             return Err(unsupported("XML part byte limit", name));
         }
-        return Ok(part.bytes);
+        return Ok(without_bom(part.bytes));
     }
     read_part(archive, name, limit)
 }

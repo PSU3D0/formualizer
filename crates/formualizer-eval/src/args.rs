@@ -255,11 +255,12 @@ pub(crate) fn parse_criteria_for(
             } else if lower == "false" {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Boolean(false)));
             }
-            // Date or time text (`"2/1/2002"`) matches the date's serial.
-            if parse_criteria_number(plain.trim()).is_none()
-                && let Some(serial) = parse_criteria_datetime(plain.trim(), system)
+            // A bare numeric criterion compares by value, including against
+            // text cells with alternate spellings such as "005".
+            if let Some(number) = parse_criteria_number(plain.trim())
+                .or_else(|| parse_criteria_datetime(plain.trim(), system))
             {
-                return Ok(CriteriaPredicate::Eq(LiteralValue::Number(serial)));
+                return Ok(CriteriaPredicate::Eq(LiteralValue::Number(number)));
             }
             // Plain text equality
             Ok(CriteriaPredicate::Eq(LiteralValue::Text(plain)))

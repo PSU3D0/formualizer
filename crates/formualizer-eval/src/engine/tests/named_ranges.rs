@@ -4075,7 +4075,6 @@ fn sheet_qualified_name_reaches_another_sheets_scoped_name() {
     engine.evaluate_all().unwrap();
     assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(10.0)));
 }
-
 #[test]
 fn defined_names_bound_a_range_with_the_range_operator() {
     // `First:Last` is the range between the cells two names refer to, as in

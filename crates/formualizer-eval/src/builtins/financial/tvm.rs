@@ -138,14 +138,29 @@ impl Function for PmtFn {
 
 /// Computes periodic payment `PMT` for fixed-rate TVM functions.
 fn tvm_pmt(rate: f64, nper: f64, pv: f64, fv: f64, pmt_type: i32) -> f64 {
-    if rate.abs() < 1e-10 {
-        // When rate is 0, PMT = -(pv + fv) / nper
-        -(pv + fv) / nper
+    if rate == 0.0 {
+        return -(pv + fv) / nper;
+    }
+    let (factor, growth) = payment_growth(rate, nper);
+    let type_adj = if pmt_type != 0 { 1.0 + rate } else { 1.0 };
+    -(pv * factor + fv) / ((growth / rate) * type_adj)
+}
+
+// Compute (1 + rate)^periods and its increment from one separately to
+// retain the small difference used by the annuity term.
+fn payment_growth(rate: f64, periods: f64) -> (f64, f64) {
+    if rate > -1.0 {
+        let log_growth = periods * rate.ln_1p();
+        let growth = log_growth.exp_m1();
+        let factor = if growth == -1.0 {
+            log_growth.exp()
+        } else {
+            1.0 + growth
+        };
+        (factor, growth)
     } else {
-        // PMT = -(rate * (pv * (1+rate)^nper + fv)) / (((1+rate)^nper - 1) * type_adj)
-        let factor = (1.0 + rate).powf(nper);
-        let type_adj = if pmt_type != 0 { 1.0 + rate } else { 1.0 };
-        -(rate * (pv * factor + fv)) / ((factor - 1.0) * type_adj)
+        let factor = (1.0 + rate).powf(periods);
+        (factor, factor - 1.0)
     }
 }
 
@@ -160,13 +175,8 @@ fn tvm_ipmt(rate: f64, per: f64, pv: f64, pmt_type: i32, pmt: f64) -> f64 {
     // before it. Because `pmt(type=1) = pmt(type=0) / (1 + rate)`, dividing the equivalent
     // `type=0` interest by `(1 + rate)` matches Excel for all `fv` and `per > 1`.
     let type_adj = if pmt_type != 0 { 1.0 + rate } else { 1.0 };
-    let fv_at_start_type0 = if rate.abs() < 1e-10 {
-        -pv - (pmt * type_adj) * (per - 1.0)
-    } else {
-        let factor = (1.0 + rate).powf(per - 1.0);
-        -pv * factor - (pmt * type_adj) * (factor - 1.0) / rate
-    };
-
+    let (factor, growth) = payment_growth(rate, per - 1.0);
+    let fv_at_start_type0 = -pv * factor - (pmt * type_adj) * growth / rate;
     (fv_at_start_type0 * rate) / type_adj
 }
 
@@ -1988,6 +1998,100 @@ fn xirr_npv(
     Ok((npv, derivative))
 }
 
+// A single sign change in chronological order gives a unique root. Keep
+// the bracket tied to zero in this case so the reported rate is stable
+// across nearby guesses. For other series the guess still selects the root.
+fn xirr_single_sign_change(
+    values: &[f64],
+    dates: &[f64],
+    token: Option<&CancelToken>,
+) -> Result<Option<f64>, ExcelError> {
+    let mut sign = 0.0_f64;
+    let mut last_date = dates[0];
+    let mut changed = false;
+    let mut scale = 0.0;
+    for (index, (&value, &date)) in values.iter().zip(dates).enumerate() {
+        if index.is_multiple_of(CASH_FLOW_CHECKPOINT_CELLS) {
+            checkpoint(
+                token,
+                CASH_FLOW_CHECKPOINT_CELLS.min(values.len() - index) as u64,
+            )?;
+        }
+        if date < last_date || !date.is_finite() || !value.is_finite() {
+            return Ok(None);
+        }
+        if value == 0.0 {
+            continue;
+        }
+        if value.signum() != sign {
+            if changed || (sign != 0.0 && date == last_date) {
+                return Ok(None);
+            }
+            changed = sign != 0.0;
+            sign = value.signum();
+        }
+        last_date = date;
+        scale += value.abs();
+    }
+    if !changed || !scale.is_finite() {
+        return Ok(None);
+    }
+
+    // The first and last signs determine the NPV limits as the rate goes
+    // to +infinity and to -1. Never evaluate at the pole itself.
+    let (at_zero, _) = xirr_npv(0.0, values, dates, token)?;
+    if at_zero == 0.0 {
+        return Ok(Some(0.0));
+    }
+    let zero_sign = at_zero.signum();
+    let mut attempts = 0..100;
+    let (mut lo, mut hi): (f64, f64) = if zero_sign == sign {
+        let mut hi = 0.1;
+        loop {
+            attempts.next().ok_or_else(ExcelError::new_num)?;
+            let (npv, _) = xirr_npv(hi, values, dates, token)?;
+            if npv == 0.0 {
+                return Ok(Some(hi));
+            }
+            if npv.signum() != zero_sign {
+                break;
+            }
+            hi *= 2.0;
+            if !hi.is_finite() {
+                return Ok(None);
+            }
+        }
+        (0.0, hi)
+    } else {
+        (-1.0, 0.0)
+    };
+
+    const RATE_TOLERANCE: f64 = 1e-8;
+    for _ in attempts {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return Ok(None);
+        }
+        let (npv, _) = xirr_npv(mid, values, dates, token)?;
+        let beyond_root = npv.signum() != zero_sign;
+        // Bound both the rate error and the residual relative to the cash
+        // flows. Use the end of the bracket on the far side from zero.
+        if npv == 0.0
+            || (beyond_root
+                && (hi - lo) / 2.0 <= RATE_TOLERANCE * mid.abs().max(1.0)
+                && npv.abs() <= RATE_TOLERANCE * scale)
+        {
+            return Ok(Some(mid));
+        }
+        if npv.signum() == sign {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Err(ExcelError::new_num())
+}
+
 fn xirr_solve(
     values: &[f64],
     dates: &[f64],
@@ -1996,6 +2100,9 @@ fn xirr_solve(
 ) -> Result<f64, ExcelError> {
     if !valid_return_rate(guess) {
         return Err(ExcelError::new_num());
+    }
+    if let Some(rate) = xirr_single_sign_change(values, dates, token)? {
+        return Ok(rate);
     }
     let mut rate = guess;
     const TOLERANCE: f64 = 1e-12;
@@ -2063,7 +2170,8 @@ fn xirr_solve(
 /// Calculates annualized internal rate of return for irregularly dated cash flows.
 ///
 /// The solver finds a zero of the dated present-value equation on a 365-day basis.
-/// It starts from the guessed rate and brackets a root if Newton iteration diverges.
+/// A chronological series with a single sign change uses a bracketed search.
+/// Other series start from the guessed rate and bracket a root if Newton iteration diverges.
 ///
 /// # Remarks
 /// - Output is an annualized rate.

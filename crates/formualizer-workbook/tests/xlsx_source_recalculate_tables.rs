@@ -432,7 +432,6 @@ fn unlowerable_contexts_names_and_indirect_are_refused() {
     for formula in [
         "SUM(Table1[Unknown])",
         "SUM(Missing[Qty])",
-        "Table1[[#This Row],[Qty]]",
         "SUM([@Qty])",
         "INDIRECT(\"Table1[Qty]\")",
         "INDIRECT(\"Table1\"&\"[Qty]\")",
@@ -548,8 +547,6 @@ fn existing_dynamic_growth_into_table_preserves_anchor_identity() {
 
 #[test]
 fn this_row_body_placements_use_native_or_independent_oracles() {
-    // Row 4 is the totals row: #This Row there is refused (see
-    // `this_row_in_the_totals_row_is_refused`).
     for row in [2, 3, 4] {
         for spelling in [
             "[@Qty]",
@@ -558,7 +555,9 @@ fn this_row_body_placements_use_native_or_independent_oracles() {
             "Table1[@Qty]",
         ] {
             let formula = format!("{spelling}*10");
-            let expected = if spelling.starts_with('[') {
+            let expected = if row == 4 {
+                "#VALUE!".into()
+            } else if spelling.starts_with('[') {
                 match native_value(&formula, "Sheet1", row, 2) {
                     formualizer_common::LiteralValue::Number(n) => n.to_string(),
                     other => panic!("{other:?}"),
@@ -576,10 +575,6 @@ fn this_row_body_placements_use_native_or_independent_oracles() {
                 ),
                 &format!("<c r=\"B{row}\"><f>{formula}</f><v>99</v></c>"),
             );
-            if row == 4 {
-                unsupported(&pack(&p), &format!("{formula} in the totals row"));
-                continue;
-            }
             let out = recalculate_xlsx_bytes(&pack(&p), Default::default()).unwrap();
             assert_eq!(
                 parse_sheet(&sheet_xml(&out.bytes))
@@ -1174,7 +1169,7 @@ fn indirect_in_table_workbooks_requires_literal_table_free_text() {
     assert_eq!(value_at(&out.bytes, 1, "E2").as_deref(), Some("10"));
 }
 #[test]
-fn this_row_in_the_totals_row_is_refused() {
+fn this_row_without_a_body_row_publishes_value_error() {
     for formula in [
         "[@Price]+1",
         "Table1[@Price]+1",
@@ -1188,8 +1183,37 @@ fn this_row_in_the_totals_row_is_refused() {
             )],
             "",
         );
-        unsupported(&p, formula);
+        let out = recalculate_xlsx_bytes(&p, Default::default()).unwrap();
+        assert_eq!(value_at(&out.bytes, 1, "A5").as_deref(), Some("#VALUE!"));
     }
+    let formula = "Table1[[#This Row],[Price]]";
+    let p = book(
+        &[priced(
+            "Sheet1",
+            true,
+            [1, 2, 5, 7]
+                .map(|row| formula_with(&format!("F{row}"), formula, ""))
+                .to_vec(),
+        )],
+        "",
+    );
+    let out = recalculate_xlsx_bytes(&p, formualizer_workbook::XlsxRecalculateOptions::workbook())
+        .unwrap();
+    let xml = parse_sheet(&sheet_xml(&out.bytes));
+    for (address, expected) in [
+        ("F1", "#VALUE!"),
+        ("F2", "3"),
+        ("F5", "#VALUE!"),
+        ("F7", "#VALUE!"),
+    ] {
+        let cell = xml.cell(address);
+        assert_eq!(cell.v.as_deref(), Some(expected), "{address}");
+        assert_eq!(cell.formula, formula, "{address}");
+    }
+}
+
+#[test]
+fn shared_this_row_spanning_body_and_totals_is_refused() {
     // A shared this-row master whose extent reaches the totals row.
     let p = book(
         &[priced(

@@ -122,6 +122,9 @@ impl<'a> HotAttributes<'a> {
             ) else {
                 return false;
             };
+            if name == "f" && key == "t" && value == "dataTable" {
+                return false;
+            }
             self.set(
                 key,
                 RawValue {

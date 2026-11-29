@@ -169,6 +169,31 @@ fn resolve_count_argument<'a, 'b>(
     Ok((argument, None))
 }
 
+/// Whole-axis references retain their Excel shape even when a view only
+/// covers the populated extent.
+pub(crate) fn criteria_range_dims(
+    arg: &ArgumentHandle<'_, '_>,
+    view: Option<&crate::engine::range_view::RangeView<'_>>,
+) -> (usize, usize) {
+    if let Some(formualizer_parse::parser::ReferenceType::Range {
+        start_row,
+        end_row,
+        start_col,
+        end_col,
+        ..
+    }) = arg.bare_reference()
+    {
+        return (
+            (start_row
+                .unwrap_or(1)
+                .abs_diff(end_row.unwrap_or(1_048_576))
+                + 1) as usize,
+            (start_col.unwrap_or(1).abs_diff(end_col.unwrap_or(16_384)) + 1) as usize,
+        );
+    }
+    view.map_or((1, 1), |view| view.dims())
+}
+
 fn range_or_scalar<'a, 'b>(
     arg: &ArgumentHandle<'a, 'b>,
     ctx: &dyn FunctionContext<'b>,
@@ -446,56 +471,27 @@ fn eval_if_core<'a, 'b>(
             }
         }
     } else {
-        // Multi criteria: IFS(target_range, crit_range1, crit1, ...) or COUNTIFS(crit_range1, crit1, ...)
-        if agg_type == AggregationType::Count {
-            if args.len() < 2 || !args.len().is_multiple_of(2) {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message(format!(
-                        "COUNTIFS expects N pairs (criteria_range, criteria); got {} args",
-                        args.len()
-                    )),
-                )));
-            }
-            for (k, i) in (0..args.len()).step_by(2).enumerate() {
-                let (mut rv, mut val) = resolve_range_or_scalar!(&args[i]);
-
-                // Broadcast semantics: treat 1x1 criteria ranges as scalar criteria.
-                if let Some(ref view) = rv {
-                    let (r, c) = view.dims();
-                    if r == 1 && c == 1 {
-                        val = Some(view.as_1x1().unwrap_or(LiteralValue::Empty));
-                        rv = None;
-                    }
-                }
-
-                let pred = preds[k].clone()?;
-                crit_specs.push((rv, pred, val));
-            }
-        } else {
-            if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message(format!(
-                        "Function expects 1 target_range followed by N pairs (criteria_range, criteria); got {} args",
-                        args.len()
-                    )),
-                )));
-            }
+        let first_pair = usize::from(agg_type != AggregationType::Count);
+        if first_pair == 1 {
             (sum_view, sum_scalar) = resolve_range_or_scalar!(&args[0]);
-            for (k, i) in (1..args.len()).step_by(2).enumerate() {
-                let (mut rv, mut val) = resolve_range_or_scalar!(&args[i]);
-
-                // Broadcast semantics: treat 1x1 criteria ranges as scalar criteria.
-                if let Some(ref view) = rv {
-                    let (r, c) = view.dims();
-                    if r == 1 && c == 1 {
-                        val = Some(view.as_1x1().unwrap_or(LiteralValue::Empty));
-                        rv = None;
-                    }
+        }
+        let mut expected =
+            (first_pair == 1).then(|| criteria_range_dims(&args[0], sum_view.as_ref()));
+        for (k, i) in (first_pair..args.len()).step_by(2).enumerate() {
+            let (rv, val) = resolve_range_or_scalar!(&args[i]);
+            // Literal scalar conditions retain their existing broadcast behavior.
+            // A worksheet reference, including a single cell, has a fixed shape.
+            if rv.is_some() || args[i].may_return_reference() {
+                let shape = criteria_range_dims(&args[i], rv.as_ref());
+                if expected.is_some_and(|expected| shape != expected) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_value(),
+                    )));
                 }
-
-                let pred = preds[k].clone()?;
-                crit_specs.push((rv, pred, val));
+                expected = Some(shape);
             }
+            let pred = preds[k].clone()?;
+            crit_specs.push((rv, pred, val));
         }
     }
 
@@ -513,8 +509,7 @@ fn eval_if_core<'a, 'b>(
     }
 
     // Excel SUMIF rules: if target_range is given, it expands from its top-left to match criteria range dims
-    // SUMIFS rules: all ranges must have same dims.
-    // Our implementation will use dims as the iteration space and broadcast/pad.
+    // Equal whole-axis references can have different populated extents.
 
     let mut total_sum = 0.0f64;
     let mut total_count = 0i64;
@@ -1338,7 +1333,7 @@ pub struct SumIfsFn; // SUMIFS(sum_range, criteria_range1, criteria1, ...)
 ///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - The first argument is always the sum target range.
 /// - Criteria are supplied in `(criteria_range, criteria)` pairs.
-/// - Criteria ranges are broadcast/padded according to engine matching rules.
+/// - The target and criteria ranges must have the same dimensions.
 ///
 /// # Examples
 ///
@@ -1380,7 +1375,7 @@ pub struct SumIfsFn; // SUMIFS(sum_range, criteria_range1, criteria1, ...)
 ///   - q: "How are multiple SUMIFS criteria combined?"
 ///     a: "All criteria pairs are applied with logical AND; every condition must match."
 ///   - q: "What if criteria range sizes differ?"
-///     a: "Ranges are broadcast/padded under engine rules instead of strict Excel-size rejection."
+///     a: "SUMIFS returns `#VALUE!` when range dimensions differ."
 /// ```
 ///
 /// [formualizer-docgen:schema:start]
@@ -2429,7 +2424,7 @@ mod tests {
     }
 
     #[test]
-    fn sumifs_mismatched_ranges_now_pad_with_empty() {
+    fn sumifs_rejects_mismatched_ranges() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumIfsFn));
         let ctx = interp(&wb);
         // sum_range: 2x2
@@ -2451,17 +2446,14 @@ mod tests {
             ArgumentHandle::new(&crit, &ctx),
         ];
         let f = ctx.context.get_function("", "SUMIFS").unwrap();
-        // With padding, sum_range gets padded with empties for row 3
-        // Rows 1-2 match criteria (all 1s), row 3 has empties which don't match =1
-        // So we sum: 1 + 2 + 3 + 4 = 10
         assert_eq!(
             f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(10.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
     #[test]
-    fn countifs_mismatched_ranges_pad_and_broadcast() {
+    fn countifs_rejects_mismatched_ranges() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(CountIfsFn));
         let ctx = interp(&wb);
         // criteria_range1: 2x1 -> [1,1]
@@ -2486,15 +2478,14 @@ mod tests {
             ArgumentHandle::new(&c2, &ctx),
         ];
         let f = ctx.context.get_function("", "COUNTIFS").unwrap();
-        // Union rows = 3; row3 has r1=Empty (padded), which doesn't match =1; expect 2
         assert_eq!(
             f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(2.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
     #[test]
-    fn averageifs_mismatched_ranges_pad() {
+    fn averageifs_rejects_mismatched_ranges() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AverageIfsFn));
         let ctx = interp(&wb);
         // avg_range: 2x1 -> [10,20]
@@ -2515,10 +2506,9 @@ mod tests {
             ArgumentHandle::new(&c1, &ctx),
         ];
         let f = ctx.context.get_function("", "AVERAGEIFS").unwrap();
-        // Only first two rows match; expect (10+20)/2 = 15
         assert_eq!(
             f.dispatch(&args, &ctx.function_context(None)).unwrap(),
-            LiteralValue::Number(15.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 

@@ -156,7 +156,8 @@ pub(super) struct SheetState<'a, const STRICT: bool> {
     pub index: Option<SourceIndex>,
     pub extent_cells: u64,
     pub families: shared::Families,
-    pub generated_children: generated::GeneratedChildren,
+    pub generated_arrays: generated::GeneratedChildren,
+    pub generated_data_tables: generated::GeneratedChildren,
 }
 
 impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
@@ -198,8 +199,13 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             ),
             extent_cells: 0,
             families: shared::Families::default(),
-            generated_children: generated::GeneratedChildren::default(),
+            generated_arrays: generated::GeneratedChildren::default(),
+            generated_data_tables: generated::GeneratedChildren::default(),
         }
+    }
+
+    pub fn generated_child_hint(&mut self, row: u32, col: u32) -> bool {
+        self.generated_arrays.contains(row, col) || self.generated_data_tables.contains(row, col)
     }
 
     pub fn finish(

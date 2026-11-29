@@ -33,14 +33,49 @@ impl DependencyGraph {
         result
     }
 
-    /// Formula vertices with a cell or range reference to `sheet_id` in
-    /// their text (names are handled through their definitions).
-    fn formulas_referencing_sheet(&self, sheet_id: SheetId) -> Vec<VertexId> {
+    /// Insertions and deletions on one sheet keep a 3D range's coordinates.
+    /// A member sheet can therefore change a span's value as cells shift.
+    pub(super) fn readers_of_sheet_spans(&self, sheet: SheetId) -> Vec<VertexId> {
+        if !self.data_store.has_three_dimensional_refs() {
+            return Vec::new();
+        }
+        use crate::engine::refs::{self, SemanticReference};
+        let mut readers = Vec::new();
+        for (vertex, formula) in self.vertex_formulas.iter() {
+            let mut probe = (self, sheet, false);
+            let _ = refs::visit_arena_references_keyed(
+                formula.root(),
+                &mut probe,
+                |probe| &probe.0.data_store,
+                |probe| &probe.0.sheet_reg,
+                |_, _, _| refs::LocalBindingStyle::None,
+                |(graph, sheet, reads_sheet), reference, _| {
+                    if let SemanticReference::ThreeDimensional(reference) = reference
+                        && let Some([first, last]) = refs::three_dimensional_sheets(reference)
+                        && let Some((first, last)) = graph.sheet_id(first).zip(graph.sheet_id(last))
+                    {
+                        *reads_sheet |= (first.min(last)..=first.max(last)).contains(sheet);
+                    }
+                    Ok(())
+                },
+                |_, _| false,
+            );
+            if probe.2 {
+                readers.push(vertex);
+            }
+        }
+        readers
+    }
+
+    /// Direct sheet references and 3D span endpoints use different deletion
+    /// behavior. A 3D span keeps its written endpoint when the sheet is absent.
+    fn formulas_referencing_sheet(&self, sheet_id: SheetId) -> (Vec<VertexId>, Vec<VertexId>) {
         use crate::engine::refs::{self, SemanticReference};
         struct Probe<'a> {
             graph: &'a DependencyGraph,
             sheet_id: SheetId,
             hit: bool,
+            span_endpoint: bool,
         }
         fn visit(
             p: &mut Probe<'_>,
@@ -51,6 +86,13 @@ impl DependencyGraph {
                 SemanticReference::Cell(c) => c.sheet.name(),
                 SemanticReference::FiniteRange(rg) | SemanticReference::OpenRange(rg) => {
                     rg.sheet.name()
+                }
+                SemanticReference::ThreeDimensional(reference) => {
+                    p.span_endpoint |= refs::three_dimensional_sheets(reference)
+                        .into_iter()
+                        .flatten()
+                        .any(|name| p.graph.sheet_id(name) == Some(p.sheet_id));
+                    return Ok(());
                 }
                 _ => return Ok(()),
             };
@@ -65,6 +107,7 @@ impl DependencyGraph {
             Ok(())
         }
         let mut out = Vec::new();
+        let mut spans = Vec::new();
         for (v, f) in self.vertex_formulas.iter() {
             // Sheet references do not change under relocation: a member's
             // template names the member's sheets.
@@ -73,6 +116,7 @@ impl DependencyGraph {
                 graph: self,
                 sheet_id,
                 hit: false,
+                span_endpoint: false,
             };
             let _ = refs::visit_arena_references_keyed(
                 ast,
@@ -85,10 +129,13 @@ impl DependencyGraph {
             );
             if probe.hit {
                 out.push(v);
+            } else if probe.span_endpoint {
+                spans.push(v);
             }
         }
         out.sort_unstable();
-        out
+        spans.sort_unstable();
+        (out, spans)
     }
 
     fn remove_sheet_impl(&mut self, sheet_id: SheetId) -> Result<(), ExcelError> {
@@ -118,7 +165,7 @@ impl DependencyGraph {
         // Formulas that reference this sheet: every cell or range reference
         // whose sheet is this one, from the formula text (legacy read its
         // edges and compressed range deps; same set).
-        let formulas_to_update = self.formulas_referencing_sheet(sheet_id);
+        let (formulas_to_update, span_readers) = self.formulas_referencing_sheet(sheet_id);
 
         for &formula_id in &formulas_to_update {
             self.tombstone_registry
@@ -234,6 +281,11 @@ impl DependencyGraph {
         }
 
         self.sheet_reg.remove(sheet_id)?;
+        for vertex in span_readers {
+            if let Some(ast) = self.get_formula(vertex) {
+                self.rebuild_formula_dependencies(vertex, &ast);
+            }
+        }
         self.end_batch();
 
         Ok(())
@@ -355,6 +407,7 @@ impl DependencyGraph {
             }
         }
 
+        self.resolve_pending_symbol("sheet", new_name);
         self.end_batch();
         Ok(())
     }

@@ -371,8 +371,12 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 }
                 return Err(unsupported("misplaced row", "worksheet"));
             }
+            // A row without `r` is the row after the previous one.
             let next_row = if STRICT {
-                integer(attrs.required("r")?)?
+                match attrs.value("r") {
+                    Some(r) => integer(r)?,
+                    None => self.row.saturating_add(1),
+                }
             } else {
                 match attrs.attribute("", "r") {
                     Some(attribute) => {
@@ -396,8 +400,11 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     None => self.row.saturating_add(1),
                 }
             };
-            if STRICT && self.raw_row_refusal_span.is_none() {
-                let raw = raw_attribute_span(context.bytes, &attrs.required_attribute("r")?.span)?;
+            if STRICT
+                && self.raw_row_refusal_span.is_none()
+                && let Some(attribute) = attrs.attribute("", "r")
+            {
+                let raw = raw_attribute_span(context.bytes, &attribute.span)?;
                 if context.bytes[raw.clone()]
                     .iter()
                     .any(|byte| !byte.is_ascii_digit())
@@ -524,9 +531,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 };
                 (canonical, position)
             } else {
-                if STRICT {
-                    attrs.required_attribute("r")?;
-                }
+                // A cell without `r` is the cell after the previous one.
                 self.open_cell.raw_coordinate = None;
                 (None, (self.row.max(1), self.column.saturating_add(1)))
             };
@@ -605,24 +610,23 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value: None,
                     inline: None,
                     has_formula: false,
-                    dynamic: (STRICT && (cm.is_some() || canonical.is_none() || vm.is_some()))
-                        .then(|| {
-                            Box::new(DynamicAttributes {
-                                original_address: canonical.is_none().then(|| {
-                                    coordinate_attribute
-                                        .as_ref()
-                                        .expect("strict coordinate")
-                                        .value
-                                        .to_string()
-                                        .into_boxed_str()
-                                }),
-                                cm,
-                                cm_span: attrs.attribute("", "cm").map(|a| a.span.clone()),
-                                vm: vm.as_ref().map(|(index, _)| *index),
-                                vm_span: vm.map(|(_, span)| span),
-                                ..Default::default()
-                            })
-                        }),
+                    dynamic: (STRICT
+                        && (cm.is_some()
+                            || (canonical.is_none() && coordinate_attribute.is_some())
+                            || vm.is_some()))
+                    .then(|| {
+                        Box::new(DynamicAttributes {
+                            original_address: coordinate_attribute
+                                .as_ref()
+                                .filter(|_| canonical.is_none())
+                                .map(|a| a.value.to_string().into_boxed_str()),
+                            cm,
+                            cm_span: attrs.attribute("", "cm").map(|a| a.span.clone()),
+                            vm: vm.as_ref().map(|(index, _)| *index),
+                            vm_span: vm.map(|(_, span)| span),
+                            ..Default::default()
+                        })
+                    }),
                 });
             } else if let Some(index) = self.index.as_mut() {
                 if cm.is_some() {
@@ -643,6 +647,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value: None,
                     inline: None,
                     formula: None,
+                    array_follower_formula: None,
                     literal_refusal: None,
                 });
                 index.rows.last_mut().expect("open row").cells.end = index.cells.len();
@@ -651,7 +656,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 emit.literal(emission::Literal {
                     row: r,
                     col: c,
-                    generated_child_hint: STRICT && self.generated_children.contains(r, c),
+                    generated_child_hint: STRICT && self.generated_child_hint(r, c),
                     style: self.open_cell.style.take(),
                     raw_coordinate_span: self.open_cell.raw_coordinate.take(),
                     raw_type_span: self.open_cell.raw_type.take(),
@@ -690,22 +695,17 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     cell.has_formula = true;
                     self.open_cell.formula = FormulaState::default();
                     let kind_attribute = attrs.attribute("", "t");
-                    self.open_cell.formula.kind = match kind_attribute
-                        .as_ref()
-                        .map_or("normal", |a| &*a.value)
-                    {
-                        "normal" => "normal",
-                        "shared" => "shared",
-                        "array" => "array",
-                        "dataTable" if !STRICT || context.options.allow_data_tables => "dataTable",
-                        _ if !STRICT => "unsupported",
-                        "dataTable" => {
-                            return Err(unsupported("data-table formula", "worksheet"));
-                        }
-                        _ => {
-                            return Err(unsupported("unknown formula kind", "worksheet"));
-                        }
-                    };
+                    self.open_cell.formula.kind =
+                        match kind_attribute.as_ref().map_or("normal", |a| &*a.value) {
+                            "normal" => "normal",
+                            "shared" => "shared",
+                            "array" => "array",
+                            "dataTable" => "dataTable",
+                            _ if !STRICT => "unsupported",
+                            _ => {
+                                return Err(unsupported("unknown formula kind", "worksheet"));
+                            }
+                        };
                     self.open_cell.formula.open = span.clone();
                     self.open_cell.formula.raw_kind_span = kind_attribute
                         .as_ref()
@@ -750,21 +750,32 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                             dynamic.array_ref_span = Some(extent.span.clone());
                         }
                     } else if STRICT && self.open_cell.formula.kind == "dataTable" {
+                        if extent.is_none() {
+                            return Err(unsupported("data-table formula", "worksheet"));
+                        }
                         if self.index.is_none() {
                             *context.needs_index = true;
                             return Err(unsupported(NEEDS_INDEX, "worksheet"));
                         }
-                        let rect = SourceRect::parse(attrs.required("ref")?)?;
-                        if (rect.first_row, rect.first_col) != (cell.row, cell.col) {
-                            return Err(unsupported(
-                                "data-table anchor is not top-left of its extent",
-                                "worksheet",
-                            ));
-                        }
+                        let table = crate::xlsx::data_table::DataTable::parse(
+                            cell.row,
+                            cell.col,
+                            |name| attrs.value(name),
+                        )?;
+                        let rect = table.rect;
                         if rect.last_col > context.options.limits.max_columns {
                             return Err(unsupported("data-table width limit", "worksheet"));
                         }
-                        cell.dynamic.get_or_insert_default().data_table_ref = Some(rect);
+                        self.extent_cells = rect
+                            .cell_count()
+                            .and_then(|n| self.extent_cells.checked_add(n))
+                            .filter(|n| *n <= context.options.limits.max_cells as u64)
+                            .ok_or_else(|| {
+                                unsupported("data-table extent cell limit", "worksheet")
+                            })?;
+                        self.max_row = self.max_row.max(rect.last_row);
+                        self.max_col = self.max_col.max(rect.last_col);
+                        cell.dynamic.get_or_insert_default().data_table = Some(table);
                     } else if STRICT && extent.is_some() && self.open_cell.formula.kind != "shared"
                     {
                         return Err(unsupported("non-shared formula extent", "worksheet"));
@@ -905,13 +916,27 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value,
                 })?;
             }
-            if STRICT && !cell.has_formula && cell.dynamic.as_ref().is_some_and(|d| d.vm.is_some())
+            let array_follower = STRICT
+                && cell.has_formula
+                && self.open_cell.formula.kind == "normal"
+                && self.open_cell.formula.text.trim().is_empty()
+                && self.generated_arrays.contains(cell.row, cell.col);
+            if STRICT
+                && (!cell.has_formula || array_follower)
+                && cell.dynamic.as_ref().is_some_and(|d| d.vm.is_some())
             {
                 return Err(unsupported("rich value metadata (vm)", "worksheet"));
             }
-            let emitted_value = (!cell.has_formula).then(|| {
+            let emitted_value = (!cell.has_formula || array_follower).then(|| {
                 cell.decode(
-                    std::mem::take(&mut self.open_cell.literal_text),
+                    if array_follower {
+                        cell.value
+                            .as_ref()
+                            .map(|value| value.text.clone())
+                            .unwrap_or_default()
+                    } else {
+                        std::mem::take(&mut self.open_cell.literal_text)
+                    },
                     std::mem::take(&mut self.open_cell.inline_text),
                 )
             });
@@ -923,20 +948,25 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 None
             };
             if STRICT {
+                if self.open_cell.formula.kind == "dataTable"
+                    && !self.open_cell.formula.text.trim().is_empty()
+                {
+                    return Err(unsupported("data-table formula contains text", "worksheet"));
+                }
                 cell.dynamic_anchor_extent(&self.open_cell.formula)?;
             }
             if STRICT
                 && cell.has_formula
                 && matches!(self.open_cell.formula.kind, "array" | "dataTable")
-                && let Some(extent) = cell
-                    .dynamic
-                    .as_ref()
-                    .and_then(|d| d.array_ref.or(d.data_table_ref))
+                && let Some(dynamic) = &cell.dynamic
             {
-                // cm/XLDAPR and legacy array anchors share the same
-                // validated top-left source extent. Do not resolve
-                // metadata or check overlap/ownership here.
-                self.generated_children.observe(extent);
+                // Do not resolve metadata or check overlap/ownership here.
+                if let Some(extent) = dynamic.array_ref {
+                    self.generated_arrays.observe(extent);
+                }
+                if let Some(table) = &dynamic.data_table {
+                    self.generated_data_tables.observe(table.rect);
+                }
             }
             if let Some(index) = self.index.as_mut() {
                 // Ownership decides later whether a refused literal
@@ -952,7 +982,9 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     cm: cell.cm(),
                     value: cell.value.as_ref().map(|v| v.span.clone()),
                     inline: cell.inline.clone(),
-                    formula: cell.has_formula.then_some(self.formulas),
+                    formula: (cell.has_formula && !array_follower).then_some(self.formulas),
+                    array_follower_formula: array_follower
+                        .then_some(self.open_cell.formula.open.start..self.open_cell.formula.end),
                     literal_refusal: refusal,
                 });
                 index.rows.last_mut().expect("open row").cells.end = index.cells.len();
@@ -965,7 +997,8 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                         row: cell.row,
                         col: cell.col,
                         generated_child_hint: STRICT
-                            && self.generated_children.contains(cell.row, cell.col),
+                            && (self.generated_arrays.contains(cell.row, cell.col)
+                                || self.generated_data_tables.contains(cell.row, cell.col)),
                         style: self.open_cell.style.take(),
                         raw_coordinate_span: self.open_cell.raw_coordinate.take(),
                         raw_type_span: self.open_cell.raw_type.take(),
@@ -975,6 +1008,9 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     })?;
                 }
                 self.open_cell.cell = None;
+                if array_follower {
+                    self.open_cell.formula = FormulaState::default();
+                }
             } else {
                 if STRICT
                     && self.open_cell.formula.kind == "normal"

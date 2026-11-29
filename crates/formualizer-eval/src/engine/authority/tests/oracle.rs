@@ -13,7 +13,7 @@ use crate::engine::graph::DependencyGraph;
 use crate::engine::named_range::NamedDefinition;
 use crate::engine::refs::{self, SemanticReference};
 use formualizer_common::ExcelError;
-use formualizer_parse::parser::ASTNode;
+use formualizer_parse::parser::{ASTNode, ReferenceType};
 use rustc_hash::FxHashSet;
 
 /// Absolute rectangle `(sheet, r0, c0, r1, c1)` and whether it is R1.
@@ -57,6 +57,50 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
                     hi(rg.end_row, MAX_ROW),
                     hi(rg.end_col, MAX_COL),
                 ));
+            }
+        }
+        SemanticReference::ThreeDimensional(reference) => {
+            let (first, last, bounds) = match reference {
+                ReferenceType::Cell3D {
+                    sheet_first,
+                    sheet_last,
+                    row,
+                    col,
+                    ..
+                } => (
+                    sheet_first,
+                    sheet_last,
+                    (row - 1, col - 1, row - 1, col - 1),
+                ),
+                ReferenceType::Range3D {
+                    sheet_first,
+                    sheet_last,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    ..
+                } => {
+                    let (r1, c1) = (start_row.unwrap_or(1) - 1, start_col.unwrap_or(1) - 1);
+                    let (r2, c2) = (
+                        end_row.map_or(MAX_ROW, |r| r - 1),
+                        end_col.map_or(MAX_COL, |c| c - 1),
+                    );
+                    (
+                        sheet_first,
+                        sheet_last,
+                        (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)),
+                    )
+                }
+                _ => unreachable!("3D reference classification"),
+            };
+            if let Some((first, last)) = ctx.g.sheet_id(first).zip(ctx.g.sheet_id(last)) {
+                let (r0, c0, r1_bound, c1) = bounds;
+                for (sheet, _) in ctx.g.sheet_reg().all_sheets() {
+                    if (first.min(last)..=first.max(last)).contains(&sheet) {
+                        ctx.out.push((r1, sheet, r0, c0, r1_bound, c1));
+                    }
+                }
             }
         }
         SemanticReference::Name(n) => {

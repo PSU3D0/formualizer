@@ -197,7 +197,61 @@ pub fn parse_excel_date_text(input: &str) -> Option<NaiveDate> {
         return Some(date);
     }
 
-    parse_iso_date(text).or_else(|| parse_month_name_date(text))
+    parse_iso_date(text)
+        .or_else(|| parse_month_name_date(text))
+        .or_else(|| parse_day_month_name_date(text))
+}
+
+/// Day, month name and year: `"28 February 2023"`, `"28 Feb 23"`,
+/// `"28-February-2023"`, `"28/Feb/2023"`. The order is unambiguous because the
+/// month is a name, so Excel reads it whatever the locale's date order. Runs of
+/// spaces count as one separator; `-` and `/` separate exactly. The month is a
+/// full name or a prefix of one of at least three letters (`"Sept"`).
+fn parse_day_month_name_date(text: &str) -> Option<NaiveDate> {
+    let parts: Vec<&str> = if text.contains('-') {
+        text.split('-').collect()
+    } else if text.contains('/') {
+        text.split('/').collect()
+    } else {
+        text.split(' ').filter(|part| !part.is_empty()).collect()
+    };
+    let [day, month, year] = parts.as_slice() else {
+        return None;
+    };
+    if day.is_empty() || day.len() > 2 || !day.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let month = parse_month_name_prefix(month)?;
+    NaiveDate::from_ymd_opt(parse_excel_year(year)?, month, day.parse().ok()?)
+}
+
+/// A month by its full name or a prefix of it of at least three letters.
+fn parse_month_name_prefix(text: &str) -> Option<u32> {
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    if text.len() < 3 || !text.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|month| month.starts_with(&lower))
+        .map(|index| index as u32 + 1)
 }
 
 fn parse_numeric_slash_date(text: &str) -> Option<NaiveDate> {
@@ -1051,6 +1105,81 @@ mod tests {
             Some(date(2024, 2, 1))
         );
         assert_eq!(parse_excel_date_text("July 2000"), Some(date(2000, 7, 1)));
+    }
+
+    #[test]
+    fn day_month_name_year_parses_in_any_locale_order() {
+        // Measured in Excel 16: each reads as the date, in arithmetic, YEAR,
+        // VALUE and TEXT alike.
+        for text in [
+            "28 February 2023",
+            "28 Feb 2023",
+            "28 february 2023",
+            "28  February 2023",
+            "28 Feb 23",
+            "28 Febr 2023",
+            "28-February-2023",
+            "28/Feb/2023",
+        ] {
+            assert_eq!(
+                parse_excel_date_text(text),
+                Some(date(2023, 2, 28)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_excel_date_text("01 January 2010"),
+            Some(date(2010, 1, 1))
+        );
+        assert_eq!(
+            parse_excel_date_text("28 Sept 2023"),
+            Some(date(2023, 9, 28))
+        );
+        assert_eq!(
+            parse_excel_datetime_text_to_serial_for(
+                DateSystem::Excel1900,
+                "28 February 2023 10:30"
+            ),
+            Some(44985.4375)
+        );
+    }
+
+    #[test]
+    fn a_named_month_fixes_the_order_where_numbers_would_not() {
+        // Day and month both 12 or under: numerically ambiguous, so the
+        // numeric form follows the parser's fixed month/day/year order, while
+        // a named month reads the same under either locale order.
+        assert_eq!(parse_excel_date_text("05/03/2023"), Some(date(2023, 5, 3)));
+        assert_eq!(
+            parse_excel_date_text("05 March 2023"),
+            Some(date(2023, 3, 5))
+        );
+        assert_eq!(parse_excel_date_text("05 Mar 23"), Some(date(2023, 3, 5)));
+        assert_eq!(
+            parse_excel_date_text("March 05, 2023"),
+            Some(date(2023, 3, 5))
+        );
+        // A day above 12 written first is not a month/day/year date.
+        assert_eq!(parse_excel_date_text("28/02/2023"), None);
+        assert_eq!(
+            parse_excel_date_text("28 February 2023"),
+            parse_excel_date_text("02/28/2023")
+        );
+    }
+
+    #[test]
+    fn day_month_name_year_rejects_what_excel_rejects() {
+        for text in [
+            "31 February 2023",
+            "28 February, 2023",
+            "Monday 28 February 2023",
+            "28.February.2023",
+            "2023 February 28",
+            "28 Fe 2023",
+            "28 Febx 2023",
+        ] {
+            assert_eq!(parse_excel_date_text(text), None, "{text}");
+        }
     }
 
     #[test]

@@ -330,12 +330,18 @@ fn plan_spill_publication_covered(
             .ok_or_else(|| unsupported("missing admitted engine sheet", &sheet.name))?;
         for (i, cell) in plan.cells.iter().enumerate() {
             checkpoint(&options.cancel)?;
-            if cell.data_table_ref().is_some() {
-                let (changed, invalidated) =
-                    patches::invalidate_formula_cache(cell, &mut scalar_patches);
-                publication.changed += usize::from(changed);
-                publication.invalidated += usize::from(invalidated);
-                continue;
+            if let Some(rect) = cell
+                .data_table_ref()
+                .filter(|rect| rect.cell_count() != Some(1))
+            {
+                anchors.push(geometry::AnchorEdit {
+                    row: cell.row,
+                    col: cell.col,
+                    formula: i,
+                    spill: Some(rect),
+                    cache: Cache::Empty,
+                    binding: geometry::Binding::Keep,
+                });
             }
             let prior = plan
                 .ownership
@@ -416,38 +422,6 @@ fn plan_spill_publication_covered(
                 }
             }
         }
-        if let Some(index) = &plan.index {
-            for &child_index in &plan.ownership.unavailable_children {
-                checkpoint(&options.cancel)?;
-                let child = &index.cells[child_index];
-                {
-                    let before = scalar_patches.len();
-                    mask_child(child, &mut scalar_patches);
-                    publication.changed += usize::from(scalar_patches.len() > before);
-                    publication.invalidated +=
-                        usize::from(child.value.is_some() || child.inline.is_some());
-                }
-            }
-        }
-        let mut unavailable: Vec<_> = coverage
-            .regions
-            .iter()
-            .filter(|(name, _)| name == &sheet.name)
-            .map(|(_, rect)| *rect)
-            .collect();
-        if !unavailable.is_empty() {
-            unavailable.extend(
-                anchors
-                    .iter()
-                    .filter_map(|a: &geometry::AnchorEdit| a.spill),
-            );
-            if !ownership::disjoint_rects(unavailable, options)? {
-                return Err(IoError::CalculationDeferred {
-                    reason: crate::CalculationDeferredReason::AffectedArrayCoverageUnverified,
-                    context: "computed spill intersects unavailable source ownership".into(),
-                });
-            }
-        }
         projected.push((scalar_patches, anchors));
     }
     // 2. Bounds before any member value is read: width, merges, generated
@@ -521,6 +495,25 @@ fn plan_spill_publication_covered(
             index,
             &anchors,
             &mut |anchor, row, col| {
+                if plan.cells[anchor.formula].data_table().is_some() {
+                    let sid = engine.sheet_id(&sheet.name).expect("admitted sheet");
+                    if coverage.affects(sid, row, col) {
+                        return Ok(Cache::Empty);
+                    }
+                    let address = CellAddress::new(&sheet.name, row, col)
+                        .map_err(|e| IoError::from_backend("xlsx-coordinate", e))?;
+                    let result = engine
+                        .inspect_cell_result(&address)
+                        .map_err(|e| IoError::from_backend("xlsx-inspect", e))?;
+                    let value = validated_result(
+                        result.value,
+                        result.has_formula,
+                        result.staleness,
+                        false,
+                        || address.to_string(),
+                    )?;
+                    return Cache::from_value(value, date_system);
+                }
                 projection::member(
                     engine,
                     &sheet.name,

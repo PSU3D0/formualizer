@@ -92,7 +92,7 @@ pub struct EdgeSpec {
 pub const F_VOLATILE: u16 = 1;
 pub const F_DYNAMIC: u16 = 2;
 /// The formula has references outside the static relation (unresolved
-/// names, 3-D, external sources, spill extents): R-1 "opaque".
+/// names or sheets, external sources, spill extents): R-1 "opaque".
 pub const F_OPAQUE: u16 = 4;
 
 /// Everything the authority stores about one formula cell.

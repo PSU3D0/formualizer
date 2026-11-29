@@ -27,10 +27,10 @@ Text
 
 ## Differences from Excel
 
-Formualizer returns normalized formula text and can add spaces. Excel preserves the text as entered.
+Formualizer reconstructs formula text when the original source is unavailable, so optional whitespace can differ from the entered formula.
 
 ## Remarks
- - Staged formula text is preferred when present; otherwise canonical formula text is returned.
+ - Staged formula text is preferred when present; otherwise normalized formula text is returned.
 
 
 
@@ -48,14 +48,14 @@ Returns the formula text stored in the referenced cell.
   title={"Read an arithmetic formula as text without returning the calculated sum."}
   formula={"=FORMULATEXT(A1)"}
   grid={{"A1":"=1+2"}}
-  expected={"=1 + 2"}
+  expected={"=1+2"}
 />
 
 <FunctionExample
   title={"Retrieve a formula that contains a function call."}
   formula={"=FORMULATEXT(B1)"}
   grid={{"B1":"=SUM(1,2)"}}
-  expected={"=SUM(1, 2)"}
+  expected={"=SUM(1,2)"}
 />
 
 <FunctionExample

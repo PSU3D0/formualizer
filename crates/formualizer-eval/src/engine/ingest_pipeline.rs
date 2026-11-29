@@ -898,7 +898,35 @@ impl<'a> IngestPipeline<'a> {
                     )
                 }
             }
-            SemanticReference::ThreeDimensional(_) | SemanticReference::Unsupported(_) => Ok(()),
+            SemanticReference::ThreeDimensional(reference) => {
+                match self.sheet_registry.reference_areas(reference) {
+                    Ok(areas) => {
+                        for area in &areas {
+                            self.collect_reference(
+                                crate::engine::refs::classify(area),
+                                current_sheet_id,
+                                plan,
+                            )?;
+                        }
+                    }
+                    Err(_) if self.unbound_pending => {
+                        for name in crate::engine::refs::three_dimensional_sheets(reference)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if self.sheet_registry.get_id(name).is_none()
+                                && !DependencyGraph::is_tombstone_sheet(name)
+                            {
+                                plan.named_refs
+                                    .push(DependencyGraph::unbound_symbol_key("sheet", name));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                Ok(())
+            }
+            SemanticReference::Unsupported(_) => Ok(()),
         }
     }
 
@@ -2156,7 +2184,6 @@ mod tests {
             "=SUM(Sheet2!A1,NamedThing)",
             "=Table1[#Data]",
             "=SUM([book]Sheet!A1,[book]Sheet!A1:B2)",
-            "=SUM(Sheet1:Sheet2!A1,Sheet1:Sheet2!B2:C3)",
             "=SUM({A1,B2;C3,D4},IF(D4,,E5))",
             "=LET(x,A1,y,B2,x+y+C3)",
             "=LAMBDA(x,y,x+y+A1)",
@@ -2215,7 +2242,6 @@ mod tests {
             Just("Missing!A1"),
             Just("NamedThing"),
             Just("Table1[#Data]"),
-            Just("Sheet1:Sheet2!A1"),
             Just("IF(A1,,B2)"),
             Just("SUM(A1,SUM(B2,SUM(C3,D4)))"),
             Just("SUM({A1,B2;C3,D4})"),

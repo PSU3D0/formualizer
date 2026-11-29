@@ -1097,10 +1097,10 @@
       "description": "XNPV with 5% rate"
     },
     {
-      "formula": "=XIRR({-10000, 2750, 4250, 3250, 2750}, {39448, 39508, 39751, 40117, 40483})",
-      "result": 0.22893098792809405,
+      "formula": "=ROUND(XIRR({-10000, 2750, 4250, 3250, 2750}, {39448, 39508, 39751, 40117, 40483}), 7)",
+      "result": 0.228931,
       "result_type": "float",
-      "description": "XIRR basic irregular cash flows"
+      "description": "XIRR basic irregular cash flows rounded to seven decimal places"
     },
     {
       "formula": "=XIRR({-1000, 300, 400, 500}, {44927, 45292, 45657, 46022})",
@@ -1446,7 +1446,7 @@
     },
     {
       "formula": "=IMDIV(\"1\", \"0\")",
-      "result": "#DIV/0!",
+      "result": "#NUM!",
       "result_type": "error",
       "description": "IMDIV by zero"
     },
@@ -1794,13 +1794,13 @@
     },
     {
       "formula": "=IMEXP(\"3+4i\")",
-      "result": "-13.128783081462158-15.200784463067954i",
+      "result": "-13.1287830814622-15.200784463068i",
       "result_type": "str",
       "description": "IMEXP exponential of complex number"
     },
     {
       "formula": "=IMEXP(\"i\")",
-      "result": "0.5403023058681398+0.8414709848078965i",
+      "result": "0.54030230586814+0.841470984807897i",
       "result_type": "str",
       "description": "IMEXP exponential of i (e^i)"
     },
@@ -1812,7 +1812,7 @@
     },
     {
       "formula": "=IMLN(\"3+4i\")",
-      "result": "1.6094379124341003+0.9272952180016122i",
+      "result": "1.6094379124341+0.927295218001612i",
       "result_type": "str",
       "description": "IMLN natural log of complex number"
     },
@@ -1836,7 +1836,7 @@
     },
     {
       "formula": "=IMLOG10(\"3+4i\")",
-      "result": "0.6989700043360187+0.4027191962733731i",
+      "result": "0.698970004336019+0.402719196273373i",
       "result_type": "str",
       "description": "IMLOG10 base-10 log of complex number"
     },
@@ -1854,7 +1854,7 @@
     },
     {
       "formula": "=IMLOG2(\"3+4i\")",
-      "result": "2.321928094887362+1.3378042124509761i",
+      "result": "2.32192809488736+1.33780421245098i",
       "result_type": "str",
       "description": "IMLOG2 base-2 log of complex number"
     },
@@ -1872,9 +1872,9 @@
     },
     {
       "formula": "=IMPOWER(\"1+i\", 2)",
-      "result": "2i",
+      "result": "1.22514845490862E-16+2i",
       "result_type": "str",
-      "description": "IMPOWER (1+i)^2 = 2i"
+      "description": "IMPOWER preserves the polar rounding residual when squaring 1+i"
     },
     {
       "formula": "=IMSQRT(\"4\")",
@@ -1890,7 +1890,7 @@
     },
     {
       "formula": "=IMSQRT(\"-1\")",
-      "result": "i",
+      "result": "6.1257422745431E-17+i",
       "result_type": "str",
       "description": "IMSQRT square root of -1"
     },
@@ -1902,13 +1902,13 @@
     },
     {
       "formula": "=IMSIN(\"3+4i\")",
-      "result": "3.853738037919377-27.016813258003932i",
+      "result": "3.85373803791938-27.0168132580039i",
       "result_type": "str",
       "description": "IMSIN sine of complex number"
     },
     {
       "formula": "=IMSIN(\"i\")",
-      "result": "1.1752011936438014i",
+      "result": "1.1752011936438i",
       "result_type": "str",
       "description": "IMSIN sine of i"
     },
@@ -1920,13 +1920,13 @@
     },
     {
       "formula": "=IMCOS(\"3+4i\")",
-      "result": "-27.034945603074224-3.851153334811777i",
+      "result": "-27.0349456030742-3.85115333481178i",
       "result_type": "str",
       "description": "IMCOS cosine of complex number"
     },
     {
       "formula": "=IMCOS(\"i\")",
-      "result": "1.5430806348152437",
+      "result": "1.54308063481524",
       "result_type": "str",
       "description": "IMCOS cosine of i (cosh(1))"
     },

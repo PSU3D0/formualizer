@@ -261,23 +261,53 @@ impl Function for CodeFn {
 }
 
 fn asc_convert(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let cp = c as u32;
-            if cp == 0x3000 {
-                ' '
-            } else if (0xFF01..=0xFF5E).contains(&cp) {
-                char::from_u32(cp - 0xFF01 + 0x21).unwrap_or(c)
-            } else {
-                c
+    // Full-width counterparts of U+FF61 through U+FF9F, in code-point order.
+    const KATAKANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
+    const VOICED: &str = "ヴガギグゲゴザジズゼゾダヂヅデドバビブベボヷヺ";
+    const VOICED_BASES: &str = "ウカキクケコサシスセソタチツテトハヒフヘホワヲ";
+    let halfwidth = |ch| {
+        KATAKANA
+            .chars()
+            .position(|full| full == ch)
+            .and_then(|index| char::from_u32(0xFF61 + index as u32))
+    };
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '　' => output.push(' '),
+            '！'..='～' => output.push(char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)),
+            '\u{3099}' => output.push('ﾞ'),
+            '\u{309A}' => output.push('ﾟ'),
+            '。' | '「' | '」' | '、' | '\u{309B}'..='\u{30FF}' => {
+                if let Some(mapped) = halfwidth(ch) {
+                    output.push(mapped);
+                } else if let Some(base) = VOICED
+                    .chars()
+                    .position(|voiced| voiced == ch)
+                    .and_then(|index| VOICED_BASES.chars().nth(index))
+                    .and_then(halfwidth)
+                {
+                    output.extend([base, 'ﾞ']);
+                } else if let Some(base) = "パピプペポ"
+                    .chars()
+                    .position(|voiced| voiced == ch)
+                    .and_then(|index| "ハヒフヘホ".chars().nth(index))
+                    .and_then(halfwidth)
+                {
+                    output.extend([base, 'ﾟ']);
+                } else {
+                    output.push(ch);
+                }
             }
-        })
-        .collect()
+            _ => output.push(ch),
+        }
+    }
+    output
 }
 
-/// Converts full-width Latin and ASCII characters to half-width text.
+/// Converts full-width ASCII and katakana characters to half-width text.
 ///
-/// Maps full-width ASCII punctuation, digits, letters, and ideographic space to
+/// Maps full-width ASCII punctuation, digits, letters, katakana, and ideographic space to
 /// their half-width equivalents while leaving other characters unchanged.
 ///
 /// ```yaml,sandbox
@@ -292,6 +322,12 @@ fn asc_convert(text: &str) -> String {
 /// expected: "A B"
 /// ```
 ///
+/// ```yaml,sandbox
+/// title: "Convert voiced katakana"
+/// formula: '=ASC("エクセル ガパ")'
+/// expected: "ｴｸｾﾙ ｶﾞﾊﾟ"
+/// ```
+///
 /// ```yaml,docs
 /// related:
 ///   - CHAR
@@ -299,7 +335,7 @@ fn asc_convert(text: &str) -> String {
 ///   - UNICHAR
 /// faq:
 ///   - q: "Are non-ASCII full-width characters transliterated?"
-///     a: "No. ASC only maps the full-width ASCII block and ideographic space."
+///     a: "ASC maps katakana and its punctuation, including voiced syllables. Other scripts are preserved."
 /// ```
 #[derive(Debug)]
 pub struct AscFn;
