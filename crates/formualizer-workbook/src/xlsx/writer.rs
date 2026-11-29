@@ -269,7 +269,31 @@ fn write_defined_names(xml: &mut String, workbook: &Workbook) {
 
     let engine = workbook.engine();
     let sheets = workbook.sheet_names();
-    let names = engine.named_ranges_snapshot();
+    let diagnostics = workbook.name_import_diagnostics();
+    let names: Vec<_> = engine
+        .named_ranges_snapshot()
+        .into_iter()
+        .filter(|entry| {
+            if let NamedDefinition::Literal(LiteralValue::Error(error)) = &entry.definition {
+                let scope_sheet = match entry.scope {
+                    NameScope::Workbook => None,
+                    NameScope::Sheet(id) => Some(engine.sheet_name(id)),
+                };
+                if error.message()
+                    == Some(&format!(
+                        "Defined name `{}` could not be evaluated",
+                        entry.name
+                    ))
+                    && diagnostics
+                        .iter()
+                        .any(|d| d.name == entry.name && d.scope_sheet.as_deref() == scope_sheet)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     if names.is_empty() {
         return;
     }
