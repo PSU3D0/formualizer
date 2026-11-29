@@ -249,6 +249,7 @@ mod date_cells_are_numbers;
 mod declared_anchor_211;
 mod demand_subgraph_named_range;
 mod dn_range_xlsx_subgraph;
+mod elementwise_lift;
 mod final_vertex_cancellation;
 mod if_elementwise;
 mod iferror_ifna_elementwise;

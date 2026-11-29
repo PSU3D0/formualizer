@@ -70,7 +70,7 @@ pub struct DateValueFn;
 /// Variadic: false
 /// Signature: DATEVALUE(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for DateValueFn {
     fn propagate_format(
@@ -80,7 +80,7 @@ impl Function for DateValueFn {
         Some(crate::format::FormatId::DATE)
     }
 
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
 
     fn name(&self) -> &'static str {
         "DATEVALUE"
@@ -169,7 +169,7 @@ pub struct TimeValueFn;
 /// Variadic: false
 /// Signature: TIMEVALUE(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for TimeValueFn {
     fn propagate_format(
@@ -179,7 +179,7 @@ impl Function for TimeValueFn {
         Some(crate::format::FormatId::TIME)
     }
 
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
 
     fn name(&self) -> &'static str {
         "TIMEVALUE"

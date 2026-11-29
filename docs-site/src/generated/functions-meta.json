@@ -802,7 +802,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_time.rs",
@@ -864,7 +865,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/weekday_workday.rs",
@@ -898,7 +900,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_value.rs",
@@ -932,7 +935,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -980,7 +984,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1042,7 +1047,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1172,7 +1178,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1206,7 +1213,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1240,7 +1248,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1274,7 +1283,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1465,7 +1475,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -1527,7 +1538,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_time.rs",
@@ -1561,7 +1573,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_value.rs",
@@ -1628,7 +1641,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/weekday_workday.rs",
@@ -1848,7 +1862,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "datetime",
     "implementationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
@@ -2280,7 +2295,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2328,7 +2344,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2376,7 +2393,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2424,7 +2442,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2472,7 +2491,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2870,7 +2890,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -2938,7 +2959,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3320,7 +3342,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3354,7 +3377,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3388,7 +3412,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3422,7 +3447,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3770,7 +3796,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3804,7 +3831,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -3872,7 +3900,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -4036,7 +4065,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "engineering",
     "implementationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
@@ -4686,7 +4716,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/depreciation.rs",
@@ -4776,7 +4807,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/depreciation.rs",
@@ -5010,7 +5042,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5114,7 +5147,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5238,7 +5272,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5438,7 +5473,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5562,7 +5598,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5652,7 +5689,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5756,7 +5794,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -5964,7 +6003,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -6068,7 +6108,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -6130,7 +6171,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
@@ -6192,7 +6234,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/depreciation.rs",
@@ -6268,7 +6311,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "financial",
     "implementationSource": "crates/formualizer-eval/src/builtins/financial/depreciation.rs",
@@ -6778,7 +6822,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -6846,7 +6891,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -6880,7 +6926,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -6914,7 +6961,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -7016,7 +7064,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -7050,7 +7099,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -7084,7 +7134,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -7118,7 +7169,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -7220,7 +7272,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "info",
     "implementationSource": "crates/formualizer-eval/src/builtins/info.rs",
@@ -8138,7 +8191,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "logical_ext",
     "implementationSource": "crates/formualizer-eval/src/builtins/logical_ext.rs",
@@ -8587,7 +8641,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "lookup",
     "implementationSource": "crates/formualizer-eval/src/builtins/lookup/address.rs",
@@ -10760,7 +10815,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11016,7 +11072,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11485,7 +11542,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11533,7 +11591,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11595,7 +11654,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11643,7 +11703,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -11691,7 +11752,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
@@ -11739,7 +11801,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
@@ -12286,7 +12349,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12356,7 +12420,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12390,7 +12455,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12424,7 +12490,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
@@ -12506,7 +12573,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12568,7 +12636,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12616,7 +12685,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12698,7 +12768,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12746,7 +12817,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12828,7 +12900,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12876,7 +12949,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -12910,7 +12984,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13058,7 +13133,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13188,7 +13264,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13236,7 +13313,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
@@ -13303,7 +13381,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13435,7 +13514,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13483,7 +13563,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13531,7 +13612,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13579,7 +13661,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13761,7 +13844,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -13867,7 +13951,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -14542,7 +14627,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "math",
     "implementationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
@@ -15137,7 +15223,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15227,7 +15314,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15317,7 +15405,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -15407,7 +15496,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -15483,7 +15573,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15559,7 +15650,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15621,7 +15713,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15669,7 +15762,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -15717,7 +15811,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -15779,7 +15874,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15827,7 +15923,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15875,7 +15972,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -15923,7 +16021,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16033,7 +16132,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16095,7 +16195,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16357,7 +16458,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16433,7 +16535,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16495,7 +16598,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16557,7 +16661,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16619,7 +16724,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -16729,7 +16835,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -16791,7 +16898,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -17007,7 +17115,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17083,7 +17192,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17145,7 +17255,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17179,7 +17290,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17213,7 +17325,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17247,7 +17360,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17514,7 +17628,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -17590,7 +17705,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -17970,7 +18086,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18032,7 +18149,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18094,7 +18212,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -18600,7 +18719,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18662,7 +18782,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -18738,7 +18859,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18800,7 +18922,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18848,7 +18971,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18882,7 +19006,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -18916,7 +19041,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -19224,7 +19350,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -19286,7 +19413,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -19872,7 +20000,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20184,7 +20313,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20232,7 +20362,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20280,7 +20411,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20328,7 +20460,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20376,7 +20509,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -20514,7 +20648,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -20562,7 +20697,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/legacy.rs",
@@ -20965,7 +21101,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "stats",
     "implementationSource": "crates/formualizer-eval/src/builtins/stats/mod.rs",
@@ -21110,7 +21247,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
@@ -21144,7 +21282,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
@@ -21178,7 +21317,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
@@ -21212,7 +21352,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
@@ -21356,7 +21497,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
@@ -21404,7 +21546,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/find_search_exact.rs",
@@ -21466,7 +21609,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/find_search_exact.rs",
@@ -21528,7 +21672,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -21590,7 +21735,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
@@ -21638,7 +21784,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/len_left_right.rs",
@@ -21686,7 +21833,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -21720,7 +21868,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/len_left_right.rs",
@@ -21754,7 +21903,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -21788,7 +21938,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
@@ -21850,7 +22001,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/mid_sub_replace.rs",
@@ -21912,7 +22064,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -21974,7 +22127,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/value_text.rs",
@@ -22008,7 +22162,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
@@ -22084,7 +22239,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/mid_sub_replace.rs",
@@ -22160,7 +22316,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -22208,7 +22365,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
@@ -22256,7 +22414,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/len_left_right.rs",
@@ -22304,7 +22463,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -22366,7 +22526,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/find_search_exact.rs",
@@ -22428,7 +22589,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
@@ -22504,7 +22666,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/mid_sub_replace.rs",
@@ -22552,7 +22715,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/value_text.rs",
@@ -22890,7 +23054,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
@@ -22924,7 +23089,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
@@ -22958,7 +23124,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
@@ -22992,7 +23159,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
@@ -23026,7 +23194,8 @@
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "ELEMENTWISE"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/value_text.rs",
