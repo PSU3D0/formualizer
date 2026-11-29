@@ -1218,7 +1218,17 @@ fn irr_npv_deriv(cashflows: &[f64], rate: f64) -> (f64, f64) {
 /// 2. If Newton diverges, bracket the root by scanning probe points,
 ///    then use Brent's method (superlinear convergence with guaranteed
 ///    bracketing) to find the root precisely.
-fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
+///
+/// Every step evaluates the NPV over all cash flows, so a large input is
+/// `steps x cash flows` work in one call: `token` is checked before each
+/// evaluation, charging one work unit per cash flow (#647).
+fn irr_solve(
+    cashflows: &[f64],
+    guess: f64,
+    token: Option<&crate::engine::CancelToken>,
+) -> Result<Option<f64>, ExcelError> {
+    let cost = cashflows.len() as u64;
+    let step = || crate::engine::cancel::checkpoint(token, cost);
     const MAX_NR: usize = 100;
     const MAX_BRENT: usize = 200;
     const TOL: f64 = 1e-12;
@@ -1227,6 +1237,7 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
     // --- Phase 1: Newton-Raphson from the given guess ---
     let mut rate = guess;
     for _ in 0..MAX_NR {
+        step()?;
         let (npv, d_npv) = irr_npv_deriv(cashflows, rate);
         if d_npv.abs() < TOL {
             break; // flat derivative, fall through to Brent
@@ -1234,7 +1245,7 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
         let new_rate = rate - npv / d_npv;
         // Accept if converged and rate > -1 (pole at -1)
         if (new_rate - rate).abs() < TOL && new_rate > -1.0 {
-            return Some(new_rate);
+            return Ok(Some(new_rate));
         }
         // If Newton shoots below -1 or to NaN/Inf, bail out
         if new_rate <= -1.0 || !new_rate.is_finite() {
@@ -1254,6 +1265,7 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
     let mut npv_lo = f64::NAN;
 
     for &r in probes {
+        step()?;
         let npv = irr_npv(cashflows, r);
         if !npv.is_finite() {
             continue;
@@ -1272,7 +1284,7 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
     }
 
     if hi.is_nan() {
-        return None; // no sign change found — no real IRR
+        return Ok(None); // no sign change found — no real IRR
     }
 
     // Brent's method (following scipy's brentq / Brent's zeroin algorithm).
@@ -1280,14 +1292,16 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
     // xpre/xcur maintain the bracket; xblk is the contrapoint.
     let mut xpre = lo;
     let mut xcur = hi;
+    step()?;
     let mut fpre = irr_npv(cashflows, xpre);
+    step()?;
     let mut fcur = irr_npv(cashflows, xcur);
 
     if fpre == 0.0 {
-        return Some(xpre);
+        return Ok(Some(xpre));
     }
     if fcur == 0.0 {
-        return Some(xcur);
+        return Ok(Some(xcur));
     }
 
     let mut xblk = 0.0;
@@ -1318,7 +1332,7 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
         let sbis = (xblk - xcur) * 0.5;
 
         if fcur == 0.0 || sbis.abs() < delta {
-            return Some(xcur);
+            return Ok(Some(xcur));
         }
 
         if spre.abs() >= delta && fcur.abs() < fpre.abs() {
@@ -1355,9 +1369,10 @@ fn irr_solve(cashflows: &[f64], guess: f64) -> Option<f64> {
         } else {
             xcur += if sbis > 0.0 { delta } else { -delta };
         }
+        step()?;
         fcur = irr_npv(cashflows, xcur);
     }
-    Some(xcur)
+    Ok(Some(xcur))
 }
 
 /// Calculates periodic internal rate of return for regularly spaced cash flows.
@@ -1479,7 +1494,7 @@ impl Function for IrrFn {
             0.1
         };
 
-        match irr_solve(&cashflows, guess) {
+        match irr_solve(&cashflows, guess, ctx.cancellation_token().as_ref())? {
             Some(rate) => Ok(CalcValue::Scalar(LiteralValue::Number(rate))),
             None => Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),

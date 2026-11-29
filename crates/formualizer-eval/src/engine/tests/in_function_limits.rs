@@ -396,6 +396,68 @@ fn a_one_row_spill_commits_in_linear_time_with_correct_values() {
     assert_eq!(engine.get_cell_value("Sheet1", 1, 9_948), None);
 }
 
+// ---- IRR (#647) ----
+
+/// About 300 NPV passes over a million cash flows in one call, with no root
+/// (every flow is negative), so the solver runs every step it has.
+const IRR_LONG_RUNNING: &str = "=IRR(SEQUENCE(1000,1000)-8000000)";
+
+#[test]
+fn irr_stops_at_the_deadline_and_the_work_budget() {
+    for (budgets, reason) in [
+        (
+            deadline(Duration::from_millis(150)),
+            ResourceExhaustionReason::Deadline,
+        ),
+        (work(5_000_000), ResourceExhaustionReason::WorkUnits),
+    ] {
+        let mut engine = engine_with(budgets, IRR_LONG_RUNNING);
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all()
+            .expect_err("IRR past its budget fails the request");
+        let elapsed = started.elapsed();
+        assert_eq!(resource_reason(&error), Some(reason), "{error:?}");
+        assert!(
+            elapsed < PROMPT,
+            "IRR ran {elapsed:?} past its {reason:?} budget"
+        );
+    }
+}
+
+#[test]
+fn irr_results_are_unchanged_under_budgets_it_does_not_reach() {
+    for formula in [
+        "=IRR({-100,60,60})",
+        "=IRR({-100,60,60},0.5)",
+        "=IRR({-70000,12000,15000,18000,21000,26000})",
+        // Newton diverges and the bracketing search finds the root.
+        "=IRR({-1000,100,100,100,100,100,100,100,100,100,1100},-0.9)",
+        // No sign change: no IRR.
+        "=IRR({-1,-2,-3})",
+    ] {
+        let unbudgeted = eval_a1(formula);
+        let budgets = EvaluationBudgets {
+            deadline: DeadlineResourceBudget {
+                max_elapsed: Some(Duration::from_secs(600)),
+            },
+            work: WorkResourceBudget {
+                max_work_units: Some(1_000_000),
+            },
+            ..EvaluationBudgets::default()
+        };
+        let mut engine = engine_with(budgets, formula);
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(unbudgeted),
+            "{formula}"
+        );
+    }
+    assert!((number(eval_a1("=IRR({-100,60,60})")) - 0.130_662_386_291_807).abs() < 1e-12);
+    assert!(is_error(&eval_a1("=IRR({-1,-2,-3})"), ExcelErrorKind::Num));
+}
+
 // ---- Row / column walks and literal conversion (#254) ----
 
 fn grid(rows: usize, cols: usize) -> Vec<Vec<LiteralValue>> {
