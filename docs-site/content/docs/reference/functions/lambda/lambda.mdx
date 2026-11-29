@@ -26,27 +26,24 @@ Accepts a variable number of arguments. Minimum: 1.
 ## Remarks
  - All arguments except the last are parameter names; the last argument is the body expression.
  - Parameter names must be unique (case-insensitive), or `#VALUE!` is returned.
- - Invocation arity must exactly match the declared parameter count.
+ - Inline calls supply one slot per parameter. Use an empty slot to test omission with ISOMITTED.
+ - Calls by local name can also omit trailing parameters.
  - Returning an uninvoked lambda as a final cell value yields a `#CALC!` in evaluation.
-
-## Differences from Excel
- Excel-style immediate invocation, such as `LAMBDA(x,x+1)(1)`, returns `#N/IMPL!` in
- Formualizer. Bind the LAMBDA to a name with LET before invoking it.
 
 ## Examples
 
 <FunctionExample
-  title={"Bind a one-parameter calculation to a local name and invoke it."}
-  formula={"=LET(double,LAMBDA(amount,amount*2),double(7))"}
+  title={"Define and invoke a calculation inline."}
+  formula={"=LAMBDA(amount,amount*2)(21)"}
   grid={{}}
-  expected={"14"}
+  expected={"42"}
 />
 
 <FunctionExample
-  title={"Invoke a local calculation with separate price and quantity arguments."}
-  formula={"=LET(total,LAMBDA(price,quantity,price*quantity),total(7,3))"}
+  title={"Invoke a returned LAMBDA that captures the first argument."}
+  formula={"=LAMBDA(amount,LAMBDA(tax,amount+tax))(10)(5)"}
   grid={{}}
-  expected={"21"}
+  expected={"15"}
 />
 
 <FunctionExample
@@ -64,10 +61,10 @@ Accepts a variable number of arguments. Minimum: 1.
 />
 
 <FunctionExample
-  title={"Inline invocation returns an unsupported operation error"}
+  title={"Invoke a LAMBDA inline"}
   formula={"=LAMBDA(x,x+1)(41)"}
   grid={{}}
-  expected={"#N/IMPL!"}
+  expected={"42"}
 />
 
 <FunctionExample
@@ -93,13 +90,13 @@ Accepts a variable number of arguments. Minimum: 1.
 ## FAQ
 
 ### Why does =LAMBDA(x,x+1) return #CALC! instead of a number?
-LAMBDA returns a callable value. In a cell result position, invoke a local binding such as =LET(inc,LAMBDA(x,x+1),inc(1)).
+LAMBDA returns a callable value. Invoke it inline, as in =LAMBDA(x,x+1)(1), or bind it to a local name with LET.
 
 ### Does a LAMBDA read outer LET variables at call time or definition time?
 Definition time. The closure captures its lexical environment when created.
 
 ### Can I call a LAMBDA with fewer or extra arguments?
-No. Invocation arity must match the declared parameter count exactly, or #VALUE! is returned.
+Inline calls require one slot per parameter. Leave a slot empty to pass an omitted argument. Calls by local name also accept missing trailing slots. Extra arguments return #VALUE!.
 
 ## Implementation
 

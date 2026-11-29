@@ -3,8 +3,15 @@
   "defaultOpen": false,
   "pages": [
     "index",
+    "bycol",
+    "byrow",
+    "isomitted",
     "lambda",
-    "let"
+    "let",
+    "makearray",
+    "map",
+    "reduce",
+    "scan"
   ],
   "title": "LET / LAMBDA Functions"
 }

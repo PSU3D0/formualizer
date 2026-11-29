@@ -131,6 +131,68 @@ pub(crate) fn materialized_shape_too_large(
     }
 }
 
+/// Evaluate and materialize an output in row-major order, within the
+/// workbook's array and cancellation limits.
+pub(crate) fn generate_array<'b>(
+    (rows, cols): (usize, usize),
+    ctx: &dyn crate::traits::FunctionContext<'b>,
+    mut value: impl FnMut(usize, usize) -> Result<LiteralValue, ExcelError>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if rows == 0 || cols == 0 {
+        return Err(ExcelError::new(formualizer_common::ExcelErrorKind::Calc)
+            .with_message("Empty arrays are not supported"));
+    }
+    if let Some(error) = materialized_shape_too_large((rows, cols), ctx.materialized_array_cells())
+    {
+        return Err(error);
+    }
+    let token = ctx.cancellation_token();
+    let is_cancelled = || token.as_ref().is_some_and(|token| token.is_cancelled());
+    let mut poll = CancelPoll::new(&is_cancelled);
+    if rows == 1 && cols == 1 {
+        poll.advance(1)?;
+        return value(0, 0).map(crate::traits::CalcValue::Scalar);
+    }
+    let mut output = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut row = Vec::with_capacity(cols);
+        for c in 0..cols {
+            poll.advance(1)?;
+            row.push(value(r, c)?);
+        }
+        output.push(row);
+    }
+    crate::engine::range_view::RangeView::try_from_owned_rows(output, ctx.date_system(), token)
+        .map(crate::traits::CalcValue::Range)
+}
+
+/// Extract a single cell without materializing a multi-cell range.
+pub(crate) fn single_value(value: crate::traits::CalcValue<'_>) -> Option<LiteralValue> {
+    use crate::traits::CalcValue;
+    match value {
+        CalcValue::Range(range) if range.dims() == (1, 1) => Some(range.get_cell(0, 0)),
+        CalcValue::Range(_) | CalcValue::Callable(_) => None,
+        CalcValue::Scalar(LiteralValue::Array(mut rows))
+            if rows.len() == 1 && rows[0].len() == 1 =>
+        {
+            rows.pop()?.pop()
+        }
+        CalcValue::Scalar(LiteralValue::Array(_)) => None,
+        CalcValue::Scalar(value) | CalcValue::AnnotatedScalar(value, _) => Some(value),
+    }
+}
+
+pub(crate) fn positive_array_dimension(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+) -> Result<i64, ExcelError> {
+    let value = single_value(arg.value()?).ok_or_else(ExcelError::new_value)?;
+    let number = coerce_num(&value)?;
+    if !number.is_finite() || number < 1.0 {
+        return Err(ExcelError::new_value().with_message("Array dimensions must be positive"));
+    }
+    Ok(number as i64)
+}
+
 /// Number of visited cells between cancellation polls in eager array walks.
 pub(crate) const CANCEL_POLL_CELLS: usize = 4096;
 

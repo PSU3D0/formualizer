@@ -135,6 +135,28 @@ pub trait CustomCallable: Send + Sync {
     }
 }
 
+pub(crate) fn is_spreadsheet_error(error: &ExcelError) -> bool {
+    matches!(
+        error.kind,
+        ExcelErrorKind::Null
+            | ExcelErrorKind::Ref
+            | ExcelErrorKind::Name
+            | ExcelErrorKind::Value
+            | ExcelErrorKind::Div
+            | ExcelErrorKind::Na
+            | ExcelErrorKind::Num
+            | ExcelErrorKind::Error
+            | ExcelErrorKind::NImpl
+            | ExcelErrorKind::Spill
+            | ExcelErrorKind::Calc
+            | ExcelErrorKind::Circ
+    ) && matches!(
+        error.extra(),
+        formualizer_common::ExcelErrorExtra::None
+            | formualizer_common::ExcelErrorExtra::Spill { .. }
+    )
+}
+
 #[derive(Clone)]
 pub enum CalcValue<'a> {
     Scalar(LiteralValue),
@@ -448,6 +470,44 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// An explicit empty slot or a reference to an omitted LAMBDA parameter.
+    pub(crate) fn is_omitted_slot(&self) -> bool {
+        if self.is_omitted() {
+            return true;
+        }
+        let env = self.interp.local_env();
+        if env.is_empty() {
+            return false;
+        }
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                &node.node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::NamedRange(name),
+                    ..
+                } if env.is_omitted(name)
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Reference { ref_type, .. })
+                    if matches!(
+                        data_store.compact_ref(*ref_type),
+                        crate::engine::arena::CompactRefType::NamedRange(name)
+                            if env.is_omitted(data_store.resolve_ast_string(*name))
+                    )
+            ),
+        }
+    }
+
+    pub(crate) fn invoke_callable(
+        &self,
+        name: &str,
+        callable: &dyn CustomCallable,
+        args: &[LiteralValue],
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        self.interp.invoke_callable(name, callable, args)
+    }
+
     /// The reference this argument spells directly, found without evaluating
     /// anything: a cell or range reference, a defined name, or a LET/LAMBDA
     /// local bound to a range. `None` for a computed argument (a function
@@ -655,28 +715,6 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// This boundary is opt-in: ordinary value consumers (including N/T) retain
     /// their existing propagation behavior.
     pub(crate) fn value_for_error_inspection(&self) -> Result<LiteralValue, ExcelError> {
-        fn is_spreadsheet_error(error: &ExcelError) -> bool {
-            matches!(
-                error.kind,
-                ExcelErrorKind::Null
-                    | ExcelErrorKind::Ref
-                    | ExcelErrorKind::Name
-                    | ExcelErrorKind::Value
-                    | ExcelErrorKind::Div
-                    | ExcelErrorKind::Na
-                    | ExcelErrorKind::Num
-                    | ExcelErrorKind::Error
-                    | ExcelErrorKind::NImpl
-                    | ExcelErrorKind::Spill
-                    | ExcelErrorKind::Calc
-                    | ExcelErrorKind::Circ
-            ) && matches!(
-                error.extra(),
-                formualizer_common::ExcelErrorExtra::None
-                    | formualizer_common::ExcelErrorExtra::Spill { .. }
-            )
-        }
-
         let value = match self.value() {
             Ok(value) => value.into_literal(),
             Err(error) if is_spreadsheet_error(&error) => LiteralValue::Error(error),

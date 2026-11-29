@@ -1,0 +1,48 @@
+---
+title: "WRAPROWS"
+seoTitle: "WRAPROWS function: formula syntax and examples"
+description: "Wraps a row or column vector into rows. =WRAPROWS(vector, wrap_count, [pad_with])"
+---
+
+Wraps a row or column vector into rows.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=WRAPROWS(vector, wrap_count, [pad_with])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `vector` | any (array) | Required | — |
+| `wrap_count` | any | Required | — |
+| `pad_with` | any | Optional | — |
+
+## Examples
+
+<FunctionExample
+  title={"Place two items per row and fill the last slot with zero."}
+  formula={"=WRAPROWS({1,2,3,4,5},2,0)"}
+  grid={{}}
+  expected={"{1, 2; 3, 4; 5, 0}"}
+/>
+
+<FunctionExample
+  title={"Wrap a column vector into rows."}
+  formula={"=WRAPROWS({1;2;3},2,\"x\")"}
+  grid={{}}
+  expected={"{1, 2; 3, \"x\"}"}
+/>
+
+<FunctionExample
+  title={"Keep a single row when the wrap count exceeds the vector length."}
+  formula={"=WRAPROWS({1,2,3},5)"}
+  grid={{}}
+  expected={"{1, 2, 3}"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lookup/array_shape.rs)

@@ -1,0 +1,61 @@
+---
+title: "BYROW"
+seoTitle: "BYROW function: formula syntax and examples"
+description: "Applies a LAMBDA to each row and returns one value per row. =BYROW(array, lambda)"
+---
+
+Applies a LAMBDA to each row and returns one value per row.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=BYROW(array, lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array` | any | Required | — |
+| `lambda` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Return the sum of each row as a column."}
+  formula={"=BYROW({1,2;3,4},LAMBDA(row_data,SUM(row_data)))"}
+  grid={{}}
+  expected={"{3; 7}"}
+/>
+
+<FunctionExample
+  title={"Find the maximum within each row."}
+  formula={"=BYROW({1,2;3,4},LAMBDA(row_data,MAX(row_data)))"}
+  grid={{}}
+  expected={"{2; 4}"}
+/>
+
+<FunctionExample
+  title={"Return a single value for a single row."}
+  formula={"=BYROW({1,2},LAMBDA(row_data,SUM(row_data)))"}
+  grid={{}}
+  expected={"3"}
+/>
+
+<FunctionExample
+  title={"A row result must contain one value."}
+  formula={"=BYROW({1,2;3,4},LAMBDA(row_data,row_data))"}
+  grid={{}}
+  expected={"#CALC!"}
+/>
+
+<FunctionExample
+  title={""}
+  formula={"=SUM(BYROW({1,2;3,4},LAMBDA(row_data,SUM(row_data))))"}
+  grid={{}}
+  expected={"10"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)
