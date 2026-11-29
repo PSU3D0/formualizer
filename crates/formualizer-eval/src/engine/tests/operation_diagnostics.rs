@@ -76,20 +76,20 @@ fn recalc_contract_diagnostics_registered_partial_modes_report_at_leaf() {
     let mut e = engine(&[
         "=IFERROR(AGGREGATE(12,6,A1:A2),7)",
         "=IFERROR(SUM(INDIRECT(\"R1C1:R2C1\",FALSE)),7)",
-        "=IFERROR(ISREF(INDIRECT(\"R1C1:R2C1\",FALSE)),7)",
+        "=ISREF(INDIRECT(\"R1C1:R2C1\",FALSE))",
+        "=IFERROR(CELL(\"format\",A1),7)",
         "=AGGREGATE(9,6,A1:A2)",
     ]);
+    e.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(2.0))
+        .unwrap();
     e.evaluate_all().unwrap();
     let report = e.operation_diagnostics().unwrap().unwrap();
-    assert_eq!(report.logical_cell_reason_count, 2, "{report:?}");
-    for root in &report.roots {
-        assert!(
-            matches!(root.operation.as_ref(),
-            crate::operation_diagnostics::UnavailableOperation::UnimplementedFunction { name }
-            if name == "INDIRECT"),
-            "{root:?}"
-        );
-    }
+    assert_eq!(report.logical_cell_reason_count, 1, "{report:?}");
+    assert!(matches!(
+        report.roots[0].operation.as_ref(),
+        crate::operation_diagnostics::UnavailableOperation::UnimplementedFunctionMode { name, mode }
+            if name == "CELL" && *mode == "format"
+    ));
 }
 
 #[test]

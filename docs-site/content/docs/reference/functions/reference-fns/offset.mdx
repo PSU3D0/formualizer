@@ -32,14 +32,15 @@ Can return a reference when evaluated in a reference context.
 ## Remarks
  - `rows` and `cols` shift from the top-left of `reference`.
  - If omitted, `height` and `width` default to the original reference size.
+ - Negative `height` or `width` extends upward or leftward from the shifted cell,
+   including that cell.
  - Offset/size inputs coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
    parsed; other text returns `#VALUE!`.
  - In value context, a 1x1 result returns a scalar; larger results spill as an array.
 
 ## Error cases
 
- - Non-positive target coordinates or dimensions return `#REF!`, and so does a result that
-   extends past the last row or column of the sheet.
+ - A zero dimension or a range outside the sheet returns `#REF!`.
 
 ## Examples
 
@@ -90,7 +91,7 @@ Can return a reference when evaluated in a reference context.
 OFFSET keeps the source reference size, then applies the row/column shift to that same-sized block.
 
 ### When does OFFSET return #REF!?
-It returns #REF! if the shifted start goes to row/column &lt;= 0, if requested height/width are non-positive, or if the result extends past the edge of the sheet.
+It returns #REF! when height or width is zero or when a result lies outside the sheet.
 
 ## Implementation
 

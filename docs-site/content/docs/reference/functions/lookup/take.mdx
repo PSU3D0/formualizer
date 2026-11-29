@@ -24,12 +24,12 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Remarks
  - Positive counts take from the start; negative counts take from the end.
- - `rows` is required; `columns` is optional.
- - Empty selections return an empty spill.
+ - Provide at least one row or column count.
 
 ## Error cases
 
  - Absolute counts larger than the source dimension return `#VALUE!`.
+ - Empty selections return `#CALC!`.
 
 ## Examples
 

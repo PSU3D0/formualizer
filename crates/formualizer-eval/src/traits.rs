@@ -877,6 +877,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// Calling cell, including when reference dispatch has no cell in its function context.
+    pub(crate) fn formula_cell(&self) -> Option<CellRef> {
+        self.interp.current_cell()
+    }
+
     pub fn value(&self) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let result = self
             .cached_value

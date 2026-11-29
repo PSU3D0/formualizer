@@ -19,7 +19,7 @@ fn position_scalar() -> ArgSchema {
 }
 
 /// Excel's sheet limits (1,048,576 rows, 16,384 columns), taken from the packed
-/// cell layout. OFFSET cannot address a cell past them.
+/// cell layout.
 const SHEET_MAX_ROWS: i64 = PackedSheetCell::MAX_ROW0 as i64 + 1;
 const SHEET_MAX_COLS: i64 = PackedSheetCell::MAX_COL0 as i64 + 1;
 
@@ -47,6 +47,10 @@ fn position_within(position: i64, len: usize) -> Option<usize> {
 }
 
 fn arg_byref_array() -> Vec<ArgSchema> {
+    let optional_position = ArgSchema {
+        required: false,
+        ..position_scalar()
+    };
     vec![
         // Accept both references and array literals
         ArgSchema {
@@ -61,16 +65,9 @@ fn arg_byref_array() -> Vec<ArgSchema> {
         },
         position_scalar(),
         // Column is optional for 1D arrays
-        ArgSchema {
-            kinds: smallvec::smallvec![ArgKind::Number],
-            required: false,
-            by_ref: false,
-            shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberLenientText,
-            max: None,
-            repeating: None,
-            default: None,
-        },
+        optional_position.clone(),
+        // Area defaults to the first region of a reference union.
+        optional_position,
     ]
 }
 
@@ -473,6 +470,8 @@ impl IndexFn {
 /// - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
 ///   position along that 1D vector.
 /// - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
+/// - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
+///   An area number outside the union returns `#REF!`.
 /// - A `row_num` or `column_num` of `0` selects the entire column or row respectively
 ///   (both `0` selects the whole range), matching Excel.
 /// - Negative or out-of-bounds indexes return `#REF!`. Excel returns `#VALUE!` for a negative
@@ -739,6 +738,16 @@ impl Function for IndexFn {
     }
 }
 
+/// Inclusive bounds for a signed dimension starting at the shifted anchor.
+fn offset_axis(anchor: i64, size: i64, limit: i64) -> Option<(i64, i64)> {
+    let (first, last) = match size.cmp(&0) {
+        std::cmp::Ordering::Less => (anchor.saturating_add(size + 1), anchor),
+        std::cmp::Ordering::Greater => (anchor, anchor.saturating_add(size - 1)),
+        std::cmp::Ordering::Equal => return None,
+    };
+    (first >= 1 && last <= limit).then_some((first, last))
+}
+
 #[derive(Debug)]
 pub struct OffsetFn;
 
@@ -750,8 +759,9 @@ pub struct OffsetFn;
 /// # Remarks
 /// - `rows` and `cols` shift from the top-left of `reference`.
 /// - If omitted, `height` and `width` default to the original reference size.
-/// - Non-positive target coordinates or dimensions return `#REF!`, and so does a result that
-///   extends past the last row or column of the sheet.
+/// - Negative `height` or `width` extends upward or leftward from the shifted cell,
+///   including that cell.
+/// - A zero dimension or a range outside the sheet returns `#REF!`.
 /// - Offset/size inputs coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
 ///   parsed; other text returns `#VALUE!`.
 /// - In value context, a 1x1 result returns a scalar; larger results spill as an array.
@@ -785,7 +795,7 @@ pub struct OffsetFn;
 ///   - q: "What defaults are used when height and width are omitted?"
 ///     a: "OFFSET keeps the source reference size, then applies the row/column shift to that same-sized block."
 ///   - q: "When does OFFSET return #REF!?"
-///     a: "It returns #REF! if the shifted start goes to row/column <= 0, if requested height/width are non-positive, or if the result extends past the edge of the sheet."
+///     a: "It returns #REF! when height or width is zero or when a result lies outside the sheet."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: OFFSET
@@ -872,19 +882,14 @@ impl Function for OffsetFn {
             (ec as i64) - (sc as i64) + 1
         };
 
-        if nsr <= 0 || nsc <= 0 || height <= 0 || width <= 0 {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
-        }
-        let ner = nsr.saturating_add(height - 1);
-        let nec = nsc.saturating_add(width - 1);
-        // Excel answers `#REF!` for a result that extends past the last row or
-        // column; building such a reference would also exceed the packed
-        // coordinate range.
-        if ner > SHEET_MAX_ROWS || nec > SHEET_MAX_COLS {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
-        }
+        let Some((nsr, ner)) = offset_axis(nsr, height, SHEET_MAX_ROWS) else {
+            return Some(Err(ExcelError::new_ref()));
+        };
+        let Some((nsc, nec)) = offset_axis(nsc, width, SHEET_MAX_COLS) else {
+            return Some(Err(ExcelError::new_ref()));
+        };
 
-        if height == 1 && width == 1 {
+        if nsr == ner && nsc == nec {
             Some(Ok(ReferenceType::cell(sheet, nsr as u32, nsc as u32)))
         } else {
             Some(Ok(ReferenceType::range(
@@ -958,96 +963,79 @@ fn arg_indirect() -> Vec<ArgSchema> {
 #[derive(Debug)]
 pub struct IndirectFn;
 
-enum IndirectR1C1 {
-    CellReference,
-    UnverifiedOrigin,
-    AxisReference,
-    NotCoordinate,
+/// Consume an R1C1 axis and resolve its 1-based coordinate. A bare axis
+/// marker is relative to the calling cell, just like a bracketed zero.
+fn r1c1_axis(input: &mut &str, marker: char, origin: Option<u32>, limit: i64) -> Option<u32> {
+    *input = input.strip_prefix(marker)?;
+    let coordinate = if let Some(relative) = input.strip_prefix('[') {
+        let (offset, rest) = relative.split_once(']')?;
+        *input = rest;
+        (i64::from(origin?) + 1).checked_add(offset.parse::<i64>().ok()?)?
+    } else {
+        let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            i64::from(origin?) + 1
+        } else {
+            let (absolute, rest) = input.split_at(digits);
+            *input = rest;
+            absolute.parse().ok()?
+        }
+    };
+    (1..=limit)
+        .contains(&coordinate)
+        .then_some(coordinate as u32)
 }
 
-impl IndirectFn {
-    /// Validate the cell/range portion of an R1C1 request before selecting the
-    /// unavailable dialect. Coordinates are checked against the formula origin;
-    /// syntax alone must not turn malformed or out-of-bounds input into a root.
-    fn r1c1_cells(text: &str, origin: Option<crate::CellRef>) -> IndirectR1C1 {
-        // The Boolean indicates a syntactically valid relative axis whose
-        // bounds cannot be decided without an origin in this dispatch context.
-        fn axis(input: &mut &str, marker: char, origin: Option<u32>, limit: i64) -> Option<bool> {
-            if !input.starts_with(marker) {
-                return None;
-            }
-            *input = &input[1..];
-            let coordinate = if input.starts_with('[') {
-                let end = input.find(']')?;
-                let offset = input[1..end].parse::<i64>().ok()?;
-                if offset <= -limit || offset >= limit {
-                    return None;
-                }
-                *input = &input[end + 1..];
-                match origin {
-                    Some(origin) => (i64::from(origin) + 1).checked_add(offset)?,
-                    None => return Some(true),
-                }
-            } else {
-                let digits = input.bytes().take_while(u8::is_ascii_digit).count();
-                if digits == 0 {
-                    match origin {
-                        Some(origin) => i64::from(origin) + 1,
-                        None => return Some(true),
-                    }
-                } else {
-                    let absolute = input[..digits].parse::<i64>().ok()?;
-                    *input = &input[digits..];
-                    absolute
-                }
-            };
-            (1..=limit).contains(&coordinate).then_some(false)
-        }
-        let upper = text.to_ascii_uppercase();
-        let mut parts = upper.split(':');
-        let first = parts.next().unwrap();
-        let second = parts.next();
-        if parts.next().is_some() {
-            return IndirectR1C1::NotCoordinate;
-        }
-        let cell = |part: &str| {
-            let mut rest = part;
-            let row_unknown = axis(&mut rest, 'R', origin.map(|c| c.coord.row()), 1_048_576)?;
-            let col_unknown = axis(&mut rest, 'C', origin.map(|c| c.coord.col()), 16_384)?;
-            rest.is_empty().then_some(row_unknown || col_unknown)
+fn r1c1_reference(
+    text: &str,
+    sheet: Option<String>,
+    origin: Option<crate::CellRef>,
+) -> Option<ReferenceType> {
+    // Missing row or column coordinates represent the entire other axis.
+    let endpoint = |mut input: &str| {
+        let row = if input.starts_with('R') {
+            Some(r1c1_axis(
+                &mut input,
+                'R',
+                origin.map(|c| c.coord.row()),
+                SHEET_MAX_ROWS,
+            )?)
+        } else {
+            None
         };
-        if let Some(first_unknown) = cell(first)
-            && let Some(second_unknown) = second.map(cell).unwrap_or(Some(false))
-        {
-            return if first_unknown || second_unknown {
-                IndirectR1C1::UnverifiedOrigin
-            } else {
-                IndirectR1C1::CellReference
-            };
-        }
-        // Whole-row/column R1C1 ranges are distinct grammar. Their support
-        // contract is not established by the cell-range fixtures.
-        if let Some(second) = second {
-            for (marker, limit) in [('R', 1_048_576), ('C', 16_384)] {
-                let parse_axis = |part: &str| {
-                    let mut rest = part;
-                    let coordinate = origin.map(|c| {
-                        if marker == 'R' {
-                            c.coord.row()
-                        } else {
-                            c.coord.col()
-                        }
-                    });
-                    axis(&mut rest, marker, coordinate, limit)?;
-                    rest.is_empty().then_some(())
-                };
-                if parse_axis(first).is_some() && parse_axis(second).is_some() {
-                    return IndirectR1C1::AxisReference;
-                }
-            }
-        }
-        IndirectR1C1::NotCoordinate
+        let col = if input.starts_with('C') {
+            Some(r1c1_axis(
+                &mut input,
+                'C',
+                origin.map(|c| c.coord.col()),
+                SHEET_MAX_COLS,
+            )?)
+        } else {
+            None
+        };
+        (input.is_empty() && (row.is_some() || col.is_some())).then_some((row, col))
+    };
+    let upper = text.to_ascii_uppercase();
+    let (first, last) = match upper.split_once(':') {
+        Some((first, last)) => (endpoint(first)?, Some(endpoint(last)?)),
+        None => (endpoint(&upper)?, None),
+    };
+    if let ((Some(row), Some(col)), None) = (first, last) {
+        return Some(ReferenceType::cell(sheet, row, col));
     }
+
+    let (start_row, start_col) = first;
+    let (end_row, end_col) = last.unwrap_or(first);
+    if start_row.is_some() != end_row.is_some() || start_col.is_some() != end_col.is_some() {
+        return None;
+    }
+    Some(ReferenceType::range(
+        sheet,
+        start_row.min(end_row),
+        start_col.min(end_col),
+        start_row.max(end_row),
+        start_col.max(end_col),
+    ))
 }
 
 /// Converts text into a reference and returns the referenced value or range.
@@ -1056,12 +1044,10 @@ impl IndirectFn {
 /// `"Sheet2!B3:C5"`.
 ///
 /// # Remarks
-/// - `a1_style` defaults to `TRUE` (A1 style parsing).
+/// - `a1_style` defaults to `TRUE` for A1 notation. Use `FALSE` for R1C1 notation.
+/// - Relative R1C1 coordinates use the calling cell's row and column.
 /// - Invalid or unresolved references return `#REF!`.
 /// - The function is volatile because target references can change without direct dependency links.
-///
-/// # Differences from Excel
-/// R1C1 cell and range references selected with `a1_style=FALSE` return `#N/IMPL!` in Formualizer.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1089,7 +1075,7 @@ impl IndirectFn {
 ///   - OFFSET
 /// faq:
 ///   - q: "What happens if a1_style is FALSE?"
-///     a: "R1C1 cell and range references are unsupported. Defined names and table references can still resolve with either flag."
+///     a: "INDIRECT parses R1C1 cell, range, row, and column references. Defined names and table references resolve with either flag."
 ///   - q: "How are bad reference strings reported?"
 ///     a: "If the text cannot be parsed or resolved to a valid reference, INDIRECT returns #REF!."
 /// ```
@@ -1119,112 +1105,67 @@ impl Function for IndirectFn {
         &SCHEMA
     }
 
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // Resolve ref_text before the style argument so its error wins.
+        self.eval(args, ctx)
+            .map(|value| self.apply_format_propagation(value))
+    }
+
     fn eval_reference<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Option<Result<ReferenceType, ExcelError>> {
-        // Reference callers can bypass dispatch's schema validation.
         if !(1..=2).contains(&args.len()) {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
+            return Some(Err(ExcelError::new_value()));
         }
 
-        let ref_text = match args[0].value() {
-            Ok(cv) => match cv.into_literal() {
-                LiteralValue::Text(s) => s.to_string(),
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-            },
-            Err(e) => return Some(Err(e)),
+        let ref_text = match args[0].value().map(|value| value.into_literal()) {
+            Ok(LiteralValue::Text(text)) => text,
+            Ok(LiteralValue::Error(error)) | Err(error) => return Some(Err(error)),
+            Ok(_) => return Some(Err(ExcelError::new_value())),
         };
 
-        let a1_style = if args.len() >= 2 {
-            match args[1].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Boolean(b) => b,
-                    LiteralValue::Int(i) => i != 0,
-                    LiteralValue::Number(n) => n != 0.0,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
-                Err(e) => return Some(Err(e)),
+        let a1_style = if let Some(style) = args.get(1) {
+            match style.value().map(|value| value.into_literal()) {
+                Ok(LiteralValue::Boolean(value)) => value,
+                Ok(LiteralValue::Int(value)) => value != 0,
+                Ok(LiteralValue::Number(value)) => value != 0.0,
+                Ok(LiteralValue::Error(error)) | Err(error) => return Some(Err(error)),
+                Ok(_) => return Some(Err(ExcelError::new_value())),
             }
         } else {
             true
         };
 
         if !a1_style {
-            // The A1/R1C1 flag does not apply to defined names or tables (they are
-            // neither A1 nor R1C1 syntax). Excel resolves `INDIRECT(name, FALSE)`
-            // exactly like `INDIRECT(name)`, so handle those before refusing R1C1.
-            // Real R1C1 cell/range text remains unsupported.
-            let parsed = ReferenceType::from_string(&ref_text);
-            if let Ok(reference @ (ReferenceType::NamedRange(_) | ReferenceType::Table(_))) =
-                &parsed
-                && _ctx
-                    .resolve_range_view(reference, _ctx.current_sheet())
-                    .is_ok()
+            let (sheet, coordinates) = if let Some((qualifier, coordinates)) =
+                ref_text.rsplit_once('!')
             {
-                return Some(Ok(reference.clone()));
-            }
-            // Reuse the existing sheet grammar for the qualifier; validate the
-            // coordinate portion separately instead of treating NamedRange as
-            // proof that the text is not R1C1.
-            let coordinate_text = if let Some((qualifier, coordinates)) = ref_text.rsplit_once('!')
-            {
-                let qualified = format!("{qualifier}!A1");
-                match ReferenceType::from_string(&qualified) {
+                // Delegate sheet names (including quoting and escape rules) to the A1 parser.
+                match ReferenceType::from_string(&format!("{qualifier}!A1")) {
                     Ok(ReferenceType::Cell {
                         sheet: Some(sheet), ..
-                    }) if _ctx.sheet_index_by_name(&sheet).is_some() => coordinates,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
+                    }) if ctx.sheet_index_by_name(&sheet).is_some() => (Some(sheet), coordinates),
+                    _ => return Some(Err(ExcelError::new_ref())),
                 }
             } else {
-                ref_text.as_str()
+                (None, ref_text.as_str())
             };
-            match Self::r1c1_cells(coordinate_text, _ctx.current_cell()) {
-                IndirectR1C1::CellReference => {
-                    _ctx.report_unavailable_operation(
-                        crate::operation_diagnostics::UnavailableOperation::UnimplementedFunction {
-                            name: self.name().into(),
-                        },
-                    );
-                    // Preserve the legacy value: single-cell spellings used
-                    // to resolve as missing names (#REF!), while range spellings
-                    // reached the explicit #N/IMPL! refusal.
-                    match parsed {
-                        Ok(
-                            reference @ (ReferenceType::NamedRange(_) | ReferenceType::Table(_)),
-                        ) => Some(Ok(reference)),
-                        _ => Some(Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                            "INDIRECT with R1C1 style (second argument FALSE) is not yet supported",
-                        ))),
-                    }
-                }
-                selection @ (IndirectR1C1::UnverifiedOrigin | IndirectR1C1::AxisReference) => {
-                    let mode = match selection {
-                        IndirectR1C1::AxisReference => "r1c1_axis_reference",
-                        _ => "r1c1_relative_origin",
-                    };
-                    _ctx.report_unavailable_operation(
-                        crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
-                            name: self.name().into(), mode,
-                        },
-                    );
-                    // Preserve the old name/ref failure for these unresolved
-                    // selections; evidence does not manufacture an implementation.
-                    match parsed {
-                        Ok(
-                            reference @ (ReferenceType::NamedRange(_) | ReferenceType::Table(_)),
-                        ) => Some(Ok(reference)),
-                        _ => Some(Err(ExcelError::new(ExcelErrorKind::NImpl))),
-                    }
-                }
-                IndirectR1C1::NotCoordinate => match parsed {
+            let origin = ctx.current_cell().or_else(|| args[0].formula_cell());
+            return Some(match r1c1_reference(coordinates, sheet, origin) {
+                Some(reference) => Ok(reference),
+                None => match ReferenceType::from_string(&ref_text) {
                     Ok(reference @ (ReferenceType::NamedRange(_) | ReferenceType::Table(_))) => {
-                        Some(Ok(reference))
+                        Ok(reference)
                     }
-                    _ => Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
+                    _ => Err(ExcelError::new_ref()),
                 },
-            };
+            });
         }
 
         let parsed = formualizer_parse::parser::ReferenceType::parse_sheet_ref(&ref_text);

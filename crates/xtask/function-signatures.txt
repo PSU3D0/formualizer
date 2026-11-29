@@ -147,7 +147,7 @@ TRUNC: number, [num_digits]
 RANDBETWEEN: bottom, top
 ANCHORARRAY: anchor
 HYPERLINK: link_location, [friendly_name]
-INDEX: array, row_num, [column_num]
+INDEX: array, row_num, [column_num], [area_num]
 INDIRECT: ref_text, [a1]
 OFFSET: reference, rows, cols, [height], [width]
 SINGLE: value
