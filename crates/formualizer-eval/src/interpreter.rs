@@ -1164,8 +1164,49 @@ impl<'a> Interpreter<'a> {
             return Err(error);
         }
 
-        let result = self.evaluate_ast_uncached(node);
+        let result = self.evaluate_ast_root(node);
         crate::external_callbacks::pending().map_or(result, Err)
+    }
+
+    fn evaluate_ast_root(
+        &self,
+        node: &ASTNode,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if !node.is_parenthesized() {
+            match &node.node_type {
+                ASTNodeType::BinaryOp {
+                    op: op @ (BinaryOperator::Add | BinaryOperator::Subtract),
+                    left,
+                    right,
+                } => {
+                    let left_calc = self.evaluate_ast_uncached(left)?;
+                    let right_calc = self.evaluate_ast_uncached(right)?;
+                    return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
+                }
+                ASTNodeType::Function { name, args } => {
+                    if let Some(fun) = self.ast_function(name)
+                        && fun.is_builtin_sum()
+                    {
+                        let handles: smallvec::SmallVec<[ArgumentHandle; 4]> =
+                            args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
+                        let fctx = DefaultFunctionContext::new_with_sheet(
+                            self.context,
+                            self.current_cell,
+                            self.current_sheet,
+                        );
+                        return self.diagnostic_dispatch(
+                            name,
+                            &*fun,
+                            fun.reports_known_limitations(),
+                            || crate::builtins::math::aggregate::eval_sum_snapped(&handles, &fctx),
+                            crate::operation_diagnostics::is_unimplemented,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.evaluate_ast_uncached(node)
     }
 
     pub(crate) fn evaluate_ast_with_offset(
@@ -1207,9 +1248,9 @@ impl<'a> Interpreter<'a> {
         sheet_registry: &SheetRegistry,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         if view.row_delta == 0 && view.col_delta == 0 {
-            self.evaluate_arena_ast(view.template, data_store, sheet_registry)
+            self.evaluate_arena_ast_root(view.template, data_store, sheet_registry)
         } else {
-            self.evaluate_arena_ast_with_offset(
+            self.evaluate_arena_ast_root_with_offset(
                 view.template,
                 view.row_delta,
                 view.col_delta,
@@ -1217,6 +1258,30 @@ impl<'a> Interpreter<'a> {
                 sheet_registry,
             )
         }
+    }
+
+    pub(crate) fn evaluate_arena_ast_root_with_offset(
+        &self,
+        node_id: AstNodeId,
+        row_delta: i64,
+        col_delta: i64,
+        data_store: &DataStore,
+        sheet_registry: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let offset = Self {
+            context: self.context,
+            diagnostics: self.diagnostics,
+            resolved_functions: self.resolved_functions,
+            arena_cells: self.arena_cells,
+            current_sheet: self.current_sheet,
+            current_cell: self.current_cell,
+            local_env: self.local_env.clone(),
+            reference_row_delta: row_delta,
+            reference_col_delta: col_delta,
+            disable_ast_planner: true,
+            parameter_bindings: self.parameter_bindings,
+        };
+        offset.evaluate_arena_ast_root(node_id, data_store, sheet_registry)
     }
 
     pub(crate) fn evaluate_arena_ast_with_offset(
@@ -1404,6 +1469,16 @@ impl<'a> Interpreter<'a> {
         left_calc: crate::traits::CalcValue<'a>,
         right_calc: crate::traits::CalcValue<'a>,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        self.apply_binary_op_calc_with_snap(op, left_calc, right_calc, false)
+    }
+
+    fn apply_binary_op_calc_with_snap(
+        &self,
+        op: BinaryOperator,
+        left_calc: crate::traits::CalcValue<'a>,
+        right_calc: crate::traits::CalcValue<'a>,
+        snap_to_zero: bool,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         let left_tailed =
             matches!(&left_calc, crate::traits::CalcValue::Range(rv) if rv.has_uniform_tail());
         let right_tailed =
@@ -1413,7 +1488,14 @@ impl<'a> Interpreter<'a> {
             let left = left_calc.into_literal();
             let right_format = right_calc.format_id();
             let right = right_calc.into_literal();
-            return self.apply_binary_op(op, left, left_format, right, right_format);
+            return self.apply_binary_op_with_snap(
+                op,
+                left,
+                left_format,
+                right,
+                right_format,
+                snap_to_zero,
+            );
         }
 
         let is_comparison = matches!(
@@ -1461,7 +1543,7 @@ impl<'a> Interpreter<'a> {
         let active =
             crate::engine::range_view::combined_active_dims(target, &[&left_op, &right_op]);
         let eval_pair = |lv: LiteralValue, rv: LiteralValue| -> Result<LiteralValue, ExcelError> {
-            match self.eval_binary_scalar(op, lv, rv) {
+            match self.eval_binary_scalar_with_snap(op, lv, rv, snap_to_zero) {
                 Ok(v) => Ok(v),
                 Err(e) => Ok(LiteralValue::Error(e)),
             }
@@ -1491,11 +1573,12 @@ impl<'a> Interpreter<'a> {
         Ok(crate::traits::CalcValue::Range(view))
     }
 
-    fn eval_binary_scalar(
+    fn eval_binary_scalar_with_snap(
         &self,
         op: BinaryOperator,
         left: LiteralValue,
         right: LiteralValue,
+        snap_to_zero: bool,
     ) -> Result<LiteralValue, ExcelError> {
         match op {
             BinaryOperator::Equal
@@ -1528,10 +1611,17 @@ impl<'a> Interpreter<'a> {
                     self.context.date_system(),
                 );
                 match (a, b) {
-                    (Ok(a), Ok(b)) => match arith_f64(byte, a, b) {
-                        Ok(n) => Ok(LiteralValue::Number(n)),
-                        Err(e) => Ok(LiteralValue::Error(e)),
-                    },
+                    (Ok(a), Ok(b)) => {
+                        let out = if snap_to_zero && matches!(byte, b'+' | b'-') {
+                            arith_f64_snapped(byte, a, b)
+                        } else {
+                            arith_f64(byte, a, b)
+                        };
+                        match out {
+                            Ok(n) => Ok(LiteralValue::Number(n)),
+                            Err(e) => Ok(LiteralValue::Error(e)),
+                        }
+                    }
                     (Err(e), _) | (_, Err(e)) => Ok(LiteralValue::Error(e)),
                 }
             }
@@ -1562,6 +1652,18 @@ impl<'a> Interpreter<'a> {
         right: LiteralValue,
         right_format: Option<crate::format::FormatId>,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        self.apply_binary_op_with_snap(op, left, left_format, right, right_format, false)
+    }
+
+    pub(crate) fn apply_binary_op_with_snap(
+        &self,
+        op: BinaryOperator,
+        left: LiteralValue,
+        left_format: Option<crate::format::FormatId>,
+        right: LiteralValue,
+        right_format: Option<crate::format::FormatId>,
+        snap_to_zero: bool,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         if matches!(
             op,
             BinaryOperator::Equal
@@ -1583,7 +1685,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     b'-'
                 };
-                let value = self.numeric_binary(left, right, byte)?;
+                let value = self.numeric_binary_with_snap(left, right, byte, snap_to_zero)?;
                 if left_format.is_none() && right_format.is_none() {
                     // The closed temporal-format algebra cannot produce an
                     // annotation from two unformatted operands. Avoid both its
@@ -1597,13 +1699,13 @@ impl<'a> Interpreter<'a> {
                 }
             }
             BinaryOperator::Multiply => self
-                .numeric_binary(left, right, b'*')
+                .numeric_binary_with_snap(left, right, b'*', false)
                 .map(crate::traits::CalcValue::Scalar),
             BinaryOperator::Divide => self
-                .numeric_binary(left, right, b'/')
+                .numeric_binary_with_snap(left, right, b'/', false)
                 .map(crate::traits::CalcValue::Scalar),
             BinaryOperator::Power => self
-                .numeric_binary(left, right, b'^')
+                .numeric_binary_with_snap(left, right, b'^', false)
                 .map(crate::traits::CalcValue::Scalar),
             BinaryOperator::Concat => self
                 .concat_values(left, right)
@@ -1655,6 +1757,77 @@ impl<'a> Interpreter<'a> {
 
         let result = self.evaluate_arena_ast_inner(node_id, data_store, sheet_registry);
         crate::external_callbacks::pending().map_or(result, Err)
+    }
+
+    pub(crate) fn evaluate_arena_ast_root(
+        &self,
+        node_id: AstNodeId,
+        data_store: &DataStore,
+        sheet_registry: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let _root = crate::external_callbacks::root(self.current_cell);
+        if let Some(error) = crate::external_callbacks::pending() {
+            return Err(error);
+        }
+
+        let result = self.evaluate_arena_ast_root_inner(node_id, data_store, sheet_registry);
+        crate::external_callbacks::pending().map_or(result, Err)
+    }
+
+    fn evaluate_arena_ast_root_inner(
+        &self,
+        node_id: AstNodeId,
+        data_store: &DataStore,
+        sheet_registry: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if !data_store.ast_is_parenthesized(node_id)
+            && let Some(node) = data_store.get_node(node_id)
+        {
+            match node {
+                AstNodeData::BinaryOp {
+                    operator: op @ (BinaryOperator::Add | BinaryOperator::Subtract),
+                    left_id,
+                    right_id,
+                } => {
+                    let left_calc =
+                        self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
+                    let right_calc =
+                        self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry)?;
+                    return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
+                }
+                AstNodeData::Function { name_id, .. } => {
+                    if let Some(fun) = self.arena_function(*name_id, data_store)
+                        && fun.is_builtin_sum()
+                    {
+                        let args = data_store.get_args(node_id).ok_or_else(|| {
+                            ExcelError::new(ExcelErrorKind::Value)
+                                .with_message("Missing function args")
+                        })?;
+                        let handles: smallvec::SmallVec<[ArgumentHandle; 4]> = args
+                            .iter()
+                            .copied()
+                            .map(|arg_id| {
+                                ArgumentHandle::new_arena(arg_id, self, data_store, sheet_registry)
+                            })
+                            .collect();
+                        let fctx = DefaultFunctionContext::new_with_sheet(
+                            self.context,
+                            self.current_cell,
+                            self.current_sheet,
+                        );
+                        return self.diagnostic_dispatch(
+                            data_store.resolve_ast_string(*name_id),
+                            &*fun,
+                            fun.reports_known_limitations(),
+                            || crate::builtins::math::aggregate::eval_sum_snapped(&handles, &fctx),
+                            crate::operation_diagnostics::is_unimplemented,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.evaluate_arena_ast_inner(node_id, data_store, sheet_registry)
     }
 
     pub(crate) fn evaluate_arena_ast_inner(
@@ -2479,14 +2652,25 @@ impl<'a> Interpreter<'a> {
             .map(|cv| cv.into_literal())
     }
 
-    /// `+ - * / ^` on two operands: arrays broadcast, each element pair is
-    /// coerced to numbers (first error wins, left first) and combined by
-    /// [`arith_f64`].
     fn numeric_binary(
         &self,
         left: LiteralValue,
         right: LiteralValue,
         op: u8,
+    ) -> Result<LiteralValue, ExcelError> {
+        self.numeric_binary_with_snap(left, right, op, false)
+    }
+
+    /// `+ - * / ^` on two operands: arrays broadcast, each element pair is
+    /// coerced to numbers (first error wins, left first) and combined by
+    /// [`arith_f64`] (or [`arith_f64_snapped`] for top-level unparenthesized
+    /// `+`/`-`).
+    fn numeric_binary_with_snap(
+        &self,
+        left: LiteralValue,
+        right: LiteralValue,
+        op: u8,
+        snap_to_zero: bool,
     ) -> Result<LiteralValue, ExcelError> {
         self.broadcast_apply(left, right, |l, r| {
             let a = crate::coercion::to_arithmetic_number_with_locale(
@@ -2500,10 +2684,17 @@ impl<'a> Interpreter<'a> {
                 self.context.date_system(),
             );
             match (a, b) {
-                (Ok(a), Ok(b)) => match arith_f64(op, a, b) {
-                    Ok(n) => Ok(LiteralValue::Number(n)),
-                    Err(e) => Ok(LiteralValue::Error(e)),
-                },
+                (Ok(a), Ok(b)) => {
+                    let res = if snap_to_zero && matches!(op, b'+' | b'-') {
+                        arith_f64_snapped(op, a, b)
+                    } else {
+                        arith_f64(op, a, b)
+                    };
+                    match res {
+                        Ok(n) => Ok(LiteralValue::Number(n)),
+                        Err(e) => Ok(LiteralValue::Error(e)),
+                    }
+                }
                 (Err(e), _) | (_, Err(e)) => Ok(LiteralValue::Error(e)),
             }
         })
@@ -2799,16 +2990,17 @@ impl<'a> Interpreter<'a> {
 }
 
 /// A numeric comparison operator on two numbers (shared by the walk and
-/// the typed lift).
+/// the typed lift), using Excel's 15-significant-digit decimal rounding rule.
 #[inline]
 pub(crate) fn cmp_f64(a: f64, b: f64, op: BinaryOperator) -> bool {
+    let ord = crate::numeric_cmp::cmp_f64_excel_15(a, b);
     match op {
-        BinaryOperator::Equal => a == b,
-        BinaryOperator::NotEqual => a != b,
-        BinaryOperator::Greater => a > b,
-        BinaryOperator::Less => a < b,
-        BinaryOperator::GreaterEqual => a >= b,
-        BinaryOperator::LessEqual => a <= b,
+        BinaryOperator::Equal => ord.is_eq(),
+        BinaryOperator::NotEqual => ord.is_ne(),
+        BinaryOperator::Greater => ord.is_gt(),
+        BinaryOperator::Less => ord.is_lt(),
+        BinaryOperator::GreaterEqual => ord.is_ge(),
+        BinaryOperator::LessEqual => ord.is_le(),
         _ => unreachable!(),
     }
 }
@@ -2856,6 +3048,21 @@ pub(crate) fn arith_f64(op: u8, a: f64, b: f64) -> Result<f64, ExcelError> {
         _ => unreachable!("arithmetic operator"),
     };
     crate::coercion::sanitize_numeric(v)
+}
+
+/// Top-level unparenthesized `+` or `-` with Excel's `< 8` ULP cancellation
+/// snap-to-zero adjustment. Shared by the AST walk and the typed lift.
+#[inline]
+pub(crate) fn arith_f64_snapped(op: u8, a: f64, b: f64) -> Result<f64, ExcelError> {
+    let raw = arith_f64(op, a, b)?;
+    let signed_rhs = match op {
+        b'+' => b,
+        b'-' => -b,
+        _ => return Ok(raw),
+    };
+    Ok(crate::numeric_cmp::snap_cancellation_to_zero(
+        a, signed_rhs, raw,
+    ))
 }
 
 /// Unary `-` and `%` on a number after coercion (shared by the walk and

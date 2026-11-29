@@ -359,8 +359,9 @@ fn larger_differences_zero_residues_and_type_changes_are_written() {
         ("1.00000000000002", "1"),
         ("9.9999999999998", "10"),
         ("53433.9999999999", "53434.0000000002"),
-        // A zero cache against a cancellation residue (no zero snap yet).
-        ("0", "0.1+0.2-0.3"),
+        // A zero cache against a non-zero parenthesized cancellation residue
+        // (unparenthesized `0.1+0.2-0.3` snaps to exact 0 like Excel).
+        ("0", "(0.1+0.2-0.3)"),
         ("1E-300", "0"),
         ("-1", "1"),
         ("-1E-20", "1E-20"),

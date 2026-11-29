@@ -42,6 +42,41 @@ pub(crate) fn add_number_columns(
     }
 }
 
+/// Same reading-order accumulation as [`add_number_columns`], also recording
+/// `(last_prev, last_term)` for every valid numeric cell so a top-level
+/// unparenthesized `SUM` can apply Excel's `< 8` ULP cancellation snap.
+fn add_number_columns_tracked(
+    total: &mut f64,
+    last_step: &mut (f64, f64),
+    columns: &[std::sync::Arc<arrow_array::Float64Array>],
+) {
+    if let [column] = columns {
+        if column.null_count() == 0 {
+            for &value in column.values() {
+                *last_step = (*total, value);
+                *total += value;
+            }
+        } else {
+            for value in column.iter() {
+                if let Some(v) = value {
+                    *last_step = (*total, v);
+                    *total += v;
+                }
+            }
+        }
+    } else if let Some(first) = columns.first() {
+        for row in 0..first.len() {
+            for column in columns {
+                if column.is_valid(row) {
+                    let v = column.value(row);
+                    *last_step = (*total, v);
+                    *total += v;
+                }
+            }
+        }
+    }
+}
+
 /* ─────────────────────────── SUM() ──────────────────────────── */
 
 #[derive(Debug)]
@@ -104,6 +139,10 @@ impl Function for SumFn {
         Some(crate::function::FamilyKernel::Sum)
     }
 
+    fn is_builtin_sum(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "SUM"
     }
@@ -125,70 +164,115 @@ impl Function for SumFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut total = 0.0;
-        for arg in args {
-            match resolve_aggregate_argument(arg, ctx)? {
-                AggregateArgument::Range(view) => {
-                    let core = view.core_sub_view();
-                    // Propagate errors from core first, then uniform tails
-                    for res in core.errors_slices() {
-                        let (_, _, err_cols) = res?;
-                        for col in err_cols {
-                            if col.null_count() < col.len() {
-                                for i in 0..col.len() {
-                                    if !col.is_null(i) {
-                                        return Ok(crate::traits::CalcValue::Scalar(
-                                            LiteralValue::Error(ExcelError::new(
-                                                crate::arrow_store::unmap_error_code(col.value(i)),
-                                            )),
-                                        ));
-                                    }
+        eval_sum_impl(args, ctx, false)
+    }
+}
+
+/// Evaluate a top-level unparenthesized `SUM(...)` call with Excel's `< 8` ULP
+/// IEEE-754 cancellation snap-to-zero rule.
+pub(crate) fn eval_sum_snapped<'a, 'b, 'c>(
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if let Err(e) = crate::args::validate_and_prepare_inline(
+        args,
+        &ARG_RANGE_NUM_LENIENT_ONE[..],
+        crate::args::ValidationOptions {
+            warn_only: false,
+            min_args: 0,
+        },
+    ) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+    }
+    eval_sum_impl(args, ctx, true)
+}
+
+fn eval_sum_impl<'a, 'b, 'c>(
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    snap_to_zero: bool,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let mut total = 0.0;
+    let mut last_step = (0.0_f64, 0.0_f64);
+    for arg in args {
+        match resolve_aggregate_argument(arg, ctx)? {
+            AggregateArgument::Range(view) => {
+                let core = view.core_sub_view();
+                // Propagate errors from core first, then uniform tails
+                for res in core.errors_slices() {
+                    let (_, _, err_cols) = res?;
+                    for col in err_cols {
+                        if col.null_count() < col.len() {
+                            for i in 0..col.len() {
+                                if !col.is_null(i) {
+                                    return Ok(crate::traits::CalcValue::Scalar(
+                                        LiteralValue::Error(ExcelError::new(
+                                            crate::arrow_store::unmap_error_code(col.value(i)),
+                                        )),
+                                    ));
                                 }
                             }
                         }
                     }
-                    let mut tail_err: Option<ExcelError> = None;
-                    view.for_each_tail_entry(|val, _| {
-                        if tail_err.is_none()
-                            && let LiteralValue::Error(e) = val
-                        {
-                            tail_err = Some(e.clone());
-                        }
-                        Ok(())
-                    })?;
-                    if let Some(e) = tail_err {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-
-                    for res in core.numbers_slices() {
-                        let (_, _, num_cols) = res?;
-                        add_number_columns(&mut total, &num_cols);
-                    }
-                    let date_system = view.sheet().date_system;
-                    view.for_each_tail_entry(|val, count| {
-                        if let Some(n) =
-                            crate::engine::range_view::range_numeric_value(val, date_system)
-                        {
-                            total += n * (count as f64);
-                        }
-                        Ok(())
-                    })?;
                 }
-                AggregateArgument::ReferenceError(e) => {
+                let mut tail_err: Option<ExcelError> = None;
+                view.for_each_tail_entry(|val, _| {
+                    if tail_err.is_none()
+                        && let LiteralValue::Error(e) = val
+                    {
+                        tail_err = Some(e.clone());
+                    }
+                    Ok(())
+                })?;
+                if let Some(e) = tail_err {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                AggregateArgument::Scalar(v) => match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+
+                for res in core.numbers_slices() {
+                    let (_, _, num_cols) = res?;
+                    if snap_to_zero {
+                        add_number_columns_tracked(&mut total, &mut last_step, &num_cols);
+                    } else {
+                        add_number_columns(&mut total, &num_cols);
                     }
-                    v => total += coerce_num(&v)?,
-                },
+                }
+                let date_system = view.sheet().date_system;
+                view.for_each_tail_entry(|val, count| {
+                    if let Some(n) =
+                        crate::engine::range_view::range_numeric_value(val, date_system)
+                    {
+                        let delta = n * (count as f64);
+                        if snap_to_zero {
+                            last_step = (total, delta);
+                        }
+                        total += delta;
+                    }
+                    Ok(())
+                })?;
             }
+            AggregateArgument::ReferenceError(e) => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+            }
+            AggregateArgument::Scalar(v) => match v {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                v => {
+                    let n = coerce_num(&v)?;
+                    if snap_to_zero {
+                        last_step = (total, n);
+                    }
+                    total += n;
+                }
+            },
         }
-        Ok(crate::traits::CalcValue::Scalar(
-            super::super::utils::aggregate_result(total),
-        ))
     }
+    if snap_to_zero {
+        total = crate::numeric_cmp::snap_cancellation_to_zero(last_step.0, last_step.1, total);
+    }
+    Ok(crate::traits::CalcValue::Scalar(
+        super::super::utils::aggregate_result(total),
+    ))
 }
 
 /* ─────────────────────────── COUNT() ──────────────────────────── */

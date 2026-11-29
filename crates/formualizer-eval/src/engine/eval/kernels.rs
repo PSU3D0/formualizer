@@ -270,7 +270,13 @@ enum Step {
 impl ArgLanes<'_> {
     /// One argument of one member: the first error, else the sum and count
     /// accumulated into `total`/`count` in the builtin's order.
-    fn reduce(&self, rect: (u32, u32, u32, u32), total: &mut f64, count: &mut i64) -> Step {
+    fn reduce(
+        &self,
+        rect: (u32, u32, u32, u32),
+        total: &mut f64,
+        count: &mut i64,
+        mut last_step: Option<&mut (f64, f64)>,
+    ) -> Step {
         let (r0, c0, r1, c1) = (
             rect.0 as usize,
             rect.1 as usize,
@@ -306,7 +312,11 @@ impl ArgLanes<'_> {
                 if let Some(numbers) = &seg.numbers {
                     let off = r0 - seg.row;
                     if numbers.is_valid(off) {
-                        *total += numbers.value(off);
+                        let v = numbers.value(off);
+                        if let Some(step) = last_step.as_deref_mut() {
+                            *step = (*total, v);
+                        }
+                        *total += v;
                         *count += 1;
                     }
                 }
@@ -337,7 +347,17 @@ impl ArgLanes<'_> {
                 {
                     let slice = lane_slice(numbers.as_ref(), lo - seg.row, hi - lo + 1);
                     *count += (slice.len() - slice.null_count()) as i64;
-                    add_f64(total, slice);
+                    if let Some(step) = last_step.as_deref_mut() {
+                        for i in 0..slice.len() {
+                            if slice.is_valid(i) {
+                                let v = slice.values[i];
+                                *step = (*total, v);
+                                *total += v;
+                            }
+                        }
+                    } else {
+                        add_f64(total, slice);
+                    }
                 }
             }
             return Step::Continue;
@@ -355,15 +375,29 @@ impl ArgLanes<'_> {
                 }
             }
             if let [slice] = slices.as_slice() {
-                add_f64(total, *slice);
+                if let Some(step) = last_step.as_deref_mut() {
+                    for i in 0..slice.len() {
+                        if slice.is_valid(i) {
+                            let v = slice.values[i];
+                            *step = (*total, v);
+                            *total += v;
+                        }
+                    }
+                } else {
+                    add_f64(total, *slice);
+                }
             } else if !slices.is_empty() {
                 for row in 0..=hi - lo {
                     for slice in &slices {
-                        *total += if slice.is_valid(row) {
-                            slice.values.get(row).copied().unwrap_or(0.0)
+                        if slice.is_valid(row) {
+                            let v = slice.values.get(row).copied().unwrap_or(0.0);
+                            if let Some(step) = last_step.as_deref_mut() {
+                                *step = (*total, v);
+                            }
+                            *total += v;
                         } else {
-                            0.0
-                        };
+                            *total += 0.0;
+                        }
                     }
                 }
             }
@@ -450,6 +484,7 @@ impl ArgLanes<'_> {
 pub(super) struct AggregateKernel {
     kind: FamilyKernel,
     args: smallvec::SmallVec<[ArgRect; 4]>,
+    snap_sum: bool,
 }
 
 impl AggregateKernel {
@@ -559,7 +594,12 @@ impl AggregateKernel {
             }
             out.push(rect);
         }
-        Some(Self { kind, args: out })
+        let snap_sum = fun.is_builtin_sum() && !ds.ast_is_parenthesized(template);
+        Some(Self {
+            kind,
+            args: out,
+            snap_sum,
+        })
     }
 
     pub(super) fn name(&self) -> &'static str {
@@ -598,6 +638,7 @@ impl AggregateKernel {
 
         let eval_member = |row_delta: i64| -> Option<LiteralValue> {
             let mut total = 0.0f64;
+            let mut last_step = (0.0f64, 0.0f64);
             let mut count = 0i64;
             let mut error = None;
             let mut extremum: Option<f64> = None;
@@ -616,12 +657,21 @@ impl AggregateKernel {
                         lanes.count(rect, &mut count);
                         Step::Continue
                     }
-                    _ => lanes.reduce(rect, &mut total, &mut count),
+                    _ => lanes.reduce(
+                        rect,
+                        &mut total,
+                        &mut count,
+                        self.snap_sum.then_some(&mut last_step),
+                    ),
                 };
                 if let Step::Error(kind) = step {
                     error = Some(kind);
                     break;
                 }
+            }
+            if self.snap_sum && error.is_none() {
+                total =
+                    crate::numeric_cmp::snap_cancellation_to_zero(last_step.0, last_step.1, total);
             }
             let value = match (error, self.kind) {
                 (None, FamilyKernel::Min | FamilyKernel::Max) => {

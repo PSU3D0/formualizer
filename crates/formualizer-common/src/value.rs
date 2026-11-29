@@ -50,7 +50,10 @@ impl Hash for LiteralValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             LiteralValue::Int(i) => i.hash(state),
-            LiteralValue::Number(n) => n.to_bits().hash(state),
+            LiteralValue::Number(n) => {
+                let canonical = if *n == 0.0 { 0.0f64 } else { *n };
+                canonical.to_bits().hash(state);
+            }
             LiteralValue::Text(s) => s.hash(state),
             LiteralValue::Boolean(b) => b.hash(state),
             LiteralValue::Array(a) => a.hash(state),

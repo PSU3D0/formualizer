@@ -241,12 +241,12 @@ pub fn to_text_invariant(value: &LiteralValue) -> String {
     }
 }
 
-/// Numeric sanitization: NaN/Inf → #NUM!
+/// Numeric sanitization: NaN/Inf → #NUM!, `-0.0` → `+0.0` (Excel never exposes negative zero).
 pub fn sanitize_numeric(n: f64) -> Result<f64, ExcelError> {
     if n.is_nan() || n.is_infinite() {
         return Err(ExcelError::new_num());
     }
-    Ok(n)
+    Ok(if n == 0.0 { 0.0 } else { n })
 }
 
 /// Coerce to Excel serial (date/time/duration) or error.

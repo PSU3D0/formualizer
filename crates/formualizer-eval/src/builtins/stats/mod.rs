@@ -309,7 +309,7 @@ impl Function for RankEqFn {
             )));
         }
         let mut sorted = nums; // copy
-        if order.abs() < 1e-12 {
+        if order == 0.0 {
             // descending
             sorted.sort_by(|a, b| cmp_f64_nan_last(b, a));
         } else {
@@ -317,7 +317,7 @@ impl Function for RankEqFn {
             sorted.sort_by(cmp_f64_nan_last);
         }
         for (i, &v) in sorted.iter().enumerate() {
-            if (v - target).abs() < 1e-12 {
+            if v == target {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
                     (i + 1) as f64,
                 )));
@@ -426,14 +426,14 @@ impl Function for RankAvgFn {
             )));
         }
         let mut sorted = nums;
-        if order.abs() < 1e-12 {
+        if order == 0.0 {
             sorted.sort_by(|a, b| cmp_f64_nan_last(b, a));
         } else {
             sorted.sort_by(cmp_f64_nan_last);
         }
         let mut positions = Vec::new();
         for (i, &v) in sorted.iter().enumerate() {
-            if (v - target).abs() < 1e-12 {
+            if v == target {
                 positions.push(i + 1);
             }
         }

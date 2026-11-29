@@ -2025,6 +2025,16 @@ impl ASTNode {
         self.contains_volatile
     }
 
+    /// Whether this node was explicitly enclosed in grouping parentheses
+    /// (preserved for `BinaryOp` and `Function` nodes so evaluators can
+    /// distinguish `=(A1-B1)` from `=A1-B1`).
+    pub fn is_parenthesized(&self) -> bool {
+        matches!(
+            self.source_token.as_ref().map(|t| t.token_type),
+            Some(TokenType::Paren)
+        )
+    }
+
     /// Structural fingerprint of this tree; the same value as
     /// [`Self::calculate_hash`].
     ///
@@ -3149,7 +3159,7 @@ impl Parser {
             }
             TokenType::Paren if token.subtype == TokenSubType::Open => {
                 self.advance();
-                let expr = self.parse_expression()?;
+                let mut expr = self.parse_expression()?;
                 self.skip_whitespace();
                 if !self.peek_is(TokenType::Paren, TokenSubType::Close) {
                     return Err(ParserError {
@@ -3158,6 +3168,12 @@ impl Parser {
                     });
                 }
                 self.advance();
+                if matches!(
+                    expr.node.node_type,
+                    ASTNodeType::BinaryOp { .. } | ASTNodeType::Function { .. }
+                ) {
+                    expr.node.source_token = Some(self.span_to_token(&token));
+                }
                 Ok(expr)
             }
             TokenType::Array if token.subtype == TokenSubType::Open => {
