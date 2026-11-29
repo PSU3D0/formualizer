@@ -10,6 +10,7 @@
     "column",
     "columns",
     "drop",
+    "expand",
     "filter",
     "groupby",
     "hlookup",
@@ -30,6 +31,8 @@
     "unique",
     "vlookup",
     "vstack",
+    "wrapcols",
+    "wraprows",
     "xlookup",
     "xmatch"
   ],

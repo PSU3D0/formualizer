@@ -1,0 +1,48 @@
+---
+title: "REDUCE"
+seoTitle: "REDUCE function: formula syntax and examples"
+description: "Applies a LAMBDA in row-major order and returns the final accumulator. =REDUCE([initial_value], array, lambda)"
+---
+
+Applies a LAMBDA in row-major order and returns the final accumulator.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=REDUCE([initial_value], array, lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `initial_value` | any | Optional | — |
+| `array` | any | Required | — |
+| `lambda` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Accumulate all values in row order."}
+  formula={"=REDUCE(0,{1,2;3,4},LAMBDA(total,x,total+x))"}
+  grid={{}}
+  expected={"10"}
+/>
+
+<FunctionExample
+  title={"Accumulate values as text."}
+  formula={"=REDUCE(\"\",{1,2;3,4},LAMBDA(total,x,total&x))"}
+  grid={{}}
+  expected={"1234"}
+/>
+
+<FunctionExample
+  title={"Start with the first element when the initial value is omitted."}
+  formula={"=REDUCE(,{2,3,4},LAMBDA(total,x,total*x))"}
+  grid={{}}
+  expected={"24"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)

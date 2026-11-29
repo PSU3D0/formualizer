@@ -1,0 +1,48 @@
+---
+title: "SCAN"
+seoTitle: "SCAN function: formula syntax and examples"
+description: "Applies a LAMBDA in row-major order and returns each intermediate accumulator. =SCAN([initial_value], array, lambda)"
+---
+
+Applies a LAMBDA in row-major order and returns each intermediate accumulator.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=SCAN([initial_value], array, lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `initial_value` | any | Optional | — |
+| `array` | any | Required | — |
+| `lambda` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Return the running total at each position."}
+  formula={"=SCAN(0,{1,2;3,4},LAMBDA(total,x,total+x))"}
+  grid={{}}
+  expected={"{1, 3; 6, 10}"}
+/>
+
+<FunctionExample
+  title={"Return the running product at each position."}
+  formula={"=SCAN(1,{1,2,3,4},LAMBDA(total,x,total*x))"}
+  grid={{}}
+  expected={"{1, 2, 6, 24}"}
+/>
+
+<FunctionExample
+  title={"Start with empty text and accumulate each element."}
+  formula={"=SCAN(\"\",{1,2,3},LAMBDA(total,x,total&x))"}
+  grid={{}}
+  expected={"{\"1\", \"12\", \"123\"}"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)

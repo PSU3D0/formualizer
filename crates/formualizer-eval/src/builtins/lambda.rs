@@ -1,3 +1,5 @@
+mod higher_order;
+
 use crate::function::{FnCaps, Function};
 use crate::function_contract::{
     FunctionArgumentDependencyContract, FunctionArityRule, FunctionDependencyClass,
@@ -234,7 +236,11 @@ impl CustomCallable for LambdaClosure {
         args: &[LiteralValue],
         references: &[Option<ReferenceType>],
     ) -> Result<CalcValue<'ctx>, ExcelError> {
-        if args.len() != self.arity() {
+        // An immediate call follows Excel's slot count, including any
+        // explicit empty slots. A call by local name can omit trailing slots.
+        if args.len() > self.arity()
+            || (args.len() < self.arity() && !interp.allows_missing_trailing_args())
+        {
             return Ok(CalcValue::Scalar(LiteralValue::Error(value_error(
                 format!(
                     "LAMBDA expected {} argument(s), got {}",
@@ -245,7 +251,17 @@ impl CustomCallable for LambdaClosure {
         }
 
         let mut env = self.captured_env.clone();
-        for (idx, (name, value)) in self.params.iter().zip(args.iter()).enumerate() {
+        for (idx, name) in self.params.iter().enumerate() {
+            let Some(value) = args.get(idx) else {
+                env = env.with_parameter(
+                    name,
+                    LocalBinding::Value(LiteralValue::Error(value_error(format!(
+                        "Missing LAMBDA argument: {name}"
+                    )))),
+                    true,
+                );
+                continue;
+            };
             // A parameter written as a range keeps that range beside the value
             // the caller already materialized, so a by-ref slot in the body
             // sees the range rather than the lifted array.
@@ -256,7 +272,7 @@ impl CustomCallable for LambdaClosure {
                 },
                 None => LocalBinding::Value(value.clone()),
             };
-            env = env.with_binding(name, binding);
+            env = env.with_parameter(name, binding, interp.is_call_argument_omitted(idx));
         }
 
         let scoped = interp.with_local_env(env);
@@ -274,19 +290,16 @@ pub struct LambdaFn;
 /// # Remarks
 /// - All arguments except the last are parameter names; the last argument is the body expression.
 /// - Parameter names must be unique (case-insensitive), or `#VALUE!` is returned.
-/// - Invocation arity must exactly match the declared parameter count.
+/// - Inline calls supply one slot per parameter. Use an empty slot to test omission with ISOMITTED.
+/// - Calls by local name can also omit trailing parameters.
 /// - Returning an uninvoked lambda as a final cell value yields a `#CALC!` in evaluation.
-///
-/// # Differences from Excel
-/// Excel-style immediate invocation, such as `LAMBDA(x,x+1)(1)`, returns `#N/IMPL!` in
-/// Formualizer. Bind the LAMBDA to a name with LET before invoking it.
 ///
 /// # Examples
 ///
 /// ```yaml,sandbox
-/// title: "Inline invocation returns an unsupported operation error"
+/// title: "Invoke a LAMBDA inline"
 /// formula: "=LAMBDA(x,x+1)(41)"
-/// expected: "#N/IMPL!"
+/// expected: 42
 /// ```
 ///
 /// ```yaml,sandbox
@@ -308,11 +321,11 @@ pub struct LambdaFn;
 ///   - SUM
 /// faq:
 ///   - q: "Why does =LAMBDA(x,x+1) return #CALC! instead of a number?"
-///     a: "LAMBDA returns a callable value. In a cell result position, invoke a local binding such as =LET(inc,LAMBDA(x,x+1),inc(1))."
+///     a: "LAMBDA returns a callable value. Invoke it inline, as in =LAMBDA(x,x+1)(1), or bind it to a local name with LET."
 ///   - q: "Does a LAMBDA read outer LET variables at call time or definition time?"
 ///     a: "Definition time. The closure captures its lexical environment when created."
 ///   - q: "Can I call a LAMBDA with fewer or extra arguments?"
-///     a: "No. Invocation arity must match the declared parameter count exactly, or #VALUE! is returned."
+///     a: "Inline calls require one slot per parameter. Leave a slot empty to pass an omitted argument. Calls by local name also accept missing trailing slots. Extra arguments return #VALUE!."
 /// ```
 ///
 /// [formualizer-docgen:schema:start]
@@ -402,9 +415,75 @@ impl Function for LambdaFn {
     }
 }
 
+#[derive(Debug)]
+struct IsOmittedFn;
+
+/// Tests whether a LAMBDA parameter was omitted.
+///
+/// An empty slot is omitted. Explicit zero, empty text and blank cell
+/// references are supplied values.
+///
+/// ```yaml,sandbox
+/// formula: "=LAMBDA(x,y,ISOMITTED(y))(1,)"
+/// expected: true
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: ISOMITTED
+/// Type: IsOmittedFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: ISOMITTED(arg1: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, SHORT_CIRCUIT
+/// [formualizer-docgen:schema:end]
+impl Function for IsOmittedFn {
+    fn name(&self) -> &'static str {
+        "ISOMITTED"
+    }
+
+    fn caps(&self) -> FnCaps {
+        FnCaps::PURE | FnCaps::SHORT_CIRCUIT
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn arg_schema(&self) -> &'static [crate::args::ArgSchema] {
+        static SCHEMA: std::sync::LazyLock<[crate::args::ArgSchema; 1]> =
+            std::sync::LazyLock::new(|| [crate::args::ArgSchema::any()]);
+        SCHEMA.as_slice()
+    }
+
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        self.eval(args, ctx)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        let [arg] = args else {
+            return Err(value_error("ISOMITTED expects one argument"));
+        };
+        Ok(CalcValue::Scalar(LiteralValue::Boolean(
+            arg.is_omitted_slot(),
+        )))
+    }
+}
+
 pub fn register_builtins() {
     crate::function_registry::register_builtin(Arc::new(LetFn));
     crate::function_registry::register_builtin(Arc::new(LambdaFn));
+    crate::function_registry::register_builtin(Arc::new(IsOmittedFn));
+    higher_order::register_builtins();
 }
 
 #[cfg(test)]

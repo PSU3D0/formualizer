@@ -70,6 +70,13 @@ ISFORMULA: reference
 NA FALSE TRUE PI RAND:
 SHEET SHEETS COLUMN ROW: [reference]
 LAMBDA: [parameter1, ...], calculation
+ISOMITTED: argument
+BYROW BYCOL: array, lambda
+MAP: array1, [array2, ...], lambda
+REDUCE SCAN: [initial_value], array, lambda
+MAKEARRAY: rows, columns, lambda
+WRAPROWS WRAPCOLS: vector, wrap_count, [pad_with]
+EXPAND: array, rows, [columns], [pad_with]
 LET: name1, name_value1, [name2, name_value2, ...], calculation
 AND OR XOR: logical1, [logical2], ...
 IF: logical_test, value_if_true, [value_if_false]

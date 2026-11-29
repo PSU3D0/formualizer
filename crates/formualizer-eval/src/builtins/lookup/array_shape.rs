@@ -1,9 +1,11 @@
-//! Dynamic array shape helpers: TOCOL and TOROW.
+//! Dynamic array shape helpers.
 
-use super::super::utils::collapse_if_scalar;
+use super::super::utils::{
+    collapse_if_scalar, generate_array, positive_array_dimension, single_value,
+};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -282,12 +284,246 @@ impl Function for ToRowFn {
     }
 }
 
+fn reshape_schema(count: usize) -> &'static [ArgSchema] {
+    static SCHEMA: std::sync::LazyLock<[ArgSchema; 4]> = std::sync::LazyLock::new(|| {
+        let array = ArgSchema {
+            shape: ShapeKind::Array,
+            ..ArgSchema::any()
+        };
+        let optional = ArgSchema {
+            required: false,
+            ..ArgSchema::any()
+        };
+        [array, ArgSchema::any(), optional.clone(), optional]
+    });
+    &SCHEMA[..count]
+}
+
+fn padding(arg: Option<&ArgumentHandle<'_, '_>>) -> Result<LiteralValue, ExcelError> {
+    let Some(arg) = arg.filter(|arg| !arg.is_omitted()) else {
+        return Ok(LiteralValue::Error(ExcelError::new_na()));
+    };
+    single_value(arg.value()?).ok_or_else(ExcelError::new_value)
+}
+
+fn wrap<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    by_row: bool,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let [vector, count, rest @ ..] = args else {
+        return Err(ExcelError::new_value());
+    };
+    if rest.len() > 1 {
+        return Err(ExcelError::new_value());
+    }
+    let input = vector.range_view_or_scalar()?;
+    let (rows, cols) = input.dims();
+    if rows > 1 && cols > 1 {
+        return Err(ExcelError::new_value().with_message("Expected a one-dimensional vector"));
+    }
+    let len = rows.max(cols);
+    if rows == 0 || cols == 0 {
+        return Err(ExcelError::new(ExcelErrorKind::Calc).with_message("Empty vector"));
+    }
+    let count = usize::try_from(positive_array_dimension(count)?)
+        .unwrap_or(usize::MAX)
+        .min(len);
+    let wraps = len.div_ceil(count);
+    let shape = if by_row {
+        (wraps, count)
+    } else {
+        (count, wraps)
+    };
+    let pad = padding(rest.first())?;
+    generate_array(shape, ctx, |r, c| {
+        let i = if by_row { r * count + c } else { c * count + r };
+        Ok(if i >= len {
+            pad.clone()
+        } else if rows == 1 {
+            input.get_cell(0, i)
+        } else {
+            input.get_cell(i, 0)
+        })
+    })
+}
+
+fn expand<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let [array, rows, rest @ ..] = args else {
+        return Err(ExcelError::new_value());
+    };
+    if rest.len() > 2 {
+        return Err(ExcelError::new_value());
+    }
+    let input = array.range_view_or_scalar()?;
+    let (input_rows, input_cols) = input.dims();
+    let dimension = |arg: Option<&ArgumentHandle<'_, '_>>, default| {
+        let Some(arg) = arg.filter(|arg| !arg.is_omitted()) else {
+            return Ok(default);
+        };
+        usize::try_from(positive_array_dimension(arg)?).map_err(|_| ExcelError::new_num())
+    };
+    let rows = dimension(Some(rows), input_rows)?;
+    let cols = dimension(rest.first(), input_cols)?;
+    if rows < input_rows || cols < input_cols {
+        return Err(
+            ExcelError::new_value().with_message("EXPAND dimensions cannot shrink the input")
+        );
+    }
+    let pad = padding(rest.get(1))?;
+    generate_array((rows, cols), ctx, |r, c| {
+        Ok(if r < input_rows && c < input_cols {
+            input.get_cell(r, c)
+        } else {
+            pad.clone()
+        })
+    })
+}
+
+#[derive(Debug)]
+struct WrapRowsFn;
+
+/// Wraps a row or column vector into rows.
+///
+/// ```yaml,sandbox
+/// formula: "=WRAPROWS({1,2,3,4,5},2,0)"
+/// expected: [[1,2],[3,4],[5,0]]
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: WRAPROWS
+/// Type: WrapRowsFn
+/// Min args: 2
+/// Max args: 3
+/// Variadic: false
+/// Signature: WRAPROWS(arg1: any@array, arg2: any@scalar, arg3?: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
+impl Function for WrapRowsFn {
+    func_caps!(PURE, MAY_SPILL);
+
+    fn name(&self) -> &'static str {
+        "WRAPROWS"
+    }
+
+    fn min_args(&self) -> usize {
+        2
+    }
+
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        reshape_schema(3)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        wrap(args, ctx, true)
+    }
+}
+
+#[derive(Debug)]
+struct WrapColsFn;
+
+/// Wraps a row or column vector into columns.
+///
+/// ```yaml,sandbox
+/// formula: "=WRAPCOLS({1,2,3,4,5},2,0)"
+/// expected: [[1,3,5],[2,4,0]]
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: WRAPCOLS
+/// Type: WrapColsFn
+/// Min args: 2
+/// Max args: 3
+/// Variadic: false
+/// Signature: WRAPCOLS(arg1: any@array, arg2: any@scalar, arg3?: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
+impl Function for WrapColsFn {
+    func_caps!(PURE, MAY_SPILL);
+
+    fn name(&self) -> &'static str {
+        "WRAPCOLS"
+    }
+
+    fn min_args(&self) -> usize {
+        2
+    }
+
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        reshape_schema(3)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        wrap(args, ctx, false)
+    }
+}
+
+#[derive(Debug)]
+struct ExpandFn;
+
+/// Pads an array to the given dimensions.
+///
+/// ```yaml,sandbox
+/// formula: "=EXPAND({1;2},3,2,0)"
+/// expected: [[1,0],[2,0],[0,0]]
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: EXPAND
+/// Type: ExpandFn
+/// Min args: 2
+/// Max args: 4
+/// Variadic: false
+/// Signature: EXPAND(arg1: any@array, arg2: any@scalar, arg3?: any@scalar, arg4?: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=array,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
+impl Function for ExpandFn {
+    func_caps!(PURE, MAY_SPILL);
+
+    fn name(&self) -> &'static str {
+        "EXPAND"
+    }
+
+    fn min_args(&self) -> usize {
+        2
+    }
+
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        reshape_schema(4)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        expand(args, ctx)
+    }
+}
+
 pub fn register_builtins() {
     use crate::function_registry::register_builtin;
     use std::sync::Arc;
 
     register_builtin(Arc::new(ToColFn));
     register_builtin(Arc::new(ToRowFn));
+    register_builtin(Arc::new(WrapRowsFn));
+    register_builtin(Arc::new(WrapColsFn));
+    register_builtin(Arc::new(ExpandFn));
 }
 
 #[cfg(test)]

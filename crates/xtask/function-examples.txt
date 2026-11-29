@@ -1052,10 +1052,65 @@ alternate | =IF(FALSE,"Pass","Fail") | Select the second result branch with the 
 boundary | =FALSE*10 | Use the constant in arithmetic, where it contributes zero.
 
 LAMBDA:
-ordinary | =LET(double,LAMBDA(amount,amount*2),double(7)) | Bind a one-parameter calculation to a local name and invoke it.
-alternate | =LET(total,LAMBDA(price,quantity,price*quantity),total(7,3)) | Invoke a local calculation with separate price and quantity arguments.
+ordinary | =LAMBDA(amount,amount*2)(21) | Define and invoke a calculation inline.
+alternate | =LAMBDA(amount,LAMBDA(tax,amount+tax))(10)(5) | Invoke a returned LAMBDA that captures the first argument.
 boundary | =LET(answer,LAMBDA(42),answer()) | Invoke a locally bound calculation that has no parameters.
 error | =LET(double,LAMBDA(amount,amount/0),double(7)) | An error in the body is returned when the locally bound function is invoked.
+
+ISOMITTED:
+ordinary | =LAMBDA(x,y,ISOMITTED(y))(1,) | Detect an explicitly empty argument slot.
+alternate | =LAMBDA(x,y,ISOMITTED(y))(1,0) | Treat a supplied zero as a value.
+boundary | =LAMBDA(x,y,ISOMITTED(y))(1,"") | Treat empty text as a supplied value.
+
+BYROW:
+ordinary | =BYROW({1,2;3,4},LAMBDA(row_data,SUM(row_data))) | Return the sum of each row as a column.
+alternate | =BYROW({1,2;3,4},LAMBDA(row_data,MAX(row_data))) | Find the maximum within each row.
+boundary | =BYROW({1,2},LAMBDA(row_data,SUM(row_data))) | Return a single value for a single row.
+error | =BYROW({1,2;3,4},LAMBDA(row_data,row_data)) | A row result must contain one value.
+
+BYCOL:
+ordinary | =BYCOL({1,2;3,4},LAMBDA(col_data,SUM(col_data))) | Return the sum of each column as a row.
+alternate | =BYCOL({1,2;3,4},LAMBDA(col_data,MAX(col_data))) | Find the maximum within each column.
+boundary | =BYCOL({1;2},LAMBDA(col_data,SUM(col_data))) | Return a single value for a single column.
+error | =BYCOL({1,2;3,4},LAMBDA(col_data,col_data)) | A column result must contain one value.
+
+MAP:
+ordinary | =MAP({1,2,3},LAMBDA(x,x*2)) | Double each element.
+alternate | =MAP({1,2,3},{4,5,6},LAMBDA(x,y,x+y)) | Add corresponding elements from two arrays.
+boundary | =MAP(2,LAMBDA(x,x*2)) | Apply the calculation once to a single value.
+error | =MAP({1,2,3},LAMBDA(x,y,x+y)) | Supply one parameter for each input array.
+
+REDUCE:
+ordinary | =REDUCE(0,{1,2;3,4},LAMBDA(total,x,total+x)) | Accumulate all values in row order.
+alternate | =REDUCE("",{1,2;3,4},LAMBDA(total,x,total&x)) | Accumulate values as text.
+boundary | =REDUCE(,{2,3,4},LAMBDA(total,x,total*x)) | Start with the first element when the initial value is omitted.
+
+SCAN:
+ordinary | =SCAN(0,{1,2;3,4},LAMBDA(total,x,total+x)) | Return the running total at each position.
+alternate | =SCAN(1,{1,2,3,4},LAMBDA(total,x,total*x)) | Return the running product at each position.
+boundary | =SCAN("",{1,2,3},LAMBDA(total,x,total&x)) | Start with empty text and accumulate each element.
+
+MAKEARRAY:
+ordinary | =MAKEARRAY(2,2,LAMBDA(row_num,col_num,row_num*col_num)) | Build a multiplication grid using one-based indices.
+alternate | =MAKEARRAY(2,3,LAMBDA(row_num,col_num,10*row_num+col_num)) | Encode each position as a two-digit number.
+boundary | =MAKEARRAY(1,1,LAMBDA(row_num,col_num,row_num+col_num)) | Build a single-cell result.
+error | =MAKEARRAY(0,2,LAMBDA(row_num,col_num,row_num*col_num)) | Both dimensions must be positive.
+
+WRAPROWS:
+ordinary | =WRAPROWS({1,2,3,4,5},2,0) | Place two items per row and fill the last slot with zero.
+alternate | =WRAPROWS({1;2;3},2,"x") | Wrap a column vector into rows.
+boundary | =WRAPROWS({1,2,3},5) | Keep a single row when the wrap count exceeds the vector length.
+
+WRAPCOLS:
+ordinary | =WRAPCOLS({1,2,3,4,5},2,0) | Place two items per column and fill the last slot with zero.
+alternate | =WRAPCOLS({1;2;3},2,"x") | Wrap a column vector into columns.
+boundary | =WRAPCOLS({1,2,3},5) | Keep a single column when the wrap count exceeds the vector length.
+
+EXPAND:
+ordinary | =EXPAND({1;2},3,2,0) | Pad to three rows and two columns with zero.
+alternate | =EXPAND({1,2},2,3,"x") | Fill new rows and columns with text.
+boundary | =EXPAND({1,2},2,,0) | Keep the original width when the column count is omitted.
+error | =EXPAND({1;2},1) | A target dimension smaller than the input returns an error.
 
 LET:
 ordinary | =<FUNCTION>(total,4,total*3) | Bind a value locally and reuse it in the final calculation.

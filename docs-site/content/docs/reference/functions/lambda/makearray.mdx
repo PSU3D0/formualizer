@@ -1,0 +1,55 @@
+---
+title: "MAKEARRAY"
+seoTitle: "MAKEARRAY function: formula syntax and examples"
+description: "Builds an array by calling a LAMBDA with each one-based row and column index. =MAKEARRAY(rows, columns, lambda)"
+---
+
+Builds an array by calling a LAMBDA with each one-based row and column index.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MAKEARRAY(rows, columns, lambda)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `rows` | any | Required | — |
+| `columns` | any | Required | — |
+| `lambda` | any | Required | — |
+
+## Examples
+
+<FunctionExample
+  title={"Build a multiplication grid using one-based indices."}
+  formula={"=MAKEARRAY(2,2,LAMBDA(row_num,col_num,row_num*col_num))"}
+  grid={{}}
+  expected={"{1, 2; 2, 4}"}
+/>
+
+<FunctionExample
+  title={"Encode each position as a two-digit number."}
+  formula={"=MAKEARRAY(2,3,LAMBDA(row_num,col_num,10*row_num+col_num))"}
+  grid={{}}
+  expected={"{11, 12, 13; 21, 22, 23}"}
+/>
+
+<FunctionExample
+  title={"Build a single-cell result."}
+  formula={"=MAKEARRAY(1,1,LAMBDA(row_num,col_num,row_num+col_num))"}
+  grid={{}}
+  expected={"2"}
+/>
+
+<FunctionExample
+  title={"Both dimensions must be positive."}
+  formula={"=MAKEARRAY(0,2,LAMBDA(row_num,col_num,row_num*col_num))"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda/higher_order.rs)

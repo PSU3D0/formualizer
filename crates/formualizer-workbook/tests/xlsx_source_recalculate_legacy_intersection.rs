@@ -411,7 +411,20 @@ fn workbook_profile_publishes_let_caches_alongside_unrelated_unknown_functions()
             "C5",
             "_xlfn.LET(_xlpm.sq,_xlfn.LAMBDA(_xlpm.n,_xlpm.n*_xlpm.n),_xlpm.sq(5)+_xlpm.sq(12))",
         ),
-        formula("C6", "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2))"),
+        formula(
+            "C6",
+            "SUM(_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)))",
+        ),
+        formula(
+            "C7",
+            "_xlfn.LAMBDA(_xlpm.x,_xlfn.LAMBDA(_xlpm.y,_xlpm.x+_xlpm.y))(10)(5)",
+        ),
+        formula(
+            "C8",
+            "_xlfn.LAMBDA(_xlpm.x,_xlpm.y,IF(_xlfn.ISOMITTED(_xlpm.y),_xlpm.x*2,0))(21,)",
+        ),
+        formula("C9", "SUM(_xlfn.EXPAND(A1:A2,3,2,0))"),
+        formula("D2", "FOO_UNKNOWN(A1:A3)"),
     ];
     let bytes = book(&[Ws::new("Probes", cells)], "");
     let out = recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::workbook()).unwrap();
@@ -420,8 +433,11 @@ fn workbook_profile_publishes_let_caches_alongside_unrelated_unknown_functions()
     assert_eq!(sheet.cell("C3").v.as_deref(), Some("20"));
     assert_eq!(sheet.cell("C4").v.as_deref(), Some("6"));
     assert_eq!(sheet.cell("C5").v.as_deref(), Some("169"));
-    // Unimplemented MAP cell stays invalidated (no cached <v>).
-    assert_eq!(sheet.cell("C6").v, None);
+    assert_eq!(sheet.cell("C6").v.as_deref(), Some("12"));
+    assert_eq!(sheet.cell("C7").v.as_deref(), Some("15"));
+    assert_eq!(sheet.cell("C8").v.as_deref(), Some("42"));
+    assert_eq!(sheet.cell("C9").v.as_deref(), Some("3"));
+    assert_eq!(sheet.cell("D2").v, None);
 }
 
 #[test]

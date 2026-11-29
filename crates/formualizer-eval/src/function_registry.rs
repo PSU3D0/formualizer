@@ -2789,6 +2789,15 @@ pub(crate) mod tests {
             "VSTACK",
             "TOCOL",
             "TOROW",
+            "WRAPROWS",
+            "WRAPCOLS",
+            "EXPAND",
+            "BYROW",
+            "BYCOL",
+            "MAP",
+            "REDUCE",
+            "SCAN",
+            "MAKEARRAY",
             "CHOOSECOLS",
             "CHOOSEROWS",
             "FREQUENCY",
@@ -2805,7 +2814,17 @@ pub(crate) mod tests {
             );
         }
         const SHORT_CIRCUIT: &[&str] = &[
-            "IF", "IFERROR", "IFNA", "IFS", "SWITCH", "CHOOSE", "LET", "LAMBDA", "AND", "OR",
+            "IF",
+            "IFERROR",
+            "IFNA",
+            "IFS",
+            "SWITCH",
+            "CHOOSE",
+            "LET",
+            "LAMBDA",
+            "AND",
+            "OR",
+            "ISOMITTED",
         ];
         let observed_short_circuit: std::collections::BTreeSet<_> = snapshot_registered()
             .into_iter()

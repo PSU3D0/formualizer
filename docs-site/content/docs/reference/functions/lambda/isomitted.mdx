@@ -1,0 +1,53 @@
+---
+title: "ISOMITTED"
+seoTitle: "ISOMITTED function: formula syntax and examples"
+description: "Tests whether a LAMBDA parameter was omitted. =ISOMITTED(argument)"
+---
+
+Tests whether a LAMBDA parameter was omitted.
+
+An empty slot is omitted. Explicit zero, empty text and blank cell
+ references are supplied values.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=ISOMITTED(argument)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `argument` | any | Required | — |
+
+## Return type
+
+Can return a logical value (TRUE or FALSE).
+
+## Examples
+
+<FunctionExample
+  title={"Detect an explicitly empty argument slot."}
+  formula={"=LAMBDA(x,y,ISOMITTED(y))(1,)"}
+  grid={{}}
+  expected={"TRUE"}
+/>
+
+<FunctionExample
+  title={"Treat a supplied zero as a value."}
+  formula={"=LAMBDA(x,y,ISOMITTED(y))(1,0)"}
+  grid={{}}
+  expected={"FALSE"}
+/>
+
+<FunctionExample
+  title={"Treat empty text as a supplied value."}
+  formula={"=LAMBDA(x,y,ISOMITTED(y))(1,\"\")"}
+  grid={{}}
+  expected={"FALSE"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lambda.rs)

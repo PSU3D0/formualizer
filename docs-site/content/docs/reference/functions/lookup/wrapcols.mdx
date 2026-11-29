@@ -1,0 +1,48 @@
+---
+title: "WRAPCOLS"
+seoTitle: "WRAPCOLS function: formula syntax and examples"
+description: "Wraps a row or column vector into columns. =WRAPCOLS(vector, wrap_count, [pad_with])"
+---
+
+Wraps a row or column vector into columns.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=WRAPCOLS(vector, wrap_count, [pad_with])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `vector` | any (array) | Required | — |
+| `wrap_count` | any | Required | — |
+| `pad_with` | any | Optional | — |
+
+## Examples
+
+<FunctionExample
+  title={"Place two items per column and fill the last slot with zero."}
+  formula={"=WRAPCOLS({1,2,3,4,5},2,0)"}
+  grid={{}}
+  expected={"{1, 3, 5; 2, 4, 0}"}
+/>
+
+<FunctionExample
+  title={"Wrap a column vector into columns."}
+  formula={"=WRAPCOLS({1;2;3},2,\"x\")"}
+  grid={{}}
+  expected={"{1, 3; 2, \"x\"}"}
+/>
+
+<FunctionExample
+  title={"Keep a single column when the wrap count exceeds the vector length."}
+  formula={"=WRAPCOLS({1,2,3},5)"}
+  grid={{}}
+  expected={"{1; 2; 3}"}
+/>
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/lookup/array_shape.rs)
