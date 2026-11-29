@@ -26,9 +26,21 @@ pub(super) fn ingest_source<'a>(
     // operations. Only evaluation text is transformed; no ingestion-view XML
     // or ZIP is created and the authoritative package stays intact.
     let has_tables = plans.iter().any(|p| !p.tables.is_empty());
-    // Legacy implicit intersection for formulas Excel calculated (listed in
-    // the calc chain) and shared families; see `legacy_intersection`.
-    let calc_chain = if legacy_intersection::needs_calc_chain(&plans, options)? {
+    // Legacy implicit intersection:
+    // - Under `Workbook` profile when the package declares `XLDAPR` dynamic-array
+    //   metadata (`xl/metadata.xml`), dynamic-array formulas carry `cm`, so every
+    //   ordinary non-array, non-`cm` formula uses Excel-compatible legacy implicit
+    //   intersection even without `xl/calcChain.xml`.
+    // - Otherwise, preserve the calc-chain / shared-family evidence rule so
+    //   unadorned agent/openpyxl workbooks without `XLDAPR` metadata keep dynamic
+    //   spilling.
+    let lower_all_ordinary = options.profile == crate::XlsxRecalculateProfile::Workbook
+        && metadata
+            .as_ref()
+            .is_some_and(dynamic_metadata::DynamicMetadata::has_xldapr);
+    let calc_chain = if !lower_all_ordinary
+        && legacy_intersection::needs_calc_chain(&plans, options)?
+    {
         let calc_chain_part = package::calc_chain_part(&mut archive, options);
         legacy_intersection::calc_chain(&mut archive, calc_chain_part.as_deref(), &sheets, options)?
     } else {
@@ -46,6 +58,7 @@ pub(super) fn ingest_source<'a>(
             index,
             plan,
             &calc_chain,
+            lower_all_ordinary,
             &table_names,
             external.as_ref().map(|e| &e.range_names),
             options,

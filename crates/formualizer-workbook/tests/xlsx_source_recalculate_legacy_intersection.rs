@@ -346,3 +346,104 @@ fn single_beside_a_legacy_range_intersects_only_the_range() {
     // The stored formula text is untouched.
     assert!(formula_text(&out, 1, "F5").contains("<f>_xlfn.SINGLE(A1:A10)+A1:A10</f>"));
 }
+
+#[test]
+fn workbook_profile_intersects_legacy_non_cm_ranges_without_calc_chain() {
+    let cells = vec![
+        num("A1", 10.0),
+        num("A2", -5.0),
+        num("A3", 20.0),
+        num("A4", 0.0),
+        num("A5", 15.0),
+        num("A6", 30.0),
+        formula("K3", "A1:A6"),
+        formula("K10", "A1:A6"),
+    ];
+    let mut parts = unpack(&book(&[Ws::new("Inputs", cells)], ""));
+    parts.insert(
+        "xl/metadata.xml".into(),
+        format!(
+            "<metadata xmlns=\"{MAIN}\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" cellMeta=\"1\"/></metadataTypes><futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata><cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>"
+        ),
+    );
+    let parts = edit(
+        parts,
+        WB_RELS,
+        "</Relationships>",
+        "<Relationship Id=\"rIdMeta\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" Target=\"metadata.xml\"/></Relationships>",
+    );
+    let parts = edit(
+        parts,
+        TYPES,
+        "</Types>",
+        "<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/></Types>",
+    );
+    let bytes = pack(&parts);
+    let out = recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::workbook()).unwrap();
+    let sheet = parse_sheet(&unpack(&out.bytes).remove(SHEET).unwrap());
+    // Row 3 intersects A1:A6 at A3 = 20; row 10 misses A1:A6 -> #VALUE!.
+    assert_eq!(sheet.cell("K3").v.as_deref(), Some("20"));
+    assert_eq!(sheet.cell("K10").v.as_deref(), Some("#VALUE!"));
+    assert!(!sheet.cell("K3").attrs.contains_key("cm"));
+    assert!(!sheet.cells.contains_key("K4"));
+    assert!(formula_text(&out.bytes, 1, "K3").contains("<f>A1:A6</f>"));
+    assert!(formula_text(&out.bytes, 1, "K10").contains("<f>A1:A6</f>"));
+
+    // Idempotent on second workbook-profile pass.
+    let again = recalculate_xlsx_bytes(&out.bytes, XlsxRecalculateOptions::workbook()).unwrap();
+    assert_eq!(again.bytes, out.bytes);
+    assert_eq!(again.cache_cells_changed, 0);
+}
+
+#[test]
+fn workbook_profile_publishes_let_caches_alongside_unrelated_unknown_functions() {
+    let cells = vec![
+        num("A1", 1.0),
+        num("A2", 2.0),
+        num("A3", 3.0),
+        formula("C2", "_xlfn.LET(_xlpm.x,5,_xlpm.x*2)"),
+        formula(
+            "C3",
+            "_xlfn.LET(_xlpm.a,3,_xlpm.b,_xlpm.a+4,_xlpm.c,_xlpm.a*_xlpm.b,_xlpm.c-1)",
+        ),
+        formula("C4", "SUM(_xlfn.LET(_xlpm.rng,A1:A3,_xlpm.rng))"),
+        formula(
+            "C5",
+            "_xlfn.LET(_xlpm.sq,_xlfn.LAMBDA(_xlpm.n,_xlpm.n*_xlpm.n),_xlpm.sq(5)+_xlpm.sq(12))",
+        ),
+        formula("C6", "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2))"),
+    ];
+    let bytes = book(&[Ws::new("Probes", cells)], "");
+    let out = recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::workbook()).unwrap();
+    let sheet = parse_sheet(&unpack(&out.bytes).remove(SHEET).unwrap());
+    assert_eq!(sheet.cell("C2").v.as_deref(), Some("10"));
+    assert_eq!(sheet.cell("C3").v.as_deref(), Some("20"));
+    assert_eq!(sheet.cell("C4").v.as_deref(), Some("6"));
+    assert_eq!(sheet.cell("C5").v.as_deref(), Some("169"));
+    // Unimplemented MAP cell stays invalidated (no cached <v>).
+    assert_eq!(sheet.cell("C6").v, None);
+}
+
+#[test]
+fn workbook_profile_evaluates_reversed_ranges_without_refusal_issue_599() {
+    let mut data_cells = Vec::new();
+    for r in 1..=7 {
+        data_cells.push(num(&format!("A{r}"), r as f64));
+        data_cells.push(num(&format!("B{r}"), (r * 10) as f64));
+    }
+    let probe_cells = vec![
+        formula("C1", "SUM(Data!A7:$A$5)"),
+        formula("C2", "SUM(Data!B5:A7)"),
+        formula("C3", "SUM(Data!B:A)"),
+        formula("C4", "SUM(Data!7:5)"),
+    ];
+    let bytes = book(
+        &[Ws::new("Data", data_cells), Ws::new("Probes", probe_cells)],
+        "",
+    );
+    let out = recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::workbook()).unwrap();
+    assert_eq!(value_at(&out.bytes, 2, "C1").as_deref(), Some("18"));
+    assert_eq!(value_at(&out.bytes, 2, "C2").as_deref(), Some("198"));
+    assert_eq!(value_at(&out.bytes, 2, "C3").as_deref(), Some("308"));
+    assert_eq!(value_at(&out.bytes, 2, "C4").as_deref(), Some("198"));
+}

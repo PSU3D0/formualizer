@@ -174,10 +174,11 @@ fn collect_graph_reference(
             Ok(())
         }
         SemanticReference::FiniteRange(range) => {
+            let range = range.normalized();
             let (sr, sc, er, ec) = range
                 .finite_bounds()
                 .expect("finite reference must have all bounds");
-            if range.is_reversed() {
+            if sr == 0 || sc == 0 || er == 0 || ec == 0 {
                 return Err(ExcelError::new(ExcelErrorKind::Ref));
             }
             let area = range.saturating_area().expect("finite area");

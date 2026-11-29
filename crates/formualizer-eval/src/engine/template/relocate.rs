@@ -112,17 +112,37 @@ fn relocate_reference_for_offset(
             start_col_abs,
             end_row_abs,
             end_col_abs,
-        } => Ok(ReferenceType::Range {
-            sheet: sheet.clone(),
-            start_row: shift_optional_axis_for_offset(*start_row, row_delta, *start_row_abs)?,
-            start_col: shift_optional_axis_for_offset(*start_col, col_delta, *start_col_abs)?,
-            end_row: shift_optional_axis_for_offset(*end_row, row_delta, *end_row_abs)?,
-            end_col: shift_optional_axis_for_offset(*end_col, col_delta, *end_col_abs)?,
-            start_row_abs: *start_row_abs,
-            start_col_abs: *start_col_abs,
-            end_row_abs: *end_row_abs,
-            end_col_abs: *end_col_abs,
-        }),
+        } => {
+            let mut sr = shift_optional_axis_for_offset(*start_row, row_delta, *start_row_abs)?;
+            let mut sc = shift_optional_axis_for_offset(*start_col, col_delta, *start_col_abs)?;
+            let mut er = shift_optional_axis_for_offset(*end_row, row_delta, *end_row_abs)?;
+            let mut ec = shift_optional_axis_for_offset(*end_col, col_delta, *end_col_abs)?;
+            let (mut sr_abs, mut er_abs) = (*start_row_abs, *end_row_abs);
+            let (mut sc_abs, mut ec_abs) = (*start_col_abs, *end_col_abs);
+            if let (Some(s), Some(e)) = (sr, er)
+                && s > e
+            {
+                std::mem::swap(&mut sr, &mut er);
+                std::mem::swap(&mut sr_abs, &mut er_abs);
+            }
+            if let (Some(s), Some(e)) = (sc, ec)
+                && s > e
+            {
+                std::mem::swap(&mut sc, &mut ec);
+                std::mem::swap(&mut sc_abs, &mut ec_abs);
+            }
+            Ok(ReferenceType::Range {
+                sheet: sheet.clone(),
+                start_row: sr,
+                start_col: sc,
+                end_row: er,
+                end_col: ec,
+                start_row_abs: sr_abs,
+                start_col_abs: sc_abs,
+                end_row_abs: er_abs,
+                end_col_abs: ec_abs,
+            })
+        }
         // Defined names are placement-invariant: the demoted per-placement
         // AST references the same name, resolved at evaluation time.
         ReferenceType::NamedRange(name) => Ok(ReferenceType::NamedRange(name.clone())),

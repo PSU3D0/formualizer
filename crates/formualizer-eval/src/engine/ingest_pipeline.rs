@@ -827,10 +827,11 @@ impl<'a> IngestPipeline<'a> {
                 Ok(())
             }
             SemanticReference::FiniteRange(range) => {
+                let range = range.normalized();
                 let (sr, sc, er, ec) = range
                     .finite_bounds()
                     .expect("finite reference must have all bounds");
-                if range.is_reversed() {
+                if sr == 0 || sc == 0 || er == 0 || ec == 0 {
                     return Err(ExcelError::new(ExcelErrorKind::Ref));
                 }
 
@@ -2039,13 +2040,19 @@ mod tests {
                         return Ok(());
                     }
 
-                    let (Some(sr), Some(sc), Some(er), Some(ec)) =
+                    let (Some(mut sr), Some(mut sc), Some(mut er), Some(mut ec)) =
                         (*start_row, *start_col, *end_row, *end_col)
                     else {
                         return Err(ExcelError::new(ExcelErrorKind::Ref));
                     };
-                    if sr > er || sc > ec {
+                    if sr == 0 || sc == 0 || er == 0 || ec == 0 {
                         return Err(ExcelError::new(ExcelErrorKind::Ref));
+                    }
+                    if sr > er {
+                        std::mem::swap(&mut sr, &mut er);
+                    }
+                    if sc > ec {
+                        std::mem::swap(&mut sc, &mut ec);
                     }
 
                     let height = er.saturating_sub(sr) + 1;

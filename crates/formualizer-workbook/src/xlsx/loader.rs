@@ -280,6 +280,7 @@ pub struct NativeXlsxAdapter {
     stats: AdapterLoadStats,
     names: super::ingest::names::CalculationNames,
     calc_settings: Option<crate::traits::CalcSettings>,
+    date_system: DateSystem,
     name_diagnostics: Vec<crate::traits::NameImportDiagnostic>,
     sheet_diagnostics: Vec<crate::traits::SheetImportDiagnostic>,
     has_links: bool,
@@ -365,12 +366,13 @@ impl NativeXlsxAdapter {
             dynamic,
             names,
             calc_settings,
+            date_system,
             has_links,
             sheet_diagnostics,
             budget,
         ) = {
             let bytes = source.bytes(&options)?;
-            let (mut archive, (workbook_xml, relationships, declared, has_links)) =
+            let (mut archive, (workbook_xml, relationships, declared, has_links, date_system)) =
                 package::admit_retaining(&bytes, &options, |archive| {
                     let root = package::relationships_read(archive, "", &options)?;
                     let workbook = root
@@ -385,7 +387,19 @@ impl NativeXlsxAdapter {
                         .file_names()
                         .any(|part| part.starts_with("xl/externalLinks/"));
                     let mut declared = Vec::new();
+                    let mut date_system = DateSystem::Excel1900;
                     read_source(&workbook_xml, &options, |path, node| {
+                        if xml::path_is(path, xml::MAIN, &["workbook", "workbookPr"])
+                            && matches!(node.kind, xml::Kind::Open { .. })
+                            && let Some(raw) = node.value("date1904")
+                        {
+                            let trimmed = raw.trim();
+                            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                                date_system = DateSystem::Excel1904;
+                            } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                                date_system = DateSystem::Excel1900;
+                            }
+                        }
                         if xml::path_is(
                             path,
                             xml::MAIN,
@@ -478,7 +492,16 @@ impl NativeXlsxAdapter {
                             needed.insert(target.clone());
                         }
                     }
-                    Ok(((workbook_xml, relationships, declared, has_links), needed))
+                    Ok((
+                        (
+                            workbook_xml,
+                            relationships,
+                            declared,
+                            has_links,
+                            date_system,
+                        ),
+                        needed,
+                    ))
                 })?;
             let mut sheets = Vec::new();
             let mut taken_table_parts: HashSet<String> = HashSet::new();
@@ -590,6 +613,7 @@ impl NativeXlsxAdapter {
                 dynamic,
                 names,
                 calc_settings,
+                date_system,
                 has_links,
                 sheet_diagnostics,
                 archive.take_consumption_budget(),
@@ -608,6 +632,7 @@ impl NativeXlsxAdapter {
             stats: AdapterLoadStats::default(),
             names,
             calc_settings,
+            date_system,
             name_diagnostics: Vec::new(),
             sheet_diagnostics,
             has_links,
@@ -691,8 +716,7 @@ impl NativeXlsxAdapter {
             return Ok(reader);
         }
         if sheet.reader_parsed.get().is_none() {
-            let parsed =
-                self.scan_sheet(sheet, &Default::default(), DateSystem::Excel1900, true)?;
+            let parsed = self.scan_sheet(sheet, &Default::default(), self.date_system, true)?;
             let _ = sheet.reader_parsed.set(parsed);
         }
         let parsed = sheet
@@ -716,9 +740,7 @@ impl NativeXlsxAdapter {
                         .format_id(row as usize - 1, col as usize - 1)
                         .is_some()
                 {
-                    // The ordinary reader's rich temporal surface always uses
-                    // the 1900 epoch, independently of stream configuration.
-                    value = LiteralValue::try_from_serial_number_for(DateSystem::Excel1900, number)
+                    value = LiteralValue::try_from_serial_number_for(self.date_system, number)
                         .unwrap_or_else(LiteralValue::Error);
                 }
                 if value != LiteralValue::Empty {
@@ -792,7 +814,7 @@ impl NativeXlsxAdapter {
             dimensions: Some(dimensions),
             tables: sheet.tables.clone(),
             named_ranges: vec![],
-            date_system_1904: false,
+            date_system_1904: self.date_system == DateSystem::Excel1904,
             merged_cells: vec![],
             hidden: false,
             row_hidden_manual: parsed.hidden_rows.clone(),
@@ -1236,6 +1258,9 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
             return Err(error);
         }
         self.budget.check()?;
+        if self.date_system == DateSystem::Excel1904 {
+            engine.config.date_system = DateSystem::Excel1904;
+        }
         let names = self.sheet_names()?;
         engine.adopt_file_sheets(names.iter().map(String::as_str))?;
         // Register native worksheet tables before formula staging so structured
@@ -1296,6 +1321,7 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     .map(|(_, row, col)| (row - 1, col - 1))
                     .collect();
                 let limits = engine.workbook_load_limits().clone();
+                let date_system = engine.config.date_system;
                 let mut parsed_result = None;
                 let formula_timer = timing::Timer::start(self.debug_load);
                 let staged = formulas::stage_records_produced::<R, true>(
@@ -1306,7 +1332,7 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                         let mut parsed = self.scan_sheet_produced(
                             sheet,
                             &limits,
-                            DateSystem::Excel1900,
+                            date_system,
                             false,
                             Some(emit),
                             true,

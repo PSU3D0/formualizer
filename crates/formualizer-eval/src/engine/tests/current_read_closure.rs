@@ -731,3 +731,74 @@ fn current_read_closure_cross_sheet_family_range_needs_no_grid_expansion() {
         "family must remain region geometry"
     );
 }
+
+#[test]
+fn current_read_closure_does_not_mark_let_local_bindings_opaque() {
+    if isolated_case("current_read_closure_does_not_mark_let_local_bindings_opaque") {
+        return;
+    }
+    let mut e = engine();
+    e.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(10.0))
+        .unwrap();
+    e.set_cell_value("Sheet1", 2, 1, LiteralValue::Number(20.0))
+        .unwrap();
+    // Unrelated gap cell (A3) that triggers an affected-closure query.
+    e.set_cell_formula("Sheet1", 3, 1, parse("=NO_SUCH_FN(1)").unwrap())
+        .unwrap();
+    // Independent LET formulas using `_xlpm.` local names and LAMBDA locals.
+    e.set_cell_formula(
+        "Sheet1",
+        1,
+        2,
+        parse("=_xlfn.LET(_xlpm.x,5,_xlpm.x*2)").unwrap(),
+    )
+    .unwrap();
+    e.set_cell_formula(
+        "Sheet1",
+        2,
+        2,
+        parse("=SUM(_xlfn.LET(_xlpm.rng,A1:A2,_xlpm.rng))").unwrap(),
+    )
+    .unwrap();
+    e.set_cell_formula(
+        "Sheet1",
+        3,
+        2,
+        parse(
+            "=_xlfn.LET(_xlpm.sq,_xlfn.LAMBDA(_xlpm.n,_xlpm.n*_xlpm.n),_xlpm.sq(5)+_xlpm.sq(12))",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // A LET cell that genuinely reads the gap cell A3 MUST still be affected.
+    e.set_cell_formula(
+        "Sheet1",
+        4,
+        2,
+        parse("=_xlfn.LET(_xlpm.v,A3,_xlpm.v+1)").unwrap(),
+    )
+    .unwrap();
+
+    e.evaluate_all_for_snapshot(None).unwrap();
+    let root = AffectedRoot::Cell(e.graph.make_cell_ref("Sheet1", 3, 1));
+    let report = e.current_read_affected_closure(&[root], limits()).unwrap();
+
+    assert!(
+        report.unknowns.is_empty(),
+        "LET local bindings must not produce OpaqueStaticRelation unknowns: {:?}",
+        report.unknowns
+    );
+    assert!(report.uncertain_downstream.is_empty());
+    for row in 1..=3 {
+        let cell = e.graph.make_cell_ref("Sheet1", row, 2);
+        assert!(
+            !contains(&report.witnessed, cell) && !contains(&report.uncertain_downstream, cell),
+            "independent LET cell B{row} must not be affected by unrelated gap cell A3"
+        );
+    }
+    let dependent = e.graph.make_cell_ref("Sheet1", 4, 2);
+    assert!(
+        contains(&report.witnessed, dependent),
+        "LET cell B4 reading A3 must remain in witnessed closure"
+    );
+}

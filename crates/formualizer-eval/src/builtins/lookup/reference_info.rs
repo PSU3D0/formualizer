@@ -260,13 +260,7 @@ impl Function for RowsFn {
                     start_row: Some(sr),
                     end_row: Some(er),
                     ..
-                } => {
-                    if *er >= *sr {
-                        (*er - *sr + 1) as i64
-                    } else {
-                        1
-                    }
-                }
+                } => (er.abs_diff(*sr) + 1) as i64,
                 // Full-column references like A:A
                 ReferenceType::Range {
                     start_row: None,
@@ -550,13 +544,7 @@ impl Function for ColumnsFn {
                     start_col: Some(sc),
                     end_col: Some(ec),
                     ..
-                } => {
-                    if *ec >= *sc {
-                        (*ec - *sc + 1) as i64
-                    } else {
-                        1
-                    }
-                }
+                } => (ec.abs_diff(*sc) + 1) as i64,
                 // Full-row references like 1:1
                 ReferenceType::Range {
                     start_col: None,
@@ -1031,7 +1019,8 @@ mod tests {
 
     #[test]
     fn rows_columns_reversed_range() {
-        // A5:A1 (start_row > end_row) should treat as 1 row / 1 column per current implementation fallback
+        // Reversed ranges normalize to their canonical rectangle (Excel #599):
+        // C5:A1 spans rows 1..=5 (5 rows) and columns A..=C (3 columns).
         let wb = TestWorkbook::new()
             .with_function(Arc::new(RowsFn))
             .with_function(Arc::new(ColumnsFn));
@@ -1040,8 +1029,8 @@ mod tests {
         let cols_f = ctx.context.get_function("", "COLUMNS").unwrap();
         let rev_range = ASTNode::new(
             ASTNodeType::Reference {
-                original: "A5:A1".into(),
-                reference: ReferenceType::range(None, Some(5), Some(1), Some(1), Some(1)),
+                original: "C5:A1".into(),
+                reference: ReferenceType::range(None, Some(5), Some(3), Some(1), Some(1)),
             },
             None,
         );
@@ -1054,7 +1043,7 @@ mod tests {
             .dispatch(&args, &ctx.function_context(None))
             .unwrap()
             .into_literal();
-        assert_eq!(r_count, LiteralValue::Int(1));
-        assert_eq!(c_count, LiteralValue::Int(1));
+        assert_eq!(r_count, LiteralValue::Int(5));
+        assert_eq!(c_count, LiteralValue::Int(3));
     }
 }

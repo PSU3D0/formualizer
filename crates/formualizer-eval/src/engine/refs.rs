@@ -99,6 +99,27 @@ impl RangeReference<'_> {
             .is_some_and(|(sr, sc, er, ec)| sr > er || sc > ec)
     }
 
+    /// Order each axis independently so `start <= end`, keeping each absolute
+    /// flag attached to its coordinate.
+    pub(crate) fn normalized(self) -> Self {
+        let mut out = self;
+        if let (Some(sr), Some(er)) = (out.start_row, out.end_row)
+            && sr > er
+        {
+            out.start_row = Some(er);
+            out.end_row = Some(sr);
+            std::mem::swap(&mut out.start_row_abs, &mut out.end_row_abs);
+        }
+        if let (Some(sc), Some(ec)) = (out.start_col, out.end_col)
+            && sc > ec
+        {
+            out.start_col = Some(ec);
+            out.end_col = Some(sc);
+            std::mem::swap(&mut out.start_col_abs, &mut out.end_col_abs);
+        }
+        out
+    }
+
     pub(crate) fn saturating_area(self) -> Option<u64> {
         self.finite_bounds().map(|(sr, sc, er, ec)| {
             u64::from(er.saturating_sub(sr) + 1) * u64::from(ec.saturating_sub(sc) + 1)
@@ -179,6 +200,22 @@ pub(crate) enum LocalBindingStyle {
     None,
     LocalBindingPairs,
     LambdaParameters,
+}
+
+/// Builtin lexical-binding classification by function name (stripping OOXML
+/// prefixes such as `_xlfn.`). Matches `LET` and `LAMBDA` evaluation semantics.
+pub(crate) fn builtin_local_binding_style(name: &str) -> LocalBindingStyle {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "LET" => LocalBindingStyle::LocalBindingPairs,
+        "LAMBDA" => LocalBindingStyle::LambdaParameters,
+        _ => LocalBindingStyle::None,
+    }
 }
 
 pub(crate) fn visit_tree_references<C>(
@@ -353,16 +390,47 @@ pub(crate) fn visit_arena_references_keyed<C>(
     context: &mut C,
     data_store: fn(&C) -> &DataStore,
     sheet_registry: fn(&C) -> &SheetRegistry,
+    local_binding_style: fn(&C, &str, usize) -> LocalBindingStyle,
     visitor: fn(&mut C, SemanticReference<'_>, Option<u16>) -> Result<(), ExcelError>,
 ) -> Result<(), ExcelError> {
-    use crate::engine::arena::{CompactRefType, SheetKey};
-    let mut stack = vec![ast_id];
-    while let Some(id) = stack.pop() {
+    use crate::engine::arena::{CompactRefType, SheetKey, StringId};
+    enum Frame {
+        Node(AstNodeId),
+        AddBinding(StringId),
+        ExitScope,
+    }
+
+    let mut local_scopes: Vec<FxHashSet<String>> = Vec::new();
+    let mut stack = vec![Frame::Node(ast_id)];
+    while let Some(frame) = stack.pop() {
+        let id = match frame {
+            Frame::AddBinding(name_id) => {
+                if let Some(scope) = local_scopes.last_mut() {
+                    let store = data_store(context);
+                    scope.insert(store.resolve_ast_string(name_id).to_ascii_uppercase());
+                }
+                continue;
+            }
+            Frame::ExitScope => {
+                local_scopes.pop();
+                continue;
+            }
+            Frame::Node(id) => id,
+        };
         let store = data_store(context);
         let node = store.get_node(id).ok_or_else(missing_ast_error)?;
         match node {
             AstNodeData::Reference { ref_type, .. } => {
-                let (compact, key) = match *store.compact_ref(*ref_type) {
+                let compact_ref = store.compact_ref(*ref_type);
+                if !local_scopes.is_empty()
+                    && let CompactRefType::NamedRange(name_id) = *compact_ref
+                {
+                    let key = store.resolve_ast_string(name_id).to_ascii_uppercase();
+                    if local_scopes.iter().rev().any(|scope| scope.contains(&key)) {
+                        continue;
+                    }
+                }
+                let (compact, key) = match *compact_ref {
                     CompactRefType::Cell {
                         sheet: Some(SheetKey::Id(sid)),
                         row,
@@ -409,21 +477,63 @@ pub(crate) fn visit_arena_references_keyed<C>(
                     store.reconstruct_reference_type_for_eval(&compact, sheet_registry(context));
                 visitor(context, classify(&reference), key)?;
             }
-            AstNodeData::UnaryOp { expr_id, .. } => stack.push(*expr_id),
+            AstNodeData::UnaryOp { expr_id, .. } => stack.push(Frame::Node(*expr_id)),
             AstNodeData::BinaryOp {
                 left_id, right_id, ..
             } => {
-                stack.push(*right_id);
-                stack.push(*left_id);
+                stack.push(Frame::Node(*right_id));
+                stack.push(Frame::Node(*left_id));
             }
-            AstNodeData::Function { .. } => {
-                if let Some(args) = store.get_args(id) {
-                    stack.extend(args.iter().rev().copied());
+            AstNodeData::Function { name_id, .. } => {
+                let fn_name = store.resolve_ast_string(*name_id);
+                let args = store.get_args(id).unwrap_or(&[]);
+                match local_binding_style(context, fn_name, args.len()) {
+                    LocalBindingStyle::LocalBindingPairs
+                        if args.len() >= 3 && args.len() % 2 == 1 =>
+                    {
+                        local_scopes.push(FxHashSet::default());
+                        stack.push(Frame::ExitScope);
+                        stack.push(Frame::Node(args[args.len() - 1]));
+                        for pair_idx in (0..args.len() - 1).step_by(2).rev() {
+                            if let Some(AstNodeData::Reference { ref_type, .. }) =
+                                store.get_node(args[pair_idx])
+                                && let CompactRefType::NamedRange(local_name_id) =
+                                    *store.compact_ref(*ref_type)
+                            {
+                                stack.push(Frame::AddBinding(local_name_id));
+                            }
+                            stack.push(Frame::Node(args[pair_idx + 1]));
+                        }
+                    }
+                    LocalBindingStyle::LambdaParameters => {
+                        if let Some(&body) = args.last() {
+                            let mut scope = FxHashSet::default();
+                            for &param_id in &args[..args.len().saturating_sub(1)] {
+                                if let Some(AstNodeData::Reference { ref_type, .. }) =
+                                    store.get_node(param_id)
+                                    && let CompactRefType::NamedRange(param_name_id) =
+                                        *store.compact_ref(*ref_type)
+                                {
+                                    scope.insert(
+                                        store
+                                            .resolve_ast_string(param_name_id)
+                                            .to_ascii_uppercase(),
+                                    );
+                                }
+                            }
+                            local_scopes.push(scope);
+                            stack.push(Frame::ExitScope);
+                            stack.push(Frame::Node(body));
+                        }
+                    }
+                    _ => {
+                        stack.extend(args.iter().rev().copied().map(Frame::Node));
+                    }
                 }
             }
             AstNodeData::Array { .. } => {
                 if let Some((_, _, elems)) = store.get_array_elems(id) {
-                    stack.extend(elems.iter().rev().copied());
+                    stack.extend(elems.iter().rev().copied().map(Frame::Node));
                 }
             }
             AstNodeData::Literal(_) | AstNodeData::Omitted => {}
@@ -502,7 +612,13 @@ mod tests {
 
     #[test]
     fn finite_range_helpers_expose_reversal_and_saturating_area() {
-        let ast = parse("=D4:B2").unwrap();
+        let ast = ASTNode::new(
+            ASTNodeType::Reference {
+                original: "D4:B2".into(),
+                reference: ReferenceType::range(None, Some(4), Some(4), Some(2), Some(2)),
+            },
+            None,
+        );
         let mut observed = None;
         fn capture(
             observed: &mut Option<(bool, Option<u64>)>,

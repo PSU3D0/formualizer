@@ -79,6 +79,7 @@ impl DependencyGraph {
                 &mut probe,
                 |p| p.graph.data_store(),
                 |p| p.graph.sheet_reg(),
+                |_, _, _| refs::LocalBindingStyle::None,
                 visit,
             );
             if probe.hit {
