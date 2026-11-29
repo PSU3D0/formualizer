@@ -231,7 +231,7 @@ impl RowVisibilityState {
 
     /// Collect all 0-based row indices marked hidden under `source` (or either
     /// source when `None`), sorted in ascending order without duplicates.
-    pub fn collect_hidden_rows0(&self, source: Option<RowVisibilitySource>) -> Vec<u32> {
+    pub(crate) fn collect_hidden_rows0(&self, source: Option<RowVisibilitySource>) -> Vec<u32> {
         match source {
             Some(RowVisibilitySource::Manual) => self.manual_hidden.collect_set_rows(),
             Some(RowVisibilitySource::Filter) => self.filter_hidden.collect_set_rows(),
