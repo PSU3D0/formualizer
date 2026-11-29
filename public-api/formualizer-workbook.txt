@@ -834,6 +834,20 @@ impl core::fmt::Debug for formualizer_workbook::cache_recalculate::ExternalLinkP
 pub fn formualizer_workbook::cache_recalculate::ExternalLinkPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for formualizer_workbook::cache_recalculate::ExternalLinkPolicy
 impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::ExternalLinkPolicy
+pub enum formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::Always
+pub formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::CalcChain
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::clone(&self) -> formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::cmp::Eq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::eq(&self, &formualizer_workbook::cache_recalculate::LegacyFormulaEvidence) -> bool
+impl core::default::Default for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::default() -> formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
 pub enum formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateProfile::Strict
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateProfile::Workbook
@@ -875,6 +889,7 @@ pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::cancel: cor
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::error_location_limit: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::eval_config: formualizer_eval::engine::EvalConfig
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::external_links: formualizer_workbook::cache_recalculate::ExternalLinkPolicy
+pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::legacy_formulas: formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::limits: formualizer_workbook::cache_recalculate::XlsxRecalculateLimits
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::physical_telemetry: bool
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateOptions::profile: formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
@@ -2432,6 +2447,20 @@ impl core::fmt::Debug for formualizer_workbook::error::IoError
 pub fn formualizer_workbook::error::IoError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for formualizer_workbook::error::IoError
 pub fn formualizer_workbook::error::IoError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum formualizer_workbook::LegacyFormulaEvidence
+pub formualizer_workbook::LegacyFormulaEvidence::Always
+pub formualizer_workbook::LegacyFormulaEvidence::CalcChain
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::clone(&self) -> formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::cmp::Eq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::eq(&self, &formualizer_workbook::cache_recalculate::LegacyFormulaEvidence) -> bool
+impl core::default::Default for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::default() -> formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
 pub enum formualizer_workbook::LoadStrategy
 pub formualizer_workbook::LoadStrategy::EagerAll
 pub formualizer_workbook::LoadStrategy::EagerSheet
@@ -3791,6 +3820,7 @@ pub formualizer_workbook::XlsxRecalculateOptions::cancel: core::option::Option<f
 pub formualizer_workbook::XlsxRecalculateOptions::error_location_limit: usize
 pub formualizer_workbook::XlsxRecalculateOptions::eval_config: formualizer_eval::engine::EvalConfig
 pub formualizer_workbook::XlsxRecalculateOptions::external_links: formualizer_workbook::cache_recalculate::ExternalLinkPolicy
+pub formualizer_workbook::XlsxRecalculateOptions::legacy_formulas: formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
 pub formualizer_workbook::XlsxRecalculateOptions::limits: formualizer_workbook::cache_recalculate::XlsxRecalculateLimits
 pub formualizer_workbook::XlsxRecalculateOptions::physical_telemetry: bool
 pub formualizer_workbook::XlsxRecalculateOptions::profile: formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
