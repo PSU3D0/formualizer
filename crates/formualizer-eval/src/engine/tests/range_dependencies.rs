@@ -1234,3 +1234,82 @@ fn all_unbounded_open_rect_key_covers_whole_sheet() {
         "an edit anywhere on the sheet must dirty the all-unbounded dependent"
     );
 }
+
+#[test]
+fn reversed_ranges_evaluate_canonical_rectangle_issue_599() {
+    let mut engine = create_simple_engine();
+    for r in 1..=7 {
+        engine
+            .set_cell_value("S", r, 1, LiteralValue::Number(r as f64))
+            .unwrap();
+        engine
+            .set_cell_value("S", r, 2, LiteralValue::Number((r * 10) as f64))
+            .unwrap();
+    }
+    // Exact same-sheet formulas and Excel values from issue #599.
+    for (row, formula, expected) in [
+        (1, "=SUM(A7:$A$5)", 18.0),
+        (2, "=SUM(B5:A7)", 198.0),
+        (3, "=SUM(B:A)", 308.0),
+        (4, "=SUM(7:5)", 198.0),
+        (8, "=SUM(INDIRECT(\"A7:A5\"))", 18.0),
+    ] {
+        engine
+            .set_cell_formula("S", row, 4, parse(formula).unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", row, 4),
+            Some(LiteralValue::Number(expected)),
+            "{formula}"
+        );
+    }
+
+    // Cross-sheet reversed ranges + ROWS/COLUMNS over a clean Data sheet.
+    for r in 1..=7 {
+        engine
+            .set_cell_value("Data", r, 1, LiteralValue::Number(r as f64))
+            .unwrap();
+        engine
+            .set_cell_value("Data", r, 2, LiteralValue::Number((r * 10) as f64))
+            .unwrap();
+    }
+    for (row, formula, expected) in [
+        (1, "=SUM(Data!B5:A2)", LiteralValue::Number(154.0)),
+        (2, "=SUM(Data!B:A)", LiteralValue::Number(308.0)),
+        (3, "=SUM(Data!4:2)", LiteralValue::Number(99.0)),
+        (4, "=ROWS(Data!A7:$A$5)", LiteralValue::Number(3.0)),
+        (5, "=COLUMNS(Data!B5:A7)", LiteralValue::Number(2.0)),
+    ] {
+        engine
+            .set_cell_formula("Out", row, 1, parse(formula).unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Out", row, 1),
+            Some(expected),
+            "{formula}"
+        );
+    }
+
+    // Mutating a cell inside the normalized rectangle must invalidate and recompute.
+    engine
+        .set_cell_value("S", 6, 1, LiteralValue::Number(106.0))
+        .unwrap();
+    engine
+        .set_cell_value("Data", 6, 1, LiteralValue::Number(106.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 1, 4),
+        Some(LiteralValue::Number(118.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 3, 4),
+        Some(LiteralValue::Number(408.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("Out", 2, 1),
+        Some(LiteralValue::Number(408.0))
+    );
+}

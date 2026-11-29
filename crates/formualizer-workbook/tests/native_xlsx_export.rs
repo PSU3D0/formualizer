@@ -533,3 +533,82 @@ fn roundtrip_calc_pr_and_empty_workbook_and_large_sheet() {
         LiteralValue::Number(3_126_250.0)
     );
 }
+
+#[test]
+fn native_xlsx_load_detects_date1904_automatically_and_preserves_on_roundtrip() {
+    let mut cfg = WorkbookConfig::interactive();
+    cfg.eval.date_system = DateSystem::Excel1904;
+    let mut wb = Workbook::new_with_config(cfg);
+    wb.add_sheet("Dates").unwrap();
+    wb.set_formula("Dates", 1, 1, "=DATE(2026,1,1)").unwrap();
+    wb.set_formula("Dates", 2, 1, "=YEAR(A1)").unwrap();
+    wb.set_formula("Dates", 3, 1, "=N(A1)").unwrap();
+    let base_1904_bytes = wb.to_xlsx_bytes().unwrap();
+
+    // Test both `date1904="1"` (as emitted by writer) and `date1904="true"`.
+    let bytes_true = {
+        let mut src = zip::ZipArchive::new(Cursor::new(&base_1904_bytes)).unwrap();
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for i in 0..src.len() {
+            let mut entry = src.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).unwrap();
+            if name == "xl/workbook.xml" {
+                let s = String::from_utf8(buf)
+                    .unwrap()
+                    .replace(r#"date1904="1""#, r#"date1904="true""#);
+                buf = s.into_bytes();
+            }
+            out.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut out, &buf).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    };
+
+    for (label, bytes) in [
+        ("date1904=1", base_1904_bytes),
+        ("date1904=true", bytes_true),
+    ] {
+        // Reopen with default config (no manual Excel1904 override).
+        let mut reopened = reopen_native(bytes);
+        assert_eq!(
+            reopened.engine().config.date_system,
+            DateSystem::Excel1904,
+            "{label}: native loader must set DateSystem::Excel1904"
+        );
+        reopened.evaluate_all().unwrap();
+        assert_eq!(
+            reopened.get_value("Dates", 1, 1),
+            Some(LiteralValue::Date(
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+            )),
+            "{label}: DATE(2026,1,1) in 1904 epoch must decode to 2026-01-01"
+        );
+        assert_eq!(
+            reopened.get_value("Dates", 2, 1),
+            Some(LiteralValue::Number(2026.0)),
+            "{label}: YEAR(DATE(2026,1,1)) must be 2026"
+        );
+        assert_eq!(
+            reopened.get_value("Dates", 3, 1),
+            Some(LiteralValue::Number(44_561.0)),
+            "{label}: DATE(2026,1,1)+0 in 1904 epoch must be serial 44561"
+        );
+
+        // Round-trip via to_xlsx_bytes() must preserve date1904="1".
+        let roundtripped = reopened.to_xlsx_bytes().unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&roundtripped)).unwrap();
+        let mut workbook_xml = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut workbook_xml)
+            .unwrap();
+        assert!(
+            workbook_xml.contains(r#"date1904="1""#),
+            "{label}: to_xlsx_bytes() must preserve date1904=\"1\": {workbook_xml}"
+        );
+    }
+}

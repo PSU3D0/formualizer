@@ -240,6 +240,7 @@ pub(in crate::xlsx) fn lowered_texts(
     sheet_index: usize,
     plan: &SheetPlan,
     chain: &CalcChain,
+    lower_all_ordinary: bool,
     table_names: &[String],
     external_range_names: Option<&HashSet<String>>,
     options: &XlsxRecalculateOptions,
@@ -254,7 +255,9 @@ pub(in crate::xlsx) fn lowered_texts(
             || cell.formula_kind == "array"
             || cell.cm().is_some()
             || plan.ownership.children.contains_key(&(cell.row, cell.col))
-            || (cell.shared_id.is_none() && !chain.contains(sheet_index, cell.row, cell.col))
+            || (!lower_all_ordinary
+                && cell.shared_id.is_none()
+                && !chain.contains(sheet_index, cell.row, cell.col))
         {
             continue;
         }

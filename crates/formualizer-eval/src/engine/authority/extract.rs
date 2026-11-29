@@ -27,7 +27,7 @@ use crate::SheetId;
 use crate::engine::arena::AstNodeId;
 use crate::engine::graph::DependencyGraph;
 use crate::engine::named_range::{NameScope, NamedDefinition, NamedRange};
-use crate::engine::refs::{self, LocalBindingStyle, SemanticReference};
+use crate::engine::refs::{self, SemanticReference};
 use formualizer_common::ExcelError;
 use formualizer_parse::parser::ASTNode;
 
@@ -197,7 +197,7 @@ impl Ctx<'_> {
         let _ = refs::visit_tree_references(
             ast,
             &mut inner,
-            |_, _, _| LocalBindingStyle::None,
+            |_, name, _| refs::builtin_local_binding_style(name),
             collect,
         );
         self.edges.append(&mut inner.edges);
@@ -232,11 +232,7 @@ fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError
             }
         }
         SemanticReference::FiniteRange(rg) | SemanticReference::OpenRange(rg) => {
-            if rg.is_reversed() {
-                // Legacy rejects reversed finite ranges at ingest.
-                ctx.flags |= F_OPAQUE;
-                return Ok(());
-            }
+            let rg = rg.normalized();
             if let Some(s) = ctx.resolve_sheet(rg.sheet.name()) {
                 let rows = AxisMap {
                     lo: opt_bound(rg.start_row, rg.start_row_abs, ctx.row, fixed),
@@ -391,6 +387,7 @@ pub fn extract_formula(
         &mut ctx,
         |c| c.graph.data_store(),
         |c| c.graph.sheet_reg(),
+        |_, name, _| refs::builtin_local_binding_style(name),
         collect_keyed,
     );
     // Keep only references that instantiate at the cell (all do for an
@@ -485,7 +482,7 @@ pub fn extract_symbol_binding(
             let _ = refs::visit_tree_references(
                 ast,
                 &mut ctx,
-                |_, _, _| LocalBindingStyle::None,
+                |_, name, _| refs::builtin_local_binding_style(name),
                 collect,
             );
         }

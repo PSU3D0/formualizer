@@ -19927,14 +19927,22 @@ where
                             .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
                     })
                     .transpose()?;
-                let range = SharedRangeRef::from_parts(
-                    sheet_loc,
-                    sr.map(|idx| formualizer_common::AxisBound::new(idx, *start_row_abs)),
-                    sc.map(|idx| formualizer_common::AxisBound::new(idx, *start_col_abs)),
-                    er.map(|idx| formualizer_common::AxisBound::new(idx, *end_row_abs)),
-                    ec.map(|idx| formualizer_common::AxisBound::new(idx, *end_col_abs)),
-                )
-                .map_err(|_| ExcelError::new(ExcelErrorKind::Ref))?;
+                let mut sr = sr.map(|idx| formualizer_common::AxisBound::new(idx, *start_row_abs));
+                let mut sc = sc.map(|idx| formualizer_common::AxisBound::new(idx, *start_col_abs));
+                let mut er = er.map(|idx| formualizer_common::AxisBound::new(idx, *end_row_abs));
+                let mut ec = ec.map(|idx| formualizer_common::AxisBound::new(idx, *end_col_abs));
+                if let (Some(s), Some(e)) = (sr, er)
+                    && s.index > e.index
+                {
+                    std::mem::swap(&mut sr, &mut er);
+                }
+                if let (Some(s), Some(e)) = (sc, ec)
+                    && s.index > e.index
+                {
+                    std::mem::swap(&mut sc, &mut ec);
+                }
+                let range = SharedRangeRef::from_parts(sheet_loc, sr, sc, er, ec)
+                    .map_err(|_| ExcelError::new(ExcelErrorKind::Ref))?;
                 SharedRef::Range(range)
             }
             _ => return Err(ExcelError::new(ExcelErrorKind::Ref)),
