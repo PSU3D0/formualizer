@@ -67,6 +67,13 @@ def main():
     with wb.begin_recalc(priority=[("Dashboard", 1, 1, 6, 4)]) as job:
         step = 0
         while job.active:
+            # Edit at the top of a step, where the loop guarantees the job is
+            # still running: background cohorts were pending when the
+            # viewport scrolled, however fast the previous step was.
+            if scrolled and not edited:
+                wb.set_value("Assumptions", 1, 1, 15)
+                edited = True
+                print("  edit price: 12 -> 15; next reports rebuild the pass")
             report = job.step(budget_ms=0.5)
             step += 1
             passes.add(report.progress.pass_)
@@ -88,11 +95,6 @@ def main():
                 job.prioritize([("Cohorts", 80, 1, 90, 6)])
                 scrolled = True
                 print("  scroll -> prioritize Cohorts rows 80–90")
-            elif scrolled and not edited:
-                assert job.active
-                wb.set_value("Assumptions", 1, 1, 15)
-                edited = True
-                print("  edit price: 12 -> 15; next reports rebuild the pass")
             if edited and not scroll_rendered and not wb.has_pending_in_rect(*SCROLLED):
                 scroll_rendered = True
                 print("  render scrolled Cohorts rows 80–90; remaining rows continue")
