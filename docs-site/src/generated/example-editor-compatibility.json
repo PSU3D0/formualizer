@@ -243,6 +243,13 @@
       "wasm": "=SUM(1, 2)"
     },
     {
+      "name": "ISODD",
+      "formula": "=ISODD(TRUE)",
+      "grid": {},
+      "native": "#VALUE!",
+      "wasm": "TRUE"
+    },
+    {
       "name": "BYCOL",
       "formula": "=BYCOL({1,2;3,4},LAMBDA(col_data,SUM(col_data)))",
       "grid": {},
@@ -663,10 +670,31 @@
     },
     {
       "name": "ASC",
-      "formula": "=ASC(\"エクセル ガパ\")",
+      "formula": "=ASC(\"ＡＢＣ１２３\")",
       "grid": {},
-      "native": "ｴｸｾﾙ ｶﾞﾊﾟ",
-      "wasm": "エクセル ガパ"
+      "native": "ＡＢＣ１２３",
+      "wasm": "ABC123"
+    },
+    {
+      "name": "ASC",
+      "formula": "=ASC(\"ＡBＣ\")",
+      "grid": {},
+      "native": "ＡBＣ",
+      "wasm": "ABC"
+    },
+    {
+      "name": "TEXTAFTER",
+      "formula": "=TEXTAFTER(\"EastXQ2\",\"x\",3,1,1,\"Missing\")",
+      "grid": {},
+      "native": "Missing",
+      "wasm": "#VALUE!"
+    },
+    {
+      "name": "TEXTBEFORE",
+      "formula": "=TEXTBEFORE(\"EastXQ2\",\"x\",3,1,1,\"Missing\")",
+      "grid": {},
+      "native": "Missing",
+      "wasm": "#VALUE!"
     }
   ]
 }

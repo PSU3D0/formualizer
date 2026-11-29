@@ -20,10 +20,6 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | --- | --- | --- | --- |
 | `logical` | any | Required | — |
 
-## Return type
-
-Can return a logical value (TRUE or FALSE).
-
 ## Remarks
  - Numbers are coerced (`0` -&gt; TRUE after inversion, non-zero -&gt; FALSE after inversion).
  - Blank values are treated as FALSE, so `NOT(blank)` returns TRUE.
@@ -31,7 +27,7 @@ Can return a logical value (TRUE or FALSE).
 
 ## Error cases
 
- - Text and other non-coercible values return `#VALUE!`.
+ - Text TRUE and FALSE are accepted case-insensitively. Other text returns `#VALUE!`.
 
 ## Examples
 

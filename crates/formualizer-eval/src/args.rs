@@ -158,6 +158,21 @@ pub(crate) fn parse_criteria_for(
     v: &LiteralValue,
     system: DateSystem,
 ) -> Result<CriteriaPredicate, ExcelError> {
+    parse_criteria_with_wildcards(v, system, false)
+}
+
+pub(crate) fn parse_database_criteria(
+    v: &LiteralValue,
+    system: DateSystem,
+) -> Result<CriteriaPredicate, ExcelError> {
+    parse_criteria_with_wildcards(v, system, true)
+}
+
+fn parse_criteria_with_wildcards(
+    v: &LiteralValue,
+    system: DateSystem,
+    implicit_tilde_pattern: bool,
+) -> Result<CriteriaPredicate, ExcelError> {
     match v {
         LiteralValue::Text(s) => {
             // Leading spaces before an operator are tolerated; the text operand
@@ -173,7 +188,11 @@ pub(crate) fn parse_criteria_for(
                     t.to_string()
                 }
             };
-            let is_pattern = |t: &str| t.contains('*') || t.contains('?') || t.contains("~~");
+            // Conditional aggregators enter wildcard mode only when a
+            // wildcard character appears. Database criteria also use ~~
+            // to escape a tilde in an otherwise literal pattern.
+            let is_pattern =
+                |t: &str| t.contains(['*', '?']) || (implicit_tilde_pattern && t.contains("~~"));
 
             // Operators: >=, <=, <>, >, <, =
             let ops = [">=", "<=", "<>", ">", "<", "="];
@@ -241,7 +260,7 @@ pub(crate) fn parse_criteria_for(
                 return Ok(CriteriaPredicate::Eq(error));
             }
 
-            // Wildcards or escaped tilde => TextLike (including literal ~* and ~?).
+            // Wildcard patterns include escapes such as ~* and ~?.
             if is_pattern(&plain) {
                 return Ok(CriteriaPredicate::TextLike {
                     pattern: plain,

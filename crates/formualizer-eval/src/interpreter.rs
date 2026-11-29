@@ -3458,9 +3458,11 @@ impl<'a> Interpreter<'a> {
         cmp_f64(a, b, op)
     }
     fn cmp_text(&self, a: &str, b: &str, op: BinaryOperator) -> bool {
-        let loc = self.context.locale();
-        let (a, b) = (loc.fold_case_invariant(a), loc.fold_case_invariant(b));
-        self.cmp_f64(a.cmp(&b) as i32 as f64, 0.0, op)
+        match op {
+            BinaryOperator::Equal => a.to_lowercase() == b.to_lowercase(),
+            BinaryOperator::NotEqual => a.to_lowercase() != b.to_lowercase(),
+            _ => self.cmp_f64(crate::text_collation::compare(a, b) as i32 as f64, 0.0, op),
+        }
     }
 }
 
@@ -3512,6 +3514,8 @@ pub(crate) fn excel_pow(base: f64, exponent: f64) -> Result<f64, ExcelError> {
 /// bit-identical.
 #[inline]
 pub(crate) fn arith_f64(op: u8, a: f64, b: f64) -> Result<f64, ExcelError> {
+    // Excel arithmetic treats numbers below the normal binary64 range as zero.
+    let (a, b) = (flush_subnormal(a), flush_subnormal(b));
     let v = match op {
         b'+' => a + b,
         b'-' => a - b,
@@ -3525,7 +3529,12 @@ pub(crate) fn arith_f64(op: u8, a: f64, b: f64) -> Result<f64, ExcelError> {
         b'^' => excel_pow(a, b)?,
         _ => unreachable!("arithmetic operator"),
     };
-    crate::coercion::sanitize_numeric(v)
+    crate::coercion::sanitize_numeric(flush_subnormal(v))
+}
+
+#[inline]
+fn flush_subnormal(value: f64) -> f64 {
+    if value.is_subnormal() { 0.0 } else { value }
 }
 
 /// Top-level unparenthesized `+` or `-` with Excel's `< 8` ULP cancellation

@@ -98,7 +98,7 @@ impl Function for ValueFn {
         let s = to_text(&args[0])?;
         // Text in a date or time format is a number too (`VALUE("12/31/00")`
         // is 36891).
-        let Some(n) = ctx.locale().parse_number_invariant(&s).or_else(|| {
+        let Some(n) = ctx.locale().parse_formatted_number(&s).or_else(|| {
             formualizer_common::parse_excel_datetime_text_to_serial_for(ctx.date_system(), &s)
         }) else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -178,52 +178,46 @@ impl Function for NumberValueFn {
             )));
         }
 
-        let text = to_text(&args[0])?;
-        let decimal_sep = if args.len() >= 2 {
-            to_text(&args[1])?
-        } else {
-            ".".to_string()
+        let text = to_text(&args[0])?.replace(' ', "");
+        let decimal = args.get(1).filter(|arg| !arg.is_omitted());
+        let group = args.get(2).filter(|arg| !arg.is_omitted());
+        let decimal_text = decimal.map(to_text).transpose()?;
+        let group_text = group.map(to_text).transpose()?;
+        let decimal = decimal_text.as_deref().unwrap_or(".").chars().next();
+        let group = match group_text.as_deref() {
+            Some(text) => text.chars().next(),
+            None => Some(',').filter(|c| Some(*c) != decimal),
         };
-        let group_sep = if args.len() >= 3 {
-            to_text(&args[2])?
-        } else {
-            ",".to_string()
+        let invalid =
+            || crate::traits::CalcValue::Scalar(LiteralValue::Error(ExcelError::new_value()));
+        let Some(decimal) = decimal.filter(|c| Some(*c) != group) else {
+            return Ok(invalid());
         };
 
-        if decimal_sep.is_empty() || decimal_sep == group_sep {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
-
-        let mut trimmed = text.trim();
-        let mut pct_count = 0u32;
-        while let Some(prefix) = trimmed.strip_suffix('%') {
-            trimmed = prefix.trim_end();
-            pct_count += 1;
+        let number = text.trim_end_matches('%');
+        let percent_count = text.len() - number.len();
+        let integral_end = number.find([decimal, 'e', 'E']).unwrap_or(number.len());
+        let (integral, fractional) = number.split_at(integral_end);
+        if group.is_some_and(|c| fractional.contains(c))
+            || (decimal != '.' && number.contains('.') && group != Some('.'))
+        {
+            return Ok(invalid());
         }
-        if trimmed.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let cleaned = trimmed.replace(&group_sep, "").replace(&decimal_sep, ".");
-        if cleaned.matches('.').count() > 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let Some(mut n) = cleaned.parse::<f64>().ok().filter(|n| n.is_finite()) else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
+        let mut normalized = match group {
+            Some(group) => integral.replace(group, ""),
+            None => integral.to_owned(),
         };
-        for _ in 0..pct_count {
+        normalized.push_str(&fractional.replace(decimal, "."));
+        let Some(mut n) = normalized.parse::<f64>().ok().filter(|n| n.is_finite()) else {
+            return Ok(invalid());
+        };
+        for _ in 0..percent_count {
             n /= 100.0;
         }
-
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n)))
     }
 }
@@ -268,9 +262,8 @@ pub struct TextFn;
 /// # Remarks
 /// - Requires exactly two arguments: value and format text.
 /// - Numeric, date and time text is parsed before formatting. Text that is *clearly*
-///   non-numeric (no digits) is returned unchanged (e.g. `=TEXT("abc","00")` -> `"abc"`),
-///   matching Excel. Other digit-bearing text (currency, fractions, or locale-ambiguous
-///   values like `"1.234,56"`) still returns `#VALUE!` for now.
+///   non-numeric (no digits) passes through when a fourth section is absent.
+///   Digit-bearing text outside the supported numeric and date formats returns `#VALUE!`.
 /// - Error inputs are propagated unchanged.
 /// - Number formats support `0` and `#` placeholders, the decimal point, thousands
 ///   grouping, trailing-comma scaling, `%`, quoted, escaped or bare literal text, colour
@@ -285,8 +278,9 @@ pub struct TextFn;
 ///   precision before it is split, so `23:59:59.6` is the next day's `00:00:00`;
 ///   minutes are not rounded on their own (`h:mm` of `10:29:45` is `10:29`). A negative
 ///   value or one past 9999-12-31 is `#VALUE!`.
-/// - Scientific, fraction, `?`, `*`, `_`, conditional codes, era years, the system date
-///   tags, the fourth (text) section and a bare colour tag keep a simplified rendering.
+/// - Numeric sections support scientific notation, variable-denominator fractions and
+///   conditions. The fourth section can insert text with `@`.
+/// - Fill and padding codes, era years and system date tags keep a simplified rendering.
 ///
 /// # Examples
 ///
@@ -315,7 +309,7 @@ pub struct TextFn;
 ///   - DOLLAR
 /// faq:
 ///   - q: "How complete is format_text support?"
-///     a: "Number formats built from 0, #, the decimal point, grouping, %, literals and sections follow Excel. Date and time codes follow Excel too. Scientific, fraction and conditional codes are simplified."
+///     a: "Number formats built from 0, #, the decimal point, grouping, %, literals and sections follow Excel. Date and time codes follow Excel too. Scientific, fraction and conditional number sections are supported."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TEXT
@@ -366,47 +360,46 @@ impl Function for TextFn {
             )));
         }
         let num = match val {
+            LiteralValue::Number(f) if args[0].is_numeric_literal() => entered_number(f),
             LiteralValue::Number(f) => f,
             LiteralValue::Int(i) => i as f64,
-            LiteralValue::Text(t) => match ctx.locale().parse_number_invariant(&t).or_else(|| {
-                // Date and time text is a number to Excel
-                // (`TEXT("4/19/2001","yyyy")` is `2001`).
-                formualizer_common::parse_excel_datetime_text_to_serial_for(ctx.date_system(), &t)
-            }) {
-                Some(n) => n,
-                None => {
-                    // Excel returns the text argument unchanged only when it is
-                    // *clearly* non-numeric (e.g. =TEXT("abc","00") -> "abc"). Text
-                    // that contains digits may be a number, date, currency or
-                    // fraction that Excel would coerce and format (e.g. "3-1",
-                    // "$5", "1/2", or locale-ambiguous "1.234,56"); handling those
-                    // requires a shared TEXT/VALUE coercion that does not exist yet,
-                    // so we conservatively keep returning #VALUE! for them rather
-                    // than passing them through unformatted.
-                    if t.chars().any(|c| c.is_ascii_digit()) {
-                        // Keep this legacy value decision. A digit is not proof
-                        // of valid unsupported input: both coercion parsers
-                        // declined, so this final coercion remains unverified.
+            LiteralValue::Text(t) => {
+                use super::number_format::{Fallback, format_number, format_text_section};
+
+                match format_text_section(&t, &fmt) {
+                    Ok(Some(text)) => {
+                        return Ok(TextOutcome::Covered(LiteralValue::Text(text)).finish(ctx));
+                    }
+                    Err(Fallback::Invalid) => return Ok(TextOutcome::Invalid.finish(ctx)),
+                    _ => {}
+                }
+                match ctx.locale().parse_number_invariant(&t).or_else(|| {
+                    formualizer_common::parse_excel_datetime_text_to_serial_for(
+                        ctx.date_system(),
+                        &t,
+                    )
+                }) {
+                    Some(n) => n,
+                    None if t.chars().any(|c| c.is_ascii_digit()) => {
                         return Ok(TextOutcome::Unverified {
                             value: LiteralValue::Error(ExcelError::new_value()),
                             mode: "input_coercion",
                         }
                         .finish(ctx));
                     }
-                    // Plain text with an established numeric format passes
-                    // through. Other format paths (including text sections)
-                    // have no established text rendering contract here.
-                    let value = LiteralValue::Text(t);
-                    let outcome = match super::number_format::format_number(0.0, &fmt) {
-                        Ok(_) => TextOutcome::Covered(value),
-                        Err(_) => TextOutcome::Unverified {
-                            value,
-                            mode: "final_format_heuristic",
-                        },
-                    };
-                    return Ok(outcome.finish(ctx));
+                    None => {
+                        let value = LiteralValue::Text(t);
+                        let outcome = match format_number(0.0, &fmt) {
+                            Ok(_) => TextOutcome::Covered(value),
+                            Err(_) => TextOutcome::Unverified {
+                                value,
+                                mode: "final_format_heuristic",
+                            },
+                        };
+                        return Ok(outcome.finish(ctx));
+                    }
                 }
-            },
+            }
             LiteralValue::Boolean(b) => {
                 if b {
                     1.0
@@ -422,6 +415,25 @@ impl Function for TextFn {
         };
         Ok(format_text_number(ctx.date_system(), num, &fmt).finish(ctx))
     }
+}
+
+/// Excel discards digits after the fifteenth in an entered number. Calculated
+/// values instead use the rounded decimal view inside the renderer.
+fn entered_number(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
+    let digits = mantissa.replace('.', "");
+    if digits.len() <= 15 {
+        return value;
+    }
+    let exponent = exponent.parse::<i32>().expect("decimal exponent") - 14;
+    format!("{}e{exponent}", &digits[..15])
+        .parse::<f64>()
+        .expect("truncated decimal")
+        .copysign(value)
 }
 
 fn format_text_number(system: crate::engine::DateSystem, num: f64, fmt: &str) -> TextOutcome {

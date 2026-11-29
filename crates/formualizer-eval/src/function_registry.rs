@@ -2825,6 +2825,8 @@ pub(crate) mod tests {
             "AND",
             "OR",
             "ISOMITTED",
+            "TEXTAFTER",
+            "TEXTBEFORE",
         ];
         let observed_short_circuit: std::collections::BTreeSet<_> = snapshot_registered()
             .into_iter()

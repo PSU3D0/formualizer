@@ -192,12 +192,12 @@
     "sha256": "fe8a207a6550b5bc0380d160db88c18d33cd2f9d617f6ddd425d568bcdcda63d"
   },
   "docs-site/content/docs/reference/functions/database/dcount.mdx": {
-    "date": "2026-11-28",
-    "sha256": "016ae99693f4a16fd17c27459384dfc4e9253ae1b94f941c7826eed07d64c146"
+    "date": "2026-11-29",
+    "sha256": "31414e4f2004502765094933600688d4e6269774f20b05a3ac27113dcfa1e75c"
   },
   "docs-site/content/docs/reference/functions/database/dcounta.mdx": {
-    "date": "2026-11-28",
-    "sha256": "deb480da5c4f5ee9478dc502de24cfeec39f9e0f9d1192d1117f90e0ae4aa400"
+    "date": "2026-11-29",
+    "sha256": "ede934b70fc45eb0fc6fddb61730b55741b4f41efbbb58d0a9af8293afc7a765"
   },
   "docs-site/content/docs/reference/functions/database/dget.mdx": {
     "date": "2026-11-28",
@@ -744,8 +744,8 @@
     "sha256": "b7eed8d60bae87ce50f3e7f4c03f28d62b24fa1d558250edb7dc5556c03143ed"
   },
   "docs-site/content/docs/reference/functions/info/iseven.mdx": {
-    "date": "2026-11-28",
-    "sha256": "76e722df4744a825d986c85987f87e29b789313e81cddf3b46145ccf4eaf327c"
+    "date": "2026-11-29",
+    "sha256": "a17e015a53d37013b59b833ebdf05de86cbf86edb7441759378e5c988675585a"
   },
   "docs-site/content/docs/reference/functions/info/isformula.mdx": {
     "date": "2026-11-28",
@@ -768,8 +768,8 @@
     "sha256": "2808e2bc76470f38b54a039425486b9357ee50857629952782ffa2640836aba5"
   },
   "docs-site/content/docs/reference/functions/info/isodd.mdx": {
-    "date": "2026-11-28",
-    "sha256": "5cf3b6c5dfc4897dd54c90287044e19809fa4b65c426e08825df1356feee05ee"
+    "date": "2026-11-29",
+    "sha256": "cfb2e70204bd35994844dd111b45e97426c9b7a9d66a7cec507ee11d466a3ec4"
   },
   "docs-site/content/docs/reference/functions/info/isref.mdx": {
     "date": "2026-11-28",
@@ -872,28 +872,28 @@
     "sha256": "fb306727ef1c67981c0dca3ee87995e7e988c3488b6e8a503414fe9fe1598787"
   },
   "docs-site/content/docs/reference/functions/logical-ext/not.mdx": {
-    "date": "2026-11-28",
-    "sha256": "8b7e91d7f636b4bd24a550e7980835b347df007ed15c711be4751afa71e2c838"
+    "date": "2026-11-29",
+    "sha256": "4ab5403a1459c1cc5f47e954111be9a8e8fd9cb4105ba54a7f73992ef402e7f4"
   },
   "docs-site/content/docs/reference/functions/logical-ext/switch.mdx": {
     "date": "2026-11-28",
     "sha256": "68e59d532ccb520784b233846e8426a4c34b4dbcee227ccfbad431c7b103e5b8"
   },
   "docs-site/content/docs/reference/functions/logical-ext/xor.mdx": {
-    "date": "2026-11-28",
-    "sha256": "d26988bd22c15eb95a41b9985e17ed2691116f5c9cdf4218908d598917447289"
+    "date": "2026-11-29",
+    "sha256": "de50c6a6e527650c9bbaf077cb83b2a2771c744c0894a55d3a03a80b1e211171"
   },
   "docs-site/content/docs/reference/functions/logical/and.mdx": {
-    "date": "2026-11-28",
-    "sha256": "754d5c2a0a913a4ae18db41795db4cb3e2059ae1ceafe92e250546cb1492aac1"
+    "date": "2026-11-29",
+    "sha256": "eaf77cd73d05fec495da846cd8471e3db584e863490ae0e9cb7a876f0468af1e"
   },
   "docs-site/content/docs/reference/functions/logical/false.mdx": {
     "date": "2026-11-28",
     "sha256": "0a860261e1c68e59264a0aaee920a06f23b248dcb396b0bd6e1dfb71805ca73e"
   },
   "docs-site/content/docs/reference/functions/logical/if.mdx": {
-    "date": "2026-11-28",
-    "sha256": "5c9e80eea1165ea6032452832294c60def6f22b4f0f88b115746b97b9bf11a76"
+    "date": "2026-11-29",
+    "sha256": "a8ee75d60909649c9abc5fed46035eef0018fca8ff305223d2712019614c9de3"
   },
   "docs-site/content/docs/reference/functions/logical/index.mdx": {
     "date": "2026-11-18",
@@ -904,8 +904,8 @@
     "sha256": "5eb6ca1572dbad9ec17ae50ab07b8c9cd5789b787f70e8d96c394575bbe4c0db"
   },
   "docs-site/content/docs/reference/functions/logical/or.mdx": {
-    "date": "2026-11-28",
-    "sha256": "03cd6842a21eb3b923f8ba92f1e4500836da2036370abd8fdd359f0035902e52"
+    "date": "2026-11-29",
+    "sha256": "ce07bdaab832c2dd9f8f114730c5e5afba833334ea94d101c6c181689e4d3cc1"
   },
   "docs-site/content/docs/reference/functions/logical/true.mdx": {
     "date": "2026-11-28",
@@ -916,8 +916,8 @@
     "sha256": "26687d5c86b17cb3e870e5dc5d264ff08513d08e6edaafca391af0c63759f699"
   },
   "docs-site/content/docs/reference/functions/lookup/choose.mdx": {
-    "date": "2026-11-28",
-    "sha256": "fd029a2c6989e32003da19824a3d49d91a20db631db4e0b4563266d9f5d2098a"
+    "date": "2026-11-29",
+    "sha256": "12686a6fb5d00616e6361e06133c600d5d47cc0a0b5d82b6ac4c84a773b55ab7"
   },
   "docs-site/content/docs/reference/functions/lookup/choosecols.mdx": {
     "date": "2026-11-28",
@@ -1881,7 +1881,7 @@
   },
   "docs-site/content/docs/reference/functions/text/asc.mdx": {
     "date": "2026-11-29",
-    "sha256": "e5eda4ff27223ac25cb96f984d963c872c1157531efb093e86d36e817c0e8fe2"
+    "sha256": "bc6043490653090061a472a8c9e8d032e28cb02aa9295cfb1cbce98587ed2ce4"
   },
   "docs-site/content/docs/reference/functions/text/char.mdx": {
     "date": "2026-11-28",
@@ -1936,8 +1936,8 @@
     "sha256": "7bc829b660ca75bc2111eb5512e58f79d32a2de84b1db3c29c49fa21d205033d"
   },
   "docs-site/content/docs/reference/functions/text/len.mdx": {
-    "date": "2026-11-28",
-    "sha256": "0f0e356c18f64ffd6d9343dfef2e8cde3b4a8fb3e721dc787c53a470b5c29b33"
+    "date": "2026-11-29",
+    "sha256": "6c16344923c62fe687ed2943907a52c139c48d34c80e2ada09c81df9136fe771"
   },
   "docs-site/content/docs/reference/functions/text/lenb.mdx": {
     "date": "2026-11-28",
@@ -2000,16 +2000,16 @@
     "sha256": "5efc0f4ca818590f1c63624a4e5637753ded31c68f4362368cedaffd8071dd35"
   },
   "docs-site/content/docs/reference/functions/text/text.mdx": {
-    "date": "2026-11-28",
-    "sha256": "f6090e0c9fbe08d652b70fe4c670ca16161272b254b24d974ec5e9391a25947e"
+    "date": "2026-11-29",
+    "sha256": "bd7d594219f8c181b3ec94dab58ba1a1048c8b120cd6f9e5bbfaa85bd52247ef"
   },
   "docs-site/content/docs/reference/functions/text/textafter.mdx": {
-    "date": "2026-11-28",
-    "sha256": "bc3c04c893d5168bdf0e71bf110318a6fffff96e6d7e461af5ebe71f06417d27"
+    "date": "2026-11-29",
+    "sha256": "959a6793755351cc03f8314b43fd92ea87210f7ab5e63b0ac75ff764a7666bdf"
   },
   "docs-site/content/docs/reference/functions/text/textbefore.mdx": {
-    "date": "2026-11-28",
-    "sha256": "51e6afe63e0d26532d441e6ca934c8183119c590de1f428beafce682e8aa2d94"
+    "date": "2026-11-29",
+    "sha256": "2fbae6d67e3628977c706205eb88a8d897aa2038be91454a2af5cc32c7258ebb"
   },
   "docs-site/content/docs/reference/functions/text/textjoin.mdx": {
     "date": "2026-11-28",

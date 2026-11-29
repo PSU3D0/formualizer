@@ -434,9 +434,7 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
     }
     match (a, b) {
         (LiteralValue::Text(x), LiteralValue::Text(y)) => {
-            let xl = x.to_lowercase();
-            let yl = y.to_lowercase();
-            Some(match xl.cmp(&yl) {
+            Some(match crate::text_collation::compare(x, y) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -457,7 +455,7 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
 /// dates and times, by serial) < text (case-insensitive) < FALSE < TRUE <
 /// errors, with blanks last in both directions. Keys are built once per sorted
 /// element, so a comparison never allocates: text is folded with the same
-/// `to_lowercase` the lookup comparison uses.
+/// collation the lookup comparison uses.
 ///
 /// Ties: two keys are equal when they are in the same class and have the same
 /// number (`-0` equals `0`), the same folded text or the same boolean; all
@@ -466,7 +464,7 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SortKey {
     Number(f64),
-    Text(String),
+    Text(crate::text_collation::TextSortKey),
     Boolean(bool),
     Error,
     Blank,
@@ -481,7 +479,9 @@ impl SortKey {
             | LiteralValue::DateTime(_)
             | LiteralValue::Time(_)
             | LiteralValue::Duration(_) => v.as_serial_number_for(date_system),
-            LiteralValue::Text(s) => return SortKey::Text(s.to_lowercase()),
+            LiteralValue::Text(s) => {
+                return SortKey::Text(crate::text_collation::TextSortKey::new(s));
+            }
             LiteralValue::Boolean(b) => return SortKey::Boolean(*b),
             LiteralValue::Empty => return SortKey::Blank,
             LiteralValue::Error(_) | LiteralValue::Array(_) | LiteralValue::Pending => None,
@@ -1781,8 +1781,8 @@ mod sort_key_tests {
 pub(crate) enum LookupKey {
     /// A number, date, time or duration, as its serial number.
     Number(f64),
-    /// Text, folded with `to_lowercase` (Excel ignores case).
-    Text(String),
+    /// Text in the invariant Excel collation.
+    Text(crate::text_collation::TextSortKey),
     /// A boolean, `FALSE < TRUE`.
     Boolean(bool),
 }
@@ -1804,7 +1804,7 @@ impl LookupKey {
     pub(crate) fn for_cell(value: &LiteralValue, date_system: DateSystem) -> Option<Self> {
         match value {
             LiteralValue::Boolean(b) => Some(Self::Boolean(*b)),
-            LiteralValue::Text(s) => Some(Self::Text(s.to_lowercase())),
+            LiteralValue::Text(s) => Some(Self::Text(crate::text_collation::TextSortKey::new(s))),
             LiteralValue::Empty
             | LiteralValue::Error(_)
             | LiteralValue::Array(_)
@@ -2196,8 +2196,18 @@ mod excel_search_tests {
             )),
             Some(LookupKey::Number(45293.0))
         );
-        assert_eq!(key(&t("AbC")), Some(LookupKey::Text("abc".into())));
-        assert_eq!(key(&t("2")), Some(LookupKey::Text("2".into())));
+        assert_eq!(
+            key(&t("AbC")),
+            Some(LookupKey::Text(crate::text_collation::TextSortKey::new(
+                "abc"
+            )))
+        );
+        assert_eq!(
+            key(&t("2")),
+            Some(LookupKey::Text(crate::text_collation::TextSortKey::new(
+                "2"
+            )))
+        );
         assert_eq!(key(&Boolean(true)), Some(LookupKey::Boolean(true)));
         assert_eq!(key(&B), None);
         assert_eq!(key(&e()), None);

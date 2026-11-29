@@ -277,16 +277,22 @@ fn text_number_formats_match_excel() {
     }
 }
 
-/// Codes the renderer does not handle keep their previous results. These are
-/// not Excel's results (Excel gives `1.23E+04`, `1 1/4`, `123-456` and
-/// `5.0`); they pin the fallback so a later change shows up here.
+/// Exercise extended numeric sections through the engine.
 #[test]
-fn other_format_codes_keep_their_previous_rendering() {
+fn extended_number_format_codes() {
     let cases = [
-        ("=TEXT(12345,\"0.00E+00\")", "12345.00"),
-        ("=TEXT(1.25,\"# ?/?\")", "1.25"),
+        ("=TEXT(12345,\"0.00E+00\")", "1.23E+04"),
+        ("=TEXT(9.999,\"0.00E+00\")", "1.00E+01"),
+        ("=TEXT(0.000123,\"0.00E-00\")", "1.23E-04"),
+        ("=TEXT(1.25,\"# ?/?\")", "1 1/4"),
+        ("=TEXT(1/3,\"# ?/?\")", " 1/3"),
         ("=TEXT(123456,\"000-000\")", "123456"),
-        ("=TEXT(5,\"[>=1]0.0\")", "5"),
+        ("=TEXT(5,\"[>=1]0.0\")", "5.0"),
+        (r#"=TEXT("hello","0;-0;0;""txt:""@")"#, "txt:hello"),
+        (
+            "=TEXT(1.2345678901234567,\"0.0000000000000000\")",
+            "1.2345678901234500",
+        ),
         ("=TEXT(45306,\"yyyy-mm-dd\")", "2024-01-15"),
         ("=TEXT(45306.5,\"yyyy-mm-dd hh:mm\")", "2024-01-15 12:00"),
     ];

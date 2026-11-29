@@ -1244,9 +1244,8 @@ impl Lane {
     }
 
     /// `IF(cond, then, otherwise)` per member, as `IfFn::eval`: an operand
-    /// error propagates, the condition is a boolean or a number (non-zero),
-    /// empty is false, an error value is the result, anything else is
-    /// `#VALUE!`; the taken branch's format propagates without GENERAL.
+    /// error propagates, and the condition uses scalar logical coercion.
+    /// The taken branch's format propagates without GENERAL.
     fn choose(cond: Column, then: Column, otherwise: Column, n: usize) -> Lane {
         let kind = match (then.kind(), otherwise.kind()) {
             (Some(LaneKind::Bool), Some(LaneKind::Bool)) => LaneKind::Bool,
@@ -1272,26 +1271,10 @@ impl Lane {
                         out.put(i, Err(e.clone()));
                         continue;
                     }
-                    Ok((condition, _)) => match condition {
-                        LiteralValue::Boolean(b) => *b,
-                        LiteralValue::Number(x) => *x != 0.0,
-                        LiteralValue::Int(x) => *x != 0,
-                        LiteralValue::Empty => false,
-                        LiteralValue::Error(error) => {
-                            out.put(i, Ok((LiteralValue::Error(error.clone()), None)));
-                            continue;
-                        }
-                        _ => {
-                            out.put(
-                                i,
-                                Ok((
-                                    LiteralValue::Error(
-                                        ExcelError::new_value()
-                                            .with_message("IF condition must be boolean or number"),
-                                    ),
-                                    None,
-                                )),
-                            );
+                    Ok((condition, _)) => match crate::coercion::to_logical(condition) {
+                        Ok(b) => b,
+                        Err(error) => {
+                            out.put(i, Ok((LiteralValue::Error(error), None)));
                             continue;
                         }
                     },

@@ -80,7 +80,7 @@ fn wildcard_escapes_criteria_matrix() {
     for (pattern, sum) in [
         ("a~*", 10),
         ("a~?", 10000),
-        ("a~~", 1000000),
+        ("a~~", 10000000),
         ("a.b[+](c)^$", 100000000),
         ("a*b?c*d?", 1000000000),
         ("a_%*", 100000000000),
@@ -102,7 +102,7 @@ fn wildcard_escapes_criteria_matrix() {
         "=COUNTIF({\"a_%literal\",\"axyliteral\"},\"a_%*\")",
         LiteralValue::Int(1),
     );
-    for (pattern, sum) in [("a~*", 10), ("a~?", 1000), ("a~~", 10000)] {
+    for (pattern, sum) in [("a~*", 10), ("a~?", 1000), ("a~~", 0)] {
         check(
             &format!(
                 "=SUMIF({{\"a*\";\"a~*\";\"a?\";\"a~\";\"apple\"}},\"{pattern}\",{{10;100;1000;10000;100000}})"
@@ -111,7 +111,7 @@ fn wildcard_escapes_criteria_matrix() {
         );
         check(
             &format!("=COUNTIF({{\"a*\";\"a~*\";\"a?\";\"a~\";\"apple\"}},\"{pattern}\")"),
-            LiteralValue::Int(1),
+            LiteralValue::Int(i64::from(sum != 0)),
         );
     }
 }

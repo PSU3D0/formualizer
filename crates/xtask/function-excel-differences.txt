@@ -15,8 +15,7 @@ NPV | A rate of −1 returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 CHISQ.TEST | An expected count of zero returns `#NUM!` in Formualizer and `#DIV/0!` in Excel.
 SEC | At `PI()/2`, Formualizer reports `#DIV/0!` and Excel returns a finite approximation of about 1.63312E+16.
 FORMULATEXT | Formualizer reconstructs formula text when the original source is unavailable, so optional whitespace can differ from the entered formula.
-ASC | Formualizer applies width conversion consistently across locales. Excel enables width conversion in double-byte character set languages.
-TEXTAFTER TEXTBEFORE | Formualizer supports the arguments through `instance_num`. Excel also accepts `match_mode`, `match_end` and `if_not_found`.
+ASC | Formualizer preserves character width under its invariant en-US rules. Excel converts width in double-byte character set languages.
 INDEX | Formualizer does not accept the `area_num` argument from Excel’s reference form.
 GROUPBY | Formualizer accepts a text aggregation name. Excel’s aggregation function argument is unsupported. A filter array also returns `#VALUE!` in Formualizer. Formualizer defaults `total_depth` to 0 (no totals). Excel automatically adds a grand total and, where possible, subtotals.
 PIVOTBY | A supplied filter array returns `#VALUE!` in Formualizer. Omitted `row_total_depth` and `col_total_depth` default to 0 (no totals) in Formualizer. Excel chooses grand totals and, where possible, subtotals automatically for both axes.

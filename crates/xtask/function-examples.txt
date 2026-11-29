@@ -2058,8 +2058,8 @@ boundary | =<FUNCTION>({""},1) | Show how an empty text element is represented i
 error | =<FUNCTION>({1,"East"},1/0) | An error in the format expression propagates.
 
 ASC:
-ordinary | =<FUNCTION>("ＡＢＣ１２３") | Convert full-width Latin letters and digits to their narrow forms.
-alternate | =<FUNCTION>("ＡBＣ") | Convert a mixture of wide and narrow characters.
+ordinary | =<FUNCTION>("ＡＢＣ１２３") | Preserve full-width Latin letters and digits under en-US rules.
+alternate | =<FUNCTION>("ＡBＣ") | Preserve the width of each character in a mixed-width input.
 boundary | =<FUNCTION>("") | An empty input produces empty text.
 error | =<FUNCTION>(1/0) | An error in the text argument propagates.
 
@@ -2216,7 +2216,7 @@ error | =<FUNCTION>(1/0,"0.00") | An input error propagates before formatting.
 TEXTAFTER TEXTBEFORE:
 ordinary | =<FUNCTION>("East-Q2-2024","-") | Split the label at the first dash.
 alternate | =<FUNCTION>("East-Q2-2024","-",2) | Use the second occurrence of the delimiter.
-boundary | =<FUNCTION>("-East-","-") | Split at a delimiter that begins the input text.
+boundary | =<FUNCTION>("EastXQ2","x",3,1,1,"Missing") | Ignore case and count the end of the string as a delimiter. Return the fallback when the third occurrence is absent.
 error | =<FUNCTION>("East-Q2-2024","/") | The specified delimiter is absent from the source text.
 
 TEXTJOIN:

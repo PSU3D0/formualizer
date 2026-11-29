@@ -1959,6 +1959,43 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    pub(crate) fn is_numeric_literal(&self) -> bool {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::Literal(LiteralValue::Number(_))
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Literal(_))
+            ),
+        }
+    }
+
+    pub(crate) fn evaluate_cell_formula_with_row_offset(
+        &self,
+        ast: &ASTNode,
+        sheet: &str,
+        cell: CellRef,
+        row_offset: usize,
+    ) -> Result<LiteralValue, ExcelError> {
+        let shifted = crate::Coord::try_new(
+            cell.coord.row() + row_offset as u32,
+            cell.coord.col(),
+            false,
+            false,
+        )
+        .map_err(|_| ExcelError::new(ExcelErrorKind::Ref))?;
+        let interp = Interpreter::new_with_cell(
+            self.interp.context,
+            sheet,
+            CellRef::new(cell.sheet_id, shifted),
+        );
+        interp
+            .evaluate_ast_with_offset(ast, row_offset as i64, 0)
+            .map(CalcValue::into_literal)
+    }
+
     pub fn ast(&self) -> &ASTNode {
         match &self.expr {
             ArgumentExpr::Ast(node) => node,

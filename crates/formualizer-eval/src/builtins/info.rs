@@ -1379,7 +1379,7 @@ pub struct IsEvenFn;
 ///
 /// # Remarks
 /// - Numeric input is truncated toward zero before parity is checked.
-/// - Booleans are coerced (`TRUE` -> 1, `FALSE` -> 0).
+/// - Boolean inputs return `#VALUE!`.
 /// - Non-numeric text returns `#VALUE!`.
 /// - Errors propagate unchanged.
 ///
@@ -1444,13 +1444,6 @@ impl Function for IsEvenFn {
             }
             LiteralValue::Int(i) => i as f64,
             LiteralValue::Number(n) => n,
-            LiteralValue::Boolean(b) => {
-                if b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
             _ => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_value(),
@@ -1472,7 +1465,7 @@ pub struct IsOddFn;
 ///
 /// # Remarks
 /// - Numeric input is truncated toward zero before parity is checked.
-/// - Booleans are coerced (`TRUE` -> 1, `FALSE` -> 0).
+/// - Boolean inputs return `#VALUE!`.
 /// - Non-numeric text returns `#VALUE!`.
 /// - Errors propagate unchanged.
 ///
@@ -1485,9 +1478,9 @@ pub struct IsOddFn;
 /// ```
 ///
 /// ```yaml,sandbox
-/// title: "Boolean coercion"
+/// title: "Boolean input"
 /// formula: '=ISODD(TRUE)'
-/// expected: true
+/// expected: "#VALUE!"
 /// ```
 ///
 /// ```yaml,docs
@@ -1497,7 +1490,7 @@ pub struct IsOddFn;
 ///   - N
 /// faq:
 ///   - q: "Are booleans valid inputs for ISODD?"
-///     a: "Yes. TRUE is treated as 1 and FALSE as 0 before the odd check."
+///     a: "No. Boolean inputs return #VALUE!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: ISODD
@@ -1537,13 +1530,6 @@ impl Function for IsOddFn {
             }
             LiteralValue::Int(i) => i as f64,
             LiteralValue::Number(n) => n,
-            LiteralValue::Boolean(b) => {
-                if b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
             _ => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_value(),

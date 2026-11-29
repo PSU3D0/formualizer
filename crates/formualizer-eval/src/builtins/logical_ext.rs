@@ -24,7 +24,7 @@ pub struct NotFn;
 /// # Remarks
 /// - Numbers are coerced (`0` -> TRUE after inversion, non-zero -> FALSE after inversion).
 /// - Blank values are treated as FALSE, so `NOT(blank)` returns TRUE.
-/// - Text and other non-coercible values return `#VALUE!`.
+/// - Text TRUE and FALSE are accepted case-insensitively. Other text returns `#VALUE!`.
 /// - Errors are propagated unchanged.
 ///
 /// # Examples
@@ -85,21 +85,11 @@ impl Function for NotFn {
             )));
         }
         let v = args[0].value()?.into_literal();
-        let b = match v {
-            LiteralValue::Boolean(b) => !b,
-            LiteralValue::Number(n) => n == 0.0,
-            LiteralValue::Int(i) => i == 0,
-            LiteralValue::Empty => true,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
+        let value = match crate::coercion::to_logical(&v) {
+            Ok(b) => LiteralValue::Boolean(!b),
+            Err(error) => LiteralValue::Error(error),
         };
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(b)))
+        Ok(crate::traits::CalcValue::Scalar(value))
     }
 }
 
@@ -112,7 +102,7 @@ pub struct XorFn;
 /// # Remarks
 /// - Booleans and numbers are accepted (`0` is FALSE, non-zero is TRUE).
 /// - Text and blank cells inside a reference or array are ignored.
-/// - A direct text argument produces `#VALUE!`.
+/// - Direct text `TRUE` or `FALSE` is read as a logical value. Other direct text yields `#VALUE!`.
 /// - The first error in argument order (ranges scanned row by row) is returned.
 /// - With no logical values at all, the result is `#VALUE!`.
 ///

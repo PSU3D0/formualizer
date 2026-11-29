@@ -1,7 +1,7 @@
 ---
 title: "TEXTAFTER"
 seoTitle: "TEXTAFTER function: formula syntax and examples"
-description: "Returns text that appears after a delimiter. =TEXTAFTER(text, delimiter, [instance_num])"
+description: "Returns text that appears after a delimiter. =TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])"
 ---
 
 Returns text that appears after a delimiter.
@@ -10,7 +10,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Syntax
 
-`=TEXTAFTER(text, delimiter, [instance_num])`
+`=TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])`
 
 ## Arguments
 
@@ -18,24 +18,24 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | --- | --- | --- | --- |
 | `text` | any | Required | — |
 | `delimiter` | any | Required | — |
-| `instance_num` | number | Optional | `1` |
+| `instance_num` | any | Optional | — |
+| `match_mode` | any | Optional | — |
+| `match_end` | any | Optional | — |
+| `if_not_found` | any | Optional | — |
 
 ## Return type
 
 Text
 
-## Differences from Excel
-
-Formualizer supports the arguments through `instance_num`. Excel also accepts `match_mode`, `match_end` and `if_not_found`.
-
 ## Remarks
- - Delimiter matching is case-sensitive.
+ - Delimiter matching is case-sensitive by default. Set `match_mode` to 1 to ignore case.
  - `instance_num` defaults to `1`; negative instances search from the end.
+ - Set `match_end` to 1 to count the edge of the text as a delimiter.
+ - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 
 ## Error cases
 
- - `instance_num=0` or empty delimiter returns `#VALUE!`.
- - If requested delimiter occurrence is not found, returns `#N/A`.
+ - `instance_num=0` returns `#VALUE!`.
 
 ## Examples
 
@@ -54,10 +54,10 @@ Formualizer supports the arguments through `instance_num`. Excel also accepts `m
 />
 
 <FunctionExample
-  title={"Split at a delimiter that begins the input text."}
-  formula={"=TEXTAFTER(\"-East-\",\"-\")"}
+  title={"Ignore case and count the end of the string as a delimiter. Return the fallback when the third occurrence is absent."}
+  formula={"=TEXTAFTER(\"EastXQ2\",\"x\",3,1,1,\"Missing\")"}
   grid={{}}
-  expected={"East-"}
+  expected={"Missing"}
 />
 
 <FunctionExample
@@ -90,7 +90,7 @@ Formualizer supports the arguments through `instance_num`. Excel also accepts `m
 ## FAQ
 
 ### Is matching case-sensitive?
-Yes. TEXTAFTER performs case-sensitive delimiter matching in this implementation.
+Yes by default. Set match_mode to 1 for case-insensitive matching.
 
 ## Implementation
 

@@ -20,7 +20,7 @@ pub struct LenFn;
 /// Returns the number of characters in a text value.
 ///
 /// # Remarks
-/// - Counts Unicode scalar characters, not bytes.
+/// - Counts UTF-16 code units. A supplementary character counts as two.
 /// - Empty values return `0`.
 /// - Non-text values are converted to their text form before counting.
 /// - Errors are propagated unchanged.
@@ -76,13 +76,15 @@ impl Function for LenFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let v = scalar_text_value(&args[0])?;
         let count = match v {
-            LiteralValue::Text(s) => s.chars().count() as i64,
+            LiteralValue::Text(s) => s.encode_utf16().count() as i64,
             LiteralValue::Empty => 0,
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            LiteralValue::Number(f) => crate::coercion::number_to_text(f).chars().count() as i64,
-            other => other.to_string().chars().count() as i64,
+            LiteralValue::Number(f) => {
+                crate::coercion::number_to_text(f).encode_utf16().count() as i64
+            }
+            other => other.to_string().encode_utf16().count() as i64,
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(count)))
     }

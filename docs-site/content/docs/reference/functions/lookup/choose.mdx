@@ -30,7 +30,7 @@ Can return a reference when evaluated in a reference context.
 
 ## Remarks
  - `index_num` is 1-based and is truncated to an integer.
- - Errors in `index_num` are propagated.
+ - Numeric text and booleans are converted to numbers. Errors in `index_num` propagate.
  - The selected argument is returned as-is, including non-text/non-numeric values.
 
 ## Error cases

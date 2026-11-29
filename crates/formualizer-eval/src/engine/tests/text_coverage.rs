@@ -62,27 +62,15 @@ fn check(formula: &str, expected: LiteralValue, mode: Option<&'static str>) {
 
 #[test]
 fn text_coverage_scientific() {
-    check(
-        r#"=TEXT(1234,"0.00E+00")"#,
-        text("1234.00"),
-        Some("final_format_heuristic"),
-    );
+    check(r#"=TEXT(1234,"0.00E+00")"#, text("1.23E+03"), None);
 }
 #[test]
 fn text_coverage_fraction() {
-    check(
-        r##"=TEXT(1.5,"# ?/?")"##,
-        text("1.5"),
-        Some("final_format_heuristic"),
-    );
+    check(r##"=TEXT(1.5,"# ?/?")"##, text("1 1/2"), None);
 }
 #[test]
 fn text_coverage_conditional() {
-    check(
-        r#"=TEXT(5,"[>10]0;""small""")"#,
-        text("5"),
-        Some("final_format_heuristic"),
-    );
+    check(r#"=TEXT(5,"[>10]0;""small""")"#, text("small"), None);
 }
 #[test]
 fn text_coverage_conditional_routing_negative() {
@@ -164,11 +152,11 @@ fn text_coverage_conditional_errors_caught() {
 
 #[test]
 fn text_coverage_conditional_errors_controls() {
-    // A selected section's tokenization failure is provisional too.
+    // An out-of-range color tag is invalid independently of section choice.
     check(
         r#"=TEXT(-45306,"[<0]""negative"";[Color0]yyyy")"#,
         error(ExcelErrorKind::Value),
-        Some("conditional_routing"),
+        None,
     );
     // The rendered-length failure is another selected-section early exit.
     check(
@@ -214,7 +202,6 @@ fn text_coverage_conditional_errors_controls() {
 #[test]
 fn text_coverage_final_heuristics() {
     for (formula, expected) in [
-        (r#"=TEXT(5,"0;0;0;@")"#, "5"),
         (r#"=TEXT(5,"[Red]")"#, "5"),
         (r#"=TEXT(5,"?")"#, "5"),
         (r#"=TEXT(5,"*x0")"#, "5"),
@@ -262,16 +249,13 @@ fn text_coverage_input_coercion() {
             Some("input_coercion"),
         );
     }
-    check(
-        r#"=TEXT("abc","0;0;0;@")"#,
-        text("abc"),
-        Some("final_format_heuristic"),
-    );
+    check(r#"=TEXT("abc","0;0;0;@")"#, text("abc"), None);
 }
 
 #[test]
 fn text_coverage_established_controls() {
     for (formula, expected) in [
+        (r#"=TEXT(5,"0;0;0;@")"#, "5"),
         (r#"=TEXT(12.3,"0.00")"#, "12.30"),
         (r#"=TEXT(5,"0"" kg""")"#, "5 kg"),
         (r#"=TEXT(45306,"dddd")"#, "Monday"),
@@ -318,17 +302,13 @@ fn text_coverage_invalid_propagated_and_inactive() {
     );
     check(
         r#"=IFERROR(TEXT(1234,"0.00E+00"),7)"#,
-        text("1234.00"),
-        Some("final_format_heuristic"),
+        text("1.23E+03"),
+        None,
     );
 }
 
 #[test]
 fn text_coverage_array_scalar_selection() {
     check(r#"=TEXT({12.3;5},"0.00")"#, text("12.30"), None);
-    check(
-        r#"=TEXT({1234;5},"0.00E+00")"#,
-        text("1234.00"),
-        Some("final_format_heuristic"),
-    );
+    check(r#"=TEXT({1234;5},"0.00E+00")"#, text("1.23E+03"), None);
 }

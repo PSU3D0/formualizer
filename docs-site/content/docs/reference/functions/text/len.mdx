@@ -19,7 +19,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | `text` | any | Required | — |
 
 ## Remarks
- - Counts Unicode scalar characters, not bytes.
+ - Counts UTF-16 code units. A supplementary character counts as two.
  - Empty values return `0`.
  - Non-text values are converted to their text form before counting.
  - Errors are propagated unchanged.

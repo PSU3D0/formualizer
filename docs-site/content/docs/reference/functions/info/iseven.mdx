@@ -26,11 +26,11 @@ Logical (TRUE or FALSE)
 
 ## Remarks
  - Numeric input is truncated toward zero before parity is checked.
- - Booleans are coerced (`TRUE` -&gt; 1, `FALSE` -&gt; 0).
  - Errors propagate unchanged.
 
 ## Error cases
 
+ - Boolean inputs return `#VALUE!`.
  - Non-numeric text returns `#VALUE!`.
 
 ## Examples

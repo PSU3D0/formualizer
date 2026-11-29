@@ -722,7 +722,7 @@ fn criteria_number(v: &LiteralValue) -> Option<f64> {
 /// for any other cell.
 fn text_compare(v: &LiteralValue, operand: &str) -> Option<std::cmp::Ordering> {
     match v {
-        LiteralValue::Text(t) => Some(t.to_lowercase().cmp(&operand.to_lowercase())),
+        LiteralValue::Text(t) => Some(crate::text_collation::compare(t, operand)),
         _ => None,
     }
 }
@@ -897,20 +897,21 @@ impl EqualityCounts {
     }
 }
 
-/// Two texts are equal for a text criterion exactly when their keys are. The
-/// criteria mask (`compute_criteria_mask`) lowercases both sides and compares
-/// them with Arrow `ilike`; for non-ASCII text that is a regex, which matches
-/// character by character under Unicode simple case folding, so `ος` equals `οσ`
-/// and `k` equals the Kelvin sign. The key lowercases the same way, then puts
-/// each character as the least member of its folding class, so `criteria_match`
-/// and `EqualityCounts` compare as the mask does.
+/// Text equality criteria fold sharp S to SS as well as ignoring case.
 pub(crate) fn text_equality_key(text: &str) -> String {
-    let lowered = text.to_lowercase();
-    // An ASCII letter's class starts at its capital: `S` before `s` and `ſ`.
-    if lowered.is_ascii() {
-        return lowered.to_ascii_uppercase();
+    let folded = simple_case_key(text);
+    if folded.contains(['ß', 'ẞ']) {
+        folded.replace(['ß', 'ẞ'], "SS")
+    } else {
+        folded
     }
-    lowered.chars().map(fold_char).collect()
+}
+
+fn simple_case_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_uppercase();
+    }
+    text.to_lowercase().chars().map(fold_char).collect()
 }
 
 /// A lowered character's key: the least member of its simple folding class.
@@ -927,24 +928,11 @@ fn fold_char(ch: char) -> char {
     }
 }
 
-/// Text equality for criteria: equal keys, as the mask compares. Two ASCII
-/// texts compare as Arrow's ASCII `ilike` does; any other pair compares its
-/// lowered characters, folding only those that differ, so `k` still equals
-/// the Kelvin sign and `s` the long s. Keys map character to character, so
-/// this is `text_equality_key(a) == text_equality_key(b)` without building them.
 fn text_equal(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {
         return a.eq_ignore_ascii_case(b);
     }
-    let (a, b) = (a.to_lowercase(), b.to_lowercase());
-    let (mut a, mut b) = (a.chars(), b.chars());
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x == y || fold_char(x) == fold_char(y) => {}
-            _ => return false,
-        }
-    }
+    text_equality_key(a) == text_equality_key(b)
 }
 
 /// Wildcard criteria match text cells only: Excel never matches a number,
@@ -962,7 +950,7 @@ fn text_like_match(pattern: &str, case_insensitive: bool, v: &LiteralValue) -> b
         (pattern.to_ascii_lowercase(), s.to_ascii_lowercase())
     } else {
         // Keys map character to character, and `*`, `?` and `~` to themselves.
-        (text_equality_key(pattern), text_equality_key(s))
+        (simple_case_key(pattern), simple_case_key(s))
     };
 
     // Fast-path for anchored patterns without '?' or escape sequences
