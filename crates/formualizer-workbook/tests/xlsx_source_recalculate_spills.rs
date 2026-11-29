@@ -785,18 +785,18 @@ fn unsupported_metadata_and_structures_stay_refused() {
         "><f t=\"array\" ref=\"C2:C4\">",
     )));
     assert_anchor(&parse_sheet(&sheet_xml(&cse.bytes)), "C2", "C2:C4", None);
-    // Data tables.
+    // A data table must start at the cell carrying its descriptor.
     refused(
         recalculate_xlsx_bytes(
             &pack(&edit(
                 producer(),
                 SHEET,
                 "<f>SUM(C2#)</f>",
-                "<f t=\"dataTable\" ref=\"C9\" r1=\"B1\"/>",
+                "<f t=\"dataTable\" ref=\"C8\" r1=\"B1\"/>",
             )),
             Default::default(),
         ),
-        "data-table formula",
+        "data-table anchor is not top-left of its extent",
     );
     // Rich value metadata on a literal cell, and a cell block of an
     // unsupported metadata type.

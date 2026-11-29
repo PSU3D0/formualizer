@@ -644,22 +644,26 @@ fn workbook_partial_invalidates_caught_gap_and_dependent_caches() {
 }
 
 #[test]
-fn workbook_partial_data_table_preserves_descriptor_and_independent_result() {
+fn workbook_data_table_preserves_descriptor_and_independent_result() {
     use formualizer_workbook::SourceCalculationCoverage;
-    let input = pack(&parts(
-        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/><v>123</v></c><c r=\"C1\"><f>SUM(B1:B2)</f><v>999</v></c><c r=\"D1\"><f>2+2</f><v>0</v></c></row><row r=\"2\"><c r=\"B2\"><v>456</v></c></row>",
-    ));
-    assert!(recalculate_xlsx_bytes(&input, Default::default()).is_err());
-    let out = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
-    let xml = member(&out.bytes, SHEET);
-    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
-    assert!(xml.contains("<f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/>"));
-    assert!(
-        !xml.contains("123") && !xml.contains("456") && !xml.contains("999"),
-        "{xml}"
-    );
-    assert!(xml.contains("<c r=\"D1\"><f>2+2</f><v>4</v></c>"));
-    assert_eq!(out.caches_invalidated, 3);
+    let input = pack(&parts(concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>99</v></c><c r="C1"><f>SUM(B2:B3)</f><v>999</v></c><c r="D1"><f>2+2</f><v>0</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><f t="dataTable" ref="B2:B3" r1="A1"/><v>123</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>5</v></c><c r="B3"><v>456</v></c></row>"#,
+    )));
+    for options in [
+        XlsxRecalculateOptions::default(),
+        XlsxRecalculateOptions::workbook(),
+    ] {
+        let out = recalculate_xlsx_bytes(&input, options).unwrap();
+        let xml = member(&out.bytes, SHEET);
+        assert_eq!(out.coverage, SourceCalculationCoverage::Complete);
+        assert!(xml.contains(r#"<f t="dataTable" ref="B2:B3" r1="A1"/><v>6</v>"#));
+        assert!(xml.contains(r#"<c r="B3"><v>10</v></c>"#));
+        assert!(xml.contains(r#"<c r="C1"><f>SUM(B2:B3)</f><v>16</v></c>"#));
+        assert!(xml.contains(r#"<c r="D1"><f>2+2</f><v>4</v></c>"#));
+        assert_eq!(out.caches_invalidated, 0);
+    }
 }
 
 #[test]
@@ -683,19 +687,21 @@ fn workbook_partial_uses_executed_roots_and_published_error_totals() {
     );
     assert!(out.summary.unknown_functions.is_empty());
     assert_eq!(out.operation_diagnostics.logical_cell_reason_count, 0);
-    let input = pack(&parts(
-        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:B2\" r1=\"A1\"/><v>123</v></c><c r=\"C1\"><f>IF(B2=456,GAP_STALE(1),42)</f><v>999</v></c><c r=\"D1\"><f>1/0</f><v>0</v></c></row><row r=\"2\"><c r=\"B2\"><v>456</v></c></row>",
-    ));
+    let input = pack(&parts(concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f></c><c r="C1"><f>IF(B3=456,GAP_STALE(1),42)</f><v>999</v></c><c r="D1"><f>1/0</f><v>0</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="dataTable" ref="B2:B3" r1="A1"/><v>123</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>456</v></c></row>"#,
+    )));
     let out = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::workbook()).unwrap();
-    assert_eq!(out.coverage, SourceCalculationCoverage::Partial);
+    assert_eq!(out.coverage, SourceCalculationCoverage::Complete);
     assert_eq!(
         out.operation_diagnostics.logical_cell_reason_count, 0,
         "saved generated cache must not select GAP_STALE"
     );
-    assert_eq!(out.operation_diagnostics.source_regions, 1);
+    assert_eq!(out.operation_diagnostics.source_regions, 0);
     assert_eq!(
-        out.summary.evaluated, 2,
-        "synthetic data-table sentinel is not a source calculation"
+        out.summary.evaluated, 4,
+        "the generated data-table child is not a separate serialized formula"
     );
     assert_eq!(
         out.summary.errors, 1,

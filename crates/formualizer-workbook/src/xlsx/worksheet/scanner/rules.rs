@@ -691,22 +691,17 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     cell.has_formula = true;
                     self.open_cell.formula = FormulaState::default();
                     let kind_attribute = attrs.attribute("", "t");
-                    self.open_cell.formula.kind = match kind_attribute
-                        .as_ref()
-                        .map_or("normal", |a| &*a.value)
-                    {
-                        "normal" => "normal",
-                        "shared" => "shared",
-                        "array" => "array",
-                        "dataTable" if !STRICT || context.options.allow_data_tables => "dataTable",
-                        _ if !STRICT => "unsupported",
-                        "dataTable" => {
-                            return Err(unsupported("data-table formula", "worksheet"));
-                        }
-                        _ => {
-                            return Err(unsupported("unknown formula kind", "worksheet"));
-                        }
-                    };
+                    self.open_cell.formula.kind =
+                        match kind_attribute.as_ref().map_or("normal", |a| &*a.value) {
+                            "normal" => "normal",
+                            "shared" => "shared",
+                            "array" => "array",
+                            "dataTable" => "dataTable",
+                            _ if !STRICT => "unsupported",
+                            _ => {
+                                return Err(unsupported("unknown formula kind", "worksheet"));
+                            }
+                        };
                     self.open_cell.formula.open = span.clone();
                     self.open_cell.formula.raw_kind_span = kind_attribute
                         .as_ref()
@@ -751,21 +746,32 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                             dynamic.array_ref_span = Some(extent.span.clone());
                         }
                     } else if STRICT && self.open_cell.formula.kind == "dataTable" {
+                        if extent.is_none() {
+                            return Err(unsupported("data-table formula", "worksheet"));
+                        }
                         if self.index.is_none() {
                             *context.needs_index = true;
                             return Err(unsupported(NEEDS_INDEX, "worksheet"));
                         }
-                        let rect = SourceRect::parse(attrs.required("ref")?)?;
-                        if (rect.first_row, rect.first_col) != (cell.row, cell.col) {
-                            return Err(unsupported(
-                                "data-table anchor is not top-left of its extent",
-                                "worksheet",
-                            ));
-                        }
+                        let table = crate::xlsx::data_table::DataTable::parse(
+                            cell.row,
+                            cell.col,
+                            |name| attrs.value(name),
+                        )?;
+                        let rect = table.rect;
                         if rect.last_col > context.options.limits.max_columns {
                             return Err(unsupported("data-table width limit", "worksheet"));
                         }
-                        cell.dynamic.get_or_insert_default().data_table_ref = Some(rect);
+                        self.extent_cells = rect
+                            .cell_count()
+                            .and_then(|n| self.extent_cells.checked_add(n))
+                            .filter(|n| *n <= context.options.limits.max_cells as u64)
+                            .ok_or_else(|| {
+                                unsupported("data-table extent cell limit", "worksheet")
+                            })?;
+                        self.max_row = self.max_row.max(rect.last_row);
+                        self.max_col = self.max_col.max(rect.last_col);
+                        cell.dynamic.get_or_insert_default().data_table = Some(table);
                     } else if STRICT && extent.is_some() && self.open_cell.formula.kind != "shared"
                     {
                         return Err(unsupported("non-shared formula extent", "worksheet"));
@@ -938,18 +944,24 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 None
             };
             if STRICT {
+                if self.open_cell.formula.kind == "dataTable"
+                    && !self.open_cell.formula.text.trim().is_empty()
+                {
+                    return Err(unsupported("data-table formula contains text", "worksheet"));
+                }
                 cell.dynamic_anchor_extent(&self.open_cell.formula)?;
             }
             if STRICT
                 && cell.has_formula
+                && matches!(self.open_cell.formula.kind, "array" | "dataTable")
                 && let Some(dynamic) = &cell.dynamic
             {
                 // Do not resolve metadata or check overlap/ownership here.
                 if let Some(extent) = dynamic.array_ref {
                     self.generated_arrays.observe(extent);
                 }
-                if let Some(extent) = dynamic.data_table_ref {
-                    self.generated_data_tables.observe(extent);
+                if let Some(table) = &dynamic.data_table {
+                    self.generated_data_tables.observe(table.rect);
                 }
             }
             if let Some(index) = self.index.as_mut() {

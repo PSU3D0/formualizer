@@ -2371,6 +2371,11 @@ impl<'a> Interpreter<'a> {
                     ExcelError::new(ExcelErrorKind::Value).with_message("Missing function args")
                 })?;
                 let name = data_store.resolve_ast_string(*name_id);
+                if name == "_FZ_XLSX_DATA_TABLE" {
+                    return self.eval_what_if_table(args, |arg| {
+                        self.evaluate_arena_ast_as_reference(*arg, data_store, sheet_registry)
+                    });
+                }
                 if name == CALL_NODE_NAME {
                     let (callee, args) = args.split_first().ok_or_else(ExcelError::new_value)?;
                     let callee =
@@ -2950,12 +2955,40 @@ impl<'a> Interpreter<'a> {
         self.apply_binary_op_calc(op, left_calc, right_calc)
     }
 
+    fn eval_what_if_table<T>(
+        &self,
+        args: &[T],
+        reference: impl Fn(&T) -> Result<ReferenceType, ExcelError>,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        // The final eight arguments on an anchor preserve source attributes
+        // for XLSX export. They are constant metadata, never scenario inputs.
+        let args = match args.len() {
+            3 | 5 => args,
+            11 | 13 => &args[..args.len() - 8],
+            _ => return Err(ExcelError::new_ref()),
+        };
+        let header = reference(&args[0]).map_err(|_| ExcelError::new_ref())?;
+        let inputs = args[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| Ok((reference(&pair[0])?, reference(&pair[1])?)))
+            .collect::<Result<smallvec::SmallVec<[_; 2]>, ExcelError>>()
+            .map_err(|_| ExcelError::new_ref())?;
+        self.context
+            .evaluate_what_if_table(self.current_sheet, &header, &inputs)
+            .map(crate::traits::CalcValue::Scalar)
+    }
+
     /* ===================  function calls  =================== */
     fn eval_function_to_calc(
         &self,
         name: &str,
         args: &[ASTNode],
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if name == "_FZ_XLSX_DATA_TABLE" {
+            return self.eval_what_if_table(args, |arg| self.evaluate_ast_as_reference(arg));
+        }
         if let Some(fun) = self.ast_function(name) {
             let handles: smallvec::SmallVec<[ArgumentHandle; 4]> =
                 args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
