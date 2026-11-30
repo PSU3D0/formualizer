@@ -1270,6 +1270,29 @@ fn every_lambda_call_is_a_stop_check() {
     }
 }
 
+/// `text` with its data-table calls named as the XLSX loader names them.
+fn loader_ast(text: &str) -> formualizer_parse::ASTNode {
+    use formualizer_parse::parser::ASTNodeType;
+    fn rename(node: &mut formualizer_parse::ASTNode) {
+        match &mut node.node_type {
+            ASTNodeType::Function { name, args } => {
+                if name == "_FZ_XLSX_DATA_TABLE" {
+                    *name = crate::engine::arena::ast::XLSX_DATA_TABLE_NODE_NAME.to_owned();
+                }
+                args.iter_mut().for_each(rename);
+            }
+            ASTNodeType::BinaryOp { left, right, .. } => {
+                rename(left);
+                rename(right);
+            }
+            _ => {}
+        }
+    }
+    let mut ast = parse(text).unwrap();
+    rename(&mut ast);
+    ast
+}
+
 #[test]
 fn per_call_work_is_counted_the_same_with_or_without_a_work_budget() {
     // Without a work budget the per-call charges are batched; what is left
@@ -1359,6 +1382,7 @@ fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
 
     // Enabled, a table whose header is its own cell is circular at once: two
     // calls used to start 2^32 trials before the depth limit ended them.
+    // Only calls the loader built evaluate, so build them as it does.
     let mut engine = engine_with(deadline(Duration::from_secs(60)), "=B1+1");
     engine.enable_what_if_tables();
     engine
@@ -1366,7 +1390,7 @@ fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
             "Sheet1",
             1,
             2,
-            parse("=_FZ_XLSX_DATA_TABLE(A1,C1,D1)+_FZ_XLSX_DATA_TABLE(A1,C1,D1)").unwrap(),
+            loader_ast("=_FZ_XLSX_DATA_TABLE(A1,C1,D1)+_FZ_XLSX_DATA_TABLE(A1,C1,D1)"),
         )
         .unwrap();
     let started = Instant::now();
@@ -1382,10 +1406,10 @@ fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
 
     // A table that reads another cell still evaluates: B1 is `2*D1` with D1
     // taking C1's value.
-    let mut engine = engine_with(
-        EvaluationBudgets::default(),
-        "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)",
-    );
+    let mut engine = Engine::new(TestWorkbook::default(), EvalConfig::default());
+    engine
+        .set_cell_formula("Sheet1", 1, 1, loader_ast("=_FZ_XLSX_DATA_TABLE(B1,C1,D1)"))
+        .unwrap();
     engine.enable_what_if_tables();
     engine
         .set_cell_formula("Sheet1", 1, 2, parse("=2*D1").unwrap())

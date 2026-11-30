@@ -551,9 +551,16 @@ fn table_formula_attributes(
     col: u32,
     formula: &str,
 ) -> Option<Vec<String>> {
-    use crate::xlsx::data_table::ATTRIBUTES;
+    use crate::xlsx::data_table::{ATTRIBUTES, FUNCTION};
 
-    let args = table_call_args(formula)?;
+    // Decided from the stored call, never from formula text: typed, staged or
+    // refused text that shows the same call is an ordinary formula. The text
+    // is a cheap filter, since every data-table call shows as `FUNCTION`.
+    formula
+        .trim_start_matches('=')
+        .strip_prefix(FUNCTION)?
+        .strip_prefix('(')?;
+    let args = table_call_args(workbook, sheet, row, col)?;
     if matches!(args.len(), 3 | 5) {
         return Some(Vec::new());
     }
@@ -576,16 +583,16 @@ fn table_formula_attributes(
     )
 }
 
-/// The arguments of a root data-table call.
+/// The arguments of the data-table call a loader stored at the cell.
 #[cfg(feature = "xlsx-recalc")]
-fn table_call_args(formula: &str) -> Option<Vec<formualizer_parse::ASTNode>> {
-    use crate::xlsx::data_table::FUNCTION;
-    use formualizer_parse::parser::{ASTNodeType, parse};
-
-    let body = formula.trim_start_matches('=');
-    body.strip_prefix(FUNCTION)?.strip_prefix('(')?;
-    match parse(format!("={body}")).ok()?.node_type {
-        ASTNodeType::Function { args, .. } => Some(args),
+fn table_call_args(
+    workbook: &Workbook,
+    sheet: &str,
+    row: u32,
+    col: u32,
+) -> Option<Vec<formualizer_parse::ASTNode>> {
+    match workbook.stored_data_table_call(sheet, row, col)?.node_type {
+        formualizer_parse::parser::ASTNodeType::Function { args, .. } => Some(args),
         _ => None,
     }
 }
@@ -652,9 +659,7 @@ fn moved_table_attributes(
             if (r, c) == (row, col) {
                 continue;
             }
-            let member = workbook
-                .get_formula(sheet, r, c)
-                .and_then(|text| table_call_args(&text))
+            let member = table_call_args(workbook, sheet, r, c)
                 .filter(|args| matches!(args.len(), 3 | 5))?;
             if table_corner(&member)? != corner {
                 return None;

@@ -5,9 +5,19 @@ use super::worksheet::SourceRect;
 use crate::error::{IoError, col_to_a1};
 use formualizer_eval::engine::{CancelToken, Engine, SourceCoord};
 use formualizer_eval::traits::EvaluationContext;
-use formualizer_parse::parser::{ReferenceType, parse};
+use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType, parse};
 
+/// Function name of the generated formula text, and the name a data-table
+/// call is shown under (`get_formula`, `FORMULATEXT`). The text only carries
+/// the arguments: [`DataTable::ast`] renames the call to [`NODE_NAME`] before
+/// the engine sees it, so typing this name evaluates nothing (`#NAME?`).
+/// Writing a data-table cell's own shown formula back to that cell keeps the
+/// internal call (the engine's `rearm_xlsx_data_table_writeback`).
 pub(crate) const FUNCTION: &str = "_FZ_XLSX_DATA_TABLE";
+/// The engine's data-table node name (`XLSX_DATA_TABLE_NODE_NAME` in
+/// `formualizer-eval`). It starts with `#`, which no function name produced
+/// by the parser does, so only the loader can build such a call.
+pub(crate) const NODE_NAME: &str = "#XLSX_DATA_TABLE";
 pub(crate) const ATTRIBUTES: [&str; 8] = ["ref", "dt2D", "dtr", "r1", "r2", "del1", "del2", "ca"];
 
 #[derive(Clone, Debug)]
@@ -93,6 +103,19 @@ impl DataTable {
         format!("={FUNCTION}({args})")
     }
 
+    /// The formula of the result cell at `row`, `col`, as the engine stores it.
+    fn ast(&self, row: u32, col: u32) -> Result<ASTNode, IoError> {
+        let mut ast = parse(self.text(row, col))
+            .map_err(|error| IoError::from_backend("xlsx-data-table", error))?;
+        match &mut ast.node_type {
+            ASTNodeType::Function { name, .. } if name == FUNCTION => {
+                *name = NODE_NAME.to_owned();
+                Ok(ast)
+            }
+            _ => Err(unsupported("data-table formula", "worksheet")),
+        }
+    }
+
     pub(crate) fn anchor_record(&self, sequence: u64) -> OwnedSpoolFormulaRecord {
         let SourceRect {
             first_row: row,
@@ -110,47 +133,68 @@ impl DataTable {
     }
 }
 
+/// Whether `ast` is a loader-built data-table call.
+pub(crate) fn is_call(ast: &ASTNode) -> bool {
+    matches!(&ast.node_type, ASTNodeType::Function { name, .. } if name == NODE_NAME)
+}
+
+/// `ast` as it is shown: a data-table call takes the [`FUNCTION`] name,
+/// which parses. Other formulas are unchanged.
+pub(crate) fn display_ast(mut ast: ASTNode) -> ASTNode {
+    if let ASTNodeType::Function { name, .. } = &mut ast.node_type
+        && name == NODE_NAME
+    {
+        FUNCTION.clone_into(name);
+    }
+    ast
+}
+
 fn is_true(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true"))
 }
 
-/// Source anchors travel through the regular formula stream in source order.
-/// Create the other result cells after the stream so empty cache slots are
-/// covered too, without inserting out-of-order records into shared replay.
+/// Source anchors travel through the regular formula stream in source order,
+/// as text that evaluates to `#NAME?`. After the stream, set every result
+/// cell, the anchor included, to its data-table call. Creating the other
+/// cells here covers empty cache slots too, without inserting out-of-order
+/// records into shared replay.
 pub(crate) fn install_members<R: EvaluationContext>(
     engine: &mut Engine<R>,
     sheet: &str,
     tables: impl IntoIterator<Item = DataTable>,
     cancel: &Option<CancelToken>,
 ) -> Result<(), IoError> {
-    let mut tables = tables.into_iter().peekable();
-    if tables.peek().is_none() {
-        return Ok(());
-    }
-    // The anchors arrived as ordinary formula text. Their function is
-    // internal, and evaluates only in a workbook a loader enabled it for.
-    engine.enable_what_if_tables();
-    let tables: Vec<_> = tables
-        .filter(|table| table.rect.cell_count() != Some(1))
-        .collect();
+    let tables: Vec<_> = tables.into_iter().collect();
     if tables.is_empty() {
         return Ok(());
     }
+    // Only the calls installed below evaluate as data tables, and only in a
+    // workbook a loader enabled them for.
+    engine.enable_what_if_tables();
     if engine.has_staged_formulas() {
         engine.build_graph_all()?;
     }
+    // Anchors already hold a formula vertex; never take the new-cell shortcut.
+    let assume_new = engine.first_load_assume_new();
+    engine.set_first_load_assume_new(false);
+    let installed = install_tables(engine, sheet, tables, cancel);
+    engine.set_first_load_assume_new(assume_new);
+    installed
+}
+
+fn install_tables<R: EvaluationContext>(
+    engine: &mut Engine<R>,
+    sheet: &str,
+    tables: Vec<DataTable>,
+    cancel: &Option<CancelToken>,
+) -> Result<(), IoError> {
     let mut batch = Vec::new();
     for table in tables {
         let rect = table.rect;
         for row in rect.first_row..=rect.last_row {
             for col in rect.first_col..=rect.last_col {
-                if (row, col) == (rect.first_row, rect.first_col) {
-                    continue;
-                }
                 checkpoint(cancel)?;
-                let ast = parse(table.text(row, col))
-                    .map_err(|error| IoError::from_backend("xlsx-data-table", error))?;
-                batch.push((row, col, ast));
+                batch.push((row, col, table.ast(row, col)?));
                 if batch.len() == 1024 {
                     engine.bulk_set_formulas(sheet, batch.drain(..))?;
                 }

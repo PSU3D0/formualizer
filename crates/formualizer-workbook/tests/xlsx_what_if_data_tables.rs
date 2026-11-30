@@ -494,8 +494,9 @@ fn issue_684_the_data_table_function_is_internal_until_a_table_is_loaded() {
         assert!(is_name(&value), "{value:?}");
     }
 
-    // In a workbook with a table, a formula that names its own cell as the
-    // header is circular at once. Two calls used to start 2^32 trials.
+    // In a workbook with a table, typed text is still not a data table: only
+    // the cells the loader installed evaluate (#TBD, draft 48). Two calls on
+    // their own cell used to start 2^32 trials.
     let bytes = pack(&without_metadata(package(
         "A1:D3",
         concat!(
@@ -524,6 +525,243 @@ fn issue_684_the_data_table_function_is_internal_until_a_table_is_loaded() {
     assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
     assert!(matches!(
         wb.get_value("Sheet1", 7, 1),
-        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Circ
+        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Name
     ));
+}
+
+fn is_name_error(value: &LiteralValue) -> bool {
+    matches!(value, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Name)
+}
+
+/// One-cell column table at C3 (r1=A1) and a 2x2 column table at E3:F4
+/// (r1=A1) with model cells C2, E2 and F2.
+fn two_tables() -> Vec<u8> {
+    pack(&without_metadata(package(
+        "A1:H6",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>2*A1</f><v>99</v></c><c r="E2"><f>A1*10</f></c><c r="F2"><f>A1*100</f></c></row>"#,
+            r#"<row r="3"><c r="B3"><v>3</v></c><c r="C3"><f t="dataTable" ref="C3" r1="A1"/><v>99</v></c><c r="D3"><f>C3</f><v>99</v></c>"#,
+            r#"<c r="E3"><f t="dataTable" ref="E3:F4" dt2D="0" dtr="0" r1="A1"/><v>99</v></c><c r="F3"><v>99</v></c></row>"#,
+            r#"<row r="4"><c r="D4"><v>4</v></c><c r="E4"><v>99</v></c><c r="F4"><v>99</v></c></row>"#,
+        ),
+        "",
+    )))
+}
+
+fn formula(wb: &Workbook, cell: &str) -> String {
+    let (row, col, _, _) = parse_a1_1based(cell).unwrap();
+    wb.get_formula("Sheet1", row, col).unwrap()
+}
+
+/// A data-table cell's `get_formula` text parses, and writing it back to the
+/// same cell keeps the data table (in the workbook and in the export). The
+/// same text copied to another cell is an ordinary `#NAME?` formula, and the
+/// export opens (#TBD, drafts 47 and 48).
+#[test]
+fn data_table_formula_text_round_trips() {
+    let mut logged = WorkbookConfig::interactive();
+    logged.enable_changelog = true;
+    for config in [
+        WorkbookConfig::interactive(),
+        WorkbookConfig::ephemeral(),
+        logged,
+    ] {
+        let changelog = config.enable_changelog;
+        let mut wb = open(&two_tables(), config);
+        assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
+        let shown = [formula(&wb, "C3"), formula(&wb, "E3"), formula(&wb, "F3")];
+        for text in &shown {
+            assert!(text.starts_with("=_FZ_XLSX_DATA_TABLE("), "{text}");
+            formualizer_parse::parser::parse(text).unwrap();
+        }
+
+        wb.set_formula("Sheet1", 3, 3, &shown[0]).unwrap();
+        wb.set_formulas("Sheet1", 3, 5, &[vec![shown[1].clone(), shown[2].clone()]])
+            .unwrap();
+        wb.set_formula("Sheet1", 1, 8, &shown[0]).unwrap();
+        let f4 = formula(&wb, "F4");
+        let cell = |text: &str| formualizer_workbook::CellData {
+            value: None,
+            formula: Some(text.to_owned()),
+            style: None,
+        };
+        wb.write_range(
+            "Sheet1",
+            (4, 5),
+            [((4, 5), cell(&formula(&wb, "E4"))), ((4, 6), cell(&f4))].into(),
+        )
+        .unwrap();
+        wb.action("write back", |action| {
+            action.set_formula("Sheet1", 4, 6, &f4)
+        })
+        .unwrap();
+        assert_eq!(formula(&wb, "C3"), shown[0]);
+        assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
+        assert_eq!(evaluate(&mut wb, "E3"), LiteralValue::Number(60.0));
+        assert_eq!(evaluate(&mut wb, "F3"), LiteralValue::Number(600.0));
+        assert_eq!(evaluate(&mut wb, "E4"), LiteralValue::Number(40.0));
+        assert_eq!(evaluate(&mut wb, "F4"), LiteralValue::Number(400.0));
+        let other = evaluate(&mut wb, "H1");
+        assert!(is_name_error(&other), "H1: {other:?}");
+        if changelog {
+            // Undo and redo of the write-back keep the data table too.
+            wb.undo().unwrap();
+            wb.undo().unwrap();
+            assert_eq!(evaluate(&mut wb, "F4"), LiteralValue::Number(400.0));
+            wb.redo().unwrap();
+            wb.redo().unwrap();
+            assert_eq!(evaluate(&mut wb, "F4"), LiteralValue::Number(400.0));
+            assert_eq!(evaluate(&mut wb, "E3"), LiteralValue::Number(60.0));
+            assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
+        }
+
+        let exported = wb.to_xlsx_bytes().unwrap();
+        let xml = sheet_xml(&exported);
+        assert_eq!(xml.matches(r#"t="dataTable""#).count(), 2, "{xml}");
+        assert!(!xml.contains("#ERROR!") && !xml.contains("#XLSX"), "{xml}");
+        let sheet = parse_sheet(&xml);
+        assert!(sheet.cell("H1").formula.starts_with("_FZ_XLSX_DATA_TABLE("));
+        assert!(
+            sheet
+                .cell("H1")
+                .f
+                .as_ref()
+                .is_none_or(|f| !f.contains_key("t"))
+        );
+
+        let mut reopened = open(&exported, WorkbookConfig::interactive());
+        reopened
+            .set_value("Sheet1", 3, 2, LiteralValue::Number(5.0))
+            .unwrap();
+        assert_eq!(evaluate(&mut reopened, "C3"), LiteralValue::Number(10.0));
+        assert_eq!(evaluate(&mut reopened, "E3"), LiteralValue::Number(100.0));
+        let other = evaluate(&mut reopened, "H1");
+        assert!(is_name_error(&other), "reopened H1: {other:?}");
+    }
+}
+
+/// The writer decides from the stored call, not from formula text (#TBD,
+/// draft 47). Typed call-shaped text, staged or built, in a workbook with or
+/// without a table, is written as the ordinary formula it is, so it is
+/// `#NAME?` after reload as it was before.
+#[test]
+fn typed_call_text_is_not_exported_as_a_data_table() {
+    let anchor = r#"=_FZ_XLSX_DATA_TABLE($C$2,$B$3,A1,"C3","","","A1","","","","")"#;
+    let member = "=_FZ_XLSX_DATA_TABLE($C$2,$B$3,A1)";
+    let model = |wb: &mut Workbook| {
+        wb.set_value("Sheet1", 1, 1, LiteralValue::Number(1.0))
+            .unwrap();
+        wb.set_formula("Sheet1", 2, 3, "=2*A1").unwrap();
+        wb.set_value("Sheet1", 3, 2, LiteralValue::Number(3.0))
+            .unwrap();
+    };
+    for config in [WorkbookConfig::interactive(), WorkbookConfig::ephemeral()] {
+        for evaluate_first in [false, true] {
+            // No table: the typed anchor at C3 and a member-shaped call at D5.
+            let mut wb = Workbook::new_with_config(config.clone());
+            wb.add_sheet("Sheet1").unwrap();
+            model(&mut wb);
+            wb.set_formula("Sheet1", 3, 3, anchor).unwrap();
+            wb.set_formula("Sheet1", 5, 4, member).unwrap();
+            // A table workbook: the same texts next to a loaded table.
+            let mut with_table = open(&two_tables(), config.clone());
+            with_table.set_formula("Sheet1", 8, 3, anchor).unwrap();
+            with_table.set_formula("Sheet1", 9, 4, member).unwrap();
+            for (wb, cells, tables) in [
+                (&mut wb, ["C3", "D5"], 0),
+                (&mut with_table, ["C8", "D9"], 2),
+            ] {
+                if evaluate_first {
+                    wb.evaluate_all().unwrap();
+                }
+                let exported = wb.to_xlsx_bytes().unwrap();
+                let xml = sheet_xml(&exported);
+                assert_eq!(xml.matches(r#"t="dataTable""#).count(), tables, "{xml}");
+                let sheet = parse_sheet(&xml);
+                for cell in cells {
+                    assert!(
+                        sheet.cell(cell).formula.starts_with("_FZ_XLSX_DATA_TABLE("),
+                        "{cell}: {xml}"
+                    );
+                }
+                let mut reopened = open(&exported, WorkbookConfig::interactive());
+                for cell in cells {
+                    let value = evaluate(&mut reopened, cell);
+                    assert!(is_name_error(&value), "reopened {cell}: {value:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A typed call is `#NAME?` in a workbook that loaded a data table too, and
+/// only the loaded cells evaluate as tables (#TBD, draft 48). A chain of typed
+/// calls that each call the previous cell twice used to start 2^n trials.
+#[test]
+fn typed_call_is_name_error_in_a_workbook_with_a_table() {
+    for mut config in [WorkbookConfig::interactive(), WorkbookConfig::ephemeral()] {
+        config.eval.evaluation_budgets.deadline.max_elapsed =
+            Some(std::time::Duration::from_secs(10));
+        let mut wb = open(&two_tables(), config);
+        wb.set_value("Sheet1", 3, 8, LiteralValue::Number(100.0))
+            .unwrap();
+        wb.set_formula("Sheet1", 2, 8, "=_FZ_XLSX_DATA_TABLE(C2,H3,A1)")
+            .unwrap();
+        wb.set_formula("Sheet1", 1, 10, "=2*A1").unwrap();
+        for row in 2..=24 {
+            let previous = row - 1;
+            wb.set_formula(
+                "Sheet1",
+                row,
+                10,
+                &format!(
+                    "=_FZ_XLSX_DATA_TABLE(J{previous},B3,A1)+_FZ_XLSX_DATA_TABLE(J{previous},B3,A1)"
+                ),
+            )
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let result = wb.evaluate_all();
+        assert!(
+            result.is_ok() && started.elapsed() < std::time::Duration::from_secs(5),
+            "ran {:?}: {result:?}",
+            started.elapsed()
+        );
+        for cell in ["H2", "J2", "J24"] {
+            let value = evaluate(&mut wb, cell);
+            assert!(is_name_error(&value), "{cell}: {value:?}");
+        }
+        assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
+        assert_eq!(evaluate(&mut wb, "F4"), LiteralValue::Number(400.0));
+        assert_eq!(evaluate(&mut wb, "J1"), LiteralValue::Number(2.0));
+    }
+}
+
+/// Regression guard (passes before and after): a loaded table whose model
+/// reads its own results is still `#CIRC!` at once (#693's check), now that
+/// only loaded cells evaluate as tables.
+#[test]
+fn loaded_table_reading_its_own_results_is_still_circ() {
+    let bytes = pack(&without_metadata(package(
+        "A1:C4",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>A1+SUM(C3:C4)+SUM(C3:C4)</f><v>0</v></c></row>"#,
+            r#"<row r="3"><c r="B3"><v>3</v></c><c r="C3"><f t="dataTable" ref="C3:C4" r1="A1"/><v>0</v></c></row>"#,
+            r#"<row r="4"><c r="B4"><v>4</v></c><c r="C4"><v>0</v></c></row>"#,
+        ),
+        "",
+    )));
+    let mut wb = open(&bytes, WorkbookConfig::interactive());
+    let started = std::time::Instant::now();
+    wb.evaluate_all().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    for cell in ["C3", "C4"] {
+        let value = evaluate(&mut wb, cell);
+        assert!(
+            matches!(&value, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Circ),
+            "{cell}: {value:?}"
+        );
+    }
 }
