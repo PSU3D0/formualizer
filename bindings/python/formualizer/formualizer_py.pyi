@@ -44,6 +44,7 @@ __all__ = [
     "Sheet",
     "SheetPortSession",
     "SlowUnitReport",
+    "SourceRecalcView",
     "SpillRole",
     "SpillRoleKind",
     "Staleness",
@@ -1348,6 +1349,24 @@ class SlowUnitReport:
     def elapsed_ms(self) -> builtins.float: ...
 
 @typing.final
+class SourceRecalcView:
+    r"""
+    The first evaluation's values, readable only while `decide` runs.
+    """
+    def value(self, sheet: builtins.str, row: builtins.int, col: builtins.int) -> typing.Optional[typing.Any]:
+        r"""
+        A cell's value (one-based row and column); `None` for a missing sheet.
+        """
+    def name(self, name: builtins.str) -> typing.Optional[typing.Any]:
+        r"""
+        The value of the single cell a workbook-scoped name refers to.
+        """
+    def sheets(self) -> builtins.list[builtins.str]:
+        r"""
+        Worksheet names in workbook order.
+        """
+
+@typing.final
 class SpillRole:
     @property
     def kind(self) -> SpillRoleKind: ...
@@ -2526,7 +2545,7 @@ def recalculate_xlsx_bytes(data: bytes, *, error_location_limit: typing.Optional
     it; ``"refuse"`` raises ``OSError`` instead when any formula reads one.
     """
 
-def recalculate_xlsx_file(path: builtins.str, output: typing.Optional[builtins.str] = None, *, error_location_limit: typing.Optional[builtins.int] = None, rng_seed: typing.Optional[builtins.int] = None, deterministic_timestamp_utc: typing.Optional[datetime.datetime] = None, deterministic_timezone: typing.Optional[typing.Any] = None, external_links: builtins.str = 'cached', profile: builtins.str = 'strict', calculation: SourceCalculationPolicy | None = None, require_complete: builtins.bool = False, limits: SourceRecalculateLimits | None = None, physical_telemetry: builtins.bool = False) -> SourceRecalculateResult:
+def recalculate_xlsx_file(path: builtins.str, output: typing.Optional[builtins.str] = None, *, error_location_limit: typing.Optional[builtins.int] = None, rng_seed: typing.Optional[builtins.int] = None, deterministic_timestamp_utc: typing.Optional[datetime.datetime] = None, deterministic_timezone: typing.Optional[typing.Any] = None, external_links: builtins.str = 'cached', profile: builtins.str = 'strict', calculation: SourceCalculationPolicy | None = None, require_complete: builtins.bool = False, limits: SourceRecalculateLimits | None = None, physical_telemetry: builtins.bool = False, decide: typing.Optional[typing.Any] = None, legacy_formulas: builtins.str = 'calc_chain') -> SourceRecalculateResult:
     r"""
     Recalculate XLSX formula caches from a path using atomic output replacement.
     Returns the same dictionary as ``recalculate_xlsx_bytes``.

@@ -69,13 +69,14 @@ pub use backends::{CalamineAdapter, XlsxPathSource};
 #[cfg(any(feature = "umya", feature = "umya3"))]
 pub use backends::{FormulaCacheUpdate, FormulaCacheUpdateRef};
 pub use builtins::{ensure_builtins_loaded, register_function_dynamic, try_load_builtins};
-#[cfg(all(feature = "xlsx-recalc", not(target_arch = "wasm32")))]
-pub use cache_recalculate::recalculate_xlsx_file;
 #[cfg(feature = "xlsx-recalc")]
 pub use cache_recalculate::{
-    ExternalLinkPolicy, LegacyFormulaEvidence, XlsxRecalculateLimits, XlsxRecalculateOptions,
-    XlsxRecalculateProfile, XlsxRecalculateResult, recalculate_xlsx_bytes,
+    DecideEdits, ExternalLinkPolicy, LegacyFormulaEvidence, XlsxCellContent, XlsxCellEdit,
+    XlsxRecalcView, XlsxRecalculateLimits, XlsxRecalculateOptions, XlsxRecalculateProfile,
+    XlsxRecalculateResult, recalculate_xlsx_bytes, recalculate_xlsx_bytes_with_edits,
 };
+#[cfg(all(feature = "xlsx-recalc", not(target_arch = "wasm32")))]
+pub use cache_recalculate::{recalculate_xlsx_file, recalculate_xlsx_file_with_edits};
 pub use error::{CalculationDeferredReason, IoError, with_cell_context};
 #[cfg(any(feature = "umya", feature = "xlsx-recalc"))]
 pub use recalculate::{
