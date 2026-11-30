@@ -449,6 +449,23 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// A handle for the same argument expression whose value is fixed to
+    /// `value`: one element of an argument an elementwise call is lifted over.
+    /// Reference-aware accessors still see the written expression.
+    pub(crate) fn with_fixed_value(
+        &self,
+        value: Result<CalcValue<'b>, ExcelError>,
+    ) -> ArgumentHandle<'a, 'b> {
+        let handle = ArgumentHandle {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        };
+        let _ = handle.cached_value.set(value.map(MemoizedValue::new));
+        handle
+    }
+
     pub(crate) fn duplicate(&self) -> Self {
         Self {
             expr: self.expr,
