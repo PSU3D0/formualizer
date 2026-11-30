@@ -3840,9 +3840,9 @@ pub struct TakeFn;
 ///
 /// # Remarks
 /// - Positive counts take from the start; negative counts take from the end.
-/// - `rows` is required; `columns` is optional.
+/// - Provide at least one row or column count.
 /// - Absolute counts larger than the source dimension return `#VALUE!`.
-/// - Empty selections return an empty spill.
+/// - Empty selections return `#CALC!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -3949,9 +3949,7 @@ impl Function for TakeFn {
         };
         let (rows, cols) = view.dims();
         if rows == 0 || cols == 0 {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         let height = rows as i64;
@@ -3964,12 +3962,16 @@ impl Function for TakeFn {
                 _ => 0,
             })
         };
-        let take_rows = num(&args[1])?;
-        let take_cols = if args.len() >= 3 {
-            Some(num(&args[2])?)
+        let take_rows = if args[1].is_omitted() {
+            height
         } else {
-            None
+            num(&args[1])?
         };
+        let take_cols = args
+            .get(2)
+            .filter(|arg| !arg.is_omitted())
+            .map(num)
+            .transpose()?;
 
         if take_rows.unsigned_abs() > height.unsigned_abs() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -3999,9 +4001,7 @@ impl Function for TakeFn {
         };
 
         if row_start >= row_end || col_start >= col_end {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         if let Some(e) = view.shape_materialization_error(row_end - row_start, col_end - col_start)
@@ -4032,7 +4032,7 @@ pub struct DropFn;
 /// # Remarks
 /// - Positive counts drop from the start; negative counts drop from the end.
 /// - `rows` is required; `columns` is optional.
-/// - Dropping all rows or columns yields an empty spill.
+/// - Dropping all rows or columns returns `#CALC!`.
 /// - Invalid source references propagate errors.
 ///
 /// # Examples
@@ -4065,7 +4065,7 @@ pub struct DropFn;
 ///   - q: "What does a negative drop count mean?"
 ///     a: "Negative counts drop from the end, so DROP(array,0,-1) removes the last column and keeps the leading columns."
 ///   - q: "What if DROP removes every row or column?"
-///     a: "The result is an empty spill rather than an error when all rows or all columns are removed."
+///     a: "DROP returns #CALC! when no rows or columns remain."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: DROP
@@ -4137,9 +4137,7 @@ impl Function for DropFn {
         };
         let (rows, cols) = view.dims();
         if rows == 0 || cols == 0 {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         let height = rows as i64;
@@ -4160,14 +4158,14 @@ impl Function for DropFn {
         };
 
         let (row_start, row_end) = if drop_rows >= 0 {
-            ((drop_rows as usize).min(height as usize), height as usize)
+            (drop_rows.min(height) as usize, height as usize)
         } else {
             (0usize, (height + drop_rows).max(0) as usize)
         };
 
         let (col_start, col_end) = if let Some(dc) = drop_cols {
             if dc >= 0 {
-                ((dc as usize).min(width as usize), width as usize)
+                (dc.min(width) as usize, width as usize)
             } else {
                 (0usize, (width + dc).max(0) as usize)
             }
@@ -4176,9 +4174,7 @@ impl Function for DropFn {
         };
 
         if row_start >= row_end || col_start >= col_end {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         if let Some(e) = view.shape_materialization_error(row_end - row_start, col_end - col_start)

@@ -8922,7 +8922,7 @@
     "shortSummary": "Removes rows and optional columns from the start or end of an array.",
     "signature": "=DROP(array, rows, [columns])",
     "typeName": "DropFn",
-    "uniqueShare": 0.6612903225806451,
+    "uniqueShare": 0.6666666666666666,
     "variadic": false
   },
   "lookup/expand": {
@@ -10081,7 +10081,7 @@
     "shortSummary": "Returns a subset from the start or end of rows and optional columns.",
     "signature": "=TAKE(array, rows, [columns])",
     "typeName": "TakeFn",
-    "uniqueShare": 0.6632124352331606,
+    "uniqueShare": 0.694300518134715,
     "variadic": false
   },
   "lookup/tocol": {
@@ -10382,7 +10382,7 @@
     "shortSummary": "Looks up a value in the first column of a table and returns a value from another column.",
     "signature": "=VLOOKUP(lookup_value, table_array, col_index_num, [range_lookup])",
     "typeName": "VLookupFn",
-    "uniqueShare": 0.6112956810631229,
+    "uniqueShare": 0.6163934426229508,
     "variadic": false
   },
   "lookup/vstack": {
@@ -14742,7 +14742,7 @@
     "variadic": false
   },
   "reference-fns/index-fn": {
-    "argSchema": "array{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; row_num{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; column_num{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "array{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; row_num{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; column_num{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; area_num{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -14785,6 +14785,20 @@
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "area_num",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
@@ -14793,15 +14807,15 @@
     ],
     "category": "reference_fns",
     "implementationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
-    "maxArgs": 3,
+    "maxArgs": 4,
     "minArgs": 2,
     "name": "INDEX",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
     "shortSummary": "Returns the value or reference at a 1-based row and column within an array or range.",
-    "signature": "=INDEX(array, row_num, [column_num])",
+    "signature": "=INDEX(array, row_num, [column_num], [area_num])",
     "typeName": "IndexFn",
-    "uniqueShare": 0.7888563049853372,
+    "uniqueShare": 0.8061797752808989,
     "variadic": false
   },
   "reference-fns/indirect": {
@@ -14853,7 +14867,7 @@
     "shortSummary": "Converts text into a reference and returns the referenced value or range.",
     "signature": "=INDIRECT(ref_text, [a1])",
     "typeName": "IndirectFn",
-    "uniqueShare": 0.6790697674418604,
+    "uniqueShare": 0.6915887850467289,
     "variadic": false
   },
   "reference-fns/offset": {
@@ -14946,7 +14960,7 @@
     "shortSummary": "Returns a reference shifted from a starting reference by rows and columns.",
     "signature": "=OFFSET(reference, rows, cols, [height], [width])",
     "typeName": "OffsetFn",
-    "uniqueShare": 0.7427536231884058,
+    "uniqueShare": 0.7320754716981132,
     "variadic": false
   },
   "reference-fns/single": {

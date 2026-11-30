@@ -15,10 +15,12 @@
 //!   TODO(excel-nuance): refine boolean/text/number coercion differences.
 
 use super::lookup_utils::{SearchedVector, cmp_for_lookup, find_exact_index};
-use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::args::{
+    ArgSchema, CoercionPolicy, ShapeKind, ValidationOptions, validate_and_prepare_inline,
+};
 use crate::engine::{DateSystem, lookup_index_cache::LookupAxis};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::ArgKind;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
@@ -122,6 +124,40 @@ fn binary_search_searched(
     } else {
         None
     }
+}
+
+/// Preserve lookup-value errors ahead of validation errors in the optional
+/// match mode or return index.
+fn dispatch_lookup<'a, 'b>(
+    function: &dyn Function,
+    args: &[ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let schema = function.arg_schema();
+    let min_args = function.min_args();
+    if (min_args..=schema.len()).contains(&args.len()) {
+        let scalar = match args[0].value()? {
+            CalcValue::Range(view) => view.as_1x1(),
+            CalcValue::Scalar(value) | CalcValue::AnnotatedScalar(value, _) => Some(value),
+            CalcValue::Callable(_) => None,
+        };
+        if let Some(error @ LiteralValue::Error(_)) = scalar {
+            return Ok(CalcValue::Scalar(error));
+        }
+    }
+    if let Err(error) = validate_and_prepare_inline(
+        args,
+        schema,
+        ValidationOptions {
+            warn_only: false,
+            min_args,
+        },
+    ) {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+    function
+        .eval(args, ctx)
+        .map(|value| function.apply_format_propagation(value))
 }
 
 #[derive(Debug)]
@@ -233,6 +269,13 @@ impl Function for MatchFn {
             ]
         });
         &SCHEMA
+    }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        dispatch_lookup(self, args, ctx)
     }
     fn eval<'a, 'b, 'c>(
         &self,
@@ -444,7 +487,7 @@ pub struct VLookupFn;
 /// `VLOOKUP` searches vertically and returns the matching row's value from `col_index_num`.
 ///
 /// # Remarks
-/// - `col_index_num` is 1-based and must be within the table width.
+/// - `col_index_num` is 1-based. On a match, a column beyond the table width returns `#REF!`.
 /// - `range_lookup` defaults to `TRUE`, matching Excel and LibreOffice.
 /// - When `range_lookup=TRUE`, approximate match logic is used against the first column.
 /// - In exact mode, a blank candidate never matches. A blank lookup value matches a real numeric zero, but not blank, text, or boolean candidates.
@@ -563,6 +606,13 @@ impl Function for VLookupFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        dispatch_lookup(self, args, ctx)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -587,6 +637,15 @@ impl Function for VLookupFn {
     }
 }
 
+/// Validate the return column only after a row matches. A lookup miss takes
+/// priority over a column above the table width.
+fn vlookup_result_column(index: i64, width: usize) -> Result<usize, ExcelError> {
+    usize::try_from(index - 1)
+        .ok()
+        .filter(|&column| column < width)
+        .ok_or_else(ExcelError::new_ref)
+}
+
 impl VLookupFn {
     /// One `VLOOKUP` of a single lookup value (the arity is already checked).
     fn lookup_one<'b>(
@@ -594,6 +653,9 @@ impl VLookupFn {
         ctx: &dyn FunctionContext<'b>,
         lookup_value: LiteralValue,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if let LiteralValue::Error(error) = lookup_value {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+        }
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
         let col_index = match args[2].value()?.into_literal() {
@@ -616,11 +678,6 @@ impl VLookupFn {
             let current_sheet = ctx.current_sheet();
             let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
             let (rows, cols) = rv.dims();
-            if col_index as usize > cols {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
-            }
 
             let row_idx_opt = if !approximate {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
@@ -655,7 +712,7 @@ impl VLookupFn {
 
             match row_idx_opt {
                 Some(i) => {
-                    let target_col_idx = (col_index - 1) as usize;
+                    let target_col_idx = vlookup_result_column(col_index, cols)?;
                     // An empty matched cell stays Empty, as in Excel: an enclosing
                     // function sees a blank (`ISBLANK` is TRUE, `&""` gives ""), and
                     // only a formula cell holding the result shows 0 (result
@@ -680,11 +737,6 @@ impl VLookupFn {
                 )));
             }
             let width = table.first().map(|r| r.len()).unwrap_or(0);
-            if col_index as usize > width {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
-            }
 
             // First column values for lookup
             let first_col: Vec<LiteralValue> =
@@ -698,7 +750,7 @@ impl VLookupFn {
 
             match row_idx_opt {
                 Some(i) => {
-                    let target_col_idx = (col_index - 1) as usize;
+                    let target_col_idx = vlookup_result_column(col_index, width)?;
                     let val = table
                         .get(i)
                         .and_then(|r| r.get(target_col_idx))

@@ -837,9 +837,8 @@ fn transitive_name_observation_case(
             assert_eq!(stats.cycle_errors, 0);
             let missing_value = e.get_cell_value("Sheet1", 1, 2);
             assert!(
-                // INDIRECT receives a stored grid error as a value; its existing
-                // non-text argument contract returns #VALUE!, not #NAME?.
-                matches!(&missing_value, Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Value),
+                // INDIRECT propagates the stored #NAME? from the missing binding.
+                matches!(&missing_value, Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Name),
                 "missing binding value: {missing_value:?}"
             );
         }

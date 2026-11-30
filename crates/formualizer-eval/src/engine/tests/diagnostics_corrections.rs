@@ -132,8 +132,8 @@ fn recalc_contract_diagnostics_corrections_registered_tree_and_inactive() {
     let cell = e.graph.make_cell_ref("Sheet1", 1, 2);
     let i = crate::interpreter::Interpreter::new_with_cell(&e, "Sheet1", cell);
     for src in [
-        "=IFERROR(SUM(INDIRECT(\"R1C1:R2C1\",FALSE)),7)",
-        "=IF(FALSE,SUM(INDIRECT(\"R1C1:R2C1\",FALSE)),7)",
+        "=IFERROR(CELL(\"format\",A1),7)",
+        "=IF(FALSE,CELL(\"format\",A1),7)",
     ] {
         assert_eq!(
             i.evaluate_ast(&parse(src).unwrap()).unwrap().into_literal(),
@@ -142,14 +142,13 @@ fn recalc_contract_diagnostics_corrections_registered_tree_and_inactive() {
     }
     let r = e.operation_diagnostics().unwrap().unwrap();
     assert_eq!(r.logical_cell_reason_count, 1, "{r:?}");
-    assert_eq!(r.roots[0].operation.as_ref(), &gap("INDIRECT"));
+    assert!(matches!(
+        r.roots[0].operation.as_ref(),
+        crate::operation_diagnostics::UnavailableOperation::UnimplementedFunctionMode { name, mode }
+            if name == "CELL" && *mode == "format"
+    ));
     assert_eq!(r.physical_unavailable_observations, Some(1));
-    formula(
-        &mut e,
-        1,
-        2,
-        "=IF(FALSE,SUM(INDIRECT(\"R1C1:R2C1\",FALSE)),7)",
-    );
+    formula(&mut e, 1, 2, "=IF(FALSE,CELL(\"format\",A1),7)");
     e.evaluate_all().unwrap();
     assert!(e.operation_diagnostics().unwrap().unwrap().roots.is_empty());
 }
