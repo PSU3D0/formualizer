@@ -4074,3 +4074,44 @@ fn sheet_qualified_name_reaches_another_sheets_scoped_name() {
     engine.evaluate_all().unwrap();
     assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(10.0)));
 }
+#[test]
+fn defined_names_bound_a_range_with_the_range_operator() {
+    // `First:Last` is the range between the cells two names refer to, as in
+    // Excel; it was #N/IMPL. A name may meet a plain cell as well.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet1").unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Text("x".into()))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 3, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    let sheet1 = engine.sheet_id("Sheet1").unwrap();
+    for (name, row) in [("First", 1), ("Last", 3)] {
+        engine
+            .define_name(
+                name,
+                NamedDefinition::Cell(CellRef::new(sheet1, Coord::from_excel(row, 1, true, true))),
+                NameScope::Workbook,
+            )
+            .unwrap();
+    }
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        4,
+        &[
+            "=COUNTBLANK(First:Last)",
+            "=ROWS(First:Last)",
+            "=SUM(First:A3)",
+            "=COUNTA(A1:Last)",
+        ],
+    );
+    engine.evaluate_all().unwrap();
+    assert_column(
+        &engine,
+        "Sheet1",
+        4,
+        &[lit_num(1.0), lit_num(3.0), lit_num(5.0), lit_num(2.0)],
+    );
+}

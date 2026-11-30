@@ -813,6 +813,9 @@ macro_rules! impl_read_context {
             ) -> Option<(&formualizer_parse::ASTNode, Option<&str>, bool)> {
                 self.engine.contextual_formula_name(name, current_sheet)
             }
+            fn named_reference(&self, name: &str, current_sheet: &str) -> Option<ReferenceType> {
+                self.engine.named_reference(name, current_sheet)
+            }
             fn operation_diagnostic_collector(
                 &self,
             ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {

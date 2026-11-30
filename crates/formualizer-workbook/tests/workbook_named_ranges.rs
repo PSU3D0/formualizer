@@ -54,11 +54,10 @@ fn workbook_named_range_crud() {
     }
 }
 
-/// Defined names used as `:` endpoints parse, but the evaluator does not
-/// resolve them to bounds yet. They must surface `#N/IMPL!` (not `#REF!`) so
-/// callers can refuse the result instead of publishing a wrong value.
+/// Defined names used as `:` endpoints stand for the cells they refer to: the
+/// range is their bounding range, as in Excel.
 #[test]
-fn defined_name_range_endpoints_are_not_implemented() {
+fn defined_name_range_endpoints_bound_the_range() {
     let mut workbook = Workbook::new();
     workbook.add_sheet("Sheet1").unwrap();
     for row in 1..=10 {
@@ -73,13 +72,13 @@ fn defined_name_range_endpoints_are_not_implemented() {
             .unwrap();
     }
     let cases = [
-        (1, "=SUM(Sheet1!$B$2:EndofRange)"),
-        (2, "=SUM(TopCell:B5)"),
-        (3, "=SUM(TopCell:EndofRange)"),
-        (4, "=SUM(TopCell:OFFSET(TopCell,4,0))"),
-        (5, "=SUM(TopCell:INDEX(B:B,5))"),
+        (1, "=SUM(Sheet1!$B$2:EndofRange)", 14.0),
+        (2, "=SUM(TopCell:B5)", 15.0),
+        (3, "=SUM(TopCell:EndofRange)", 15.0),
+        (4, "=SUM(TopCell:OFFSET(TopCell,4,0))", 15.0),
+        (5, "=SUM(TopCell:INDEX(B:B,5))", 15.0),
     ];
-    for (row, formula) in cases {
+    for (row, formula, _) in cases {
         workbook.set_formula("Sheet1", row, 4, formula).unwrap();
     }
     // Controls: a computed endpoint is supported; a deleted endpoint is #REF!.
@@ -90,17 +89,17 @@ fn defined_name_range_endpoints_are_not_implemented() {
         .set_formula("Sheet1", 7, 4, "=SUM(B1:#REF!)")
         .unwrap();
     workbook.evaluate_all().unwrap();
-    for (row, formula) in cases {
-        match workbook.get_value("Sheet1", row, 4) {
-            Some(LiteralValue::Error(err)) => {
-                assert_eq!(err.kind, ExcelErrorKind::NImpl, "{formula}: {err:?}")
-            }
-            other => panic!("{formula}: expected #N/IMPL!, got {other:?}"),
-        }
-        match workbook.evaluate_cell("Sheet1", row, 4).unwrap() {
-            LiteralValue::Error(err) => assert_eq!(err.kind, ExcelErrorKind::NImpl, "{formula}"),
-            other => panic!("{formula}: expected #N/IMPL!, got {other:?}"),
-        }
+    for (row, formula, expected) in cases {
+        assert_eq!(
+            workbook.get_value("Sheet1", row, 4),
+            Some(LiteralValue::Number(expected)),
+            "{formula}"
+        );
+        assert_eq!(
+            workbook.evaluate_cell("Sheet1", row, 4).unwrap(),
+            LiteralValue::Number(expected),
+            "{formula}"
+        );
     }
     assert_eq!(
         workbook.get_value("Sheet1", 6, 4),

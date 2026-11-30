@@ -2589,6 +2589,13 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         crate::locale::Locale::invariant()
     }
 
+    /// The cell or range a defined name refers to, as seen from
+    /// `current_sheet`, with its sheet named; `None` for other names or when
+    /// unknown.
+    fn named_reference(&self, _name: &str, _current_sheet: &str) -> Option<ReferenceType> {
+        None
+    }
+
     /// Metadata-only binding presence in the current sheet scope. None means
     /// the resolver cannot attest presence or absence; values are never read.
     fn named_binding_presence(&self, _name: &str, _current_sheet: &str) -> Option<bool> {

@@ -1646,6 +1646,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &form
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::eval::Engine<R>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::eval::Engine<R>::recalc_epoch(&self) -> u64
@@ -3666,6 +3667,7 @@ pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::inspect
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::recalc_epoch(&self) -> u64
@@ -5082,6 +5084,7 @@ pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::inspe
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::recalc_epoch(&self) -> u64
@@ -6727,6 +6730,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &form
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::eval::Engine<R>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::eval::Engine<R>::recalc_epoch(&self) -> u64
@@ -8971,6 +8975,7 @@ pub fn formualizer_eval::traits::EvaluationContext::inspect_reference(&self, &fo
 pub fn formualizer_eval::traits::EvaluationContext::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::traits::EvaluationContext::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::traits::EvaluationContext::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::traits::EvaluationContext::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::traits::EvaluationContext::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::traits::EvaluationContext::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::traits::EvaluationContext::recalc_epoch(&self) -> u64
@@ -9009,6 +9014,7 @@ pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::inspect
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::recalc_epoch(&self) -> u64
@@ -9047,6 +9053,7 @@ pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::inspe
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::recalc_epoch(&self) -> u64
@@ -9085,6 +9092,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &form
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
+pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
 pub fn formualizer_eval::engine::eval::Engine<R>::operation_diagnostic_collector(&self) -> core::option::Option<&formualizer_eval::operation_diagnostics::OperationDiagnosticCollector>
 pub fn formualizer_eval::engine::eval::Engine<R>::recalc_epoch(&self) -> u64
