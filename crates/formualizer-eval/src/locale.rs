@@ -36,6 +36,40 @@ impl Locale {
         n.is_finite().then_some(n)
     }
 
+    /// Parse numeric text in the invariant Excel currency and grouping formats.
+    pub(crate) fn parse_formatted_number(&self, text: &str) -> Option<f64> {
+        if let Some(n) = self.parse_number_invariant(text) {
+            return Some(n);
+        }
+
+        let text = text.trim();
+        let (negative, text) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let text = text.strip_prefix('$').unwrap_or(text).trim_start();
+        if text.starts_with(['+', '-']) {
+            return None;
+        }
+        let integer_end = text.find(['.', 'e', 'E', '%']).unwrap_or(text.len());
+        let (integer, suffix) = text.split_at(integer_end);
+        if integer.contains(',') {
+            let mut groups = integer.split(',');
+            let first = groups.next()?;
+            if first.is_empty()
+                || first.len() > 3
+                || !first.bytes().all(|b| b.is_ascii_digit())
+                || !groups.all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+        }
+        let mut normalized = integer.replace(',', "");
+        normalized.push_str(suffix);
+        self.parse_number_invariant(&normalized)
+            .map(|n| if negative { -n } else { n })
+    }
+
     /// Case folding for comparisons; invariant = ASCII lower.
     pub fn fold_case_invariant(&self, s: &str) -> String {
         s.to_ascii_lowercase()

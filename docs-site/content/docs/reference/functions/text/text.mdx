@@ -24,9 +24,8 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## Remarks
  - Requires exactly two arguments: value and format text.
  - Numeric, date and time text is parsed before formatting. Text that is *clearly*
-   non-numeric (no digits) is returned unchanged (e.g. `=TEXT("abc","00")` -&gt; `"abc"`),
-   matching Excel. Other digit-bearing text (currency, fractions, or locale-ambiguous
-   values like `"1.234,56"`) still returns `#VALUE!` for now.
+   non-numeric (no digits) passes through when a fourth section is absent.
+   Digit-bearing text outside the supported numeric and date formats returns `#VALUE!`.
  - Error inputs are propagated unchanged.
  - Number formats support `0` and `#` placeholders, the decimal point, thousands
    grouping, trailing-comma scaling, `%`, quoted, escaped or bare literal text, colour
@@ -41,8 +40,9 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
    precision before it is split, so `23:59:59.6` is the next day's `00:00:00`;
    minutes are not rounded on their own (`h:mm` of `10:29:45` is `10:29`). A negative
    value or one past 9999-12-31 is `#VALUE!`.
- - Scientific, fraction, `?`, `*`, `_`, conditional codes, era years, the system date
-   tags, the fourth (text) section and a bare colour tag keep a simplified rendering.
+ - Numeric sections support scientific notation, variable-denominator fractions and
+   conditions. The fourth section can insert text with `@`.
+ - Fill and padding codes, era years and system date tags keep a simplified rendering.
 
 ## Examples
 
@@ -104,7 +104,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## FAQ
 
 ### How complete is format_text support?
-Number formats built from 0, #, the decimal point, grouping, %, literals and sections follow Excel. Date and time codes follow Excel too. Scientific, fraction and conditional codes are simplified.
+Number formats built from 0, #, the decimal point, grouping, %, literals and sections follow Excel. Date and time codes follow Excel too. Scientific, fraction and conditional number sections are supported.
 
 ## Implementation
 

@@ -260,72 +260,14 @@ impl Function for CodeFn {
     }
 }
 
-fn asc_convert(text: &str) -> String {
-    // Full-width counterparts of U+FF61 through U+FF9F, in code-point order.
-    const KATAKANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
-    const VOICED: &str = "ヴガギグゲゴザジズゼゾダヂヅデドバビブベボヷヺ";
-    const VOICED_BASES: &str = "ウカキクケコサシスセソタチツテトハヒフヘホワヲ";
-    let halfwidth = |ch| {
-        KATAKANA
-            .chars()
-            .position(|full| full == ch)
-            .and_then(|index| char::from_u32(0xFF61 + index as u32))
-    };
-    let mut output = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '　' => output.push(' '),
-            '！'..='～' => output.push(char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)),
-            '\u{3099}' => output.push('ﾞ'),
-            '\u{309A}' => output.push('ﾟ'),
-            '。' | '「' | '」' | '、' | '\u{309B}'..='\u{30FF}' => {
-                if let Some(mapped) = halfwidth(ch) {
-                    output.push(mapped);
-                } else if let Some(base) = VOICED
-                    .chars()
-                    .position(|voiced| voiced == ch)
-                    .and_then(|index| VOICED_BASES.chars().nth(index))
-                    .and_then(halfwidth)
-                {
-                    output.extend([base, 'ﾞ']);
-                } else if let Some(base) = "パピプペポ"
-                    .chars()
-                    .position(|voiced| voiced == ch)
-                    .and_then(|index| "ハヒフヘホ".chars().nth(index))
-                    .and_then(halfwidth)
-                {
-                    output.extend([base, 'ﾟ']);
-                } else {
-                    output.push(ch);
-                }
-            }
-            _ => output.push(ch),
-        }
-    }
-    output
-}
-
-/// Converts full-width ASCII and katakana characters to half-width text.
+/// Returns text using the invariant en-US character-width rules.
 ///
-/// Maps full-width ASCII punctuation, digits, letters, katakana, and ideographic space to
-/// their half-width equivalents while leaving other characters unchanged.
+/// In this locale, ASC preserves the width of the input characters.
 ///
 /// ```yaml,sandbox
-/// title: "Convert full-width letters and digits"
+/// title: "Preserve full-width letters and digits"
 /// formula: '=ASC("ＡＢＣ１２３")'
-/// expected: "ABC123"
-/// ```
-///
-/// ```yaml,sandbox
-/// title: "Convert ideographic space"
-/// formula: '=ASC("Ａ　Ｂ")'
-/// expected: "A B"
-/// ```
-///
-/// ```yaml,sandbox
-/// title: "Convert voiced katakana"
-/// formula: '=ASC("エクセル ガパ")'
-/// expected: "ｴｸｾﾙ ｶﾞﾊﾟ"
+/// expected: "ＡＢＣ１２３"
 /// ```
 ///
 /// ```yaml,docs
@@ -333,9 +275,6 @@ fn asc_convert(text: &str) -> String {
 ///   - CHAR
 ///   - CODE
 ///   - UNICHAR
-/// faq:
-///   - q: "Are non-ASCII full-width characters transliterated?"
-///     a: "ASC maps katakana and its punctuation, including voiced syllables. Other scripts are preserved."
 /// ```
 #[derive(Debug)]
 pub struct AscFn;
@@ -378,7 +317,7 @@ impl Function for AscFn {
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
             other => other.to_string(),
         };
-        Ok(CalcValue::Scalar(LiteralValue::Text(asc_convert(&s))))
+        Ok(CalcValue::Scalar(LiteralValue::Text(s)))
     }
 }
 
@@ -539,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn asc_converts_full_width_ascii_and_space() {
+    fn asc_preserves_full_width_ascii_and_space_in_en_us() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AscFn));
         let ctx = interp(&wb);
         let s = lit(LiteralValue::Text("ＡＢＣ１２３！　x".to_string()));
@@ -551,7 +490,7 @@ mod tests {
             )
             .unwrap()
             .into_literal(),
-            LiteralValue::Text("ABC123! x".to_string())
+            LiteralValue::Text("ＡＢＣ１２３！　x".to_string())
         );
     }
 

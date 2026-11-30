@@ -47,7 +47,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -110,7 +111,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -122,7 +124,7 @@
     "shortSummary": "Counts numeric cells in a database field for records matching criteria.",
     "signature": "=DCOUNT(database, field, criteria)",
     "typeName": "DCountFn",
-    "uniqueShare": 0.6759259259259259,
+    "uniqueShare": 0.6517857142857143,
     "variadic": false
   },
   "database/dcounta": {
@@ -173,7 +175,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -185,7 +188,7 @@
     "shortSummary": "Counts non-blank values in a database field for records matching criteria.",
     "signature": "=DCOUNTA(database, field, criteria)",
     "typeName": "DCountAFn",
-    "uniqueShare": 0.642512077294686,
+    "uniqueShare": 0.6186046511627907,
     "variadic": false
   },
   "database/dget": {
@@ -236,7 +239,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -299,7 +303,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -362,7 +367,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -425,7 +431,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -488,7 +495,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -551,7 +559,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -614,7 +623,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -677,7 +687,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -740,7 +751,8 @@
     ],
     "caps": [
       "PURE",
-      "REDUCTION"
+      "REDUCTION",
+      "DYNAMIC_DEPENDENCY"
     ],
     "category": "database",
     "implementationSource": "crates/formualizer-eval/src/builtins/database.rs",
@@ -7008,7 +7020,7 @@
     "shortSummary": "Returns TRUE if number is even.",
     "signature": "=ISEVEN(value)",
     "typeName": "IsEvenFn",
-    "uniqueShare": 0.28187919463087246,
+    "uniqueShare": 0.2876712328767123,
     "variadic": false
   },
   "info/isformula": {
@@ -7216,7 +7228,7 @@
     "shortSummary": "Returns TRUE if number is odd.",
     "signature": "=ISODD(value)",
     "typeName": "IsOddFn",
-    "uniqueShare": 0.2534246575342466,
+    "uniqueShare": 0.23529411764705882,
     "variadic": false
   },
   "info/isref": {
@@ -8204,7 +8216,7 @@
     "shortSummary": "Reverses the logical value of its argument.",
     "signature": "=NOT(logical)",
     "typeName": "NotFn",
-    "uniqueShare": 0.5570469798657718,
+    "uniqueShare": 0.5244755244755245,
     "variadic": false
   },
   "logical-ext/switch": {
@@ -8359,7 +8371,7 @@
     "shortSummary": "Returns TRUE when an odd number of arguments evaluate to TRUE.",
     "signature": "=XOR(logical1, [logical2], ...)",
     "typeName": "XorFn",
-    "uniqueShare": 0.25133689839572193,
+    "uniqueShare": 0.20812182741116753,
     "variadic": true
   },
   "logical/and": {
@@ -8410,7 +8422,7 @@
     "shortSummary": "Returns TRUE only when all supplied values evaluate to TRUE.",
     "signature": "=AND(logical1, [logical2], ...)",
     "typeName": "AndFn",
-    "uniqueShare": 0.24630541871921183,
+    "uniqueShare": 0.26244343891402716,
     "variadic": true
   },
   "logical/false": {
@@ -8493,7 +8505,7 @@
     "shortSummary": "Returns one value when a condition is TRUE and another when FALSE.",
     "signature": "=IF(logical_test, value_if_true, [value_if_false])",
     "typeName": "IfFn",
-    "uniqueShare": 0.7327935222672065,
+    "uniqueShare": 0.6867469879518072,
     "variadic": false
   },
   "logical/or": {
@@ -8544,7 +8556,7 @@
     "shortSummary": "Returns TRUE when any supplied value evaluates to TRUE.",
     "signature": "=OR(logical1, [logical2], ...)",
     "typeName": "OrFn",
-    "uniqueShare": 0.25365853658536586,
+    "uniqueShare": 0.26905829596412556,
     "variadic": true
   },
   "logical/true": {
@@ -8658,11 +8670,11 @@
     "variadic": false
   },
   "lookup/choose": {
-    "argSchema": "index_num{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; value1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=1,default=false}; value2{kinds=value,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "argSchema": "index_num{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; value1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=1,default=false}; value2{kinds=value,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberStrict",
+        "coercion": "NumberLenientText",
         "default": null,
         "has_default": false,
         "kinds": [
@@ -8719,7 +8731,7 @@
     "shortSummary": "Returns one value from a list using a 1-based index.",
     "signature": "=CHOOSE(index_num, value1, [value2], ...)",
     "typeName": "ChooseFn",
-    "uniqueShare": 0.6538461538461539,
+    "uniqueShare": 0.6651162790697674,
     "variadic": true
   },
   "lookup/choosecols": {
@@ -21305,10 +21317,10 @@
     "name": "ASC",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/char_code_rept.rs",
-    "shortSummary": "Converts full-width ASCII and katakana characters to half-width text.",
+    "shortSummary": "Returns text using the invariant en-US character-width rules.",
     "signature": "=ASC(text)",
     "typeName": "AscFn",
-    "uniqueShare": 0.656441717791411,
+    "uniqueShare": 0.5859375,
     "variadic": false
   },
   "text/char": {
@@ -21509,7 +21521,7 @@
     "shortSummary": "Legacy function that joins multiple scalar values as text.",
     "signature": "=CONCATENATE(text1, [text2], ...)",
     "typeName": "ConcatenateFn",
-    "uniqueShare": 0.2716049382716049,
+    "uniqueShare": 0.2839506172839506,
     "variadic": true
   },
   "text/dollar": {
@@ -21929,7 +21941,7 @@
     "shortSummary": "Returns the number of characters in a text value.",
     "signature": "=LEN(text)",
     "typeName": "LenFn",
-    "uniqueShare": 0.6074074074074074,
+    "uniqueShare": 0.6187050359712231,
     "variadic": false
   },
   "text/lenb": {
@@ -22776,11 +22788,11 @@
     "shortSummary": "Formats a value as text using a format pattern.",
     "signature": "=TEXT(value, format_text)",
     "typeName": "TextFn",
-    "uniqueShare": 0.8575581395348837,
+    "uniqueShare": 0.8583815028901735,
     "variadic": false
   },
   "text/textafter": {
-    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; delimiter{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; instance_num{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}",
+    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; delimiter{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; instance_num{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_end{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; if_not_found{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -22812,37 +22824,80 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
-        "default": "1",
-        "has_default": true,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "instance_num",
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "match_mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "match_end",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "if_not_found",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "SHORT_CIRCUIT"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
-    "maxArgs": 3,
+    "maxArgs": 6,
     "minArgs": 2,
     "name": "TEXTAFTER",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
     "shortSummary": "Returns text that appears after a delimiter.",
-    "signature": "=TEXTAFTER(text, delimiter, [instance_num])",
+    "signature": "=TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextAfterFn",
-    "uniqueShare": 0.17261904761904762,
+    "uniqueShare": 0.16304347826086957,
     "variadic": false
   },
   "text/textbefore": {
-    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; delimiter{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; instance_num{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}",
+    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; delimiter{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; instance_num{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_end{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; if_not_found{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -22874,33 +22929,76 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
-        "default": "1",
-        "has_default": true,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "instance_num",
         "repeating": null,
         "required": false,
         "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "match_mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "match_end",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "if_not_found",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
       }
     ],
     "caps": [
-      "PURE"
+      "PURE",
+      "SHORT_CIRCUIT"
     ],
     "category": "text",
     "implementationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
-    "maxArgs": 3,
+    "maxArgs": 6,
     "minArgs": 2,
     "name": "TEXTBEFORE",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/extended.rs",
     "shortSummary": "Returns text that appears before a delimiter.",
-    "signature": "=TEXTBEFORE(text, delimiter, [instance_num])",
+    "signature": "=TEXTBEFORE(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextBeforeFn",
-    "uniqueShare": 0.19653179190751446,
+    "uniqueShare": 0.193717277486911,
     "variadic": false
   },
   "text/textjoin": {

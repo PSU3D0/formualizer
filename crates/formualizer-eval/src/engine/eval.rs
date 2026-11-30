@@ -2960,6 +2960,24 @@ fn compute_criteria_mask(
         }
     }
 
+    // The Arrow ilike kernel uses simple Unicode case folding. Equality
+    // with sharp S also equates it with SS, so use the shared matcher for
+    // those criteria and columns. Wildcards keep character-based matching.
+    if let crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Text(target))
+    | crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Text(target)) = pred
+        && (target.contains(['ß', 'ẞ'])
+            || (crate::builtins::utils::text_equality_key(target).contains("SS")
+                && view.lowered_text_slices().any(|slice| {
+                    slice.is_ok_and(|(_, _, cols)| {
+                        cols.get(col_in_view).is_some_and(|text| {
+                            text.iter().flatten().any(|text| text.contains('ß'))
+                        })
+                    })
+                })))
+    {
+        return None;
+    }
+
     // Wildcards and numeric text equality can match non-text cells. The lowered
     // base lane is text-only, unlike the scalar matcher. Keep the vectorized
     // path for text-only data, but cache a scalar-equivalent mask for mixed data.

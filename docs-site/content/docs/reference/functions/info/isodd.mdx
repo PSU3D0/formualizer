@@ -26,11 +26,11 @@ Logical (TRUE or FALSE)
 
 ## Remarks
  - Numeric input is truncated toward zero before parity is checked.
- - Booleans are coerced (`TRUE` -&gt; 1, `FALSE` -&gt; 0).
  - Errors propagate unchanged.
 
 ## Error cases
 
+ - Boolean inputs return `#VALUE!`.
  - Non-numeric text returns `#VALUE!`.
 
 ## Examples
@@ -64,10 +64,10 @@ Logical (TRUE or FALSE)
 />
 
 <FunctionExample
-  title={"Boolean coercion"}
+  title={"Boolean input"}
   formula={"=ISODD(TRUE)"}
   grid={{}}
-  expected={"TRUE"}
+  expected={"#VALUE!"}
 />
 
 ## Related functions
@@ -79,7 +79,7 @@ Logical (TRUE or FALSE)
 ## FAQ
 
 ### Are booleans valid inputs for ISODD?
-Yes. TRUE is treated as 1 and FALSE as 0 before the odd check.
+No. Boolean inputs return #VALUE!.
 
 ## Implementation
 

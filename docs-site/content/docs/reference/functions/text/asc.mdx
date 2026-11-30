@@ -1,13 +1,12 @@
 ---
 title: "ASC"
 seoTitle: "ASC function: formula syntax and examples"
-description: "Converts full-width ASCII and katakana characters to half-width text. =ASC(text)"
+description: "Returns text using the invariant en-US character-width rules. =ASC(text)"
 ---
 
-Converts full-width ASCII and katakana characters to half-width text.
+Returns text using the invariant en-US character-width rules.
 
-Maps full-width ASCII punctuation, digits, letters, katakana, and ideographic space to
- their half-width equivalents while leaving other characters unchanged.
+In this locale, ASC preserves the width of the input characters.
 
 The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -23,26 +22,26 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Return type
 
-Can return text.
+Text
 
 ## Differences from Excel
 
-Formualizer applies width conversion consistently across locales. Excel enables width conversion in double-byte character set languages.
+Formualizer preserves character width under its invariant en-US rules. Excel converts width in double-byte character set languages.
 
 ## Examples
 
 <FunctionExample
-  title={"Convert full-width Latin letters and digits to their narrow forms."}
+  title={"Preserve full-width Latin letters and digits under en-US rules."}
   formula={"=ASC(\"ＡＢＣ１２３\")"}
   grid={{}}
-  expected={"ABC123"}
+  expected={"ＡＢＣ１２３"}
 />
 
 <FunctionExample
-  title={"Convert a mixture of wide and narrow characters."}
+  title={"Preserve the width of each character in a mixed-width input."}
   formula={"=ASC(\"ＡBＣ\")"}
   grid={{}}
-  expected={"ABC"}
+  expected={"ＡBＣ"}
 />
 
 <FunctionExample
@@ -59,30 +58,11 @@ Formualizer applies width conversion consistently across locales. Excel enables 
   expected={"#DIV/0!"}
 />
 
-<FunctionExample
-  title={"Convert ideographic space"}
-  formula={"=ASC(\"Ａ　Ｂ\")"}
-  grid={{}}
-  expected={"A B"}
-/>
-
-<FunctionExample
-  title={"Convert voiced katakana"}
-  formula={"=ASC(\"エクセル ガパ\")"}
-  grid={{}}
-  expected={"ｴｸｾﾙ ｶﾞﾊﾟ"}
-/>
-
 ## Related functions
 
 - [CHAR](/docs/reference/functions/text/char)
 - [CODE](/docs/reference/functions/text/code)
 - [UNICHAR](/docs/reference/functions/text/unichar)
-
-## FAQ
-
-### Are non-ASCII full-width characters transliterated?
-ASC maps katakana and its punctuation, including voiced syllables. Other scripts are preserved.
 
 ## Implementation
 

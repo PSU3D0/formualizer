@@ -17,6 +17,7 @@ pub(crate) mod numeric_cmp;
 pub mod operation_diagnostics;
 pub mod rng;
 pub mod stripes;
+mod text_collation;
 pub mod timezone;
 pub mod traits;
 

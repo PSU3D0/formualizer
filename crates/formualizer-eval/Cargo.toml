@@ -51,6 +51,8 @@ arrow-ord = "60.2.0"
 # Uncalled public compute_prelude cast/comparison APIs retain source compatibility.
 arrow-cast = "60.2.0"
 arrow-string = "60.2.0"
+unicode-normalization = "0.1.24"
+regex = "1"
 
 [dependencies.tracing]
 version = "0.1"

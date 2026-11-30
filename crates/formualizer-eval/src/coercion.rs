@@ -142,7 +142,7 @@ pub(crate) fn to_arithmetic_number_with_locale(
 ) -> Result<f64, ExcelError> {
     match value {
         LiteralValue::Text(s) => loc
-            .parse_number_invariant(s)
+            .parse_formatted_number(s)
             .or_else(|| date_text_serial(system, s))
             .ok_or_else(|| {
                 ExcelError::new(ExcelErrorKind::Value)
@@ -199,6 +199,17 @@ pub(crate) fn number_to_text(n: f64) -> String {
         exponent += 1;
     }
     let digits = coefficient.to_string();
+    let scientific_exponent = digits.len() as i64 + exponent - 1;
+    // Excel preserves decimal notation through 20 integer digits.
+    if scientific_exponent >= 20 {
+        let (leading, trailing) = digits.split_at(1);
+        let sign = if n < 0.0 { "-" } else { "" };
+        return if trailing.is_empty() {
+            format!("{sign}{leading}E+{scientific_exponent}")
+        } else {
+            format!("{sign}{leading}.{trailing}E+{scientific_exponent}")
+        };
+    }
     let mut out = String::with_capacity(digits.len() + exponent.unsigned_abs() as usize + 3);
     if n < 0.0 {
         out.push('-');
@@ -274,9 +285,9 @@ mod tests {
     #[test]
     fn number_to_text_edge_values() {
         assert_eq!(number_to_text(-0.0), "0");
-        let max_digits = format!("179769313486232{}", "0".repeat(294));
-        assert_eq!(number_to_text(f64::MAX), max_digits);
-        assert_eq!(number_to_text(f64::MIN), format!("-{max_digits}"));
+        assert_eq!(number_to_text(1e20), "1E+20");
+        assert_eq!(number_to_text(f64::MAX), "1.79769313486232E+308");
+        assert_eq!(number_to_text(f64::MIN), "-1.79769313486232E+308");
     }
 
     #[test]

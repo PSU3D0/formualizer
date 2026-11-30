@@ -117,9 +117,6 @@ impl Function for FindFn {
         } else {
             0
         };
-        if needle.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(1)));
-        }
         // FIND renvoie une position en CARACTERES (pas en octets) : indexer par char
         // evite la panique "char boundary" sur l'accentue et donne la position Excel.
         match char_find(&hay, &needle, start) {
@@ -217,9 +214,6 @@ impl Function for SearchFn {
         } else {
             0
         };
-        if needle.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(1)));
-        }
         // SEARCH renvoie une position en CARACTERES et accepte les jokers * et ?.
         // On indexe par char (pas par octet) -> pas de panique "char boundary" sur
         // l'accentue, et ? compte bien pour UN caractere (sémantique Excel).
@@ -229,7 +223,9 @@ impl Function for SearchFn {
                 ExcelError::new_value(),
             )));
         }
-        let found = if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
+        let found = if needle.is_empty() {
+            Some(start)
+        } else if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
             let pat: Vec<char> = needle.chars().collect();
             char_wildcard_search(&pat, &hay_chars, start)
         } else {
@@ -253,7 +249,7 @@ fn char_find(hay: &str, needle: &str, start: usize) -> Option<usize> {
     let hay_chars: Vec<char> = hay.chars().collect();
     let needle_chars: Vec<char> = needle.chars().collect();
     if needle_chars.is_empty() {
-        return Some(start.min(hay_chars.len()));
+        return (start <= hay_chars.len()).then_some(start);
     }
     if needle_chars.len() > hay_chars.len() || start > hay_chars.len() {
         return None;

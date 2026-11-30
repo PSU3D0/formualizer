@@ -151,7 +151,7 @@ pub struct AndFn;
 /// # Remarks
 /// - Booleans and numbers are accepted (`0` is FALSE, non-zero is TRUE).
 /// - Text and blank cells inside a reference or array are ignored.
-/// - A direct text argument yields `#VALUE!`.
+/// - Direct text `TRUE` or `FALSE` is read as a logical value. Other direct text yields `#VALUE!`.
 /// - The first error in argument order (ranges scanned row by row) is returned.
 /// - With no logical values at all, the result is `#VALUE!`.
 ///
@@ -176,7 +176,7 @@ pub struct AndFn;
 ///   - XOR
 /// faq:
 ///   - q: "What happens with blanks and text in AND?"
-///     a: "Text and blank cells in a reference or array are ignored; a direct text argument yields #VALUE!. If nothing logical remains, AND returns #VALUE!."
+///     a: "Text and blank cells in a reference or array are ignored. Direct TRUE or FALSE text is read as logical. Other direct text yields #VALUE!. If nothing logical remains, AND returns #VALUE!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: AND
@@ -232,7 +232,7 @@ pub struct OrFn;
 /// # Remarks
 /// - Booleans and numbers are accepted (`0` is FALSE, non-zero is TRUE).
 /// - Text and blank cells inside a reference or array are ignored.
-/// - A direct text argument yields `#VALUE!`.
+/// - Direct text `TRUE` or `FALSE` is read as a logical value. Other direct text yields `#VALUE!`.
 /// - The first error in argument order (ranges scanned row by row) is returned.
 /// - With no logical values at all, the result is `#VALUE!`.
 ///
@@ -257,7 +257,7 @@ pub struct OrFn;
 ///   - XOR
 /// faq:
 ///   - q: "How does OR treat blanks and text?"
-///     a: "Text and blank cells in a reference or array are ignored; a direct text argument returns #VALUE!. If nothing logical remains, OR returns #VALUE!."
+///     a: "Text and blank cells in a reference or array are ignored. Direct TRUE or FALSE text is read as logical. Other direct text returns #VALUE!. If nothing logical remains, OR returns #VALUE!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: OR
@@ -308,7 +308,7 @@ impl Function for OrFn {
 /// functions), and ranges and arrays are scanned in row-major order:
 /// - Booleans and numbers are logical values (`0` is FALSE).
 /// - Text and blank cells inside a reference or array are ignored.
-/// - A direct text argument is `#VALUE!`.
+/// - Direct text `TRUE` or `FALSE` is read as a logical value.
 /// - The first error in argument order is the result.
 ///
 /// Returns `Some(error)` when the result is an error (the first error, or
@@ -421,33 +421,18 @@ pub(crate) fn scan_logical_args(
                         LiteralValue::Error(ExcelError::new_value())
                     }
                 };
-                match value {
-                    LiteralValue::Boolean(b) => {
+                if matches!(value, LiteralValue::Empty) {
+                    continue;
+                }
+                match crate::coercion::to_logical(&value) {
+                    Ok(b) => {
                         seen_logical = true;
                         on_logical(b, 1);
                     }
-                    LiteralValue::Number(n) => {
-                        seen_logical = true;
-                        on_logical(n != 0.0, 1);
-                    }
-                    LiteralValue::Int(i) => {
-                        seen_logical = true;
-                        on_logical(i != 0, 1);
-                    }
-                    LiteralValue::Empty => {}
-                    LiteralValue::Error(error) => {
-                        if super::logical_ext::is_live_fault(&error) {
-                            return Err(error);
-                        }
+                    Err(error) if super::logical_ext::is_live_fault(&error) => return Err(error),
+                    Err(error) => {
                         if first_error.is_none() {
                             first_error = Some(error);
-                        }
-                    }
-                    _ => {
-                        if first_error.is_none() {
-                            first_error = Some(ExcelError::new_value().with_message(format!(
-                                "{name} expects logical/numeric inputs; text is not coercible"
-                            )));
                         }
                     }
                 }
@@ -476,7 +461,7 @@ pub struct IfFn;
 /// # Remarks
 /// - Condition coercion: booleans are used directly, numbers use `0` as FALSE and non-zero as TRUE.
 /// - A blank condition is treated as FALSE.
-/// - Text or other non-numeric/non-boolean conditions return `#VALUE!`.
+/// - Text `TRUE` and `FALSE` are accepted case-insensitively. Other text returns `#VALUE!`.
 /// - With only two arguments, the FALSE branch defaults to logical `FALSE`.
 /// - Array and range conditions select elementwise. Scalar branches and singleton
 ///   axes broadcast; incompatible non-singleton dimensions return `#VALUE!`.
@@ -591,26 +576,12 @@ impl Function for IfFn {
             }
             other => other.into_literal(),
         };
-        let b = match condition {
-            LiteralValue::Array(rows) => {
-                return eval_array_if(
-                    args,
-                    _ctx,
-                    crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)),
-                );
-            }
-            LiteralValue::Boolean(b) => b,
-            LiteralValue::Number(n) => n != 0.0,
-            LiteralValue::Int(i) => i != 0,
-            LiteralValue::Empty => false,
-            LiteralValue::Error(error) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-            }
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("IF condition must be boolean or number"),
-                )));
-            }
+        if matches!(condition, LiteralValue::Array(_)) {
+            return eval_array_if(args, _ctx, crate::traits::CalcValue::Scalar(condition));
+        }
+        let b = match crate::coercion::to_logical(&condition) {
+            Ok(b) => b,
+            Err(error) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
         };
 
         if b {
@@ -663,22 +634,15 @@ fn try_resolve_if_reference_or_value<'b>(
     if matches!(condition, crate::traits::CalcValue::Range(_)) {
         return Ok(None);
     }
-    let selected = match condition.into_literal() {
-        LiteralValue::Boolean(value) => value,
-        LiteralValue::Number(value) => value != 0.0,
-        LiteralValue::Int(value) => value != 0,
-        LiteralValue::Empty => false,
-        LiteralValue::Error(error) => {
+    let condition = condition.into_literal();
+    if matches!(condition, LiteralValue::Array(_)) {
+        return Ok(None);
+    }
+    let selected = match crate::coercion::to_logical(&condition) {
+        Ok(b) => b,
+        Err(error) => {
             return Ok(Some(FunctionResolution::Value(
                 crate::traits::CalcValue::Scalar(LiteralValue::Error(error)),
-            )));
-        }
-        LiteralValue::Array(_) => return Ok(None),
-        _ => {
-            return Ok(Some(FunctionResolution::Value(
-                crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("IF condition must be boolean or number"),
-                )),
             )));
         }
     };
@@ -708,18 +672,8 @@ fn eval_array_if<'b>(
     use crate::engine::range_view::{TailedOperand, build_tailed_range_view, combined_active_dims};
     use crate::traits::CalcValue;
 
-    fn truth(cell: LiteralValue) -> Result<bool, ExcelError> {
-        match cell {
-            LiteralValue::Boolean(b) => Ok(b),
-            LiteralValue::Number(n) => Ok(n != 0.0),
-            LiteralValue::Int(n) => Ok(n != 0),
-            LiteralValue::Empty => Ok(false),
-            LiteralValue::Error(error) => Err(error),
-            _ => {
-                Err(ExcelError::new_value().with_message("IF condition must be boolean or number"))
-            }
-        }
-    }
+    use crate::coercion::to_logical;
+
     let token = ctx.cancellation_token();
     let is_cancelled = || {
         token
@@ -741,7 +695,7 @@ fn eval_array_if<'b>(
     'scan: for r in 0..cond_ar {
         for c in 0..cond_ac {
             poll.advance(1)?;
-            match truth(condition.get_core(r, c)) {
+            match to_logical(&condition.get_core(r, c)) {
                 Ok(true) => needs_true = true,
                 Ok(false) => needs_false = true,
                 Err(error) if super::logical_ext::is_live_fault(&error) => return Err(error),
@@ -760,7 +714,7 @@ fn eval_array_if<'b>(
                 return Ok(());
             }
             poll.advance(1)?;
-            match truth(cell.clone()) {
+            match to_logical(cell) {
                 Ok(true) => needs_true = true,
                 Ok(false) => needs_false = true,
                 Err(error) if super::logical_ext::is_live_fault(&error) => return Err(error),
@@ -805,7 +759,7 @@ fn eval_array_if<'b>(
         yes_val: impl FnOnce() -> LiteralValue,
         no_val: impl FnOnce() -> LiteralValue,
     ) -> Result<LiteralValue, ExcelError> {
-        let selected = match truth(cond_val) {
+        let selected = match to_logical(&cond_val) {
             Ok(true) => yes_val(),
             Ok(false) => no_val(),
             Err(error) if super::logical_ext::is_live_fault(&error) => return Err(error),

@@ -218,7 +218,7 @@ REPLACEB: old_text, start_num, num_bytes, new_text
 REPT: text, number_times
 SUBSTITUTE: text, old_text, new_text, [instance_num]
 TEXT: value, format_text
-TEXTAFTER TEXTBEFORE: text, delimiter, [instance_num]
+TEXTAFTER TEXTBEFORE: text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found]
 TEXTJOIN: delimiter, ignore_empty, text1, [text2], ...
 TEXTSPLIT: text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with]
 VALUETOTEXT: value, [format]
