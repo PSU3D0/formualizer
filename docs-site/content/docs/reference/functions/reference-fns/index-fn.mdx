@@ -1,7 +1,7 @@
 ---
 title: "INDEX"
 seoTitle: "INDEX function: formula syntax and examples"
-description: "Returns the value or reference at a 1-based row and column within an array or range. =INDEX(array, row_num, [column_num])"
+description: "Returns the value or reference at a 1-based row and column within an array or range. =INDEX(array, row_num, [column_num], [area_num])"
 ---
 
 Returns the value or reference at a 1-based row and column within an array or range.
@@ -14,7 +14,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 
 ## Syntax
 
-`=INDEX(array, row_num, [column_num])`
+`=INDEX(array, row_num, [column_num], [area_num])`
 
 ## Arguments
 
@@ -23,20 +23,19 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 | `array` | any (range) | Required | — |
 | `row_num` | number | Required | — |
 | `column_num` | number | Optional | — |
+| `area_num` | number | Optional | — |
 
 ## Return type
 
 Can return a reference when evaluated in a reference context.
-
-## Differences from Excel
-
-Formualizer does not accept the `area_num` argument from Excel’s reference form.
 
 ## Remarks
  - Indexing is 1-based for both `row_num` and `column_num`.
  - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
    position along that 1D vector.
  - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
+ - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
+   An area number outside the union returns `#REF!`.
  - A `row_num` or `column_num` of `0` selects the entire column or row respectively
    (both `0` selects the whole range), matching Excel.
  - Index arguments coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
@@ -75,6 +74,13 @@ Formualizer does not accept the `area_num` argument from Excel’s reference for
   formula={"=INDEX({10,20;30,40},3,1)"}
   grid={{}}
   expected={"#REF!"}
+/>
+
+<FunctionExample
+  title={"Select the second row of the second reference area."}
+  formula={"=INDEX((A1:A2,C1:C2),2,1,2)"}
+  grid={{"A1":"10","A2":"20","C1":"30","C2":"40"}}
+  expected={"40"}
 />
 
 <FunctionExample

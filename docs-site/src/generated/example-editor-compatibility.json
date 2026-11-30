@@ -627,6 +627,18 @@
       "wasm": "#NAME?"
     },
     {
+      "name": "INDEX",
+      "formula": "=INDEX((A1:A2,C1:C2),2,1,2)",
+      "grid": {
+        "A1": "10",
+        "A2": "20",
+        "C1": "30",
+        "C2": "40"
+      },
+      "native": "40",
+      "wasm": "#VALUE!"
+    },
+    {
       "name": "SINGLE",
       "formula": "=SINGLE(A100)",
       "grid": {

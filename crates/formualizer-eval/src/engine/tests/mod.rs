@@ -108,6 +108,7 @@ mod insert_at_grid_edge;
 mod is_functions_array_lift;
 mod issue_306_structural_delete_dirty;
 mod issue_313_insert_invalidation;
+mod mismatched_array_shapes;
 mod spill_admission_200;
 mod spill_atomic;
 mod spill_basic;

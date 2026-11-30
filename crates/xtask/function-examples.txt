@@ -1344,6 +1344,8 @@ ordinary | =<FUNCTION>({10,20;30,40},2,1) | Retrieve the value in row two of the
 alternate | =<FUNCTION>({10;20;30},2) | Omit the column on a single-column array.
 boundary | =<FUNCTION>({10,20;30,40},1,1) | Retrieve the first row and first column.
 error | =<FUNCTION>({10,20;30,40},3,1) | A row outside the input array has no value.
+grid {"A1":10,"A2":20,"C1":30,"C2":40}
+alternate | =<FUNCTION>((A1:A2,C1:C2),2,1,2) | Select the second row of the second reference area.
 
 INDIRECT:
 grid {"A1":99}

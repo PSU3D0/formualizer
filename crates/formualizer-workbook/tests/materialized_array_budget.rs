@@ -95,7 +95,12 @@ fn whole_sheet_ranges_are_num_instead_of_aborting() {
 #[test]
 fn broadcast_of_a_column_and_a_row_is_bounded() {
     assert_num(None, "=S!A1:A1048576*S!B1:XFD1");
-    assert_num(None, "=SUMPRODUCT(S!A1:A1048576,S!B1:XFD1)");
+    assert_num(None, "=SUMPRODUCT(S!A1:A1048576*S!B1:XFD1)");
+    // SUMPRODUCT requires equal-sized arguments rather than broadcasting.
+    match eval_with(None, "=SUMPRODUCT(S!A1:A1048576,S!B1:XFD1)") {
+        LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value, "{e:?}"),
+        other => panic!("expected #VALUE!, got {other:?}"),
+    }
 }
 
 #[test]

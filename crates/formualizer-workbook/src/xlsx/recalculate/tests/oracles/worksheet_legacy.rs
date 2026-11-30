@@ -292,8 +292,8 @@ fn scan_inner(
     let mut serialized = 0usize;
     let mut cells = Vec::new();
     let mut current: Option<Cell> = None;
-    let mut row = 0;
-    let mut column = 0;
+    let mut row: u32 = 0;
+    let mut column: u32 = 0;
     let mut sheet_data_count = 0;
     let mut dimension = None;
     let mut max_row = 0u32;
@@ -472,7 +472,11 @@ fn scan_inner(
                     if !xml::path_is(path, xml::MAIN, &["worksheet", "sheetData", "row"]) {
                         return Err(unsupported("misplaced row", "worksheet"));
                     }
-                    let next_row = integer(node.required("r")?)?;
+                    // A row without `r` is the row after the previous one.
+                    let next_row = match node.value("r") {
+                        Some(r) => integer(r)?,
+                        None => row.saturating_add(1),
+                    };
                     if next_row <= row || next_row > 1_048_576 {
                         return Err(unsupported(
                             "invalid/non-increasing worksheet row",
@@ -520,8 +524,16 @@ fn scan_inner(
                     if !is_cell || current.is_some() {
                         return Err(unsupported("misplaced/nested cell", "worksheet"));
                     }
-                    let address = node.required("r")?;
-                    let (r, c) = coord(address)?;
+                    // A cell without `r` is the cell after the previous one.
+                    let (address, (r, c)) = match node.value("r") {
+                        Some(a) => (a.to_owned(), coord(a)?),
+                        None => {
+                            let (r, c) = (row.max(1), column.saturating_add(1));
+                            let letters = formualizer_common::col_letters_from_1based(c)
+                                .map_err(|_| unsupported("worksheet width limit", "worksheet"))?;
+                            (format!("{letters}{r}"), (r, c))
+                        }
+                    };
                     if c > options.limits.max_columns {
                         return Err(unsupported("worksheet width limit", "worksheet"));
                     }
@@ -579,7 +591,7 @@ fn scan_inner(
                         current = Some(Cell {
                             row: r,
                             col: c,
-                            address: address.to_owned(),
+                            address: address.clone(),
                             span: node.span.clone(),
                             open_end: node.span.end,
                             qualified: element.qualified.as_str().into(),

@@ -1860,6 +1860,12 @@ fn modern_scalar_errors_are_cached_and_can_be_recalculated_again() {
     for (formula, token) in [
         ("SEQUENCE(2)", "#SPILL!"),
         ("FILTER(A2:A2,FALSE)", "#CALC!"),
+        ("_xlfn.DROP(A2:A3,5)", "#CALC!"),
+        ("_xlfn.DROP(A2:A3,4294967296)", "#CALC!"),
+        ("_xlfn.DROP(A2:A3,-2)", "#CALC!"),
+        ("_xlfn.DROP(A2:B2,,2)", "#CALC!"),
+        ("_xlfn.TAKE(A2:A3,0)", "#CALC!"),
+        ("_xlfn.TAKE(A2:B2,,0)", "#CALC!"),
     ] {
         let p = parts(&format!(
             "<row r=\"1\"><c r=\"A1\"><f>{formula}</f><v>99</v></c></row><row r=\"2\"><c r=\"A2\"><v>7</v></c></row>"
@@ -2286,6 +2292,11 @@ fn reference_operators_and_three_dimensional_ranges_publish_current_values() {
         ("=COUNT((Q1!A1:A2,Q1!A2))", Data::Float(3.0)),
         ("=AREAS((Q1!A1:A2,Q1!A2))", Data::Float(2.0)),
         ("=INDEX((Q1!A1:A2,Q1!A2),1,1,2)", Data::Float(4.0)),
+        ("=INDEX((Q1!A1:A2,Q1!A1:A2),2,1,2)", Data::Float(4.0)),
+        (
+            "=INDEX((Q1!A1:A2,Q1!A1:A2),1,1,3)",
+            Data::Error(cached_reader::CellErrorType::Ref),
+        ),
     ];
     for (i, (formula, _)) in cases.iter().enumerate() {
         wb.set_formula("Sheet1", i as u32 + 1, 1, formula).unwrap();
@@ -2310,4 +2321,112 @@ fn reference_operators_and_three_dimensional_ranges_publish_current_values() {
         wb.get_value("Sheet1", 1, 1).unwrap(),
         LiteralValue::Number(42.0)
     );
+}
+
+#[test]
+fn signed_offset_and_r1c1_indirect_publish_the_selected_cells() {
+    use cached_reader::CellErrorType;
+    use formualizer_common::LiteralValue;
+    use formualizer_workbook::{SourceCalculationCoverage, Workbook};
+
+    let mut wb = Workbook::new();
+    wb.add_sheet("Q1 Sales").unwrap();
+    for (row, col, value) in [(1, 1, 1), (2, 2, 2), (3, 2, 3), (2, 3, 4), (3, 3, 5)] {
+        wb.set_value("Q1 Sales", row, col, LiteralValue::Int(value))
+            .unwrap();
+    }
+    wb.set_value("Sheet1", 1, 2, LiteralValue::Int(10)).unwrap();
+    wb.set_value("Sheet1", 2, 2, LiteralValue::Int(20)).unwrap();
+    wb.set_value("Sheet1", 3, 2, LiteralValue::Int(30)).unwrap();
+
+    let cases = [
+        (r#"=INDIRECT("R[0]C[1]",FALSE)"#, Data::Float(10.0)),
+        (
+            r#"=SUM(INDIRECT("R[-1]C[1]:R[1]C[1]",FALSE))"#,
+            Data::Float(60.0),
+        ),
+        (r#"=ISREF(INDIRECT("RC[1]",FALSE))"#, Data::Bool(true)),
+        (r#"=INDIRECT("'Q1 Sales'!r3c3",FALSE)"#, Data::Float(5.0)),
+        (
+            r#"=SUM(INDIRECT("'Q1 Sales'!R3C3:R1C1",FALSE))"#,
+            Data::Float(15.0),
+        ),
+        (r#"=SUM(INDIRECT("'Q1 Sales'!R2",FALSE))"#, Data::Float(6.0)),
+        (r#"=SUM(INDIRECT("'Q1 Sales'!C2",FALSE))"#, Data::Float(5.0)),
+        (
+            r#"=SUM(INDIRECT("'Q1 Sales'!R2:R3",FALSE))"#,
+            Data::Float(14.0),
+        ),
+        (
+            r#"=INDIRECT("R1C[-1]",FALSE)"#,
+            Data::Error(CellErrorType::Ref),
+        ),
+        (
+            r#"=INDIRECT("R1048577C1",FALSE)"#,
+            Data::Error(CellErrorType::Ref),
+        ),
+        (
+            r#"=INDIRECT("R1C16385",FALSE)"#,
+            Data::Error(CellErrorType::Ref),
+        ),
+        (
+            r#"=INDIRECT("NO_SUCH!A1")"#,
+            Data::Error(CellErrorType::Ref),
+        ),
+        ("=SUM(OFFSET('Q1 Sales'!C3,0,0,-2,-2))", Data::Float(14.0)),
+        ("=OFFSET('Q1 Sales'!C3,0,0,-1,-1)", Data::Float(5.0)),
+        (
+            "=OFFSET('Q1 Sales'!A1,0,0,-2,1)",
+            Data::Error(CellErrorType::Ref),
+        ),
+        (
+            "=OFFSET('Q1 Sales'!A1,0,0,1,-2)",
+            Data::Error(CellErrorType::Ref),
+        ),
+        (
+            "=OFFSET('Q1 Sales'!A1,0,0,1,0)",
+            Data::Error(CellErrorType::Ref),
+        ),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        wb.set_formula("Sheet1", i as u32 + 1, 1, formula).unwrap();
+    }
+    let options = XlsxRecalculateOptions {
+        require_complete: true,
+        ..XlsxRecalculateOptions::workbook()
+    };
+    let output = recalculate_xlsx_bytes(&wb.to_xlsx_bytes().unwrap(), options).unwrap();
+    assert_eq!(output.coverage, SourceCalculationCoverage::Complete);
+    for (i, (formula, expected)) in cases.iter().enumerate() {
+        assert_eq!(data(&output.bytes, i as u32), *expected, "{formula}");
+    }
+}
+
+#[test]
+fn reference_and_lookup_error_priority_is_preserved_in_workbook_caches() {
+    use cached_reader::CellErrorType;
+    use formualizer_workbook::Workbook;
+
+    let mut wb = Workbook::new();
+    wb.set_formula("Sheet1", 1, 2, "=1/0").unwrap();
+    wb.set_formula("Sheet1", 2, 2, "=NA()").unwrap();
+    let cases = [
+        ("=VLOOKUP(B2,B1:C2,B1,FALSE)", CellErrorType::NA),
+        ("=MATCH(B1,B1:B2,B2)", CellErrorType::Div0),
+        ("=MATCH(B1:B1,B1:B2,B2)", CellErrorType::Div0),
+        ("=INDIRECT(B1,B2)", CellErrorType::Div0),
+        ("=VLOOKUP(99,{1,2;3,4},3,FALSE)", CellErrorType::NA),
+        ("=VLOOKUP(1,{1,2;3,4},3,FALSE)", CellErrorType::Ref),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        wb.set_formula("Sheet1", i as u32 + 1, 1, formula).unwrap();
+    }
+    let output = recalculate_xlsx_bytes(&wb.to_xlsx_bytes().unwrap(), Default::default()).unwrap();
+    for (i, (formula, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            data(&output.bytes, i as u32),
+            Data::Error(*expected),
+            "{formula}"
+        );
+    }
 }

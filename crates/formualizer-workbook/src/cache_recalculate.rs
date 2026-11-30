@@ -91,6 +91,24 @@ pub struct XlsxRecalculateOptions {
     pub physical_telemetry: bool,
     /// See [`ExternalLinkPolicy`]; defaults to reading cached values.
     pub external_links: ExternalLinkPolicy,
+    /// Which formulas keep their legacy (pre-dynamic-array) meaning.
+    pub legacy_formulas: LegacyFormulaEvidence,
+}
+
+/// Which formulas without dynamic-array metadata are read as legacy formulas
+/// (implicit intersection where a value is expected), as Excel reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LegacyFormulaEvidence {
+    /// Formulas listed in `xl/calcChain.xml` and shared formula families, or
+    /// every ordinary formula under the `Workbook` profile when the package
+    /// carries dynamic-array metadata; other formulas keep dynamic-array
+    /// evaluation (files from writers that emit neither, such as openpyxl).
+    #[default]
+    CalcChain,
+    /// Every formula without dynamic-array metadata, as Excel itself reads a
+    /// file. For workbooks from spreadsheet applications or templates that
+    /// carry no calc chain.
+    Always,
 }
 impl Default for XlsxRecalculateOptions {
     fn default() -> Self {
@@ -104,6 +122,7 @@ impl Default for XlsxRecalculateOptions {
             error_location_limit: DEFAULT_ERROR_LOCATION_LIMIT,
             physical_telemetry: false,
             external_links: ExternalLinkPolicy::default(),
+            legacy_formulas: LegacyFormulaEvidence::default(),
         }
     }
 }

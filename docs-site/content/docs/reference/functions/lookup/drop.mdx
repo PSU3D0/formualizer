@@ -25,8 +25,11 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 ## Remarks
  - Positive counts drop from the start; negative counts drop from the end.
  - `rows` is required; `columns` is optional.
- - Dropping all rows or columns yields an empty spill.
  - Invalid source references propagate errors.
+
+## Error cases
+
+ - Dropping all rows or columns returns `#CALC!`.
 
 ## Examples
 
@@ -84,7 +87,7 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 Negative counts drop from the end, so DROP(array,0,-1) removes the last column and keeps the leading columns.
 
 ### What if DROP removes every row or column?
-The result is an empty spill rather than an error when all rows or all columns are removed.
+DROP returns #CALC! when no rows or columns remain.
 
 ## Implementation
 

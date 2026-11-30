@@ -837,9 +837,8 @@ fn transitive_name_observation_case(
             assert_eq!(stats.cycle_errors, 0);
             let missing_value = e.get_cell_value("Sheet1", 1, 2);
             assert!(
-                // INDIRECT receives a stored grid error as a value; its existing
-                // non-text argument contract returns #VALUE!, not #NAME?.
-                matches!(&missing_value, Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Value),
+                // INDIRECT propagates the stored #NAME? from the missing binding.
+                matches!(&missing_value, Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Name),
                 "missing binding value: {missing_value:?}"
             );
         }
@@ -4027,4 +4026,51 @@ fn public_delete_rows_of_named_formula_target_invalidates_to_ref_atomically() {
 #[test]
 fn public_delete_columns_of_named_formula_target_invalidates_to_ref_atomically() {
     assert_public_delete_of_named_target(false, DeleteTargetKind::Formula);
+}
+
+#[test]
+fn sheet_qualified_name_reaches_another_sheets_scoped_name() {
+    // Excel writes a sheet-scoped name used from another sheet as
+    // `Sheet2!Total`; it was #NAME? because the qualified text was looked up
+    // as one name.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet1").unwrap();
+    engine.add_sheet("My Sheet").unwrap();
+    engine
+        .set_cell_value("My Sheet", 1, 1, LiteralValue::Number(42.0))
+        .unwrap();
+    let my_sheet = engine.sheet_id("My Sheet").unwrap();
+    let total = range_on(&mut engine, "My Sheet", (1, 1, 1, 1));
+    engine
+        .define_name(
+            "Total",
+            NamedDefinition::Range(total),
+            NameScope::Sheet(my_sheet),
+        )
+        .unwrap();
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        1,
+        &[
+            "='My Sheet'!Total*2",
+            "=Total",
+            "=IFERROR('My Sheet'!Total,0)",
+        ],
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(84.0)));
+    // Unqualified, the name is not visible from Sheet1.
+    assert!(matches!(
+        engine.get_cell_value("Sheet1", 2, 1),
+        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Name
+    ));
+    assert_eq!(engine.get_cell_value("Sheet1", 3, 1), Some(lit_num(42.0)));
+
+    // An edit to the named cell reaches the qualified reference.
+    engine
+        .set_cell_value("My Sheet", 1, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(10.0)));
 }

@@ -112,22 +112,32 @@ fn concat_operator_errors_and_arrays_match_excel() {
 /// so `=INDEX({"a","b"}&{"1","2","3"},1,1)` is `a1` and the `TEXTJOIN` below
 /// is `#N/A` there.
 #[test]
-fn concat_operator_shape_mismatch_is_value() {
+fn concat_operator_shape_mismatch_pads_with_na() {
+    // Measured in Excel 16: the shorter operand leaves #N/A where it does not
+    // reach, so TEXTJOIN meets an error and INDEX reads either kind of cell.
     let mut engine = grid_engine(EvalConfig::default());
-    for (row, formula) in [
-        (1, "=TEXTJOIN(\",\",,{\"a\",\"b\"}&{\"1\",\"2\",\"3\"})"),
-        (2, "=INDEX({\"a\",\"b\"}&{\"1\",\"2\",\"3\"},1,1)"),
-    ] {
+    let cases = [
+        (
+            "=TEXTJOIN(\",\",,{\"a\",\"b\"}&{\"1\",\"2\",\"3\"})",
+            Error(ExcelErrorKind::Na),
+        ),
+        ("=INDEX({\"a\",\"b\"}&{\"1\",\"2\",\"3\"},1,1)", Text("a1")),
+        (
+            "=INDEX({\"a\",\"b\"}&{\"1\",\"2\",\"3\"},1,3)",
+            Error(ExcelErrorKind::Na),
+        ),
+    ];
+    for (row, (formula, _)) in cases.iter().enumerate() {
         engine
-            .set_cell_formula("Sheet1", row, 10, parse(formula).unwrap())
+            .set_cell_formula("Sheet1", row as u32 + 1, 10, parse(formula).unwrap())
             .unwrap();
     }
     engine.evaluate_all().unwrap();
-    for row in 1..=2 {
+    for (row, (formula, expected)) in cases.iter().enumerate() {
         let actual = engine
-            .get_cell_value("Sheet1", row, 10)
+            .get_cell_value("Sheet1", row as u32 + 1, 10)
             .unwrap_or(LiteralValue::Empty);
-        assert_expected(actual, &Error(ExcelErrorKind::Value), &format!("J{row}"));
+        assert_expected(actual, expected, formula);
     }
 }
 

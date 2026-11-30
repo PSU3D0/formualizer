@@ -56,8 +56,8 @@ fn scan_inner(
     let mut serialized = 0usize;
     let mut cells = Vec::new();
     let mut current: Option<OpenCell<'_>> = None;
-    let mut row = 0;
-    let mut column = 0;
+    let mut row: u32 = 0;
+    let mut column: u32 = 0;
     let mut sheet_data_count = 0;
     let mut dimension = None;
     let mut max_row = 0u32;
@@ -273,7 +273,11 @@ fn scan_inner(
                         if !main_path(tags, &[Local::Worksheet, Local::SheetData, Local::Row]) {
                             return Err(unsupported("misplaced row", "worksheet"));
                         }
-                        let next_row = integer(node.required("r")?)?;
+                        // A row without `r` is the row after the previous one.
+                        let next_row = match node.value("r") {
+                            Some(r) => integer(r)?,
+                            None => row.saturating_add(1),
+                        };
                         if next_row <= row || next_row > 1_048_576 {
                             return Err(unsupported(
                                 "invalid/non-increasing worksheet row",
@@ -321,9 +325,13 @@ fn scan_inner(
                         if !is_cell || current.is_some() {
                             return Err(unsupported("misplaced/nested cell", "worksheet"));
                         }
-                        let address = &node.required_attribute("r")?.value;
-                        let canonical = plain_coord(address);
-                        let (r, c) = canonical.map_or_else(|| coord(address), Ok)?;
+                        // A cell without `r` is the cell after the previous one.
+                        let address = node.attribute("", "r").map(|a| &a.value);
+                        let canonical = address.and_then(|a| plain_coord(a));
+                        let (r, c) = match address {
+                            Some(a) => canonical.map_or_else(|| coord(a), Ok)?,
+                            None => (row.max(1), column.saturating_add(1)),
+                        };
                         if c > options.limits.max_columns {
                             return Err(unsupported("worksheet width limit", "worksheet"));
                         }
@@ -401,21 +409,21 @@ fn scan_inner(
                                 has_formula: false,
                                 formula_open: 0..0,
                                 formula_kind_span: None,
-                                dynamic: (cm.is_some() || canonical.is_none() || vm.is_some())
-                                    .then(|| {
-                                        Box::new(DynamicAttributes {
-                                            original_address: canonical
-                                                .is_none()
-                                                .then(|| address.to_string().into_boxed_str()),
-                                            cm,
-                                            cm_span: node
-                                                .attribute("", "cm")
-                                                .map(|a| a.span.clone()),
-                                            vm: vm.as_ref().map(|(index, _)| *index),
-                                            vm_span: vm.map(|(_, span)| span),
-                                            ..Default::default()
-                                        })
-                                    }),
+                                dynamic: (cm.is_some()
+                                    || (canonical.is_none() && address.is_some())
+                                    || vm.is_some())
+                                .then(|| {
+                                    Box::new(DynamicAttributes {
+                                        original_address: address
+                                            .filter(|_| canonical.is_none())
+                                            .map(|a| a.to_string().into_boxed_str()),
+                                        cm,
+                                        cm_span: node.attribute("", "cm").map(|a| a.span.clone()),
+                                        vm: vm.as_ref().map(|(index, _)| *index),
+                                        vm_span: vm.map(|(_, span)| span),
+                                        ..Default::default()
+                                    })
+                                }),
                             });
                         } else if let Some(index) = index.as_mut() {
                             if cm.is_some() {

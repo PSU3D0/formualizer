@@ -27,11 +27,9 @@ The Formualizer engine in this repository at 0.16.0 plus unreleased changes comp
 Can return a reference when evaluated in a reference context.
 
 ## Remarks
- - `a1_style` defaults to `TRUE` (A1 style parsing).
+ - `a1_style` defaults to `TRUE` for A1 notation. Use `FALSE` for R1C1 notation.
+ - Relative R1C1 coordinates use the calling cell's row and column.
  - The function is volatile because target references can change without direct dependency links.
-
-## Differences from Excel
- R1C1 cell and range references selected with `a1_style=FALSE` return `#N/IMPL!` in Formualizer.
 
 ## Error cases
 
@@ -83,7 +81,7 @@ Can return a reference when evaluated in a reference context.
 ## FAQ
 
 ### What happens if a1_style is FALSE?
-R1C1 cell and range references are unsupported. Defined names and table references can still resolve with either flag.
+INDIRECT parses R1C1 cell, range, row, and column references. Defined names and table references resolve with either flag.
 
 ### How are bad reference strings reported?
 If the text cannot be parsed or resolved to a valid reference, INDIRECT returns #REF!.

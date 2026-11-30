@@ -535,7 +535,7 @@ fn interpreter_broadcast_scalar_over_array() {
 }
 
 #[test]
-fn interpreter_incompatible_broadcast_is_value_error() {
+fn interpreter_pads_operands_of_different_sizes_with_na() {
     let wb = TestWorkbook::new();
     let ctx = interp(&wb);
 
@@ -557,8 +557,11 @@ fn interpreter_incompatible_broadcast_is_value_error() {
         None,
     );
     match ctx.evaluate_ast(&n).unwrap().into_literal() {
-        LiteralValue::Error(e) => assert_eq!(e, "#VALUE!"),
-        v => panic!("expected value error, got {v:?}"),
+        LiteralValue::Array(rows) => assert!(
+            matches!(rows[0].last(), Some(LiteralValue::Error(e)) if e.kind == formualizer_common::ExcelErrorKind::Na),
+            "{rows:?}"
+        ),
+        v => panic!("expected a padded array, got {v:?}"),
     }
 }
 

@@ -351,6 +351,14 @@ impl DependencyGraph {
     /// sheet's scope - substituting the default sheet for missing context is
     /// what leaked references onto unrelated sheets in issue #110.
     pub fn resolve_name_entry_in_scope(&self, name: &str, scope: NameScope) -> Option<&NamedRange> {
+        // `Sheet2!Name` names Sheet2's own `Name` from any sheet (falling back
+        // to the workbook's), as Excel writes a sheet-scoped name used from
+        // another sheet.
+        if let Some((sheet, local)) = split_sheet_qualified_name(name)
+            && let Some(sheet_id) = self.sheet_id(&sheet)
+        {
+            return self.resolve_name_entry_in_scope(local, NameScope::Sheet(sheet_id));
+        }
         let workbook_entry = || {
             if self.config.case_sensitive_names {
                 self.named_ranges.get(name)
@@ -1103,4 +1111,24 @@ impl DependencyGraph {
         self.vertex_to_names.remove(&named_range.vertex);
         self.name_vertex_lookup.remove(&named_range.vertex);
     }
+}
+
+/// Split `Sheet!Name` or `'My Sheet'!Name` into the sheet and the name. A
+/// plain name, or text whose part after `!` is not a name, is not qualified.
+fn split_sheet_qualified_name(name: &str) -> Option<(String, &str)> {
+    let bang = name.rfind('!')?;
+    let (sheet, local) = (&name[..bang], &name[bang + 1..]);
+    if local.is_empty()
+        || !local
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\' | '?'))
+    {
+        return None;
+    }
+    let sheet = match sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        Some(quoted) => quoted.replace("''", "'"),
+        None if !sheet.is_empty() && !sheet.contains('\'') => sheet.to_string(),
+        None => return None,
+    };
+    Some((sheet, local))
 }

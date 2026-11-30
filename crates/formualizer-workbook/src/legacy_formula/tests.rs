@@ -277,3 +277,22 @@ fn shape_key_abstracts_cells_and_ranges_distinctly() {
     );
     assert_eq!(shape_key("1E5+A1"), "1E5+\u{1}");
 }
+
+#[test]
+fn rows_and_columns_take_an_array_argument() {
+    // Measured in Excel 16: a legacy `ROWS(ABS(A1:A3))` keeps its array (3),
+    // while `ABS(A1:A3)` and `MAX(ABS(A1:A3))` intersect. IF's condition is
+    // still a single value inside ROWS.
+    for f in [
+        "ROWS(ABS(A1:A3))",
+        "COLUMNS(ABS(A1:C1))",
+        "ROWS(A1:A3*1)",
+        "ROWS(-A1:A3)",
+        "COLUMNS(A1:C1&\"x\")",
+        "ROWS(LEN(A1:A3))",
+    ] {
+        unchanged(f);
+    }
+    assert_eq!(rewritten("ROWS(IF(A1:A3>0,1))"), "ROWS(IF(@(A1:A3)>0,1))");
+    assert_eq!(rewritten("MAX(ABS(A1:A3))"), "MAX(ABS(@(A1:A3)))");
+}

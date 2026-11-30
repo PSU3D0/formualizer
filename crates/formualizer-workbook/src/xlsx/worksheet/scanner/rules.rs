@@ -371,8 +371,12 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 }
                 return Err(unsupported("misplaced row", "worksheet"));
             }
+            // A row without `r` is the row after the previous one.
             let next_row = if STRICT {
-                integer(attrs.required("r")?)?
+                match attrs.value("r") {
+                    Some(r) => integer(r)?,
+                    None => self.row.saturating_add(1),
+                }
             } else {
                 match attrs.attribute("", "r") {
                     Some(attribute) => {
@@ -396,8 +400,11 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     None => self.row.saturating_add(1),
                 }
             };
-            if STRICT && self.raw_row_refusal_span.is_none() {
-                let raw = raw_attribute_span(context.bytes, &attrs.required_attribute("r")?.span)?;
+            if STRICT
+                && self.raw_row_refusal_span.is_none()
+                && let Some(attribute) = attrs.attribute("", "r")
+            {
+                let raw = raw_attribute_span(context.bytes, &attribute.span)?;
                 if context.bytes[raw.clone()]
                     .iter()
                     .any(|byte| !byte.is_ascii_digit())
@@ -524,9 +531,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                 };
                 (canonical, position)
             } else {
-                if STRICT {
-                    attrs.required_attribute("r")?;
-                }
+                // A cell without `r` is the cell after the previous one.
                 self.open_cell.raw_coordinate = None;
                 (None, (self.row.max(1), self.column.saturating_add(1)))
             };
@@ -605,24 +610,23 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     value: None,
                     inline: None,
                     has_formula: false,
-                    dynamic: (STRICT && (cm.is_some() || canonical.is_none() || vm.is_some()))
-                        .then(|| {
-                            Box::new(DynamicAttributes {
-                                original_address: canonical.is_none().then(|| {
-                                    coordinate_attribute
-                                        .as_ref()
-                                        .expect("strict coordinate")
-                                        .value
-                                        .to_string()
-                                        .into_boxed_str()
-                                }),
-                                cm,
-                                cm_span: attrs.attribute("", "cm").map(|a| a.span.clone()),
-                                vm: vm.as_ref().map(|(index, _)| *index),
-                                vm_span: vm.map(|(_, span)| span),
-                                ..Default::default()
-                            })
-                        }),
+                    dynamic: (STRICT
+                        && (cm.is_some()
+                            || (canonical.is_none() && coordinate_attribute.is_some())
+                            || vm.is_some()))
+                    .then(|| {
+                        Box::new(DynamicAttributes {
+                            original_address: coordinate_attribute
+                                .as_ref()
+                                .filter(|_| canonical.is_none())
+                                .map(|a| a.value.to_string().into_boxed_str()),
+                            cm,
+                            cm_span: attrs.attribute("", "cm").map(|a| a.span.clone()),
+                            vm: vm.as_ref().map(|(index, _)| *index),
+                            vm_span: vm.map(|(_, span)| span),
+                            ..Default::default()
+                        })
+                    }),
                 });
             } else if let Some(index) = self.index.as_mut() {
                 if cm.is_some() {
