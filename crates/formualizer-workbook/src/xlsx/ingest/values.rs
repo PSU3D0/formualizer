@@ -24,6 +24,9 @@ pub(in crate::xlsx) struct Context<'a> {
     pub chunk_rows: usize,
     pub date_system: DateSystem,
     pub limits: &'a WorkbookLoadLimits,
+    /// Cell text the sheets before this one stored in the same load.
+    /// `limits.max_text_bytes` is a workbook total.
+    pub text_bytes_before: u64,
 }
 #[derive(Clone)]
 enum Scalar<'a> {
@@ -116,6 +119,8 @@ pub(in crate::xlsx) struct IngestedValues {
     pub values_observed: usize,
     pub values_handed_to_engine: usize,
     pub used_sparse_fallback: bool,
+    /// Cell text this sheet stored, as charged to `max_text_bytes`.
+    pub text_bytes: u64,
 }
 pub(in crate::xlsx) struct ValueSink<'a> {
     context: Context<'a>,
@@ -125,6 +130,7 @@ pub(in crate::xlsx) struct ValueSink<'a> {
     pending: SparseValueBatch,
     values: usize,
     formulas: usize,
+    text_bytes: u64,
     used_sparse: bool,
 }
 impl<'a> ValueSink<'a> {
@@ -170,6 +176,7 @@ impl<'a> ValueSink<'a> {
             pending: SparseValueBatch::default(),
             values: 0,
             formulas: 0,
+            text_bytes: 0,
             used_sparse: sparse,
         })
     }
@@ -335,6 +342,28 @@ impl<'a> ValueSink<'a> {
         }
         self.values += usize::from(count_value);
         self.budget()?;
+        if let Scalar::Text(text) = &value.scalar {
+            // Charged per cell, because that is how text is stored: a shared
+            // string is copied into every cell that refers to it. The source
+            // limits bound the string table and the cell count, not their
+            // product, so a 51 KB file can ask for 20 GB of cell text.
+            self.text_bytes = self.text_bytes.saturating_add(text.len() as u64);
+            if self
+                .context
+                .text_bytes_before
+                .saturating_add(self.text_bytes)
+                > self.context.limits.max_text_bytes
+            {
+                return Err(IoError::load_budget_exceeded(
+                    "calamine",
+                    self.context.name,
+                    format!(
+                        "cell text exceeds the configured workbook text budget of {} bytes",
+                        self.context.limits.max_text_bytes
+                    ),
+                ));
+            }
+        }
         if let Some(sheet) = self.sparse.as_mut() {
             self.pending.push(sheet, row, col, &value);
             return Ok(());
@@ -460,6 +489,7 @@ impl<'a> ValueSink<'a> {
             values_observed: self.values,
             values_handed_to_engine: self.values,
             used_sparse_fallback: self.used_sparse,
+            text_bytes: self.text_bytes,
         })
     }
 }

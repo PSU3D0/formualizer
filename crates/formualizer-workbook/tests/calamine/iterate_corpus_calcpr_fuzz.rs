@@ -132,17 +132,31 @@ fn iterate_count_u32_overflow_falls_back_to_excel_default() {
 }
 
 #[test]
-fn iterate_count_u32_max_is_accepted_verbatim() {
-    // In-domain extreme: parses; the engine accepts any max_iterations ≥ 1.
-    let cfg = load_cycle_config(r#"<calcPr calcId="1" iterate="1" iterateCount="4294967295"/>"#);
+fn iterate_count_above_excels_maximum_is_clamped() {
+    // Excel accepts at most 32,767 iterations. A file may not ask for more:
+    // with `iterateDelta="0"` a diverging cycle runs every one of them.
+    for v in ["32768", "3000000", "4294967295"] {
+        let cfg = load_cycle_config(&format!(
+            r#"<calcPr calcId="1" iterate="1" iterateCount="{v}"/>"#
+        ));
+        assert_eq!(
+            cfg.policy,
+            CyclePolicy::Iterate {
+                max_iterations: 32_767,
+                max_change: 0.001
+            },
+            "iterateCount={v:?}"
+        );
+        cfg.validate().expect("valid config");
+    }
+    let cfg = load_cycle_config(r#"<calcPr calcId="1" iterate="1" iterateCount="32767"/>"#);
     assert_eq!(
         cfg.policy,
         CyclePolicy::Iterate {
-            max_iterations: u32::MAX,
+            max_iterations: 32_767,
             max_change: 0.001
         }
     );
-    cfg.validate().expect("valid (if inadvisable) config");
 }
 
 #[test]

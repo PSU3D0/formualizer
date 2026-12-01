@@ -304,6 +304,8 @@ pub(super) fn admit_source<'a>(
     let mut plans = Vec::new();
     let mut observed = 0;
     let mut logical_cells = 0u64;
+    // Cell text the admitted sheets hold: `max_text_bytes` covers the workbook.
+    let mut text_bytes = 0u64;
     let mut formula_count = 0usize;
     let mut table_budget = tables::Budget::default();
     let mut table_names = HashSet::new();
@@ -330,7 +332,7 @@ pub(super) fn admit_source<'a>(
             } else {
                 sheet::ScanStrategy::TablePlain
             },
-            (&mut observed, &mut logical_cells),
+            (&mut observed, &mut logical_cells, text_bytes),
         )?;
         if matches!(scanned, admission::ScannedValues::NeedsIndex) {
             // Dynamic cell metadata: index this sheet only.
@@ -342,7 +344,7 @@ pub(super) fn admit_source<'a>(
                 value_metadata.as_ref().ok(),
                 options,
                 sheet::ScanStrategy::Indexed,
-                (&mut observed, &mut logical_cells),
+                (&mut observed, &mut logical_cells, text_bytes),
             )?;
         }
         let admission::ScannedValues::Done {
@@ -352,6 +354,9 @@ pub(super) fn admit_source<'a>(
         else {
             return Err(unsupported("unindexed dynamic cell metadata", "worksheet"));
         };
+        if let Ok(values) = &scanned_values {
+            text_bytes = text_bytes.saturating_add(values.text_bytes);
+        }
         let mut scan = *scan;
         let mut table_ids = HashSet::new();
         let mut tables = Vec::new();

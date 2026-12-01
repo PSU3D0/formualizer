@@ -16,7 +16,19 @@ pub(super) fn load_limits(options: &XlsxRecalculateOptions) -> WorkbookLoadLimit
     limits.max_formula_spool_bytes_per_workbook = limits
         .max_formula_spool_bytes_per_workbook
         .min(options.limits.max_expanded_bytes as u64);
+    // Not a `min`: the caller may raise this budget as well as lower it.
+    limits.max_text_bytes = options.limits.max_text_bytes as u64;
     limits
+}
+/// The value sink reports its text budget in the ordinary loader's shape.
+/// This route refuses in its own, like its other workbook limits.
+fn strict_refusal(error: IoError) -> IoError {
+    match error {
+        IoError::LoadBudgetExceeded { sheet, .. } => {
+            super::unsupported("workbook cell text limit", sheet)
+        }
+        other => other,
+    }
 }
 pub(super) struct Metadata {
     strings: metadata::SharedStringTable,
@@ -103,9 +115,11 @@ pub(super) fn scan(
     metadata: Option<&Metadata>,
     options: &XlsxRecalculateOptions,
     mode: sheet::ScanStrategy,
-    counts: (&mut usize, &mut u64),
+    // Workbook totals so far: observed cells and logical area, updated here,
+    // and the cell text earlier sheets stored, against `max_text_bytes`.
+    counts: (&mut usize, &mut u64, u64),
 ) -> Result<ScannedValues, IoError> {
-    let (observed, logical_cells) = counts;
+    let (observed, logical_cells, text_bytes_before) = counts;
     let limits = load_limits(options);
     let mut first = None;
     let mut sink = metadata.and_then(|metadata| {
@@ -118,6 +132,7 @@ pub(super) fn scan(
             chunk_rows: 32 * 1024,
             date_system,
             limits: &limits,
+            text_bytes_before,
         }) {
             Ok(sink) => Some(sink),
             Err(error) => {
@@ -146,7 +161,11 @@ pub(super) fn scan(
             return Ok(());
         }
         if let Some(sink) = &mut sink {
-            record(&mut first, offset, sink.push(literal));
+            record(
+                &mut first,
+                offset,
+                sink.push(literal).map_err(strict_refusal),
+            );
         }
         Ok(())
     })?;

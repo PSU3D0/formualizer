@@ -34,6 +34,47 @@ pub enum CsvTypeInference {
     BasicWithDates,
 }
 
+/// What one CSV read may admit. A read that would pass a limit stops there
+/// with [`IoError::LoadBudgetExceeded`]; nothing is truncated.
+///
+/// The defaults are the grid and the XLSX loader's own bounds, so a file
+/// either of them would accept is read as before. A short, wide file is the
+/// case they exist for: every column costs the engine a fixed amount however
+/// few rows it has, so one 2 MB row of a million fields used to need more
+/// than 8 GB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvReadLimits {
+    /// Input bytes read. Default 256 MiB, the XLSX loader's expanded-bytes
+    /// limit (a CSV is not compressed).
+    pub max_input_bytes: u64,
+    /// Records, the header row included. Default 1,048,576, the grid's rows.
+    pub max_rows: u32,
+    /// Fields in one record. Default 16,384, the grid's columns.
+    pub max_columns: u32,
+    /// Non-empty fields stored as cells. Default 8,000,000, the XLSX
+    /// loader's cell limit.
+    pub max_cells: u64,
+    /// Bytes in one field. Default 131,068: 32,767 characters, the longest
+    /// text an Excel cell holds, of four-byte UTF-8.
+    pub max_field_bytes: usize,
+    /// Bytes of text stored across all cells. Default 256 MiB, the XLSX
+    /// loader's text limit.
+    pub max_text_bytes: u64,
+}
+
+impl Default for CsvReadLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 256 * 1024 * 1024,
+            max_rows: 1_048_576,
+            max_columns: 16_384,
+            max_cells: 8_000_000,
+            max_field_bytes: 32_767 * 4,
+            max_text_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CsvReadOptions {
     /// Field delimiter as a single byte. Use `b'\t'` for TSV.
@@ -46,6 +87,8 @@ pub struct CsvReadOptions {
     pub trim: CsvTrim,
     pub encoding: CsvEncoding,
     pub type_inference: CsvTypeInference,
+    /// Size limits for the read. See [`CsvReadLimits`].
+    pub limits: CsvReadLimits,
 }
 
 impl Default for CsvReadOptions {
@@ -56,6 +99,7 @@ impl Default for CsvReadOptions {
             trim: CsvTrim::None,
             encoding: CsvEncoding::Utf8,
             type_inference: CsvTypeInference::Basic,
+            limits: CsvReadLimits::default(),
         }
     }
 }
@@ -244,7 +288,9 @@ impl CsvAdapter {
 
         let mut rb = csv::ReaderBuilder::new();
         rb.delimiter(self.read_options.delimiter)
-            .has_headers(self.read_options.has_headers)
+            // A header row is an ordinary first record to this adapter: it is
+            // stored as row 1, with inference off, under the same limits.
+            .has_headers(false)
             // Allow ragged rows; we pad missing cells as empty on export.
             .flexible(true);
 
@@ -253,36 +299,83 @@ impl CsvAdapter {
             CsvTrim::All => rb.trim(csv::Trim::All),
         };
 
-        let mut rdr = rb.from_reader(reader);
+        let limits = self.read_options.limits.clone();
+        // One byte past the limit is enough to tell an over-long input from
+        // one that ends exactly on it.
+        let mut rdr = rb.from_reader(reader.take(limits.max_input_bytes.saturating_add(1)));
         self.sheet = CsvSheet::default();
+        let sheet_name = self.sheet_name.clone();
+        let refuse = |message: String| IoError::load_budget_exceeded("csv", &sheet_name, message);
 
-        let mut row: u32 = 1;
-
-        if self.read_options.has_headers {
-            let headers = rdr.headers().map_err(|e| IoError::from_backend("csv", e))?;
-            let cols = headers.len() as u32;
-            self.sheet.set_bounds(1, cols);
-            for (ci, field) in headers.iter().enumerate() {
-                let col = (ci as u32) + 1;
-                if let Some(v) = infer_field(field, CsvTypeInference::Off, true) {
-                    self.sheet.cells.insert((row, col), v);
-                }
+        let mut row: u32 = 0;
+        let mut cells: u64 = 0;
+        let mut text_bytes: u64 = 0;
+        let mut rec = csv::StringRecord::new();
+        loop {
+            let more = rdr
+                .read_record(&mut rec)
+                .map_err(|e| IoError::from_backend("csv", e))?;
+            if rdr.position().byte() > limits.max_input_bytes {
+                return Err(refuse(format!(
+                    "input exceeds the configured limit of {} bytes",
+                    limits.max_input_bytes
+                )));
+            }
+            if !more {
+                break;
+            }
+            if row >= limits.max_rows {
+                return Err(refuse(format!(
+                    "more than the configured limit of {} rows",
+                    limits.max_rows
+                )));
             }
             row += 1;
-        }
-
-        for rec in rdr.records() {
-            let rec = rec.map_err(|e| IoError::from_backend("csv", e))?;
-            let cols = rec.len() as u32;
-            self.sheet.set_bounds(row, cols);
-
+            // Checked before any field is stored: the columns of a record,
+            // not its bytes, are what the engine pays for.
+            if rec.len() as u64 > u64::from(limits.max_columns) {
+                return Err(refuse(format!(
+                    "row {row} has {} fields, which exceeds the configured column limit of {}",
+                    rec.len(),
+                    limits.max_columns
+                )));
+            }
+            self.sheet.set_bounds(row, rec.len() as u32);
+            let header = row == 1 && self.read_options.has_headers;
+            let inference = if header {
+                CsvTypeInference::Off
+            } else {
+                self.read_options.type_inference
+            };
             for (ci, field) in rec.iter().enumerate() {
-                let col = (ci as u32) + 1;
-                if let Some(v) = infer_field(field, self.read_options.type_inference, false) {
-                    self.sheet.cells.insert((row, col), v);
+                if field.len() > limits.max_field_bytes {
+                    return Err(refuse(format!(
+                        "a field in row {row} has {} bytes, which exceeds the configured field limit of {}",
+                        field.len(),
+                        limits.max_field_bytes
+                    )));
                 }
+                let Some(value) = infer_field(field, inference, header) else {
+                    continue;
+                };
+                cells += 1;
+                if cells > limits.max_cells {
+                    return Err(refuse(format!(
+                        "more than the configured limit of {} cells",
+                        limits.max_cells
+                    )));
+                }
+                if let LiteralValue::Text(text) = &value {
+                    text_bytes = text_bytes.saturating_add(text.len() as u64);
+                    if text_bytes > limits.max_text_bytes {
+                        return Err(refuse(format!(
+                            "cell text exceeds the configured limit of {} bytes",
+                            limits.max_text_bytes
+                        )));
+                    }
+                }
+                self.sheet.cells.insert((row, (ci as u32) + 1), value);
             }
-            row += 1;
         }
 
         Ok(())
