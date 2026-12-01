@@ -431,18 +431,61 @@ fn strip_fractional_seconds(text: &str) -> String {
 /// locale.
 pub fn parse_excel_datetime_text(input: &str) -> Option<NaiveDateTime> {
     let text = input.trim();
-    text.char_indices()
-        .filter(|(_, ch)| *ch == 'T' || ch.is_ascii_whitespace())
-        .find_map(|(index, ch)| {
-            let time_start = index + ch.len_utf8();
-            let date = if ch == 'T' {
-                parse_iso_date(&text[..index])?
-            } else {
-                parse_excel_date_text(&text[..index])?
-            };
-            let time = parse_excel_time_text(&text[time_start..])?;
-            Some(date.and_time(time))
-        })
+    let try_split = |index: usize, ch: char| {
+        let time_start = index + ch.len_utf8();
+        let date = if ch == 'T' {
+            parse_iso_date(&text[..index])?
+        } else {
+            parse_excel_date_text(&text[..index])?
+        };
+        let time = parse_excel_time_text(&text[time_start..])?;
+        Some(date.and_time(time))
+    };
+
+    // Each split costs time linear in the text, so only the splits that can
+    // succeed are tried, in text order, and the result is the first success
+    // as if every `T` and ASCII whitespace position were tried:
+    //
+    // - Splits inside one run of whitespace (as `str::trim` counts it) give
+    //   the same date and time text once trimmed, so only the first ASCII
+    //   whitespace of a run is tried.
+    // - An accepted date has at most two whitespace runs inside it (the
+    //   `"28 Feb 2023"` and `"January 1, 2024"` forms, or ISO with whitespace
+    //   before its month and day), so no split after the third run can
+    //   succeed. `MAX_DATE_WHITESPACE_RUNS` leaves a margin over the two.
+    // - An ISO date contains no `T`, so only the first `T` can succeed.
+    const MAX_DATE_WHITESPACE_RUNS: usize = 4;
+    let mut runs = 0;
+    let mut in_run = false;
+    let mut run_tried = false;
+    let mut t_tried = false;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if !in_run {
+                runs += 1;
+                if runs > MAX_DATE_WHITESPACE_RUNS + 1 {
+                    return None;
+                }
+                in_run = true;
+                run_tried = false;
+            }
+            if ch.is_ascii_whitespace() && !run_tried {
+                run_tried = true;
+                if let Some(datetime) = try_split(index, ch) {
+                    return Some(datetime);
+                }
+            }
+        } else {
+            in_run = false;
+            if ch == 'T' && !t_tried {
+                t_tried = true;
+                if let Some(datetime) = try_split(index, ch) {
+                    return Some(datetime);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse spreadsheet date, time, or datetime text and return its serial.
@@ -1203,5 +1246,171 @@ mod tests {
             parse_excel_time_text("12:00:00.5"),
             Some(NaiveTime::from_hms_opt(12, 0, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn datetime_text_with_many_spaces_is_rejected_in_linear_time() {
+        // Each split used to parse the whole text before it, so these took
+        // time quadratic in their length (1.2 s for 32,766 characters in a
+        // release build).
+        for text in [
+            "1 ".repeat(16_383),
+            "1\u{a0} ".repeat(10_922),
+            format!("2024-01-01{}", " x".repeat(16_000)),
+            format!("1/1/2024 {}12:00", "1 ".repeat(16_000)),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(parse_excel_datetime_text(&text), None);
+            assert_eq!(
+                parse_excel_datetime_text_to_serial_for(DateSystem::Excel1900, &text),
+                None
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{} characters took {elapsed:?}",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_text_accepts_whitespace_runs_around_the_split() {
+        for (input, expected) in [
+            ("1/1/2024     12:00", datetime(2024, 1, 1, 12, 0)),
+            ("1/1/2024 \u{a0} \t 12:00", datetime(2024, 1, 1, 12, 0)),
+            ("1/1/2024\u{a0} 12:00", datetime(2024, 1, 1, 12, 0)),
+            ("28   Feb   2023   12:00", datetime(2023, 2, 28, 12, 0)),
+            ("January  1,  2024  12:00", datetime(2024, 1, 1, 12, 0)),
+            ("2024- 1- 5 12:00", datetime(2024, 1, 5, 12, 0)),
+            ("2024-01-05T 12 : 30", datetime(2024, 1, 5, 12, 30)),
+            ("OCTOBER 5, 2024 12:00", datetime(2024, 10, 5, 12, 0)),
+        ] {
+            assert_eq!(
+                parse_excel_datetime_text(input),
+                Some(expected),
+                "{input:?}"
+            );
+        }
+        // A split must be ASCII whitespace or `T`.
+        assert_eq!(parse_excel_datetime_text("1/1/2024\u{a0}12:00"), None);
+    }
+
+    /// `parse_excel_datetime_text` before the split positions were bounded:
+    /// it tries every `T` and ASCII whitespace position.
+    fn parse_excel_datetime_text_reference(input: &str) -> Option<NaiveDateTime> {
+        let text = input.trim();
+        text.char_indices()
+            .filter(|(_, ch)| *ch == 'T' || ch.is_ascii_whitespace())
+            .find_map(|(index, ch)| {
+                let time_start = index + ch.len_utf8();
+                let date = if ch == 'T' {
+                    parse_iso_date(&text[..index])?
+                } else {
+                    parse_excel_date_text(&text[..index])?
+                };
+                let time = parse_excel_time_text(&text[time_start..])?;
+                Some(date.and_time(time))
+            })
+    }
+
+    #[test]
+    fn datetime_text_parse_matches_the_unbounded_reference() {
+        const DATES: &[&str] = &[
+            "1/1/2024",
+            "12/31/99",
+            "2/29/2024",
+            "2/30/2024",
+            "2024-01-05",
+            "2024-1-5",
+            "2024- 1- 5",
+            "0024-01-01",
+            "January 1, 2024",
+            "Jan 1, 30",
+            "JAN  1,  2024",
+            "1-Jan-29",
+            "28 Feb 2023",
+            "28   February   23",
+            "28-Sept-2023",
+            "28/Oct/2023",
+            "Jan 2024",
+            "October 2024",
+            "Jan 3",
+        ];
+        const TIMES: &[&str] = &[
+            "12:00",
+            "12:30:45",
+            "12:30:45.5",
+            "1:05 PM",
+            "1:05:07 am",
+            "24:00",
+            "24:00:00",
+            "12 : 30",
+            "25:00",
+            "12:00.5",
+        ];
+        const PIECES: &[&str] = &[
+            "1", "12", "2024", "03", "0", "99", "Jan", "JANUARY", "Oct", "sept", "PM", "am", "/",
+            "-", ",", ":", ".", "$", "%", "e", "+", " ", "  ", "\t", "\n", "\u{a0}", "\u{2003}",
+            "T", "t", "x",
+        ];
+        const GAPS: &[&str] = &[
+            " ",
+            "  ",
+            "\t",
+            "\u{a0} ",
+            " \u{a0}",
+            "\u{a0}",
+            "T",
+            "t",
+            " T ",
+            "\u{2003} ",
+            "",
+        ];
+
+        // xorshift64*, so the inputs are the same on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % bound
+        };
+
+        let mut accepted = 0;
+        for case in 0..60_000 {
+            let mut text = String::new();
+            if next(4) == 0 {
+                text.push_str(GAPS[next(GAPS.len())]);
+            }
+            if case % 2 == 0 {
+                // Date, gap and time, with pieces mixed in.
+                text.push_str(DATES[next(DATES.len())]);
+                for _ in 0..next(3) {
+                    text.push_str(GAPS[next(GAPS.len())]);
+                    if next(3) == 0 {
+                        text.push_str(PIECES[next(PIECES.len())]);
+                    }
+                }
+                text.push_str(GAPS[next(GAPS.len())]);
+                text.push_str(TIMES[next(TIMES.len())]);
+            } else {
+                for _ in 0..1 + next(14) {
+                    text.push_str(PIECES[next(PIECES.len())]);
+                }
+            }
+            if next(4) == 0 {
+                text.push_str(GAPS[next(GAPS.len())]);
+            }
+            if next(5) == 0 {
+                text = text.to_ascii_uppercase();
+            }
+
+            let expected = parse_excel_datetime_text_reference(&text);
+            accepted += usize::from(expected.is_some());
+            assert_eq!(parse_excel_datetime_text(&text), expected, "{text:?}");
+        }
+        // Enough inputs parse that the comparison covers accepted text too.
+        assert!(accepted > 5_000, "only {accepted} inputs parsed");
     }
 }
