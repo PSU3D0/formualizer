@@ -52,8 +52,8 @@
     "sha256": "108c2e87fb56ca0109b588badacaaa6b71783d07de77470b7c34f67d5474d846"
   },
   "docs-site/content/docs/guides/large-workbook-performance.mdx": {
-    "date": "2026-11-28",
-    "sha256": "8f5256814969000f391c6eab7a8a07ddfc0d76d3f04d3cd6809a04f8ac7ee8e9"
+    "date": "2026-12-01",
+    "sha256": "4895fb837ab47cff177b74d34ba616ec483051053cd72fdbd322410ff98cf529"
   },
   "docs-site/content/docs/guides/let-lambda-and-callables.mdx": {
     "date": "2026-02-23",
@@ -1876,8 +1876,8 @@
     "sha256": "395bab2ed946a32e16ecf7949db2a752a85636a8cf6cc8e5b9469d4849aea547"
   },
   "docs-site/content/docs/reference/functions/text/arraytotext.mdx": {
-    "date": "2026-11-28",
-    "sha256": "1fbff489e10e1d1395c97ffc25b5c7c6b35d9123835c0661a7df695f3df0d873"
+    "date": "2026-12-01",
+    "sha256": "b0016e9dee6110a9d7db7ce1be71cc30289de3c58a7ce410e9a5927cb7de5ee4"
   },
   "docs-site/content/docs/reference/functions/text/asc.mdx": {
     "date": "2026-11-29",
@@ -1896,12 +1896,12 @@
     "sha256": "8feee663b9ad8671c583e9599fb4339e4b65cd134d23d3683aa2993fb38b68df"
   },
   "docs-site/content/docs/reference/functions/text/concat.mdx": {
-    "date": "2026-11-28",
+    "date": "2026-12-01",
     "sha256": "d5e29ca3619d1d97d0689ab40ae135a840b366f756e6d7ba696cde3972a98e89"
   },
   "docs-site/content/docs/reference/functions/text/concatenate.mdx": {
-    "date": "2026-11-28",
-    "sha256": "0db59d50d9bce83e0ebb93bf9ba336e8b5afefa4ef3dc94deb297270025ca7f3"
+    "date": "2026-12-01",
+    "sha256": "edb5410c918a0f0d83e50867774eccdc650fbc8ae524955fe950476ee1649a26"
   },
   "docs-site/content/docs/reference/functions/text/dollar.mdx": {
     "date": "2026-11-28",
@@ -1968,8 +1968,8 @@
     "sha256": "5c6845ce3917ceafeaf7d43a64f792302bfa12ec084aba9ff6bbffc2b33079b4"
   },
   "docs-site/content/docs/reference/functions/text/replace.mdx": {
-    "date": "2026-11-28",
-    "sha256": "f21c545534d77562f01905cd6d203b0ae73ea122f9fa968fad4251264188dd9a"
+    "date": "2026-12-01",
+    "sha256": "082580633da6a4de7f6614023bbab1c47f3bc0279d8fd748788a9fb887fb8aad"
   },
   "docs-site/content/docs/reference/functions/text/replaceb.mdx": {
     "date": "2026-11-28",
@@ -1988,16 +1988,16 @@
     "sha256": "c009523e18bef58f48682cf99b6fccbf7ada321418400e5c8e687c4529ed1734"
   },
   "docs-site/content/docs/reference/functions/text/search.mdx": {
-    "date": "2026-11-28",
-    "sha256": "7f9aa3870cca0c177b1671a9779f719e47379860ce84ac860702566dafa82956"
+    "date": "2026-12-01",
+    "sha256": "be7549714b3d7659ecf3b603e5f98c7b23bd6ca40b3efeadbd5e248bd8974682"
   },
   "docs-site/content/docs/reference/functions/text/searchb.mdx": {
     "date": "2026-11-28",
     "sha256": "48303adf32e064a90577dc6bd353748ca555496d35684d71ff1b6739feb48b66"
   },
   "docs-site/content/docs/reference/functions/text/substitute.mdx": {
-    "date": "2026-11-28",
-    "sha256": "5efc0f4ca818590f1c63624a4e5637753ded31c68f4362368cedaffd8071dd35"
+    "date": "2026-12-01",
+    "sha256": "73c859b186208a7ac2fba3b936130c9582f5477fb7eb0f5d55c59b7b61bfdbab"
   },
   "docs-site/content/docs/reference/functions/text/text.mdx": {
     "date": "2026-11-29",
@@ -2040,8 +2040,8 @@
     "sha256": "fae47527be9d945fe26a1eb3c89a5278b3e9b0becf90f91e632f896a70643639"
   },
   "docs-site/content/docs/reference/functions/text/valuetotext.mdx": {
-    "date": "2026-11-28",
-    "sha256": "bb3dba8a515007f656ffe34d12105a067cb0cabf45b8c0b626bec41022158532"
+    "date": "2026-12-01",
+    "sha256": "5849cda7ffeb513265da1c25880abd904689d5cffdbc03c37ca7c41413bef860"
   },
   "docs-site/content/docs/reference/index.mdx": {
     "date": "2026-06-10",

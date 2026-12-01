@@ -374,6 +374,15 @@ fn expand<'b>(
         );
     }
     let pad = padding(rest.get(1))?;
+    // The pad value fills every new cell: when that text alone is over the
+    // array text budget, refuse before any of it is copied.
+    if let LiteralValue::Text(text) = &pad {
+        let padded = (rows as u64)
+            .saturating_mul(cols as u64)
+            .saturating_sub((input_rows as u64).saturating_mul(input_cols as u64));
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes())
+            .charge_bytes(text.len() as u64, padded)?;
+    }
     generate_array((rows, cols), ctx, |r, c| {
         Ok(if r < input_rows && c < input_cols {
             input.get_cell(r, c)

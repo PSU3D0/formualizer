@@ -3587,10 +3587,19 @@ pub(crate) fn build_tailed_range_view(
     date_system: DateSystem,
     cancel_token: Option<CancelToken>,
     cell_budget: u64,
+    text_budget: u64,
     mut eval: impl FnMut(TailPos) -> Result<LiteralValue, ExcelError>,
 ) -> Result<RangeView<'static>, ExcelError> {
     let (rows, cols) = target;
     let (active_rows, active_cols) = active;
+    // Text is charged as each element is produced; a tail element is stored
+    // once however many cells it stands for.
+    let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(text_budget);
+    let mut eval = move |pos: TailPos| -> Result<LiteralValue, ExcelError> {
+        let value = eval(pos)?;
+        text.charge(&value)?;
+        Ok(value)
+    };
     let mut ib = IngestBuilder::new("__tmp", active_cols, 32 * 1024, date_system);
     let mut since_poll = 4096usize;
     let check_cancel = |since_poll: &mut usize| -> Result<(), ExcelError> {

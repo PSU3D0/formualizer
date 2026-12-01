@@ -405,7 +405,7 @@ impl Function for ReptFn {
             )));
         }
         // Excel limits the result to 32,767 characters.
-        const MAX_RESULT_CHARS: usize = 32_767;
+        const MAX_RESULT_CHARS: usize = crate::text_limit::MAX_CELL_TEXT_CHARS;
         if text.is_empty() {
             return Ok(CalcValue::Scalar(LiteralValue::Text(String::new())));
         }

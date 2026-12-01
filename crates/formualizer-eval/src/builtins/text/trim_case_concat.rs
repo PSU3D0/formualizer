@@ -23,7 +23,7 @@ static TEXTJOIN_ARGS: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
     }]
 });
 
-const MAX_CONCAT_RESULT_CHARS: usize = 32_767;
+use crate::text_limit::MAX_CELL_TEXT_CHARS as MAX_CONCAT_RESULT_CHARS;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
@@ -496,6 +496,7 @@ pub struct ConcatenateFn;
 /// - Blank values contribute an empty string.
 /// - Numbers and booleans are coerced to text.
 /// - Errors are propagated as soon as encountered.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -549,9 +550,12 @@ impl Function for ConcatenateFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // Excel limits the result to 32,767 characters, as for CONCAT.
         let mut out = String::new();
+        let mut chars = 0usize;
         for arg in args {
-            out.push_str(&literal_to_text(&legacy_scalar_value(arg)?)?);
+            let piece = literal_to_text(&legacy_scalar_value(arg)?)?;
+            append_with_limit(&mut out, &mut chars, &piece)?;
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
     }

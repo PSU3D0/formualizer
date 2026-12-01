@@ -20593,6 +20593,14 @@ where
             .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS)
     }
 
+    fn materialized_array_text_bytes(&self) -> u64 {
+        self.config
+            .evaluation_budgets
+            .scratch
+            .materialized_array_text_bytes
+            .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES)
+    }
+
     fn volatile_level(&self) -> crate::traits::VolatileLevel {
         self.config.volatile_level
     }

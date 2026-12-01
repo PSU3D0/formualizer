@@ -153,12 +153,18 @@ pub(crate) fn generate_array<'b>(
         poll.advance(1)?;
         return value(0, 0).map(crate::traits::CalcValue::Scalar);
     }
+    // The cell budget does not bound text: one generated cell may hold 32,767
+    // characters (`MAKEARRAY(4096,4096,LAMBDA(r,c,REPT("x",32767)))`).
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
     let mut output = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
         for c in 0..cols {
             poll.advance(1)?;
-            row.push(value(r, c)?);
+            let element = value(r, c)?;
+            text.charge(&element)?;
+            row.push(element);
         }
         output.push(row);
     }
@@ -319,6 +325,7 @@ where
                     ctx.date_system(),
                     ctx.cancellation_token(),
                     ctx.materialized_array_cells(),
+                    ctx.materialized_array_text_bytes(),
                     |pos| {
                         let cell = match pos {
                             crate::engine::range_view::TailPos::Core(r, c) => view.get_cell(r, c),
@@ -474,6 +481,7 @@ where
                 ctx.date_system(),
                 ctx.cancellation_token(),
                 ctx.materialized_array_cells(),
+                ctx.materialized_array_text_bytes(),
                 |pos| match pos {
                     crate::engine::range_view::TailPos::Core(r, c) => {
                         eval_pair(op0.get_core(r, c), op1.get_core(r, c))

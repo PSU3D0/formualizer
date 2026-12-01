@@ -474,6 +474,7 @@ pub struct ValueToTextFn;
 /// - Strict mode (`1`) adds explicit quoting for text and serializes arrays with braces.
 /// - In concise mode, error values are propagated as errors.
 /// - In strict mode, error values are rendered as their error text.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -558,7 +559,9 @@ impl Function for ValueToTextFn {
             }
         }
 
-        let result = value_to_text_repr(&value, strict);
+        // Strict mode quotes text, so the result can be longer than the
+        // value: Excel limits it to 32,767 characters.
+        let result = crate::text_limit::checked_text(value_to_text_repr(&value, strict))?;
         Ok(CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -605,6 +608,7 @@ pub struct ArrayToTextFn;
 /// - Concise mode flattens all values into a comma-space list.
 /// - Cells are converted using the same scalar text rules used by `VALUETOTEXT`.
 /// - Errors in scalar-only input propagate immediately.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -699,29 +703,37 @@ impl Function for ArrayToTextFn {
             }
         };
 
-        let result = if strict {
+        // Excel limits the result to 32,767 characters. The text is assembled
+        // under that limit, so a large array is refused at the element that
+        // passes it instead of being rendered in full first.
+        let mut result = crate::text_limit::LimitedText::new();
+        if strict {
             // Strict format: {value;value;...} with rows separated by semicolons
             // and columns by commas, with strings quoted
-            let row_strs: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| value_to_text_repr(cell, true))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .collect();
-            format!("{{{}}}", row_strs.join(";"))
+            result.push_str("{")?;
+            for (r, row) in rows.iter().enumerate() {
+                if r > 0 {
+                    result.push_str(";")?;
+                }
+                for (c, cell) in row.iter().enumerate() {
+                    if c > 0 {
+                        result.push_str(",")?;
+                    }
+                    result.push_str(&value_to_text_repr(cell, true))?;
+                }
+            }
+            result.push_str("}")?;
         } else {
             // Concise format: comma-separated values (all cells flattened)
-            let all_values: Vec<String> = rows
-                .iter()
-                .flat_map(|row| row.iter().map(|cell| value_to_text_repr(cell, false)))
-                .collect();
-            all_values.join(", ")
-        };
+            for (i, cell) in rows.iter().flatten().enumerate() {
+                if i > 0 {
+                    result.push_str(", ")?;
+                }
+                result.push_str(&value_to_text_repr(cell, false))?;
+            }
+        }
 
-        Ok(CalcValue::Scalar(LiteralValue::Text(result)))
+        Ok(CalcValue::Scalar(LiteralValue::Text(result.into_string())))
     }
 }
 

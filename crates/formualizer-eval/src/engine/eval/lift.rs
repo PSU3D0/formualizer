@@ -461,11 +461,11 @@ where
             row.saturating_sub(1) as usize,
             col.saturating_sub(1) as usize,
         );
+        // A coordinate off the grid has no derived format (and no value): the
+        // asserting constructor must never see one.
         let format = asheet.and_then(|a| a.format_id(r0, c0)).or_else(|| {
-            self.derived_formats.get(&CellRef::new(
-                sheet_id,
-                Coord::from_excel(row, col, true, true),
-            ))
+            let coord = Coord::try_from_excel(row, col, true, true).ok()?;
+            self.derived_formats.get(&CellRef::new(sheet_id, coord))
         });
         let raw = asheet
             .map(|a| a.get_cell_value(r0, c0))

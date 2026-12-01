@@ -21285,7 +21285,7 @@
     "shortSummary": "Converts an array or range into a text representation.",
     "signature": "=ARRAYTOTEXT(array, [format])",
     "typeName": "ArrayToTextFn",
-    "uniqueShare": 0.7142857142857143,
+    "uniqueShare": 0.6818181818181818,
     "variadic": false
   },
   "text/asc": {
@@ -21521,7 +21521,7 @@
     "shortSummary": "Legacy function that joins multiple scalar values as text.",
     "signature": "=CONCATENATE(text1, [text2], ...)",
     "typeName": "ConcatenateFn",
-    "uniqueShare": 0.2839506172839506,
+    "uniqueShare": 0.27058823529411763,
     "variadic": true
   },
   "text/dollar": {
@@ -22312,7 +22312,7 @@
     "shortSummary": "Replaces part of a text string by position.",
     "signature": "=REPLACE(old_text, start_num, num_chars, new_text)",
     "typeName": "ReplaceFn",
-    "uniqueShare": 0.5641025641025641,
+    "uniqueShare": 0.5365853658536586,
     "variadic": false
   },
   "text/replaceb": {
@@ -22599,7 +22599,7 @@
     "shortSummary": "Returns the 1-based position of one text string inside another.",
     "signature": "=SEARCH(find_text, within_text, [start_num])",
     "typeName": "SearchFn",
-    "uniqueShare": 0.41721854304635764,
+    "uniqueShare": 0.4394904458598726,
     "variadic": false
   },
   "text/searchb": {
@@ -22739,7 +22739,7 @@
     "shortSummary": "Replaces matching text within a string.",
     "signature": "=SUBSTITUTE(text, old_text, new_text, [instance_num])",
     "typeName": "SubstituteFn",
-    "uniqueShare": 0.6458333333333334,
+    "uniqueShare": 0.62,
     "variadic": false
   },
   "text/text": {
@@ -23401,7 +23401,7 @@
     "shortSummary": "Converts a value to text representation.",
     "signature": "=VALUETOTEXT(value, [format])",
     "typeName": "ValueToTextFn",
-    "uniqueShare": 0.7125748502994012,
+    "uniqueShare": 0.68,
     "variadic": false
   }
 }

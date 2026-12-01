@@ -1648,6 +1648,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::has_formula_at_cell(&self, for
 pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -3670,6 +3671,7 @@ pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::has_for
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -4174,6 +4176,7 @@ pub struct formualizer_eval::engine::resource_ledger::ScratchResourceBudget
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::disk_scratch_policy: core::option::Option<formualizer_eval::engine::resource_ledger::DiskScratchPolicy>
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::graph_source_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::materialized_array_cells: core::option::Option<u64>
+pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::materialized_array_text_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::schedule_discovery_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::spill_overlay_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::resource_ledger::ScratchResourceBudget::total_bytes: core::option::Option<u64>
@@ -5087,6 +5090,7 @@ pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::has_f
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -6737,6 +6741,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::has_formula_at_cell(&self, for
 pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -7529,6 +7534,7 @@ pub struct formualizer_eval::engine::ScratchResourceBudget
 pub formualizer_eval::engine::ScratchResourceBudget::disk_scratch_policy: core::option::Option<formualizer_eval::engine::resource_ledger::DiskScratchPolicy>
 pub formualizer_eval::engine::ScratchResourceBudget::graph_source_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::ScratchResourceBudget::materialized_array_cells: core::option::Option<u64>
+pub formualizer_eval::engine::ScratchResourceBudget::materialized_array_text_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::ScratchResourceBudget::schedule_discovery_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::ScratchResourceBudget::spill_overlay_bytes: core::option::Option<u64>
 pub formualizer_eval::engine::ScratchResourceBudget::total_bytes: core::option::Option<u64>
@@ -8923,6 +8929,7 @@ pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::has_formula_at_cell
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::recalc_epoch(&self) -> u64
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::report_unavailable_operation(&self, formualizer_eval::operation_diagnostics::UnavailableOperation)
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::resolve_range_view(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<formualizer_eval::engine::range_view::RangeView<'a>, formualizer_common::error::ExcelError>
@@ -8984,6 +8991,7 @@ pub fn formualizer_eval::traits::EvaluationContext::has_formula_at_cell(&self, f
 pub fn formualizer_eval::traits::EvaluationContext::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::traits::EvaluationContext::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::traits::EvaluationContext::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::traits::EvaluationContext::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::traits::EvaluationContext::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::traits::EvaluationContext::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::traits::EvaluationContext::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -9023,6 +9031,7 @@ pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::has_for
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::live_edges::RecordingContext<'a, R, S>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -9062,6 +9071,7 @@ pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::has_f
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::virtual_deps::DynamicRefCollector<'a, R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -9101,6 +9111,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::has_formula_at_cell(&self, for
 pub fn formualizer_eval::engine::eval::Engine<R>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::engine::eval::Engine<R>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::engine::eval::Engine<R>::named_binding_presence(&self, &str, &str) -> core::option::Option<bool>
 pub fn formualizer_eval::engine::eval::Engine<R>::named_reference(&self, &str, &str) -> core::option::Option<formualizer_parse::parser::ReferenceType>
 pub fn formualizer_eval::engine::eval::Engine<R>::nested_subtotal_cells(&self, &formualizer_eval::engine::range_view::RangeView<'_>, bool) -> core::option::Option<alloc::vec::Vec<(usize, usize, usize)>>
@@ -9159,6 +9170,7 @@ pub fn formualizer_eval::traits::FunctionContext::has_formula_at_cell(&self, for
 pub fn formualizer_eval::traits::FunctionContext::inspect_reference(&self, &formualizer_parse::parser::ReferenceType) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::traits::FunctionContext::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::traits::FunctionContext::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::traits::FunctionContext::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::traits::FunctionContext::recalc_epoch(&self) -> u64
 pub fn formualizer_eval::traits::FunctionContext::report_unavailable_operation(&self, formualizer_eval::operation_diagnostics::UnavailableOperation)
 pub fn formualizer_eval::traits::FunctionContext::resolve_range_view(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<formualizer_eval::engine::range_view::RangeView<'ctx>, formualizer_common::error::ExcelError>
@@ -9188,6 +9200,7 @@ pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::has_formula_at_cell
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::inspect_reference(&self, &formualizer_parse::parser::ReferenceType) -> core::result::Result<core::option::Option<formualizer_eval::traits::ReferenceInfo>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::locale(&self) -> formualizer_eval::locale::Locale
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::materialized_array_cells(&self) -> u64
+pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::materialized_array_text_bytes(&self) -> u64
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::recalc_epoch(&self) -> u64
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::report_unavailable_operation(&self, formualizer_eval::operation_diagnostics::UnavailableOperation)
 pub fn formualizer_eval::traits::DefaultFunctionContext<'a>::resolve_range_view(&self, &formualizer_parse::parser::ReferenceType, &str) -> core::result::Result<formualizer_eval::engine::range_view::RangeView<'a>, formualizer_common::error::ExcelError>

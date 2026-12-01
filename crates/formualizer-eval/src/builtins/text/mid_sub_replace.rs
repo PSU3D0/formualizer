@@ -116,6 +116,7 @@ pub struct SubstituteFn;
 /// - If `old_text` is empty, the original text is returned unchanged.
 /// - With `instance_num`, only that 1-based occurrence is replaced.
 /// - Non-positive `instance_num` returns `#VALUE!`.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -187,28 +188,63 @@ impl Function for SubstituteFn {
                     ExcelError::new_value(),
                 )));
             }
-            let mut idx = 0;
-            let mut count = 0;
-            let mut out = String::new();
-            while let Some(pos) = text[idx..].find(&old) {
-                out.push_str(&text[idx..idx + pos]);
-                count += 1;
-                if count == instance {
-                    out.push_str(&new);
-                    out.push_str(&text[idx + pos + old.len()..]);
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)));
-                } else {
-                    out.push_str(&old);
-                    idx += pos + old.len();
+            // Occurrences do not overlap: the search resumes after each one.
+            let nth = usize::try_from(instance - 1).unwrap_or(usize::MAX);
+            let Some((at, _)) = text.match_indices(old.as_str()).nth(nth) else {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
+            };
+            if let Some(error) = substituted_too_long(&text, &old, &new, 1) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+            let mut out = String::with_capacity(text.len() - old.len() + new.len());
+            out.push_str(&text[..at]);
+            out.push_str(&new);
+            out.push_str(&text[at + old.len()..]);
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
+        } else {
+            // Each occurrence can grow the text by `new - old`. Only when the
+            // most occurrences `text` has room for could pass the limit are
+            // they counted, and the result is refused before `replace`
+            // allocates it: 32,767 one-character matches replaced by 32,767
+            // characters each is a gigabyte.
+            if new.len() > old.len() {
+                let most = text.len() / old.len();
+                let ceiling = text
+                    .len()
+                    .saturating_add(most.saturating_mul(new.len() - old.len()));
+                if ceiling > crate::text_limit::MAX_CELL_TEXT_CHARS {
+                    let occurrences = text.matches(old.as_str()).count();
+                    if let Some(error) = substituted_too_long(&text, &old, &new, occurrences) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
                 }
             }
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)))
-        } else {
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
                 text.replace(&old, &new),
             )))
         }
     }
+}
+
+/// `#VALUE!` when replacing `occurrences` of `old` in `text` by `new` gives a
+/// text longer than a cell can hold. Computed from the lengths alone.
+fn substituted_too_long(
+    text: &str,
+    old: &str,
+    new: &str,
+    occurrences: usize,
+) -> Option<ExcelError> {
+    let limit = crate::text_limit::MAX_CELL_TEXT_CHARS;
+    // Bytes bound characters from above: a result within the limit in bytes
+    // needs no character count.
+    let bytes = (text.len() - occurrences * old.len())
+        .saturating_add(occurrences.saturating_mul(new.len()));
+    if bytes <= limit {
+        return None;
+    }
+    let chars = (text.chars().count() - occurrences * old.chars().count())
+        .saturating_add(occurrences.saturating_mul(new.chars().count()));
+    (chars > limit).then(crate::text_limit::text_too_long)
 }
 
 // REPLACE(old_text, start_num, num_chars, new_text)
@@ -223,6 +259,7 @@ pub struct ReplaceFn;
 /// - `num_chars` must be non-negative.
 /// - If start is beyond the end, the original text is returned unchanged.
 /// - Non-text inputs are coerced to text.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -297,6 +334,15 @@ impl Function for ReplaceFn {
         let end_idx = start_idx
             .saturating_add(usize::try_from(num).unwrap_or(usize::MAX))
             .min(len);
+        // Excel limits the result to 32,767 characters.
+        let kept = len - (end_idx - start_idx);
+        if kept.saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS
+            && kept.saturating_add(new.chars().count()) > crate::text_limit::MAX_CELL_TEXT_CHARS
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                crate::text_limit::text_too_long(),
+            )));
+        }
         chars.splice(start_idx..end_idx, new.chars());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
             chars.into_iter().collect(),
