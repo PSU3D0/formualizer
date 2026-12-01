@@ -168,3 +168,87 @@ pub struct XlsxRecalculateResult {
     pub calculation_flags_changed: bool,
     pub operation_diagnostics: crate::SourceOperationDiagnostics,
 }
+
+/// What an edited cell of a source-preserving workbook holds.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum XlsxCellContent {
+    /// A finite number.
+    Number(f64),
+    /// Text, written as an inline string.
+    Text(String),
+    Boolean(bool),
+    /// No value. The cell keeps its format.
+    Clear,
+    /// Formula text, with or without the leading `=`. Not editable yet: it is
+    /// refused, like [`Workbook::set_formula`](crate::Workbook::set_formula)
+    /// on a source-preserving workbook.
+    Formula(String),
+}
+
+/// One cell edit of a source-preserving workbook. Rows and columns are
+/// one-based.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XlsxCellEdit {
+    pub sheet: String,
+    pub row: u32,
+    pub col: u32,
+    pub content: XlsxCellContent,
+}
+
+/// Where a workbook stands with respect to a source-preserving save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreservationState {
+    /// The workbook was not opened with
+    /// [`Workbook::open_preserving`](crate::Workbook::open_preserving), or
+    /// its source was detached.
+    None,
+    /// Opened; no full pass has completed.
+    Ingested,
+    /// The last full pass completed and nothing changed since: the workbook
+    /// can be saved.
+    Clean,
+    /// Edited, partially evaluated or reconfigured since the last full pass,
+    /// or the last full pass failed. A full pass makes it `Clean`.
+    Dirty,
+    /// The engine is poisoned. Nothing more is evaluated or saved.
+    Poisoned,
+    /// A call changed something the source package cannot express. The
+    /// source was released; the workbook works as any other.
+    Invalidated,
+}
+
+/// See [`Workbook::preservation_status`](crate::Workbook::preservation_status).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PreservationStatus {
+    pub state: PreservationState,
+    /// Completed full passes.
+    pub pass: u32,
+    /// Edited cells.
+    pub edits: usize,
+    /// Why a source-preserving save would be refused now; `None` when it
+    /// would be attempted.
+    pub save_blocked_by: Option<String>,
+    pub last_pass: Option<XlsxPassReport>,
+}
+
+/// One completed full pass of a source-preserving workbook.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct XlsxPassReport {
+    /// One-based.
+    pub pass: u32,
+    /// Formula vertices this pass computed: every one in the first pass, and
+    /// afterwards only what the changes since the pass before reached.
+    pub computed_vertices: usize,
+    pub cycle_errors: usize,
+    pub elapsed: std::time::Duration,
+    /// The workbook has volatile formulas (`RAND`, `NOW`, `OFFSET`, ...) and
+    /// this pass computed them again: a value decided from the pass before
+    /// may no longer match, unless the generator is seeded.
+    pub volatile_recomputed: bool,
+    /// The instant `NOW()`/`TODAY()` observed, the same in every pass.
+    pub clock_now_utc: Option<DateTime<Utc>>,
+}

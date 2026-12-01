@@ -36,6 +36,34 @@ pub(in crate::xlsx) fn add_override(
     )
 }
 
+/// The content types without the `Override` of `part`, or `None` when it
+/// has none (its type then comes from an extension default). All other
+/// bytes are kept.
+pub(in crate::xlsx) fn remove_override(
+    archive: &Archive<'_>,
+    part: &str,
+    options: &XlsxRecalculateOptions,
+) -> Result<Option<Vec<u8>>, IoError> {
+    let data = read_part_shared(archive, PART, options.limits.max_worksheet_bytes)?;
+    let name = format!("/{part}");
+    let spans = super::element_spans(&data, options, |node| {
+        node.value("PartName")
+            .is_some_and(|p| p.eq_ignore_ascii_case(&name))
+    })?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let patches = spans
+        .into_iter()
+        .map(|span| crate::xlsx::recalculate::Patch {
+            span,
+            replacement: Vec::new(),
+        })
+        .collect();
+    crate::xlsx::recalculate::apply_patches(&data, patches, options.limits.max_worksheet_bytes)
+        .map(Some)
+}
+
 /// `metadata` is the relationship-resolved sheet metadata part, if any;
 /// `links` are the workbook's external link parts.
 pub(super) fn validate(

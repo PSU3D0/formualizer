@@ -10,7 +10,7 @@ pub(crate) use consumption::{ConsumptionBudget, read_selected};
 mod ownership;
 mod rewrite;
 use crate::xlsx::recalculate::{IoError, XlsxRecalculateOptions, checkpoint, unsupported, xml};
-pub(super) use content_types::add_override;
+pub(super) use content_types::{add_override, remove_override};
 pub(super) use rewrite::{Edits, rewrite};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Seek};
@@ -1326,6 +1326,67 @@ pub(super) fn add_relationship(
     };
     append_child(&data, &part, element, options)
 }
+/// Remove the relationships of `source` whose target is the part `target`.
+/// Every other byte is kept. A part that has none is refused: the caller is
+/// removing a part it found through one.
+pub(super) fn remove_relationship(
+    archive: &Archive<'_>,
+    source: &str,
+    target: &str,
+    options: &XlsxRecalculateOptions,
+) -> Result<Vec<u8>, IoError> {
+    let part = relationships_part(source);
+    let data = read_part_shared(archive, &part, options.limits.max_worksheet_bytes)?;
+    let spans = element_spans(&data, options, |node| {
+        node.value("TargetMode") != Some("External")
+            && node.value("Target").is_some_and(|t| {
+                crate::xlsx_path::resolve(source, t).is_ok_and(|resolved| resolved == target)
+            })
+    })?;
+    if spans.is_empty() {
+        return Err(unsupported("missing package relationship", &part));
+    }
+    let patches = spans
+        .into_iter()
+        .map(|span| crate::xlsx::recalculate::Patch {
+            span,
+            replacement: Vec::new(),
+        })
+        .collect();
+    crate::xlsx::recalculate::apply_patches(&data, patches, options.limits.max_worksheet_bytes)
+}
+/// The spans of the root's child elements that `matches`, each from its
+/// start tag through its end tag (or the whole self-closing element).
+fn element_spans(
+    data: &[u8],
+    options: &XlsxRecalculateOptions,
+    matches: impl Fn(&xml::Node<'_, '_>) -> bool,
+) -> Result<Vec<std::ops::Range<usize>>, IoError> {
+    let mut spans = Vec::new();
+    let mut open = None;
+    xml::walk(data, options, |path, node| {
+        if path.len() != 2 {
+            return Ok(());
+        }
+        match node.kind {
+            xml::Kind::Open { empty, .. } if matches(&node) => {
+                if empty {
+                    spans.push(node.span.clone());
+                } else {
+                    open = Some(node.span.start);
+                }
+            }
+            xml::Kind::Close => {
+                if let Some(start) = open.take() {
+                    spans.push(start..node.span.end);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(spans)
+}
 /// Insert one child element at the end of the root element (expanding a
 /// self-closing root), in the root's prefix. Every other byte is kept.
 pub(super) fn append_child(
@@ -1375,6 +1436,14 @@ pub(super) fn check_output(bytes: &[u8], options: &XlsxRecalculateOptions) -> Re
         .metadata
         .ok_or_else(|| unsupported("unrelated added metadata part", "XLSX output"))?;
     crate::xlsx::recalculate::dynamic_metadata::parse(&mut archive, &part, options)?;
+    Ok(())
+}
+/// Re-audit a package that lost members: the bounded ZIP directory audit and
+/// workbook discovery with its relationship/content-type agreement.
+pub(super) fn check_package(bytes: &[u8], options: &XlsxRecalculateOptions) -> Result<(), IoError> {
+    let directory = audit_directory(bytes, options)?;
+    let mut archive = open::<true>(SourceBytes::Borrowed(bytes), &directory)?;
+    discover(&mut archive, options)?;
     Ok(())
 }
 /// Exactly zero or one internal sheetMetadata relationship whose target

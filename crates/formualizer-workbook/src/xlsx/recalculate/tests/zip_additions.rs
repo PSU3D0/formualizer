@@ -82,6 +82,7 @@ fn edits(replace: &[(&str, &[u8])], add: &[(&str, &[u8])]) -> Edits {
     Edits {
         replace: map(replace),
         add: map(add),
+        ..Default::default()
     }
 }
 

@@ -735,6 +735,8 @@ fn scan_inner(
         table_ids,
         cells,
         index,
+        cell_tags: Vec::new(),
+        unaddressed_rows: Vec::new(),
         serialized,
         bounds: (max_row, max_col),
     })

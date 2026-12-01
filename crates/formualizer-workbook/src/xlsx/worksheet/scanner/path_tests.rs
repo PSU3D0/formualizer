@@ -10,6 +10,7 @@ fn paths(text: &str) -> ((usize, usize), bool) {
         &mut false,
         &mut emission::Literals(|_: emission::Literal<'_>| Ok(())),
         &mut counts,
+        None,
     );
     (counts, result.is_ok())
 }

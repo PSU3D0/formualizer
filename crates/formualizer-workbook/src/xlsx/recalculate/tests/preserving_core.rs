@@ -1,10 +1,11 @@
 //! The held recalculation state: a source opened once can be evaluated in
 //! passes and materialized repeatedly, and every output equals the one-shot
 //! entry point's, byte for byte.
-use super::super::preserving::{CoreState, PreservingCore};
+use super::super::preserving::PreservingCore;
 use super::super::{XlsxRecalculateOptions, XlsxRecalculateResult, recalculate_xlsx_bytes};
 use super::dynamic_admission::{SHEET, pack, package, producer, refused};
 use super::dynamic_publication::new_vertical;
+use crate::PreservationState as CoreState;
 use crate::{IoError, SourceCalculationCoverage};
 use formualizer_common::{ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::CancelToken;
@@ -87,29 +88,18 @@ fn materializing_twice_gives_identical_bytes_and_receipts() {
         let source = bytes.clone();
         let mut core = PreservingCore::open_borrowed(&bytes, options).unwrap();
         core.recalculate().unwrap();
-        let worksheets: Vec<Vec<u8>> = core
-            .ingested
-            .as_ref()
-            .unwrap()
-            .plans
-            .iter()
-            .map(|p| p.data.clone())
-            .collect();
+        let worksheets: Vec<Vec<u8>> = core.worksheets().iter().map(|data| data.to_vec()).collect();
+        assert!(!worksheets.is_empty(), "{case}");
         let first = assert_matches_one_shot(&core, &one_shot, case);
         let second = core.materialize().unwrap();
         assert_same(&second, &first, case);
         // Publication read the source; it rewrote none of it.
         assert!(bytes == source, "{case}: source bytes changed");
-        let after: Vec<&Vec<u8>> = core
-            .ingested
-            .as_ref()
-            .unwrap()
-            .plans
-            .iter()
-            .map(|p| &p.data)
-            .collect();
         assert!(
-            after.iter().copied().eq(worksheets.iter()),
+            core.worksheets()
+                .iter()
+                .copied()
+                .eq(worksheets.iter().map(Vec::as_slice)),
             "{case}: worksheet source changed"
         );
         assert_eq!((core.state(), core.pass()), (CoreState::Clean, 1), "{case}");
@@ -213,7 +203,7 @@ fn handing_out_the_engine_withholds_output_until_the_next_pass() {
 }
 
 #[test]
-fn a_failed_pass_poisons_the_core() {
+fn a_failed_pass_publishes_nothing_and_a_later_pass_can_succeed() {
     let bytes = pack(&producer());
     let token = CancelToken::new();
     let options = XlsxRecalculateOptions {
@@ -226,26 +216,62 @@ fn a_failed_pass_poisons_the_core() {
         Err(IoError::Engine(e)) => assert_eq!(e.kind, ExcelErrorKind::Cancelled),
         other => panic!("expected cancellation, got {other:?}"),
     }
-    assert_eq!((core.state(), core.pass()), (CoreState::Poisoned, 0));
-    refused(core.recalculate(), "after a failed pass");
+    // Nothing was completed: the core is where it was, and says so.
+    assert_eq!((core.state(), core.pass()), (CoreState::Ingested, 0));
     refused(core.materialize(), "without a completed recalculation pass");
+    // The token stays cancelled, so the same pass fails the same way.
+    assert!(core.recalculate().is_err());
+    assert_eq!((core.state(), core.pass()), (CoreState::Ingested, 0));
 }
 
 #[test]
-fn a_later_pass_cannot_drop_an_earlier_pass_gaps() {
-    // The engine reports an unavailable operation once, in the pass that
-    // evaluated it. A second pass re-evaluates nothing here, so it would see
-    // complete coverage and publish the stale results the first pass withheld.
-    let bytes = coverage_gap();
-    let options = XlsxRecalculateOptions::workbook();
-    let one_shot = recalculate_xlsx_bytes(&bytes, options.clone()).unwrap();
-    assert_eq!(one_shot.coverage, SourceCalculationCoverage::Partial);
+fn a_pass_that_fails_after_a_clean_one_withholds_output_until_one_succeeds() {
+    let bytes = pack(&producer());
+    let token = CancelToken::new();
+    let options = XlsxRecalculateOptions {
+        cancel: Some(token.clone()),
+        ..Default::default()
+    };
+    let one_shot = recalculate_xlsx_bytes(&bytes, Default::default()).unwrap();
     let mut core = PreservingCore::open_borrowed(&bytes, options).unwrap();
     core.recalculate().unwrap();
-    refused(core.recalculate(), "incomplete calculation coverage");
-    // The refusal changed nothing: the first pass is still what is published.
-    assert_eq!((core.state(), core.pass()), (CoreState::Clean, 1));
-    assert_matches_one_shot(&core, &one_shot, "after the refused pass");
+    token.cancel();
+    assert!(core.recalculate().is_err());
+    assert_eq!((core.state(), core.pass()), (CoreState::Dirty, 1));
+    refused(core.materialize(), "without a completed recalculation pass");
+    // Nothing is published under a cancelled token; the engine is intact.
+    assert_eq!(
+        core.engine().unwrap().get_cell_value("Sheet1", 9, 3),
+        Some(LiteralValue::Number(15.0))
+    );
+    assert_eq!(one_shot.formula_cells, 3);
+}
+
+#[test]
+fn a_later_pass_keeps_an_earlier_pass_gaps() {
+    // The engine reports an unavailable operation once, in the pass that
+    // evaluated it. A second pass re-evaluates nothing here: without the
+    // first pass's evidence it would see complete coverage and publish the
+    // stale results the first pass withheld.
+    let bytes = coverage_gap();
+    for options in [
+        XlsxRecalculateOptions::workbook(),
+        XlsxRecalculateOptions::default(),
+    ] {
+        let one_shot = recalculate_xlsx_bytes(&bytes, options.clone()).unwrap();
+        assert_eq!(one_shot.coverage, SourceCalculationCoverage::Partial);
+        let mut core = PreservingCore::open_borrowed(&bytes, options).unwrap();
+        for pass in 1..=3 {
+            core.recalculate().unwrap();
+            assert_eq!((core.state(), core.pass()), (CoreState::Clean, pass));
+            let out = assert_matches_one_shot(&core, &one_shot, "a later pass");
+            assert_eq!(
+                out.coverage,
+                SourceCalculationCoverage::Partial,
+                "pass {pass}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -283,7 +309,7 @@ fn every_pass_observes_the_instant_pinned_at_open() {
     // Move the pinned instant away from the wall clock: a pass that sampled
     // the system clock again would compute a serial a quarter century later.
     let instant = chrono::Utc.with_ymd_and_hms(2001, 2, 3, 4, 5, 6).unwrap();
-    core.pinned_clock_utc = Some(instant);
+    core.set_pinned_clock_utc(instant);
     let serial = 36_925.0 + (4.0 * 3600.0 + 5.0 * 60.0 + 6.0) / 86_400.0;
     let now =
         |core: &PreservingCore<'_>| match core.engine().unwrap().get_cell_value("Sheet1", 1, 2) {

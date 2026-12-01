@@ -1493,6 +1493,13 @@ where
         &self.name
     }
 
+    /// Read access to the engine inside the action: its state includes the
+    /// edits this action has made so far.
+    #[inline]
+    pub fn engine(&self) -> &Engine<R> {
+        self.engine
+    }
+
     #[inline]
     pub fn set_cell_value(
         &mut self,
@@ -17110,6 +17117,17 @@ where
         &mut self,
         cancel: Option<crate::engine::CancelToken>,
     ) -> Result<EvalResult, ExcelError> {
+        self.evaluate_snapshot_with(|engine| match cancel {
+            Some(cancel) => engine.evaluate_all_cancellable(cancel),
+            None => engine.evaluate_all(),
+        })
+    }
+
+    /// Run one full evaluation request in snapshot mode.
+    fn evaluate_snapshot_with<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut Self) -> Result<T, ExcelError>,
+    ) -> Result<T, ExcelError> {
         self.ensure_not_poisoned()?;
         // Refusal must precede the scope and its failure cleanup: redirtying
         // volatiles here would invalidate values installed by the active job.
@@ -17131,16 +17149,32 @@ where
         self.snapshot_evaluation_active = true;
         let result = {
             let scope = SnapshotScope(self);
-            match cancel {
-                Some(cancel) => scope.0.evaluate_all_cancellable(cancel),
-                None => scope.0.evaluate_all(),
-            }
+            evaluate(&mut *scope.0)
         };
         if result.is_err() {
             self.snapshot_volatile_redirty_pending = false;
             self.graph.redirty_volatiles();
         }
         result
+    }
+
+    /// [`Self::evaluate_all_for_snapshot`], also returning the cells whose
+    /// values changed as coalesced rectangles (see
+    /// [`Self::evaluate_all_with_target_delta`]). The snapshot contract is the
+    /// same: volatile vertices and their dependents stay Current at return.
+    pub fn evaluate_all_for_snapshot_with_target_delta(
+        &mut self,
+    ) -> Result<(EvalResult, crate::engine::TargetEvalDelta), ExcelError> {
+        self.evaluate_snapshot_with(Self::evaluate_all_with_target_delta)
+    }
+
+    /// [`Self::evaluate_all_for_snapshot`], also returning the changed cells
+    /// under `policy` (see [`Self::evaluate_all_with_delta_policy`]).
+    pub fn evaluate_all_for_snapshot_with_delta_policy(
+        &mut self,
+        policy: EvalDeltaCompatibilityPolicy,
+    ) -> Result<(EvalResult, EvalDelta), ExcelError> {
+        self.evaluate_snapshot_with(|engine| engine.evaluate_all_with_delta_policy(policy))
     }
 
     /// Evaluate until a soft boundary, preserving installed work for a later call.
