@@ -7,7 +7,7 @@
 //! footprints, the data-table and table rectangles, and a worksheet index
 //! that keeps only the rows being edited. A refused edit changes nothing.
 //! Publication reads the overlay through [`SheetEdits::cells`].
-use super::sheet::{CellStartTag, RowWindow, SourceIndex, SourceRect};
+use super::sheet::{CellStartTag, IndexedCell, RowWindow, SourceIndex, SourceRect};
 use super::{IoError, SheetPlan, XlsxRecalculateOptions, package, unsupported};
 use crate::cache_recalculate::{XlsxCellContent, XlsxCellEdit};
 use crate::workbook::WBResolver;
@@ -203,6 +203,76 @@ pub(super) struct EditIndex {
     /// The header row and the totals row of every table: what the table
     /// part says these cells hold.
     table_rows: RectSet,
+    /// What a block of rows is scanned inside; `None` when the worksheet's
+    /// own start tags could not be taken apart, and every new block then
+    /// costs a scan of the whole worksheet.
+    frame: Option<Frame>,
+}
+
+/// The start tags a row of the worksheet is read under (the root's and
+/// `sheetData`'s, with their namespace declarations) and the end tags that
+/// close them. A block of rows between the two is a well-formed worksheet
+/// that reads as it does in place.
+#[derive(Debug)]
+struct Frame {
+    open: Vec<u8>,
+    close: Vec<u8>,
+    /// The `sheetData` prefix (`p:` or empty): what a row may be written in.
+    prefix: String,
+}
+impl Frame {
+    fn new(data: &[u8], index: &SourceIndex) -> Option<Self> {
+        use quick_xml::events::Event;
+        if index.sheet_data_empty {
+            return None;
+        }
+        let mut reader = quick_xml::Reader::from_reader(data);
+        let (root, root_name) = loop {
+            let start = usize::try_from(reader.buffer_position()).ok()?;
+            match reader.read_event().ok()? {
+                Event::Start(element) => {
+                    let end = usize::try_from(reader.buffer_position()).ok()?;
+                    break (start..end, element.name().as_ref().to_vec());
+                }
+                Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_) => {}
+                _ => return None,
+            }
+        };
+        if root.end > index.sheet_data.start {
+            return None;
+        }
+        let sheet_data = data.get(index.sheet_data.start..index.sheet_data_open_end)?;
+        let name: Vec<u8> = sheet_data
+            .get(1..)?
+            .iter()
+            .take_while(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
+            .copied()
+            .collect();
+        let prefix = match std::str::from_utf8(&name).ok()?.rsplit_once(':') {
+            Some((prefix, _)) => format!("{prefix}:"),
+            None => String::new(),
+        };
+        let mut open = data.get(root)?.to_vec();
+        open.extend_from_slice(sheet_data);
+        let mut close = b"</".to_vec();
+        close.extend_from_slice(&name);
+        close.extend_from_slice(b"></");
+        close.extend_from_slice(&root_name);
+        close.push(b'>');
+        Some(Self {
+            open,
+            close,
+            prefix,
+        })
+    }
+}
+
+/// The cells of one block of rows, as a scan of that block alone found them.
+struct Block {
+    first_row: u32,
+    cells: Vec<IndexedCell>,
+    tags: Vec<CellStartTag>,
+    unaddressed_rows: Vec<u32>,
 }
 
 /// One worksheet's edits.
@@ -423,8 +493,12 @@ impl Overlay {
         })
     }
 
-    /// Index the rows of `rows` on worksheet `sheet`, in one scan when any is
-    /// missing. Classification facts are gathered with the first index.
+    /// Index the rows of `rows` on worksheet `sheet`. The first call scans
+    /// the worksheet once, for every row's place and the cells of the rows
+    /// asked for; classification facts are gathered then. A later call
+    /// scans only the blocks of rows it adds, so however the edits are
+    /// spread, the bytes scanned stay within a small multiple of the
+    /// worksheet.
     pub(super) fn index_rows(
         &mut self,
         sheet: usize,
@@ -433,31 +507,16 @@ impl Overlay {
         options: &XlsxRecalculateOptions,
     ) -> Result<(), IoError> {
         let edits = &mut self.sheets[sheet];
-        let mut window = edits
-            .index
-            .as_ref()
-            .map(|index| index.window.clone())
-            .unwrap_or_default();
-        let mut grew = edits.index.is_none();
-        for row in rows {
-            grew |= window.insert(row);
-        }
-        if !grew {
-            return Ok(());
-        }
-        let scan = super::sheet::scan_window(&plan.data, options, &window)?;
-        let index = scan
-            .index
-            .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
-        edits.index = Some(match edits.index.take() {
-            Some(previous) => EditIndex {
-                index,
-                tags: scan.cell_tags,
-                unaddressed_rows: scan.unaddressed_rows,
-                window,
-                ..previous
-            },
-            None => EditIndex {
+        let Some(facts) = edits.index.as_mut() else {
+            let mut window = RowWindow::default();
+            for row in rows {
+                window.insert(row);
+            }
+            let scan = super::sheet::scan_window(&plan.data, options, &window)?;
+            let index = scan
+                .index
+                .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
+            edits.index = Some(EditIndex {
                 merges: RectSet::new(index.merges.clone()),
                 footprints: RectSet::new(
                     plan.ownership
@@ -488,12 +547,41 @@ impl Overlay {
                         })
                         .collect(),
                 ),
+                frame: Frame::new(&plan.data, &index),
                 index,
                 tags: scan.cell_tags,
                 unaddressed_rows: scan.unaddressed_rows,
                 window,
-            },
-        });
+            });
+            return Ok(());
+        };
+        let missing: std::collections::BTreeSet<u32> = rows
+            .into_iter()
+            .filter(|row| !facts.window.contains(*row))
+            .map(|row| row.saturating_sub(1) / RowWindow::BLOCK)
+            .collect();
+        for &block in &missing {
+            let first_row = block * RowWindow::BLOCK + 1;
+            match facts.scan_block(&plan.data, first_row, options) {
+                Some(found) => facts.absorb(found),
+                None => {
+                    // The block does not read alone as it does in place:
+                    // scan the worksheet for everything still missing.
+                    let mut window = facts.window.clone();
+                    for &block in &missing {
+                        window.insert(block * RowWindow::BLOCK + 1);
+                    }
+                    let scan = super::sheet::scan_window(&plan.data, options, &window)?;
+                    facts.index = scan
+                        .index
+                        .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
+                    facts.tags = scan.cell_tags;
+                    facts.unaddressed_rows = scan.unaddressed_rows;
+                    facts.window = window;
+                    return Ok(());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -796,6 +884,122 @@ impl SheetEdits {
 }
 
 impl EditIndex {
+    /// The cells of the rows `first_row..first_row + BLOCK`, from a scan of
+    /// their bytes alone inside the worksheet's own start tags. `None` when
+    /// that scan cannot be shown to read the rows as the whole worksheet
+    /// does; the caller then scans the worksheet.
+    fn scan_block(
+        &self,
+        data: &[u8],
+        first_row: u32,
+        options: &XlsxRecalculateOptions,
+    ) -> Option<Block> {
+        let frame = self.frame.as_ref()?;
+        let rows = &self.index.rows;
+        let lo = rows.partition_point(|r| r.row < first_row);
+        let hi = rows.partition_point(|r| r.row < first_row.saturating_add(RowWindow::BLOCK));
+        let mut found = Block {
+            first_row,
+            cells: Vec::new(),
+            tags: Vec::new(),
+            unaddressed_rows: Vec::new(),
+        };
+        let (Some(first), Some(last)) = (rows.get(lo), hi.checked_sub(1).and_then(|i| rows.get(i)))
+        else {
+            return Some(found);
+        };
+        if lo >= hi {
+            return Some(found);
+        }
+        // A row written without a number takes it from the row before: an
+        // empty row with the number before the block's first stands in for
+        // everything the block leaves out.
+        let anchor = if first.row > 1 {
+            format!("<{}row r=\"{}\"/>", frame.prefix, first.row - 1)
+        } else {
+            String::new()
+        };
+        let source = data.get(first.span.start..last.span.end)?;
+        let at = frame.open.len() + anchor.len();
+        let mut document = Vec::with_capacity(at + source.len() + frame.close.len());
+        document.extend_from_slice(&frame.open);
+        document.extend_from_slice(anchor.as_bytes());
+        document.extend_from_slice(source);
+        document.extend_from_slice(&frame.close);
+        let mut window = RowWindow::default();
+        window.insert(first_row);
+        let scan = super::sheet::scan_window(&document, options, &window).ok()?;
+        let index = scan.index?;
+        // Where a place in the document is in the worksheet.
+        let place = |offset: usize| -> Option<usize> {
+            offset.checked_sub(at)?.checked_add(first.span.start)
+        };
+        let span = |span: &Range<usize>| Some(place(span.start)?..place(span.end)?);
+        let within = |span: &Option<Range<usize>>| match span {
+            Some(inner) => span_of(inner, &place).map(Some),
+            None => Some(None),
+        };
+        // The same rows, at the same places, as the worksheet scan found.
+        let scanned = index.rows.get(usize::from(!anchor.is_empty())..)?;
+        if scanned.len() != hi - lo
+            || scan.cell_tags.len() != index.cells.len()
+            || !scanned.iter().zip(&rows[lo..hi]).all(|(block, sheet)| {
+                block.row == sheet.row && span(&block.span).as_ref() == Some(&sheet.span)
+            })
+        {
+            return None;
+        }
+        for (cell, tag) in index.cells.into_iter().zip(scan.cell_tags) {
+            found.cells.push(IndexedCell {
+                span: span(&cell.span)?,
+                open_end: place(cell.open_end)?,
+                kind_span: within(&cell.kind_span)?,
+                value: within(&cell.value)?,
+                inline: within(&cell.inline)?,
+                array_follower_formula: within(&cell.array_follower_formula)?,
+                ..cell
+            });
+            let mut content = tag.content;
+            for attribute in &mut content {
+                *attribute = within(attribute)?;
+            }
+            found.tags.push(CellStartTag {
+                addressed: tag.addressed,
+                content,
+            });
+        }
+        found.unaddressed_rows = scan
+            .unaddressed_rows
+            .into_iter()
+            .filter(|row| *row >= first_row)
+            .collect();
+        Some(found)
+    }
+
+    /// Add a scanned block to the index: its cells go in coordinate order
+    /// and every row is given its cells again.
+    fn absorb(&mut self, block: Block) {
+        let at = self
+            .index
+            .cells
+            .partition_point(|cell| cell.row < block.first_row);
+        self.index.cells.splice(at..at, block.cells);
+        self.tags.splice(at..at, block.tags);
+        let cells = &self.index.cells;
+        let mut next = 0;
+        for row in &mut self.index.rows {
+            let start = next;
+            while cells.get(next).is_some_and(|cell| cell.row == row.row) {
+                next += 1;
+            }
+            row.cells = start..next;
+        }
+        self.unaddressed_rows.extend(block.unaddressed_rows);
+        self.unaddressed_rows.sort_unstable();
+        self.unaddressed_rows.dedup();
+        self.window.insert(block.first_row);
+    }
+
     /// A cell or row written without an address takes its place from the one
     /// before it: an insertion in front of it that changed that place is
     /// refused.
@@ -829,6 +1033,10 @@ impl EditIndex {
         }
         Ok(())
     }
+}
+
+fn span_of(span: &Range<usize>, place: &dyn Fn(usize) -> Option<usize>) -> Option<Range<usize>> {
+    Some(place(span.start)?..place(span.end)?)
 }
 
 /// Every `<c>` of a calculation chain with its place in the part, and

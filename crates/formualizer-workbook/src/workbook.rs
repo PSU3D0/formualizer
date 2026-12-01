@@ -1870,6 +1870,13 @@ impl WorkbookActionOps for PreservingOps<'_, '_> {
         start_col: u32,
         rows: &[Vec<LiteralValue>],
     ) -> Result<(), IoError> {
+        if self.invalidation.is_none() {
+            // The rows of the block are indexed together, ahead of the
+            // per-cell checks.
+            self.sink.index_edit_rows(
+                (0..rows.len()).map(|ri| (sheet, start_row.saturating_add(ri as u32))),
+            )?;
+        }
         for (ri, rvals) in rows.iter().enumerate() {
             let r = start_row + ri as u32;
             for (ci, v) in rvals.iter().enumerate() {
@@ -1886,6 +1893,10 @@ impl WorkbookActionOps for PreservingOps<'_, '_> {
         _start: (u32, u32),
         cells: BTreeMap<(u32, u32), crate::traits::CellData>,
     ) -> Result<(), IoError> {
+        if self.invalidation.is_none() {
+            self.sink
+                .index_edit_rows(cells.keys().map(|&(row, _)| (sheet, row)))?;
+        }
         for ((r, c), d) in cells.into_iter() {
             if let Some(v) = d.value {
                 self.set_value(sheet, r, c, v)?;
