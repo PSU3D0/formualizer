@@ -2,7 +2,7 @@
 //! Declarations cannot bypass relationship or directory ownership checks.
 use super::{
     Archive, BTreeMap, IoError, Sheet, XlsxRecalculateOptions, append_child, part_name, read_part,
-    unsupported, xml,
+    read_part_shared, unsupported, xml,
 };
 
 const PART: &str = "[Content_Types].xml";
@@ -11,13 +11,13 @@ const PART: &str = "[Content_Types].xml";
 /// content types, unless any declaration already names it: the result is
 /// refused rather than given a duplicate. All other bytes are kept.
 pub(in crate::xlsx) fn add_override(
-    archive: &mut Archive<'_>,
+    archive: &Archive<'_>,
     part: &str,
     content_type: &str,
     options: &XlsxRecalculateOptions,
 ) -> Result<Vec<u8>, IoError> {
     part_name(part)?;
-    let data = read_part(archive, PART, options.limits.max_worksheet_bytes)?;
+    let data = read_part_shared(archive, PART, options.limits.max_worksheet_bytes)?;
     let name = format!("/{part}");
     xml::walk(&data, options, |_, node| {
         if node

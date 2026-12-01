@@ -13,13 +13,59 @@ use crate::xlsx::recalculate::{IoError, XlsxRecalculateOptions, checkpoint, unsu
 pub(super) use content_types::add_override;
 pub(super) use rewrite::{Edits, rewrite};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
+use std::sync::Arc;
 use zip::ZipArchive;
+
+/// The package bytes an [`Archive`] reads: borrowed from the caller for one
+/// call, or shared so the admitted source can outlive it. Either way they are
+/// never copied and never written; a clone is another handle on the same
+/// bytes.
+#[derive(Clone)]
+pub(crate) enum SourceBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<[u8]>),
+}
+impl AsRef<[u8]> for SourceBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+impl std::ops::Deref for SourceBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+impl<'a> From<&'a [u8]> for SourceBytes<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+impl<'a> From<&'a Vec<u8>> for SourceBytes<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+impl From<Arc<[u8]>> for SourceBytes<'_> {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::Shared(bytes)
+    }
+}
+
+/// A ZIP reader over the source bytes. Cloning it opens another read handle:
+/// the parsed directory is shared and the cursor is independent.
+type Zip<'a> = ZipArchive<Cursor<SourceBytes<'a>>>;
 
 /// Retain only the relationship-resolved consumer closure. Worksheet buffers
 /// transfer to their plans; opaque members never enter this map.
 pub(crate) struct Archive<'a> {
-    zip: ZipArchive<Cursor<&'a [u8]>>,
+    /// The bytes `zip` reads, kept for the publisher.
+    source: SourceBytes<'a>,
+    zip: Zip<'a>,
     // ZIP 9 decodes names fallibly/lazily. Preserve stable repeated discovery
     // iteration and surface decoding errors once at the package boundary.
     names: Vec<String>,
@@ -33,7 +79,7 @@ struct VerifiedPart {
     failure: Option<IoError>,
 }
 impl<'a> std::ops::Deref for Archive<'a> {
-    type Target = ZipArchive<Cursor<&'a [u8]>>;
+    type Target = Zip<'a>;
     fn deref(&self) -> &Self::Target {
         &self.zip
     }
@@ -440,11 +486,11 @@ fn audit_directory_with<const STRICT: bool>(
 }
 /// Parse the audited directory with the zip crate and confirm it agrees with the audit.
 fn open<'a, const STRICT: bool>(
-    bytes: &'a [u8],
+    source: SourceBytes<'a>,
     directory: &Directory,
 ) -> Result<Archive<'a>, IoError> {
-    let archive =
-        ZipArchive::new(Cursor::new(bytes)).map_err(|e| IoError::from_backend("zip", e))?;
+    let archive = ZipArchive::new(Cursor::new(source.clone()))
+        .map_err(|e| IoError::from_backend("zip", e))?;
     if (STRICT && archive.offset() != 0)
         || (STRICT && archive.len() != directory.members.len())
         || usize::try_from(archive.central_directory_start()).ok() != Some(directory.start)
@@ -460,6 +506,7 @@ fn open<'a, const STRICT: bool>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| IoError::from_backend("zip", error))?;
     Ok(Archive {
+        source,
         zip: archive,
         names,
         parts: BTreeMap::new(),
@@ -467,9 +514,21 @@ fn open<'a, const STRICT: bool>(
         ordinary: None,
     })
 }
-impl Archive<'_> {
+impl<'a> Archive<'a> {
     pub(crate) fn file_names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(String::as_str)
+    }
+
+    /// The package bytes this archive was admitted from.
+    pub(crate) fn source(&self) -> &SourceBytes<'a> {
+        &self.source
+    }
+
+    /// Another read handle over the same bytes and directory. Publication
+    /// reads through one, so it needs no exclusive access to the admitted
+    /// archive and leaves it exactly as admission did.
+    fn reopen(&self) -> Zip<'a> {
+        self.zip.clone()
     }
 
     pub(crate) fn take_consumption_budget(&mut self) -> ConsumptionBudget {
@@ -478,10 +537,11 @@ impl Archive<'_> {
 }
 /// Sum of the members' declared expanded sizes (the audit bounds each to
 /// ZIP32; admission verified them against the decoded bytes).
-pub(super) fn expanded_size(archive: &mut Archive<'_>) -> Result<usize, IoError> {
+pub(super) fn expanded_size(archive: &Archive<'_>) -> Result<usize, IoError> {
+    let mut zip = archive.reopen();
     let mut total = 0usize;
-    for i in 0..archive.len() {
-        let size = archive
+    for i in 0..zip.len() {
+        let size = zip
             .by_index_raw(i)
             .map_err(|e| IoError::from_backend("zip", e))?
             .size();
@@ -492,11 +552,20 @@ pub(super) fn expanded_size(archive: &mut Archive<'_>) -> Result<usize, IoError>
     }
     Ok(total)
 }
+/// The declared expanded size of one member.
+pub(super) fn declared_size(archive: &Archive<'_>, name: &str) -> Result<usize, IoError> {
+    let size = archive
+        .reopen()
+        .by_name(name)
+        .map_err(|e| IoError::from_backend("zip", e))?
+        .size();
+    Ok(size as usize)
+}
 pub(super) fn admit<'a>(
-    bytes: &'a [u8],
+    source: impl Into<SourceBytes<'a>>,
     options: &XlsxRecalculateOptions,
 ) -> Result<Archive<'a>, IoError> {
-    admit_with(bytes, &ReadOptions::from(options), |archive| {
+    admit_source(source.into(), &ReadOptions::from(options), |archive| {
         ownership::audit(archive, options)
     })
 }
@@ -510,18 +579,26 @@ pub(super) fn admit_with<'a>(
     options: &ReadOptions,
     strict: impl FnOnce(Archive<'a>) -> Result<Archive<'a>, IoError>,
 ) -> Result<Archive<'a>, IoError> {
+    admit_source(SourceBytes::Borrowed(bytes), options, strict)
+}
+
+fn admit_source<'a>(
+    source: SourceBytes<'a>,
+    options: &ReadOptions,
+    strict: impl FnOnce(Archive<'a>) -> Result<Archive<'a>, IoError>,
+) -> Result<Archive<'a>, IoError> {
     checkpoint(&options.cancel)?;
-    if bytes.len() > options.limits.max_input_bytes {
+    if source.len() > options.limits.max_input_bytes {
         return Err(unsupported("input byte limit", "XLSX package"));
     }
     match options.policy {
         ReadPolicy::Strict => {
-            let directory = audit_directory_with::<true>(bytes, options)?;
-            strict(open::<true>(bytes, &directory)?)
+            let directory = audit_directory_with::<true>(&source, options)?;
+            strict(open::<true>(source, &directory)?)
         }
         ReadPolicy::Compatible => {
-            let directory = audit_directory_with::<false>(bytes, options)?;
-            let mut archive = open::<false>(bytes, &directory)?;
+            let directory = audit_directory_with::<false>(&source, options)?;
+            let mut archive = open::<false>(source, &directory)?;
             archive.ordinary = Some((options.clone(), ConsumptionBudget::default()));
             Ok(archive)
         }
@@ -572,13 +649,38 @@ fn read_part_raw(archive: &mut Archive<'_>, name: &str, limit: usize) -> Result<
     if let Some(options) = archive.provisional.clone() {
         return ownership::bootstrap_read(archive, name, limit, &options);
     }
-    if let Some(part) = archive.parts.get(name) {
+    read_verified(&archive.parts, &mut archive.zip, name, limit)
+}
+
+/// [`read_part`] through a shared reference, for publication: a retained
+/// part is served as admission verified it and any other member is inflated
+/// through a second read handle. Only a fully admitted strict archive has
+/// such parts; a provisional or budgeted one is refused.
+pub(crate) fn read_part_shared(
+    archive: &Archive<'_>,
+    name: &str,
+    limit: usize,
+) -> Result<Vec<u8>, IoError> {
+    if archive.ordinary.is_some() || archive.provisional.is_some() {
+        return Err(unsupported("shared read before strict admission", name));
+    }
+    read_verified(&archive.parts, &mut archive.reopen(), name, limit).map(without_bom)
+}
+
+/// A retained verified part, or the member inflated within `limit`.
+fn read_verified<R: Read + Seek>(
+    parts: &BTreeMap<String, VerifiedPart>,
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    limit: usize,
+) -> Result<Vec<u8>, IoError> {
+    if let Some(part) = parts.get(name) {
         if part.bytes.len() > limit {
             return Err(unsupported("XML part byte limit", name));
         }
         return Ok(part.bytes.clone());
     }
-    let file = archive
+    let file = zip
         .by_name(name)
         .map_err(|e| IoError::from_backend("zip", e))?;
     #[cfg(test)]
@@ -649,31 +751,47 @@ pub(super) fn relationships_read(
     }
 }
 
-fn relationships_inner<const STRICT: bool>(
-    archive: &mut Archive<'_>,
-    source: &str,
-    options: &ReadOptions,
-) -> Result<BTreeMap<String, Relationship>, IoError> {
+/// The relationship part of `source` (the package root when empty).
+fn relationships_part(source: &str) -> String {
     let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
-    let part = if source.is_empty() {
+    if source.is_empty() {
         "_rels/.rels".into()
     } else if parent.is_empty() {
         format!("_rels/{name}.rels")
     } else {
         format!("{parent}/_rels/{name}.rels")
-    };
+    }
+}
+
+fn relationships_inner<const STRICT: bool>(
+    archive: &mut Archive<'_>,
+    source: &str,
+    options: &ReadOptions,
+) -> Result<BTreeMap<String, Relationship>, IoError> {
+    let part = relationships_part(source);
     let data = read_part(archive, &part, options.limits.max_worksheet_bytes)?;
+    parse_relationships::<STRICT>(&data, source, &part, options)
+}
+
+/// The relationships declared by `data`, the bytes of `source`'s
+/// relationship part `part`.
+fn parse_relationships<const STRICT: bool>(
+    data: &[u8],
+    source: &str,
+    part: &str,
+    options: &ReadOptions,
+) -> Result<BTreeMap<String, Relationship>, IoError> {
     let mut result = BTreeMap::new();
-    crate::xlsx::xml::walk(&data, options, |path, node| {
+    crate::xlsx::xml::walk(data, options, |path, node| {
         if !matches!(node.kind, xml::Kind::Open { .. }) {
             return Ok(());
         }
         if STRICT && path.len() == 1 && !xml::path_is(path, xml::RELS, &["Relationships"]) {
-            return Err(unsupported("relationship XML root/namespace", &part));
+            return Err(unsupported("relationship XML root/namespace", part));
         }
         if path.last().is_some_and(|e| e.local == "Relationship") {
             if STRICT && !xml::path_is(path, xml::RELS, &["Relationships", "Relationship"]) {
-                return Err(unsupported("ambiguous relationship element", &part));
+                return Err(unsupported("ambiguous relationship element", part));
             }
             if !STRICT
                 && ["Id", "Type", "Target"]
@@ -684,14 +802,14 @@ fn relationships_inner<const STRICT: bool>(
             }
             let mode = node.value("TargetMode");
             if STRICT && !matches!(mode, None | Some("Internal" | "External")) {
-                return Err(unsupported("invalid relationship target mode", &part));
+                return Err(unsupported("invalid relationship target mode", part));
             }
             let target = node.required("Target")?;
             if STRICT && mode != Some("External") && (target.contains('%') || target.contains("//"))
             {
                 return Err(unsupported(
                     "encoded/non-canonical internal relationship target",
-                    &part,
+                    part,
                 ));
             }
             let target = if mode == Some("External") {
@@ -712,7 +830,7 @@ fn relationships_inner<const STRICT: bool>(
                 .is_some()
                 && STRICT
             {
-                return Err(unsupported("duplicate relationship ID", &part));
+                return Err(unsupported("duplicate relationship ID", part));
             }
         }
         Ok(())
@@ -1176,16 +1294,16 @@ pub(super) const WORKBOOK_RELS: &str = "xl/_rels/workbook.xml.rels";
 /// The new `Id` is `rId<n>` with `n` above every existing numeric `rIdN`,
 /// so it collides with no existing ID; all other bytes are kept.
 pub(super) fn add_relationship(
-    archive: &mut Archive<'_>,
+    archive: &Archive<'_>,
     source: &str,
     kind: &str,
     target: &str,
     options: &XlsxRecalculateOptions,
 ) -> Result<Vec<u8>, IoError> {
-    let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
-    let part = format!("{parent}/_rels/{name}.rels");
+    let part = relationships_part(source);
     let resolved = crate::xlsx_path::resolve(source, target)?;
-    let existing = relationships(archive, source, options)?;
+    let data = read_part_shared(archive, &part, options.limits.max_worksheet_bytes)?;
+    let existing = parse_relationships::<true>(&data, source, &part, &ReadOptions::from(options))?;
     if existing
         .values()
         .any(|r| r.kind == kind || r.target.as_deref() == Some(resolved.as_str()))
@@ -1203,7 +1321,6 @@ pub(super) fn add_relationship(
     if existing.contains_key(&id) {
         return Err(unsupported("relationship ID collision", &part));
     }
-    let data = read_part(archive, &part, options.limits.max_worksheet_bytes)?;
     let element = |prefix: &str| {
         format!("<{prefix}Relationship Id=\"{id}\" Type=\"{kind}\" Target=\"{target}\"/>")
     };
@@ -1253,7 +1370,7 @@ pub(super) fn append_child(
 /// sheet metadata part, read in full (CRC-checked) and parsed.
 pub(super) fn check_output(bytes: &[u8], options: &XlsxRecalculateOptions) -> Result<(), IoError> {
     let directory = audit_directory(bytes, options)?;
-    let mut archive = open::<true>(bytes, &directory)?;
+    let mut archive = open::<true>(SourceBytes::Borrowed(bytes), &directory)?;
     let part = discover(&mut archive, options)?
         .metadata
         .ok_or_else(|| unsupported("unrelated added metadata part", "XLSX output"))?;

@@ -3,8 +3,8 @@
 //! Engine state is checked on the ingested and evaluated engine before
 //! publication; `dynamic_publication` checks the published output.
 use super::super::{
-    Ingested, PhaseClock, XlsxRecalculateOptions, admit_source, apply_patches, evaluate,
-    ingest_source, ingest_view, recalculate_xlsx_bytes,
+    Ingested, PhaseClock, XlsxRecalculateOptions, admit_source, apply_patches, clock_instant,
+    evaluate, ingest_source, ingest_view, recalculate_xlsx_bytes,
 };
 use super::dynamic_admission::{
     MAIN, OFFICE, PRODUCER_ROWS, SHEET, TWO_ANCHOR_ROWS, TYPES, WB_RELS, edit, pack, package,
@@ -30,7 +30,8 @@ fn with_ingested<T>(p: &Parts, check: impl FnOnce(&mut Ingested<'_>) -> T) -> T 
 /// Admit, ingest and evaluate.
 fn with_evaluated<T>(p: &Parts, check: impl FnOnce(&Engine<WBResolver>) -> T) -> T {
     with_ingested(p, |ingested| {
-        evaluate(&mut ingested.engine, &XlsxRecalculateOptions::default()).expect("evaluated");
+        let options = XlsxRecalculateOptions::default();
+        evaluate(&mut ingested.engine, &options, clock_instant(&options)).expect("evaluated");
         check(&ingested.engine)
     })
 }
@@ -140,7 +141,7 @@ fn existing_spill_old_children_are_masked_and_the_anchor_grows() {
         for cell in ["C3", "C4", "C5"] {
             assert!(formula(e, cell).is_none(), "{cell}");
         }
-        evaluate(e, &XlsxRecalculateOptions::default()).unwrap();
+        evaluate(e, &Default::default(), clock_instant(&Default::default())).unwrap();
         assert_eq!(extent(e, "C2"), Some(range("C2", "C6")));
         assert_column(e, "C", 2..=6);
         assert_eq!(value(e, "C9"), n(15.0), "SUM(C2#)");
@@ -253,7 +254,7 @@ fn two_anchors_sharing_metadata_both_spill() {
         for cell in ["C3", "C4", "F3", "F4"] {
             assert_eq!(value(e, cell), None, "{cell}");
         }
-        evaluate(e, &XlsxRecalculateOptions::default()).unwrap();
+        evaluate(e, &Default::default(), clock_instant(&Default::default())).unwrap();
         assert_eq!(extent(e, "C2"), Some(range("C2", "C5")));
         assert_eq!(extent(e, "F2"), Some(range("F2", "F5")));
         assert_column(e, "C", 2..=5);
@@ -396,7 +397,7 @@ fn formula_counts_do_not_depend_on_generated_caches() {
                 assert!(formula(e, cell).is_none(), "variant {i}: {cell}");
                 assert_eq!(value(e, cell), None, "variant {i}: {cell}");
             }
-            evaluate(e, &XlsxRecalculateOptions::default()).unwrap();
+            evaluate(e, &Default::default(), clock_instant(&Default::default())).unwrap();
             assert_eq!(value(e, "C9"), n(15.0), "variant {i}");
         });
     }
@@ -416,7 +417,7 @@ fn anchors_are_declared_under_deferred_graph_building() {
     let admission = admit_source(&bytes, &options).unwrap();
     let mut ingested = ingest_source(admission, &options, &mut PhaseClock::from_env()).unwrap();
     assert!(!ingested.engine.has_staged_formulas());
-    evaluate(&mut ingested.engine, &options).unwrap();
+    evaluate(&mut ingested.engine, &options, clock_instant(&options)).unwrap();
     assert_eq!(value(&ingested.engine, "C9"), n(1.0), "SUM(C2#)");
     assert_eq!(value(&ingested.engine, "C10"), n(1.0));
 }

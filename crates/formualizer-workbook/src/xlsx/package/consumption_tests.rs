@@ -26,7 +26,7 @@ fn utf8_entry_names_remain_available_for_repeated_discovery() {
     }
     let source = writer.finish().unwrap().into_inner();
     let directory = audit_directory(&source, &XlsxRecalculateOptions::default()).unwrap();
-    let archive = open::<true>(&source, &directory).unwrap();
+    let archive = open::<true>((&source).into(), &directory).unwrap();
     for _ in 0..2 {
         assert_eq!(
             archive.file_names().collect::<Vec<_>>(),

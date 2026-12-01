@@ -23,6 +23,10 @@ pub(super) use crate::xlsx::metadata;
 pub(crate) use crate::xlsx::package;
 mod availability;
 mod clock;
+pub(crate) mod preserving;
+use preserving::PreservingCore;
+#[cfg(not(target_arch = "wasm32"))]
+use preserving::write_output_atomic;
 mod projection;
 mod summary;
 use summary::{record_result, unchanged, validated_result};
@@ -47,7 +51,8 @@ use formualizer_common::{CellAddress, DateSystem, LiteralValue};
 use formualizer_eval::engine::DeterministicMode;
 use formualizer_eval::engine::inspect::{SnapshotOptions, Staleness};
 use formualizer_eval::engine::{
-    CancelToken, Engine, FormulaParsePolicy, SpillBoundsPolicy, SpillConfig, SpillConflictPolicy,
+    CancelToken, Engine, EvalResult, FormulaParsePolicy, SpillBoundsPolicy, SpillConfig,
+    SpillConflictPolicy,
 };
 use ingestion::ingest_source;
 use std::collections::{HashMap, HashSet};
@@ -55,8 +60,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
 use std::ops::Range;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -270,10 +273,10 @@ pub(super) struct SourceAdmission<'a> {
 /// metadata chain and returns disjoint prior-footprint ownership per
 /// worksheet, or a precise unsupported error.
 pub(super) fn admit_source<'a>(
-    bytes: &'a [u8],
+    source: impl Into<package::SourceBytes<'a>>,
     options: &XlsxRecalculateOptions,
 ) -> Result<SourceAdmission<'a>, IoError> {
-    let mut archive = package::admit(bytes, options)?;
+    let mut archive = package::admit(source, options)?;
     let package::Discovery {
         sheets,
         date_system,
@@ -536,151 +539,14 @@ fn check_spill_policy(spill: &SpillConfig) -> Result<(), IoError> {
 /// original package bytes.
 pub fn recalculate_xlsx_bytes(
     bytes: &[u8],
-    mut options: XlsxRecalculateOptions,
+    options: XlsxRecalculateOptions,
 ) -> Result<XlsxRecalculateResult, IoError> {
-    if let Some(policy) = &options.calculation {
-        policy.validate()?;
-    } else {
-        options
-            .eval_config
-            .cycle
-            .validate()
-            .map_err(|message| IoError::InvalidOptions {
-                field: "eval_config.cycle".into(),
-                message,
-            })?;
-        // The engine would otherwise fall back to the system clock and the run
-        // would report an instant it did not use.
-        options.eval_config.deterministic_mode.validate()?;
-    }
-    let mut clock = PhaseClock::from_env();
-    let admission = admit_source(bytes, &options)?;
-    let resolved_calculation = if let Some(policy) = &options.calculation {
-        let (config, report) = policy.resolve_from_properties(
-            &options.eval_config,
-            admission.calculation_properties.as_ref(),
-            admission.date_system,
-        )?;
-        options.eval_config = config;
-        Some(report)
-    } else {
-        None
-    };
-    clock.lap("admit (package, worksheet scan, tables)");
-    if admission
-        .plans
-        .iter()
-        .any(|p| !p.ownership.anchors.is_empty())
-    {
-        check_spill_policy(&options.eval_config.spill)?;
-    }
-    let formula_count = admission.formula_count;
-    if formula_count == 0 && admission.plans.iter().all(|p| p.tables.is_empty()) {
-        checkpoint(&options.cancel)?;
-        if bytes.len() > options.limits.max_output_bytes {
-            return Err(unsupported("output byte limit", "XLSX package"));
-        }
-        let mut result = unchanged(bytes, formula_count, RecalculateSummary::default());
-        result.clock_now_utc = clock_instant(&options);
-        result.calculation = resolved_calculation;
-        return Ok(result);
-    }
-    let invalid_full_precision = admission
-        .calculation_properties
-        .as_ref()
-        .is_some_and(|properties| properties.invalid_fields.contains(&"fullPrecision"));
-    let precision_gap = if formula_count == 0 {
-        None
-    } else if invalid_full_precision {
-        Some("invalid_full_precision")
-    } else if admission.precision_as_displayed {
-        Some("precision_as_displayed")
-    } else {
-        None
-    };
-    let mut ingested = ingest_source(admission, &options, &mut clock)?;
-    // An explicit refusal must not become a recoverable artifact outcome.
-    if options.profile == crate::XlsxRecalculateProfile::Workbook
-        && options.external_links == ExternalLinkPolicy::Refuse
-        && ingested.external_links_used > 0
-    {
-        return Err(unsupported(
-            "external link values",
-            format!(
-                "{} (recalculating would use the values cached in the workbook for {} external link{}; links are never refreshed)",
-                ingested
-                    .external_first_read
-                    .as_deref()
-                    .unwrap_or("workbook"),
-                ingested.external_links_used,
-                if ingested.external_links_used == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            ),
-        ));
-    }
-    let (clock_now_utc, cycle_errors) = evaluate(&mut ingested.engine, &options)?;
-    // Source parse refusals stay fatal ahead of recoverable coverage outcomes.
-    refuse_parse_failure(&ingested.engine, ingested.refuse_parse_failures)?;
-    if precision_gap.is_some() && options.profile == crate::XlsxRecalculateProfile::Workbook {
-        return Err(IoError::CalculationDeferred {
-            reason: crate::CalculationDeferredReason::WorkbookPrecisionUnverified,
-            context: "source precision mode is invalid or precision-as-displayed; workbook-wide rounding semantics are unverified".into(),
-        });
-    }
-    let coverage = availability::collect(
-        &mut ingested.engine,
-        &ingested.sheets,
-        &ingested.plans,
-        &options,
-        cycle_errors,
-        precision_gap,
-    )?;
-    clock.lap("evaluate (incl. deferred graph build)");
-    clock.families(&ingested.engine);
-    let first_read = ingested.external_first_read.take();
-    let mut result = publication::publish_caches(
-        bytes,
-        ingested,
-        formula_count,
-        &options,
-        &coverage,
-        &mut clock,
-    )?;
-    // Decided last, so every other refusal keeps its reason and a refusal
-    // here means the run succeeds with cached values.
-    if options.external_links == ExternalLinkPolicy::Refuse && result.external_links_used > 0 {
-        let n = result.external_links_used;
-        return Err(unsupported(
-            "external link values",
-            format!(
-                "{} (recalculating would use the values cached in the workbook for {n} external link{}; links are never refreshed)",
-                first_read.unwrap_or_else(|| "workbook".into()),
-                if n == 1 { "" } else { "s" }
-            ),
-        ));
-    }
-    result.clock_now_utc = clock_now_utc;
-    result.calculation = resolved_calculation;
-    result.summary.unknown_functions = coverage.unknown_functions;
-    result.coverage = if coverage.has_gaps {
-        crate::SourceCalculationCoverage::Partial
-    } else {
-        crate::SourceCalculationCoverage::Complete
-    };
-    result.coverage_scope =
-        if coverage.has_gaps && options.profile == crate::XlsxRecalculateProfile::Workbook {
-            crate::SourceCoverageScope::Conservative
-        } else {
-            crate::SourceCoverageScope::None
-        };
-    result.operation_diagnostics = coverage.diagnostics;
-    clock.total(formula_count);
-    Ok(result)
+    let mut core = PreservingCore::open_borrowed(bytes, options)?;
+    core.recalculate()?;
+    core.materialize()
 }
-/// The admitted source with its ingested, not yet evaluated, engine.
+/// The admitted source with its ingested engine. Publication only reads it:
+/// the archive, the worksheet plans and every source span stay as admitted.
 struct Ingested<'a> {
     archive: package::Archive<'a>,
     sheets: Vec<package::Sheet>,
@@ -844,15 +710,17 @@ fn declare_anchors(
     }
     Ok(())
 }
-/// Evaluate once and return the clock instant the run observed. A system
-/// clock is pinned to one UTC sample so the reported instant is exactly what
-/// `NOW()`/`TODAY()` saw (the engine also samples once per request).
+/// Evaluate once at `now`, the instant the caller sampled for this source
+/// (see [`clock_instant`]). A system clock is pinned to that one UTC sample,
+/// so the reported instant is exactly what `NOW()`/`TODAY()` saw (the engine
+/// also samples once per request) and every pass over one source sees the
+/// same instant.
 fn evaluate(
     engine: &mut Engine<WBResolver>,
     options: &XlsxRecalculateOptions,
-) -> Result<(Option<DateTime<Utc>>, usize), IoError> {
+    now: Option<DateTime<Utc>>,
+) -> Result<EvalResult, IoError> {
     checkpoint(&options.cancel)?;
-    let now = clock_instant(options);
     #[cfg(feature = "system-clock")]
     if let (Some(now), DeterministicMode::Disabled { timezone }) =
         (now, &options.eval_config.deterministic_mode)
@@ -861,6 +729,9 @@ fn evaluate(
             formualizer_eval::timezone::FixedClock::new(now, timezone.clone()),
         ));
     }
+    // Without a system clock only the engine's own fixed clock exists.
+    #[cfg(not(feature = "system-clock"))]
+    let _ = now;
     let evaluated = engine.evaluate_all_for_snapshot(options.cancel.clone())?;
     checkpoint(&options.cancel)?;
     refuse_parse_failure(
@@ -878,7 +749,7 @@ fn evaluate(
             "strict source recalculation",
         ));
     }
-    Ok((now, evaluated.cycle_errors))
+    Ok(evaluated)
 }
 /// Native bounded snapshot + same-directory temporary + atomic replace. This
 /// is not CAS against unrelated writers; callers retain their source authority.
@@ -896,36 +767,9 @@ pub fn recalculate_xlsx_file(
         .read_to_end(&mut source)?;
     let result = recalculate_xlsx_bytes(&source, options.clone())?;
     let dest = output.unwrap_or(input);
-    let metadata = match std::fs::symlink_metadata(dest) {
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if metadata
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(unsupported("symlink destination", "atomic XLSX output"));
-    }
-    checkpoint(&options.cancel)?;
-    if dest == input && result.bytes == source {
-        return Ok(result);
-    }
-    let dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    for chunk in result.bytes.chunks(64 * 1024) {
-        checkpoint(&options.cancel)?;
-        temp.write_all(chunk)?;
-    }
-    if let Some(metadata) = metadata {
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
-    temp.as_file().sync_all()?;
-    checkpoint(&options.cancel)?;
-    temp.persist(dest).map_err(|e| IoError::Io(e.error))?;
+    // Rewriting the input with the bytes it already has leaves it untouched.
+    let current = (dest == input).then_some(source.as_slice());
+    write_output_atomic(dest, &result.bytes, current, &options.cancel)?;
     Ok(result)
 }
 
