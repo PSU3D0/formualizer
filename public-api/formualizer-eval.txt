@@ -1591,6 +1591,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::tables(&self) -> alloc::vec::V
 pub fn formualizer_eval::engine::eval::Engine<R>::take_formula_parse_diagnostics(&mut self) -> alloc::vec::Vec<formualizer_eval::engine::FormulaParseDiagnostic>
 pub fn formualizer_eval::engine::eval::Engine<R>::take_operation_diagnostics(&mut self) -> core::result::Result<core::option::Option<formualizer_eval::operation_diagnostics::OperationDiagnostics>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::temporal_egress(&self) -> formualizer_eval::engine::TemporalEgress
+pub fn formualizer_eval::engine::eval::Engine<R>::try_get_range_values(&self, &str, u32, u32, u32, u32) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::undo_action(&mut self, &mut formualizer_eval::engine::graph::editor::undo_engine::UndoEngine) -> core::result::Result<(), formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::undo_logged(&mut self, &mut formualizer_eval::engine::graph::editor::undo_engine::UndoEngine, &mut formualizer_eval::engine::graph::editor::change_log::ChangeLog) -> core::result::Result<(), formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::update_name(&mut self, &str, formualizer_eval::engine::named_range::NamedDefinition, formualizer_eval::engine::named_range::NameScope) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -5344,6 +5345,7 @@ pub formualizer_eval::engine::CyclePolicy::Iterate::max_iterations: u32
 impl formualizer_eval::engine::CyclePolicy
 pub const formualizer_eval::engine::CyclePolicy::EXCEL_DEFAULT_MAX_CHANGE: f64
 pub const formualizer_eval::engine::CyclePolicy::EXCEL_DEFAULT_MAX_ITERATIONS: u32
+pub const formualizer_eval::engine::CyclePolicy::EXCEL_MAX_ITERATIONS: u32
 pub fn formualizer_eval::engine::CyclePolicy::iterate_excel_defaults() -> Self
 impl core::clone::Clone for formualizer_eval::engine::CyclePolicy
 pub fn formualizer_eval::engine::CyclePolicy::clone(&self) -> formualizer_eval::engine::CyclePolicy
@@ -6678,6 +6680,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::tables(&self) -> alloc::vec::V
 pub fn formualizer_eval::engine::eval::Engine<R>::take_formula_parse_diagnostics(&mut self) -> alloc::vec::Vec<formualizer_eval::engine::FormulaParseDiagnostic>
 pub fn formualizer_eval::engine::eval::Engine<R>::take_operation_diagnostics(&mut self) -> core::result::Result<core::option::Option<formualizer_eval::operation_diagnostics::OperationDiagnostics>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::temporal_egress(&self) -> formualizer_eval::engine::TemporalEgress
+pub fn formualizer_eval::engine::eval::Engine<R>::try_get_range_values(&self, &str, u32, u32, u32, u32) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::undo_action(&mut self, &mut formualizer_eval::engine::graph::editor::undo_engine::UndoEngine) -> core::result::Result<(), formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::undo_logged(&mut self, &mut formualizer_eval::engine::graph::editor::undo_engine::UndoEngine, &mut formualizer_eval::engine::graph::editor::change_log::ChangeLog) -> core::result::Result<(), formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::update_name(&mut self, &str, formualizer_eval::engine::named_range::NamedDefinition, formualizer_eval::engine::named_range::NameScope) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -7869,6 +7872,7 @@ pub formualizer_eval::engine::WorkbookLoadLimits::max_sheet_cols: u32
 pub formualizer_eval::engine::WorkbookLoadLimits::max_sheet_logical_cells: u64
 pub formualizer_eval::engine::WorkbookLoadLimits::max_sheet_rows: u32
 pub formualizer_eval::engine::WorkbookLoadLimits::max_sparse_cell_ratio: u64
+pub formualizer_eval::engine::WorkbookLoadLimits::max_text_bytes: u64
 pub formualizer_eval::engine::WorkbookLoadLimits::sparse_sheet_cell_threshold: u64
 impl core::clone::Clone for formualizer_eval::engine::WorkbookLoadLimits
 pub fn formualizer_eval::engine::WorkbookLoadLimits::clone(&self) -> formualizer_eval::engine::WorkbookLoadLimits

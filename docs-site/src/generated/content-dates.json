@@ -48,8 +48,8 @@
     "sha256": "c207f3da878d4cc0bbf6f5520893c2456326852671f917beb0637d7709ce07eb"
   },
   "docs-site/content/docs/guides/iterative-calculation.mdx": {
-    "date": "2026-09-02",
-    "sha256": "5060cbb2c0a8df05e7f62df1240e1ce5701571915c4e8a5e961af277694e06a3"
+    "date": "2026-12-01",
+    "sha256": "108c2e87fb56ca0109b588badacaaa6b71783d07de77470b7c34f67d5474d846"
   },
   "docs-site/content/docs/guides/large-workbook-performance.mdx": {
     "date": "2026-11-28",
@@ -176,8 +176,8 @@
     "sha256": "079abcdc479af864c73325296229a0a1b9e1d3ec3c4cdce91681571b7ec6da5c"
   },
   "docs-site/content/docs/reference/cycle-config.mdx": {
-    "date": "2026-11-21",
-    "sha256": "b0e6328f4f3022e26532484e82b740f015a4f6a4aa6b443d9e927dac2b93f91d"
+    "date": "2026-12-01",
+    "sha256": "d7f6a5a58853d45b9fa01afac3f897c00c34905153ee59a726090cfdd24b4fbd"
   },
   "docs-site/content/docs/reference/errors-and-types.mdx": {
     "date": "2026-02-23",

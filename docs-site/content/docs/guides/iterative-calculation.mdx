@@ -189,7 +189,7 @@ The Python binding exposes this via `Workbook.last_cycle_telemetry()` (see examp
 Iterative calculation is part of the workbook file format. Formualizer round-trips the `<calcPr>` element (spec §9):
 
 - **Save:** when the active policy is `Iterate`, the written `.xlsx` carries `iterate="1" iterateCount="<max_iterations>" iterateDelta="<max_change>"`. Files saved with iteration enabled open correctly in Excel with the same settings.
-- **Load:** when a loaded `.xlsx` has `iterate="1"`, the engine adopts `Iterate { max_iterations: iterateCount ?? 100, max_change: iterateDelta ?? 0.001 }` and promotes detection to `Runtime`. Files saved by Excel with iteration enabled open correctly here.
+- **Load:** when a loaded `.xlsx` has `iterate="1"`, the engine adopts `Iterate { max_iterations: iterateCount ?? 100, max_change: iterateDelta ?? 0.001 }` and promotes detection to `Runtime`. Files saved by Excel with iteration enabled open correctly here. A file's `iterateCount` above 32,767, the most Excel accepts, is clamped to it; a `max_iterations` you set yourself is not limited.
 - **File-wins precedence on load.** A loaded file with `iterate="1"` turns iteration on even if your config requested the `Error` policy — the file's calculation settings take precedence. A file with `iterate="0"` (or no `<calcPr>`) leaves your configured policy untouched.
 
 ## Related

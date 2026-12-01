@@ -233,7 +233,12 @@ impl PySheet {
         )
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         self.workbook.check_reentrancy()?;
-        let vals = self.handle.read_range(&ra);
+        // A rectangle over the engine's materialized-cell budget is refused
+        // here, not returned as a one-cell error grid.
+        let vals = self
+            .handle
+            .try_read_range(&ra)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         vals.into_iter()
             .map(|row| {
                 row.into_iter()

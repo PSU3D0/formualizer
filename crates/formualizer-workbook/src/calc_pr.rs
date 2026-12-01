@@ -46,6 +46,9 @@ pub(crate) struct ParsedCalcProperties {
     pub settings: CalcSettings,
     pub full_precision: Option<bool>,
     pub invalid_fields: Vec<&'static str>,
+    /// The file asked for more iterations than Excel accepts; the count was
+    /// clamped to [`CyclePolicy::EXCEL_MAX_ITERATIONS`].
+    pub iterate_count_clamped: bool,
 }
 
 #[cfg(any(feature = "xlsx-recalc", feature = "umya", feature = "umya3"))]
@@ -66,6 +69,7 @@ impl ParsedCalcProperties {
             settings: CalcSettings::default(),
             full_precision: None,
             invalid_fields: Vec::new(),
+            iterate_count_clamped: false,
         };
         for (key, raw) in attributes {
             let text = raw.trim();
@@ -76,7 +80,12 @@ impl ParsedCalcProperties {
                 },
                 "iterateCount" => match text.parse::<u32>() {
                     Ok(value) => {
-                        out.settings.iterate_count = Some(value);
+                        // The count is the file's, and with `iterateDelta="0"`
+                        // a diverging cycle runs every one of them: never
+                        // more than Excel itself would.
+                        out.iterate_count_clamped = value > CyclePolicy::EXCEL_MAX_ITERATIONS;
+                        out.settings.iterate_count =
+                            Some(value.min(CyclePolicy::EXCEL_MAX_ITERATIONS));
                         if value == 0 {
                             out.invalid_fields.push("iterateCount");
                         }
@@ -275,7 +284,10 @@ fn parse_xml_bool(value: &str) -> bool {
 /// mapping). See the module docs for the detection-handling decision.
 ///
 /// - `iterate=true`: `policy = Iterate { max_iterations: iterateCount ?? 100,
-///   max_change: iterateDelta ?? 0.001 }` and `detection = Runtime`.
+///   max_change: iterateDelta ?? 0.001 }` and `detection = Runtime`. The count
+///   is clamped to Excel's maximum, [`CyclePolicy::EXCEL_MAX_ITERATIONS`]
+///   (32,767): these settings describe a file, and a file may not ask for
+///   more passes than Excel would run.
 /// - `iterate=false` (or absent): the config is returned unchanged.
 pub fn apply_calc_settings_to_cycle(settings: &CalcSettings, cycle: CycleConfig) -> CycleConfig {
     if !settings.iterate {
@@ -284,6 +296,7 @@ pub fn apply_calc_settings_to_cycle(settings: &CalcSettings, cycle: CycleConfig)
     let max_iterations = settings
         .iterate_count
         .filter(|n| *n >= 1)
+        .map(|n| n.min(CyclePolicy::EXCEL_MAX_ITERATIONS))
         .unwrap_or(CyclePolicy::EXCEL_DEFAULT_MAX_ITERATIONS);
     let max_change = settings
         .iterate_delta
@@ -547,6 +560,45 @@ mod tests {
         let empty = ParsedCalcProperties::from_attributes([]);
         assert_eq!(empty.full_precision, None);
         assert!(empty.invalid_fields.is_empty());
+    }
+
+    #[test]
+    fn iterate_count_from_a_file_is_clamped_to_excels_maximum() {
+        for (text, expected, clamped) in [
+            ("32767", 32_767, false),
+            ("32768", 32_767, true),
+            ("4294967295", 32_767, true),
+            ("1", 1, false),
+        ] {
+            let parsed = ParsedCalcProperties::from_attributes([
+                ("iterate", "1"),
+                ("iterateCount", text),
+                ("iterateDelta", "0"),
+            ]);
+            assert_eq!(parsed.settings.iterate_count, Some(expected), "{text}");
+            assert_eq!(parsed.iterate_count_clamped, clamped, "{text}");
+            // An over-large count is in the attribute's domain: it is
+            // clamped, not replaced by the default.
+            assert!(parsed.invalid_fields.is_empty(), "{text}");
+            assert_eq!(
+                apply_calc_settings_to_cycle(&parsed.settings, CycleConfig::default()),
+                CycleConfig::iterate(expected, 0.0),
+                "{text}"
+            );
+        }
+        // Settings a caller builds are a file's settings too.
+        let settings = CalcSettings {
+            iterate: true,
+            iterate_count: Some(u32::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_calc_settings_to_cycle(&settings, CycleConfig::default()),
+            CycleConfig::iterate(
+                CyclePolicy::EXCEL_MAX_ITERATIONS,
+                CyclePolicy::EXCEL_DEFAULT_MAX_CHANGE
+            )
+        );
     }
 
     #[test]
