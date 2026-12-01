@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+- Added `Workbook::open_preserving` / `open_preserving_file` (Rust): a workbook that edits literal cells and recalculates an XLSX package over as many passes as needed, then writes it back with `save_preserving` / `to_preserved_xlsx_bytes`, keeping every part it does not touch byte for byte. Edits the source cannot take are refused without changing anything; structural calls release the source with a reason reported by `preservation_status`. See [Editing between passes](docs/cache-only-xlsx.md#editing-between-passes). Based on the edit vocabulary and tests of #669 by @bahhajf.
+- Added `Workbook::set_workbook_seed`, `set_volatile_level`, `set_evaluation_resource_budgets` and `set_temporal_egress`, so these settings no longer need `engine_mut()`.
+- Added `Engine::evaluate_all_for_snapshot_with_target_delta` / `evaluate_all_for_snapshot_with_delta_policy` and `EngineAction::engine`.
+
 ## [0.16.0] - 2026-11-28
 
 Formualizer 0.16.0 transforms how data enters a workbook and how workbooks run in production. A unified three-method bulk ingest surface (`set_values`, `set_columns`, and `set_cells`) spans Rust, Python, and JS/WASM—writing 5 million cells in 28.3 ms in Rust, streaming Arrow PyCapsule tables from PyArrow, Polars, DuckDB, and pandas without holding the workbook lock during conversion, and crossing the JS/WASM boundary in a single packed TypedArray buffer alongside a zero-WASM `formualizer/arrow` adapter.

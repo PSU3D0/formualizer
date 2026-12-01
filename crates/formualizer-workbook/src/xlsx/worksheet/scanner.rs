@@ -151,6 +151,32 @@ pub(in crate::xlsx) fn scan_emitting(
     )
 }
 
+/// See [`super::scan_window`].
+pub(in crate::xlsx) fn scan_window(
+    bytes: &[u8],
+    options: &XlsxRecalculateOptions,
+    window: &RowWindow,
+) -> Result<Scan, IoError> {
+    scan_inner::<false, true>(
+        bytes,
+        &ReadOptions::from(options),
+        ScanRequest {
+            retention: crate::xlsx::options::ScanRetention {
+                values: false,
+                formula_events: false,
+                marks: false,
+                geometry: true,
+            },
+            strategy: ScanStrategy::Indexed,
+        },
+        (&mut 0, &mut 0),
+        &mut false,
+        &mut emission::Literals(|_: emission::Literal<'_>| Ok(())),
+        &mut (0, 0),
+        Some(window),
+    )
+}
+
 pub(in crate::xlsx) fn scan_with(
     bytes: &[u8],
     options: &ReadOptions,
@@ -171,6 +197,7 @@ pub(in crate::xlsx) fn scan_with(
             &mut needs_index,
             &mut emit,
             &mut (0, 0),
+            None,
         ),
         ReadPolicy::Compatible => scan_inner::<false, false>(
             bytes,
@@ -180,6 +207,7 @@ pub(in crate::xlsx) fn scan_with(
             &mut needs_index,
             &mut emit,
             &mut (0, 0),
+            None,
         ),
     };
     match result {
@@ -188,6 +216,7 @@ pub(in crate::xlsx) fn scan_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_inner<const COUNT_PATHS: bool, const STRICT: bool>(
     bytes: &[u8],
     options: &ReadOptions,
@@ -196,9 +225,11 @@ fn scan_inner<const COUNT_PATHS: bool, const STRICT: bool>(
     needs_index: &mut bool,
     emit: &mut impl emission::Sink,
     path_counts: &mut (usize, usize),
+    window: Option<&RowWindow>,
 ) -> Result<Scan, IoError> {
     let (observed, logical_cells) = counts;
     let mut sheet = SheetState::<STRICT>::new(request);
+    sheet.window = window.cloned();
     let mut cursor = Cursor::new();
     use crate::xlsx::xml::{Kind, Node, backend};
     use quick_xml::events::Event;

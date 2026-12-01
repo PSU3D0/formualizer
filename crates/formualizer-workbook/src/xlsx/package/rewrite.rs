@@ -11,26 +11,32 @@
 //! descriptor, in both its local and its central record (which also keeps
 //! made-by version and attributes). Added members get a fresh minimal ZIP32
 //! local record inserted before the original central directory and a
-//! matching central record appended to it. The end record's counts,
-//! directory size and offset are patched and the archive comment is kept.
+//! matching central record appended to it. A removed member loses its local
+//! record (with any data descriptor) and its central record; nothing else
+//! about it is rewritten. The end record's counts, directory size and offset
+//! are patched and the archive comment is kept.
 use super::{
     Archive, BTreeMap, IoError, XlsxRecalculateOptions, audit_directory, checkpoint, part_name,
     u16_at, unsupported,
 };
 use crate::xlsx::recalculate::{BoundedOutput, Patch, apply_patches};
+use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-/// Container edits: existing members to replace and validated new members
-/// to add. A name is in at most one of the two maps.
+/// Container edits: existing members to replace or remove and validated new
+/// members to add. A name is in at most one of the three sets.
 #[derive(Debug, Default)]
 pub(in crate::xlsx) struct Edits {
     pub replace: BTreeMap<String, Vec<u8>>,
     pub add: BTreeMap<String, Vec<u8>>,
+    /// Existing members to drop. The caller removes every relationship and
+    /// content-type declaration that names them.
+    pub remove: BTreeSet<String>,
 }
 impl Edits {
     pub fn is_empty(&self) -> bool {
-        self.replace.is_empty() && self.add.is_empty()
+        self.replace.is_empty() && self.add.is_empty() && self.remove.is_empty()
     }
 }
 
@@ -98,6 +104,14 @@ pub(in crate::xlsx) fn rewrite(
     let mut patches = Vec::new();
     let mut directory_delta = 0isize;
     let mut fresh = BTreeMap::new();
+    let mut removed = BTreeSet::new();
+    if edits
+        .remove
+        .iter()
+        .any(|name| replacements.contains_key(name) || edits.add.contains_key(name))
+    {
+        return Err(unsupported("conflicting package edits", "XLSX output"));
+    }
     for member in &directory.members {
         checkpoint(&options.cancel)?;
         let c = member.central;
@@ -107,6 +121,23 @@ pub(in crate::xlsx) fn rewrite(
             std::str::from_utf8(raw_name).map_err(|e| IoError::from_backend("zip-name", e))?;
         if edits.add.keys().any(|n| n.eq_ignore_ascii_case(name)) {
             return Err(unsupported("duplicate ZIP member", name));
+        }
+        if edits.remove.contains(name) {
+            // The local record through any data descriptor, and the central
+            // record: every later member moves up by the freed bytes.
+            let old = member.end - member.local;
+            changes.push((member.end, -(old as i128)));
+            patches.push(Patch {
+                span: member.local..member.end,
+                replacement: Vec::new(),
+            });
+            patches.push(Patch {
+                span: member.central..member.central + member.central_len,
+                replacement: Vec::new(),
+            });
+            directory_delta -= member.central_len as isize;
+            removed.insert(member.central);
+            continue;
         }
         let Some(data) = replacements.get(name) else {
             continue;
@@ -173,6 +204,9 @@ pub(in crate::xlsx) fn rewrite(
     if fresh.len() != replacements.len() {
         return Err(unsupported("unmatched package replacement", "XLSX output"));
     }
+    if removed.len() != edits.remove.len() {
+        return Err(unsupported("unmatched package removal", "XLSX output"));
+    }
     changes.sort_by_key(|(end, _)| *end);
     let mut delta = 0;
     for (_, change) in &mut changes {
@@ -188,6 +222,9 @@ pub(in crate::xlsx) fn rewrite(
     // Relocated local offsets: in place for untouched central records, in
     // the fresh record of a replaced member.
     for member in &directory.members {
+        if removed.contains(&member.central) {
+            continue;
+        }
         let offset = zip32(relocate(member.local)?, "XLSX output")?;
         if let Some(mut record) = fresh.remove(&member.central) {
             record[42..46].copy_from_slice(&offset);
@@ -206,7 +243,8 @@ pub(in crate::xlsx) fn rewrite(
     // central records after its last entry.
     let entries = zip
         .len()
-        .checked_add(edits.add.len())
+        .checked_sub(removed.len())
+        .and_then(|n| n.checked_add(edits.add.len()))
         .filter(|n| *n <= options.limits.max_entries && *n < u16::MAX as usize)
         .ok_or_else(|| unsupported("ZIP entry count limit or ZIP64", "XLSX output"))?;
     let mut locals = Vec::new();

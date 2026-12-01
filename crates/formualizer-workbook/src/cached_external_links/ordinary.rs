@@ -44,7 +44,7 @@ fn direct_compressed_request_falls_back_for_cached_sources() {
     let mut adapter = CalamineAdapter::open_bytes(pack(&parts)).unwrap();
     let snapshot = adapter.cached_external_link_values().unwrap();
     let mut engine = Engine::new(
-        crate::workbook::WBResolver::with_external_values(snapshot.values.clone()),
+        crate::workbook::WBResolver::default().with_external_values(snapshot.values.clone()),
         EvalConfig {
             arrow_storage_enabled: true,
             delta_overlay_enabled: true,

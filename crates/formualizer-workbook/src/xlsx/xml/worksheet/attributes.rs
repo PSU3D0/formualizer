@@ -27,7 +27,9 @@ attributes!(RowAttrs {
     r => "r", height => "ht", hidden => "hidden", outline => "outlineLevel",
     collapsed => "collapsed", spans => "spans",
 });
-attributes!(CellAttrs { r => "r", style => "s", kind => "t", cm => "cm", vm => "vm" });
+attributes!(CellAttrs {
+    r => "r", style => "s", kind => "t", cm => "cm", vm => "vm", ph => "ph",
+});
 attributes!(FormulaAttrs { kind => "t", index => "si", extent => "ref" });
 
 #[derive(Default)]

@@ -8,7 +8,9 @@
 //!
 //! Evidence, either of:
 //! - the formula cell is listed in `xl/calcChain.xml`, which Excel writes for
-//!   every formula it calculated and which the recalc writer never edits.
+//!   every formula it calculated. The recalc writer keeps it as it is; a
+//!   source-preserving workbook removes only the entry of a formula cell an
+//!   edit turned into a literal.
 //!   openpyxl, XlsxWriter and umya-spreadsheet do not write a calc chain, so
 //!   their unshared formulas keep dynamic-array evaluation;
 //! - the cell belongs to a shared formula family, a form that cannot hold a

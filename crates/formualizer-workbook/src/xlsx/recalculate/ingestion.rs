@@ -2,10 +2,23 @@
 //! evaluation text and typed Arrow planes never pass through an ingestion ZIP.
 use super::*;
 
+#[cfg(test)]
 pub(super) fn ingest_source<'a>(
     admission: SourceAdmission<'a>,
     options: &XlsxRecalculateOptions,
     clock: &mut PhaseClock,
+) -> Result<Ingested<'a>, IoError> {
+    ingest_source_with(admission, options, clock, WBResolver::default())
+}
+
+/// [`ingest_source`] into an engine whose resolver is `resolver` (with the
+/// source's cached external values added): a workbook passes its own, so
+/// functions registered on it afterwards reach the engine.
+pub(super) fn ingest_source_with<'a>(
+    admission: SourceAdmission<'a>,
+    options: &XlsxRecalculateOptions,
+    clock: &mut PhaseClock,
+    resolver: WBResolver,
 ) -> Result<Ingested<'a>, IoError> {
     let SourceAdmission {
         mut archive,
@@ -147,9 +160,10 @@ pub(super) fn ingest_source<'a>(
         }
         None => (None, 0, None),
     };
-    let resolver = external_values
-        .clone()
-        .map_or_else(WBResolver::default, WBResolver::with_external_values);
+    let resolver = match external_values.clone() {
+        Some(values) => resolver.with_external_values(values),
+        None => resolver,
+    };
     let mut engine: Engine<WBResolver> = Engine::new(resolver, config);
     engine.configure_operation_diagnostics(
         formualizer_eval::operation_diagnostics::OperationDiagnosticOptions {
@@ -328,14 +342,16 @@ pub(super) fn ingest_source<'a>(
     }
     clock.lap("post-ingest checks (headers, visibility, anchors)");
     Ok(Ingested {
-        archive,
-        sheets,
-        plans,
+        source: IngestedSource {
+            archive,
+            sheets,
+            plans,
+            metadata,
+            refuse_parse_failures,
+            external_links_used,
+            external_first_read,
+        },
         engine,
-        metadata,
-        refuse_parse_failures,
-        external_links_used,
-        external_first_read,
     })
 }
 

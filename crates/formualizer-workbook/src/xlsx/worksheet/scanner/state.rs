@@ -12,6 +12,8 @@ pub(super) struct OpenCellState<'a> {
     pub raw_style: Option<Range<usize>>,
     pub literal_text: Cow<'a, str>,
     pub inline_text: emission::DisplayString<'a>,
+    /// Windowed scans: the open cell's start-tag facts.
+    pub start_tag: CellStartTag,
 }
 
 impl<'a> OpenCellState<'a> {
@@ -158,6 +160,12 @@ pub(super) struct SheetState<'a, const STRICT: bool> {
     pub families: shared::Families,
     pub generated_arrays: generated::GeneratedChildren,
     pub generated_data_tables: generated::GeneratedChildren,
+    /// The rows whose cells the index keeps; `None` keeps every row.
+    pub window: Option<RowWindow>,
+    /// Whether the open row's cells are indexed.
+    pub row_indexed: bool,
+    pub cell_tags: Vec<CellStartTag>,
+    pub unaddressed_rows: Vec<u32>,
 }
 
 impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
@@ -201,6 +209,10 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             families: shared::Families::default(),
             generated_arrays: generated::GeneratedChildren::default(),
             generated_data_tables: generated::GeneratedChildren::default(),
+            window: None,
+            row_indexed: true,
+            cell_tags: Vec::new(),
+            unaddressed_rows: Vec::new(),
         }
     }
 
@@ -255,6 +267,8 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             table_ids: self.table_ids,
             cells: self.cells,
             index: self.index,
+            cell_tags: self.cell_tags,
+            unaddressed_rows: self.unaddressed_rows,
             serialized: self.serialized,
             bounds: (self.max_row, self.max_col),
         })

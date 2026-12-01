@@ -913,6 +913,7 @@ fn rewrite_relocates_untouched_members_verbatim_and_simplifies_replaced_ones() {
     let edits = Edits {
         replace: [(sheet.to_owned(), body.clone())].into(),
         add: [(added.to_owned(), b"<metadata/>".to_vec())].into(),
+        ..Default::default()
     };
     let output = package::rewrite(&archive, &edits, &options).unwrap();
     admit(&output).unwrap();

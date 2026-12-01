@@ -848,6 +848,35 @@ impl core::fmt::Debug for formualizer_workbook::cache_recalculate::LegacyFormula
 pub fn formualizer_workbook::cache_recalculate::LegacyFormulaEvidence::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
 impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::LegacyFormulaEvidence
+#[non_exhaustive] pub enum formualizer_workbook::cache_recalculate::PreservationState
+pub formualizer_workbook::cache_recalculate::PreservationState::Clean
+pub formualizer_workbook::cache_recalculate::PreservationState::Dirty
+pub formualizer_workbook::cache_recalculate::PreservationState::Ingested
+pub formualizer_workbook::cache_recalculate::PreservationState::Invalidated
+pub formualizer_workbook::cache_recalculate::PreservationState::None
+pub formualizer_workbook::cache_recalculate::PreservationState::Poisoned
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::clone(&self) -> formualizer_workbook::cache_recalculate::PreservationState
+impl core::cmp::Eq for formualizer_workbook::cache_recalculate::PreservationState
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::eq(&self, &formualizer_workbook::cache_recalculate::PreservationState) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_workbook::cache_recalculate::PreservationState
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::PreservationState
+#[non_exhaustive] pub enum formualizer_workbook::cache_recalculate::XlsxCellContent
+pub formualizer_workbook::cache_recalculate::XlsxCellContent::Boolean(bool)
+pub formualizer_workbook::cache_recalculate::XlsxCellContent::Clear
+pub formualizer_workbook::cache_recalculate::XlsxCellContent::Formula(alloc::string::String)
+pub formualizer_workbook::cache_recalculate::XlsxCellContent::Number(f64)
+pub formualizer_workbook::cache_recalculate::XlsxCellContent::Text(alloc::string::String)
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxCellContent
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::eq(&self, &formualizer_workbook::cache_recalculate::XlsxCellContent) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::XlsxCellContent
 pub enum formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateProfile::Strict
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateProfile::Workbook
@@ -862,6 +891,39 @@ impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxRecalcula
 pub fn formualizer_workbook::cache_recalculate::XlsxRecalculateProfile::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
 impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::XlsxRecalculateProfile
+#[non_exhaustive] pub struct formualizer_workbook::cache_recalculate::PreservationStatus
+pub formualizer_workbook::cache_recalculate::PreservationStatus::edits: usize
+pub formualizer_workbook::cache_recalculate::PreservationStatus::last_pass: core::option::Option<formualizer_workbook::cache_recalculate::XlsxPassReport>
+pub formualizer_workbook::cache_recalculate::PreservationStatus::pass: u32
+pub formualizer_workbook::cache_recalculate::PreservationStatus::save_blocked_by: core::option::Option<alloc::string::String>
+pub formualizer_workbook::cache_recalculate::PreservationStatus::state: formualizer_workbook::cache_recalculate::PreservationState
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::cache_recalculate::PreservationStatus::clone(&self) -> formualizer_workbook::cache_recalculate::PreservationStatus
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::cache_recalculate::PreservationStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub formualizer_workbook::cache_recalculate::XlsxCellEdit::col: u32
+pub formualizer_workbook::cache_recalculate::XlsxCellEdit::content: formualizer_workbook::cache_recalculate::XlsxCellContent
+pub formualizer_workbook::cache_recalculate::XlsxCellEdit::row: u32
+pub formualizer_workbook::cache_recalculate::XlsxCellEdit::sheet: alloc::string::String
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxCellEdit
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::eq(&self, &formualizer_workbook::cache_recalculate::XlsxCellEdit) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::XlsxCellEdit
+#[non_exhaustive] pub struct formualizer_workbook::cache_recalculate::XlsxPassReport
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::clock_now_utc: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::computed_vertices: usize
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::cycle_errors: usize
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::elapsed: core::time::Duration
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::pass: u32
+pub formualizer_workbook::cache_recalculate::XlsxPassReport::volatile_recomputed: bool
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxPassReport
+pub fn formualizer_workbook::cache_recalculate::XlsxPassReport::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxPassReport
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxPassReport
+pub fn formualizer_workbook::cache_recalculate::XlsxPassReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_workbook::cache_recalculate::XlsxRecalculateLimits
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_affected_regions: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_affected_scratch_bytes: usize
@@ -2095,6 +2157,7 @@ pub struct formualizer_workbook::workbook::Workbook
 impl formualizer_workbook::workbook::Workbook
 pub fn formualizer_workbook::workbook::Workbook::action<T>(&mut self, &str, impl core::ops::function::FnOnce(&mut formualizer_workbook::workbook::WorkbookAction<'_>) -> core::result::Result<T, formualizer_workbook::error::IoError>) -> core::result::Result<T, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::add_sheet(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
+pub fn formualizer_workbook::workbook::Workbook::apply_preserving_edits(&mut self, &[formualizer_workbook::cache_recalculate::XlsxCellEdit]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_module_bytes(&mut self, &str, &[u8]) -> core::result::Result<formualizer_workbook::workbook::WasmModuleInfo, formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_module_file(&mut self, impl core::convert::AsRef<std::path::Path>) -> core::result::Result<formualizer_workbook::workbook::WasmModuleInfo, formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_modules_dir(&mut self, impl core::convert::AsRef<std::path::Path>) -> core::result::Result<alloc::vec::Vec<formualizer_workbook::workbook::WasmModuleInfo>, formualizer_common::error::ExcelError>
@@ -2115,6 +2178,7 @@ pub fn formualizer_workbook::workbook::Workbook::define_named_range(&mut self, &
 pub fn formualizer_workbook::workbook::Workbook::define_table(&mut self, &str, &str, (u32, u32, u32, u32), alloc::vec::Vec<alloc::string::String>, bool, bool) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::delete_named_range(&mut self, &str, formualizer_workbook::traits::NamedRangeScope, core::option::Option<&str>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::delete_sheet(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
+pub fn formualizer_workbook::workbook::Workbook::detach_preserving(&mut self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::deterministic_mode(&self) -> &formualizer_eval::engine::DeterministicMode
 pub fn formualizer_workbook::workbook::Workbook::duplicate_sheet(&mut self, &str, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::end_action(&mut self)
@@ -2153,6 +2217,7 @@ pub fn formualizer_workbook::workbook::Workbook::get_value(&self, &str, u32, u32
 pub fn formualizer_workbook::workbook::Workbook::has_active_recalc_job(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_name(&self, &str, core::option::Option<&str>) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_pending_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> bool
+pub fn formualizer_workbook::workbook::Workbook::has_preserving_sink(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_sheet(&self, &str) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_staged_formulas(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::history_limit(&self) -> core::option::Option<usize>
@@ -2170,12 +2235,16 @@ pub fn formualizer_workbook::workbook::Workbook::named_range_address(&self, &str
 pub fn formualizer_workbook::workbook::Workbook::new() -> Self
 pub fn formualizer_workbook::workbook::Workbook::new_with_config(formualizer_workbook::workbook::WorkbookConfig) -> Self
 pub fn formualizer_workbook::workbook::Workbook::new_with_mode(formualizer_workbook::workbook::WorkbookMode) -> Self
+pub fn formualizer_workbook::workbook::Workbook::open_preserving(impl core::convert::Into<alloc::sync::Arc<[u8]>>, formualizer_workbook::cache_recalculate::XlsxRecalculateOptions) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::open_preserving_file(&std::path::Path, formualizer_workbook::cache_recalculate::XlsxRecalculateOptions) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::pending_cells_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> formualizer_eval::engine::eval_delta::TargetEvalDelta
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_all(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_cells(&mut self, &[(&str, u32, u32)]) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_ranges(&mut self, &[formualizer_common::range::RangeAddress]) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_sheets<'a, I: core::iter::traits::collect::IntoIterator<Item = &'a str>>(&mut self, I) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_targets(&mut self, &[formualizer_eval::engine::target_preparation::EvaluationTarget], formualizer_eval::engine::target_preparation::TargetEvalOptions<'_>) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::preservation_status(&self) -> formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::workbook::Workbook::preserving_edits(&self) -> alloc::vec::Vec<formualizer_workbook::cache_recalculate::XlsxCellEdit>
 pub fn formualizer_workbook::workbook::Workbook::prioritize_recalc(&mut self, &[formualizer_eval::engine::target_preparation::EvaluationTarget]) -> core::result::Result<(), formualizer_eval::engine::resumable::RecalcJobError>
 pub fn formualizer_workbook::workbook::Workbook::read_range(&self, &formualizer_common::range::RangeAddress) -> alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>
 pub fn formualizer_workbook::workbook::Workbook::recalc_with(&mut self, formualizer_eval::engine::resumable::RecalcJobOptions, formualizer_eval::engine::resumable::EvaluationStop, impl core::ops::function::FnMut(&mut Self, &formualizer_eval::engine::resumable::StepReport) -> core::ops::control_flow::ControlFlow<()>) -> core::result::Result<formualizer_eval::engine::resumable::RecalcOutcome, formualizer_eval::engine::resumable::RecalcJobError>
@@ -2186,27 +2255,34 @@ pub fn formualizer_workbook::workbook::Workbook::register_wasm_module_bytes(&mut
 pub fn formualizer_workbook::workbook::Workbook::rename_sheet(&mut self, &str, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::resize_table(&mut self, &str, u32) -> core::result::Result<formualizer_eval::engine::eval::TableMetadata, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::resolved_name_value(&self, &str, core::option::Option<&str>) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_workbook::workbook::Workbook::revert_preserving_cell(&mut self, &str, u32, u32) -> core::result::Result<bool, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::save_preserving(&self, &std::path::Path) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_actor_id(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_cells(&mut self, &str, &formualizer_eval::engine::eval::bulk_write::CellBatch<'_>) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_changelog_enabled(&mut self, bool)
 pub fn formualizer_workbook::workbook::Workbook::set_columns(&mut self, &str, u32, u32, &[formualizer_workbook::bulk::ColumnData<'_>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_correlation_id(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_deterministic_mode(&mut self, formualizer_eval::engine::DeterministicMode) -> core::result::Result<(), formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_evaluation_resource_budgets(&mut self, formualizer_eval::engine::resource_ledger::EvaluationBudgets)
 pub fn formualizer_workbook::workbook::Workbook::set_formula(&mut self, &str, u32, u32, &str) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_formulas(&mut self, &str, u32, u32, &[alloc::vec::Vec<alloc::string::String>]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_history_limit(&mut self, core::option::Option<usize>)
 pub fn formualizer_workbook::workbook::Workbook::set_reason(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_row_hidden(&mut self, &str, u32, bool) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_rows_hidden(&mut self, &str, u32, u32, bool) -> core::result::Result<(), formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_temporal_egress(&mut self, formualizer_eval::engine::TemporalEgress) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_value(&mut self, &str, u32, u32, formualizer_common::value::LiteralValue) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_values(&mut self, &str, u32, u32, &[alloc::vec::Vec<formualizer_common::value::LiteralValue>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_volatile_level(&mut self, formualizer_eval::traits::VolatileLevel)
 pub fn formualizer_workbook::workbook::Workbook::set_workbook_path(&mut self, core::option::Option<alloc::string::String>)
+pub fn formualizer_workbook::workbook::Workbook::set_workbook_seed(&mut self, u64)
 pub fn formualizer_workbook::workbook::Workbook::sheet_dimensions(&self, &str) -> core::option::Option<(u32, u32)>
 pub fn formualizer_workbook::workbook::Workbook::sheet_import_diagnostics(&self) -> &[formualizer_workbook::traits::SheetImportDiagnostic]
 pub fn formualizer_workbook::workbook::Workbook::sheet_names(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn formualizer_workbook::workbook::Workbook::step_recalc(&mut self, formualizer_eval::engine::resumable::EvaluationStop) -> core::result::Result<formualizer_eval::engine::resumable::StepReport, formualizer_eval::engine::resumable::RecalcJobError>
 pub fn formualizer_workbook::workbook::Workbook::table_metadata(&self, &str) -> core::option::Option<formualizer_eval::engine::eval::TableMetadata>
 pub fn formualizer_workbook::workbook::Workbook::tables(&self) -> alloc::vec::Vec<formualizer_eval::engine::eval::TableMetadata>
+pub fn formualizer_workbook::workbook::Workbook::to_preserved_xlsx_bytes(&self) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::to_xlsx_bytes(&self) -> core::result::Result<alloc::vec::Vec<u8>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::undo(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -2525,6 +2601,22 @@ impl core::clone::Clone for formualizer_workbook::bulk::OwnedColumnData
 pub fn formualizer_workbook::bulk::OwnedColumnData::clone(&self) -> formualizer_workbook::bulk::OwnedColumnData
 impl core::fmt::Debug for formualizer_workbook::bulk::OwnedColumnData
 pub fn formualizer_workbook::bulk::OwnedColumnData::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum formualizer_workbook::PreservationState
+pub formualizer_workbook::PreservationState::Clean
+pub formualizer_workbook::PreservationState::Dirty
+pub formualizer_workbook::PreservationState::Ingested
+pub formualizer_workbook::PreservationState::Invalidated
+pub formualizer_workbook::PreservationState::None
+pub formualizer_workbook::PreservationState::Poisoned
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::clone(&self) -> formualizer_workbook::cache_recalculate::PreservationState
+impl core::cmp::Eq for formualizer_workbook::cache_recalculate::PreservationState
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::eq(&self, &formualizer_workbook::cache_recalculate::PreservationState) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::PreservationState
+pub fn formualizer_workbook::cache_recalculate::PreservationState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_workbook::cache_recalculate::PreservationState
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::PreservationState
 pub enum formualizer_workbook::RecalculateStatus
 pub formualizer_workbook::RecalculateStatus::ErrorsFound
 pub formualizer_workbook::RecalculateStatus::Success
@@ -2693,6 +2785,19 @@ impl core::clone::Clone for formualizer_workbook::transaction::WriteOp
 pub fn formualizer_workbook::transaction::WriteOp::clone(&self) -> formualizer_workbook::transaction::WriteOp
 impl core::fmt::Debug for formualizer_workbook::transaction::WriteOp
 pub fn formualizer_workbook::transaction::WriteOp::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum formualizer_workbook::XlsxCellContent
+pub formualizer_workbook::XlsxCellContent::Boolean(bool)
+pub formualizer_workbook::XlsxCellContent::Clear
+pub formualizer_workbook::XlsxCellContent::Formula(alloc::string::String)
+pub formualizer_workbook::XlsxCellContent::Number(f64)
+pub formualizer_workbook::XlsxCellContent::Text(alloc::string::String)
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxCellContent
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::eq(&self, &formualizer_workbook::cache_recalculate::XlsxCellContent) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxCellContent
+pub fn formualizer_workbook::cache_recalculate::XlsxCellContent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::XlsxCellContent
 pub enum formualizer_workbook::XlsxError
 pub formualizer_workbook::XlsxError::Alphanumeric(u8)
 pub formualizer_workbook::XlsxError::CellError(alloc::string::String)
@@ -3137,6 +3242,16 @@ pub fn formualizer_workbook::CalamineAdapter::sheet_names(&self) -> core::result
 impl<R: formualizer_eval::traits::EvaluationContext> formualizer_eval::engine::ingest::EngineLoadStream<R> for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::stream_into_engine(&mut self, &mut formualizer_eval::engine::eval::Engine<R>) -> core::result::Result<(), formualizer_workbook::error::IoError>
+#[non_exhaustive] pub struct formualizer_workbook::PreservationStatus
+pub formualizer_workbook::PreservationStatus::edits: usize
+pub formualizer_workbook::PreservationStatus::last_pass: core::option::Option<formualizer_workbook::cache_recalculate::XlsxPassReport>
+pub formualizer_workbook::PreservationStatus::pass: u32
+pub formualizer_workbook::PreservationStatus::save_blocked_by: core::option::Option<alloc::string::String>
+pub formualizer_workbook::PreservationStatus::state: formualizer_workbook::cache_recalculate::PreservationState
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::cache_recalculate::PreservationStatus::clone(&self) -> formualizer_workbook::cache_recalculate::PreservationStatus
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::cache_recalculate::PreservationStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_workbook::RecalculateErrorSummary
 pub formualizer_workbook::RecalculateErrorSummary::count: usize
 pub formualizer_workbook::RecalculateErrorSummary::locations: alloc::vec::Vec<alloc::string::String>
@@ -3592,6 +3707,7 @@ pub struct formualizer_workbook::Workbook
 impl formualizer_workbook::workbook::Workbook
 pub fn formualizer_workbook::workbook::Workbook::action<T>(&mut self, &str, impl core::ops::function::FnOnce(&mut formualizer_workbook::workbook::WorkbookAction<'_>) -> core::result::Result<T, formualizer_workbook::error::IoError>) -> core::result::Result<T, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::add_sheet(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
+pub fn formualizer_workbook::workbook::Workbook::apply_preserving_edits(&mut self, &[formualizer_workbook::cache_recalculate::XlsxCellEdit]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_module_bytes(&mut self, &str, &[u8]) -> core::result::Result<formualizer_workbook::workbook::WasmModuleInfo, formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_module_file(&mut self, impl core::convert::AsRef<std::path::Path>) -> core::result::Result<formualizer_workbook::workbook::WasmModuleInfo, formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::attach_wasm_modules_dir(&mut self, impl core::convert::AsRef<std::path::Path>) -> core::result::Result<alloc::vec::Vec<formualizer_workbook::workbook::WasmModuleInfo>, formualizer_common::error::ExcelError>
@@ -3612,6 +3728,7 @@ pub fn formualizer_workbook::workbook::Workbook::define_named_range(&mut self, &
 pub fn formualizer_workbook::workbook::Workbook::define_table(&mut self, &str, &str, (u32, u32, u32, u32), alloc::vec::Vec<alloc::string::String>, bool, bool) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::delete_named_range(&mut self, &str, formualizer_workbook::traits::NamedRangeScope, core::option::Option<&str>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::delete_sheet(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
+pub fn formualizer_workbook::workbook::Workbook::detach_preserving(&mut self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::deterministic_mode(&self) -> &formualizer_eval::engine::DeterministicMode
 pub fn formualizer_workbook::workbook::Workbook::duplicate_sheet(&mut self, &str, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::end_action(&mut self)
@@ -3650,6 +3767,7 @@ pub fn formualizer_workbook::workbook::Workbook::get_value(&self, &str, u32, u32
 pub fn formualizer_workbook::workbook::Workbook::has_active_recalc_job(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_name(&self, &str, core::option::Option<&str>) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_pending_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> bool
+pub fn formualizer_workbook::workbook::Workbook::has_preserving_sink(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_sheet(&self, &str) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_staged_formulas(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::history_limit(&self) -> core::option::Option<usize>
@@ -3667,12 +3785,16 @@ pub fn formualizer_workbook::workbook::Workbook::named_range_address(&self, &str
 pub fn formualizer_workbook::workbook::Workbook::new() -> Self
 pub fn formualizer_workbook::workbook::Workbook::new_with_config(formualizer_workbook::workbook::WorkbookConfig) -> Self
 pub fn formualizer_workbook::workbook::Workbook::new_with_mode(formualizer_workbook::workbook::WorkbookMode) -> Self
+pub fn formualizer_workbook::workbook::Workbook::open_preserving(impl core::convert::Into<alloc::sync::Arc<[u8]>>, formualizer_workbook::cache_recalculate::XlsxRecalculateOptions) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::open_preserving_file(&std::path::Path, formualizer_workbook::cache_recalculate::XlsxRecalculateOptions) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::pending_cells_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> formualizer_eval::engine::eval_delta::TargetEvalDelta
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_all(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_cells(&mut self, &[(&str, u32, u32)]) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_ranges(&mut self, &[formualizer_common::range::RangeAddress]) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_sheets<'a, I: core::iter::traits::collect::IntoIterator<Item = &'a str>>(&mut self, I) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::prepare_graph_for_targets(&mut self, &[formualizer_eval::engine::target_preparation::EvaluationTarget], formualizer_eval::engine::target_preparation::TargetEvalOptions<'_>) -> core::result::Result<formualizer_eval::engine::target_preparation::PreparedTargetGraphReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::preservation_status(&self) -> formualizer_workbook::cache_recalculate::PreservationStatus
+pub fn formualizer_workbook::workbook::Workbook::preserving_edits(&self) -> alloc::vec::Vec<formualizer_workbook::cache_recalculate::XlsxCellEdit>
 pub fn formualizer_workbook::workbook::Workbook::prioritize_recalc(&mut self, &[formualizer_eval::engine::target_preparation::EvaluationTarget]) -> core::result::Result<(), formualizer_eval::engine::resumable::RecalcJobError>
 pub fn formualizer_workbook::workbook::Workbook::read_range(&self, &formualizer_common::range::RangeAddress) -> alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>
 pub fn formualizer_workbook::workbook::Workbook::recalc_with(&mut self, formualizer_eval::engine::resumable::RecalcJobOptions, formualizer_eval::engine::resumable::EvaluationStop, impl core::ops::function::FnMut(&mut Self, &formualizer_eval::engine::resumable::StepReport) -> core::ops::control_flow::ControlFlow<()>) -> core::result::Result<formualizer_eval::engine::resumable::RecalcOutcome, formualizer_eval::engine::resumable::RecalcJobError>
@@ -3683,27 +3805,34 @@ pub fn formualizer_workbook::workbook::Workbook::register_wasm_module_bytes(&mut
 pub fn formualizer_workbook::workbook::Workbook::rename_sheet(&mut self, &str, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::resize_table(&mut self, &str, u32) -> core::result::Result<formualizer_eval::engine::eval::TableMetadata, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::resolved_name_value(&self, &str, core::option::Option<&str>) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_workbook::workbook::Workbook::revert_preserving_cell(&mut self, &str, u32, u32) -> core::result::Result<bool, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::save_preserving(&self, &std::path::Path) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_actor_id(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_cells(&mut self, &str, &formualizer_eval::engine::eval::bulk_write::CellBatch<'_>) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_changelog_enabled(&mut self, bool)
 pub fn formualizer_workbook::workbook::Workbook::set_columns(&mut self, &str, u32, u32, &[formualizer_workbook::bulk::ColumnData<'_>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_correlation_id(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_deterministic_mode(&mut self, formualizer_eval::engine::DeterministicMode) -> core::result::Result<(), formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_evaluation_resource_budgets(&mut self, formualizer_eval::engine::resource_ledger::EvaluationBudgets)
 pub fn formualizer_workbook::workbook::Workbook::set_formula(&mut self, &str, u32, u32, &str) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_formulas(&mut self, &str, u32, u32, &[alloc::vec::Vec<alloc::string::String>]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_history_limit(&mut self, core::option::Option<usize>)
 pub fn formualizer_workbook::workbook::Workbook::set_reason(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_workbook::workbook::Workbook::set_row_hidden(&mut self, &str, u32, bool) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_rows_hidden(&mut self, &str, u32, u32, bool) -> core::result::Result<(), formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_temporal_egress(&mut self, formualizer_eval::engine::TemporalEgress) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_value(&mut self, &str, u32, u32, formualizer_common::value::LiteralValue) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::set_values(&mut self, &str, u32, u32, &[alloc::vec::Vec<formualizer_common::value::LiteralValue>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::set_volatile_level(&mut self, formualizer_eval::traits::VolatileLevel)
 pub fn formualizer_workbook::workbook::Workbook::set_workbook_path(&mut self, core::option::Option<alloc::string::String>)
+pub fn formualizer_workbook::workbook::Workbook::set_workbook_seed(&mut self, u64)
 pub fn formualizer_workbook::workbook::Workbook::sheet_dimensions(&self, &str) -> core::option::Option<(u32, u32)>
 pub fn formualizer_workbook::workbook::Workbook::sheet_import_diagnostics(&self) -> &[formualizer_workbook::traits::SheetImportDiagnostic]
 pub fn formualizer_workbook::workbook::Workbook::sheet_names(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn formualizer_workbook::workbook::Workbook::step_recalc(&mut self, formualizer_eval::engine::resumable::EvaluationStop) -> core::result::Result<formualizer_eval::engine::resumable::StepReport, formualizer_eval::engine::resumable::RecalcJobError>
 pub fn formualizer_workbook::workbook::Workbook::table_metadata(&self, &str) -> core::option::Option<formualizer_eval::engine::eval::TableMetadata>
 pub fn formualizer_workbook::workbook::Workbook::tables(&self) -> alloc::vec::Vec<formualizer_eval::engine::eval::TableMetadata>
+pub fn formualizer_workbook::workbook::Workbook::to_preserved_xlsx_bytes(&self) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::to_xlsx_bytes(&self) -> core::result::Result<alloc::vec::Vec<u8>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::undo(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -3777,6 +3906,18 @@ pub fn formualizer_workbook::transaction::WriteTransaction<'a, W>::write_cell(&m
 pub fn formualizer_workbook::transaction::WriteTransaction<'a, W>::write_range(&mut self, &str, alloc::collections::btree::map::BTreeMap<(u32, u32), formualizer_workbook::traits::CellData>) -> &mut Self
 impl<'a, W: formualizer_workbook::traits::SpreadsheetWriter> core::ops::drop::Drop for formualizer_workbook::transaction::WriteTransaction<'a, W>
 pub fn formualizer_workbook::transaction::WriteTransaction<'a, W>::drop(&mut self)
+pub struct formualizer_workbook::XlsxCellEdit
+pub formualizer_workbook::XlsxCellEdit::col: u32
+pub formualizer_workbook::XlsxCellEdit::content: formualizer_workbook::cache_recalculate::XlsxCellContent
+pub formualizer_workbook::XlsxCellEdit::row: u32
+pub formualizer_workbook::XlsxCellEdit::sheet: alloc::string::String
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxCellEdit
+impl core::cmp::PartialEq for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::eq(&self, &formualizer_workbook::cache_recalculate::XlsxCellEdit) -> bool
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxCellEdit
+pub fn formualizer_workbook::cache_recalculate::XlsxCellEdit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_workbook::cache_recalculate::XlsxCellEdit
 pub struct formualizer_workbook::XlsxLoadLimits
 pub formualizer_workbook::XlsxLoadLimits::max_entries: usize
 pub formualizer_workbook::XlsxLoadLimits::max_expanded_bytes: usize
@@ -3793,6 +3934,17 @@ pub fn formualizer_workbook::XlsxLoadLimits::default() -> Self
 impl core::fmt::Debug for formualizer_workbook::XlsxLoadLimits
 pub fn formualizer_workbook::XlsxLoadLimits::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for formualizer_workbook::XlsxLoadLimits
+#[non_exhaustive] pub struct formualizer_workbook::XlsxPassReport
+pub formualizer_workbook::XlsxPassReport::clock_now_utc: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub formualizer_workbook::XlsxPassReport::computed_vertices: usize
+pub formualizer_workbook::XlsxPassReport::cycle_errors: usize
+pub formualizer_workbook::XlsxPassReport::elapsed: core::time::Duration
+pub formualizer_workbook::XlsxPassReport::pass: u32
+pub formualizer_workbook::XlsxPassReport::volatile_recomputed: bool
+impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxPassReport
+pub fn formualizer_workbook::cache_recalculate::XlsxPassReport::clone(&self) -> formualizer_workbook::cache_recalculate::XlsxPassReport
+impl core::fmt::Debug for formualizer_workbook::cache_recalculate::XlsxPassReport
+pub fn formualizer_workbook::cache_recalculate::XlsxPassReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_workbook::XlsxRecalculateLimits
 pub formualizer_workbook::XlsxRecalculateLimits::max_affected_regions: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_affected_scratch_bytes: usize

@@ -2,6 +2,7 @@
 //! Unsupported package/formula cases fail before any output is published.
 pub(crate) use crate::cached_external_links as external_links;
 pub(super) use crate::xlsx::metadata::dynamic as dynamic_metadata;
+pub(crate) mod edits;
 mod geometry;
 mod guards;
 pub(super) mod ownership;
@@ -54,6 +55,7 @@ use formualizer_eval::engine::{
     CancelToken, Engine, EvalResult, FormulaParsePolicy, SpillBoundsPolicy, SpillConfig,
     SpillConflictPolicy,
 };
+#[cfg(test)]
 use ingestion::ingest_source;
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -545,13 +547,12 @@ pub fn recalculate_xlsx_bytes(
     core.recalculate()?;
     core.materialize()
 }
-/// The admitted source with its ingested engine. Publication only reads it:
-/// the archive, the worksheet plans and every source span stay as admitted.
-struct Ingested<'a> {
+/// The admitted source as ingestion left it. Publication only reads it: the
+/// archive, the worksheet plans and every source span stay as admitted.
+pub(crate) struct IngestedSource<'a> {
     archive: package::Archive<'a>,
     sheets: Vec<package::Sheet>,
     plans: Vec<SheetPlan>,
-    engine: Engine<WBResolver>,
     /// The validated sheet metadata part, if the package has one.
     metadata: Option<dynamic_metadata::DynamicMetadata>,
     /// The caller's policy was strict: a recorded parse failure refuses.
@@ -560,6 +561,19 @@ struct Ingested<'a> {
     external_links_used: usize,
     /// The first external read, when any.
     external_first_read: Option<String>,
+}
+/// The admitted source with the engine it was ingested into. The two are
+/// kept apart afterwards: a workbook owns its engine, and the source goes to
+/// its preserving sink.
+struct Ingested<'a> {
+    source: IngestedSource<'a>,
+    engine: Engine<WBResolver>,
+}
+impl<'a> std::ops::Deref for Ingested<'a> {
+    type Target = IngestedSource<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
 }
 /// Under the default strict policy, a stored formula the parser cannot read
 /// is an unsupported feature of this input, not an engine failure. Ingestion
@@ -715,24 +729,33 @@ fn declare_anchors(
 /// so the reported instant is exactly what `NOW()`/`TODAY()` saw (the engine
 /// also samples once per request) and every pass over one source sees the
 /// same instant.
+#[cfg(test)]
 fn evaluate(
     engine: &mut Engine<WBResolver>,
     options: &XlsxRecalculateOptions,
     now: Option<DateTime<Utc>>,
 ) -> Result<EvalResult, IoError> {
+    evaluate_with(engine, options, now, |engine, cancel| {
+        engine
+            .evaluate_all_for_snapshot(cancel)
+            .map(|evaluated| (evaluated, ()))
+    })
+    .map(|(evaluated, ())| evaluated)
+}
+/// [`evaluate`] through `run`, the snapshot evaluation to use: the plain
+/// one, or one that also reports what changed.
+fn evaluate_with<T>(
+    engine: &mut Engine<WBResolver>,
+    options: &XlsxRecalculateOptions,
+    now: Option<DateTime<Utc>>,
+    run: impl FnOnce(
+        &mut Engine<WBResolver>,
+        Option<CancelToken>,
+    ) -> Result<(EvalResult, T), formualizer_common::ExcelError>,
+) -> Result<(EvalResult, T), IoError> {
     checkpoint(&options.cancel)?;
-    #[cfg(feature = "system-clock")]
-    if let (Some(now), DeterministicMode::Disabled { timezone }) =
-        (now, &options.eval_config.deterministic_mode)
-    {
-        engine.set_clock(std::sync::Arc::new(
-            formualizer_eval::timezone::FixedClock::new(now, timezone.clone()),
-        ));
-    }
-    // Without a system clock only the engine's own fixed clock exists.
-    #[cfg(not(feature = "system-clock"))]
-    let _ = now;
-    let evaluated = engine.evaluate_all_for_snapshot(options.cancel.clone())?;
+    pin_clock(engine, options, now);
+    let evaluated = run(engine, options.cancel.clone())?;
     checkpoint(&options.cancel)?;
     refuse_parse_failure(
         engine,
@@ -750,6 +773,25 @@ fn evaluate(
         ));
     }
     Ok(evaluated)
+}
+/// Pin `engine`'s system clock to `now`, in the options' timezone. A fixed
+/// deterministic clock is the engine's own.
+fn pin_clock(
+    engine: &mut Engine<WBResolver>,
+    options: &XlsxRecalculateOptions,
+    now: Option<DateTime<Utc>>,
+) {
+    #[cfg(feature = "system-clock")]
+    if let (Some(now), DeterministicMode::Disabled { timezone }) =
+        (now, &options.eval_config.deterministic_mode)
+    {
+        engine.set_clock(std::sync::Arc::new(
+            formualizer_eval::timezone::FixedClock::new(now, timezone.clone()),
+        ));
+    }
+    // Without a system clock only the engine's own fixed clock exists.
+    #[cfg(not(feature = "system-clock"))]
+    let _ = (engine, options, now);
 }
 /// Native bounded snapshot + same-directory temporary + atomic replace. This
 /// is not CAS against unrelated writers; callers retain their source authority.

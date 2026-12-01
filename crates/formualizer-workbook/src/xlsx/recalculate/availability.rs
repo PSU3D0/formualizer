@@ -5,11 +5,12 @@ use crate::{
     SourceFunctionModeIncidence, SourceModeVerification, SourceOperationDiagnostics,
     SourceOperationSample, SourceUnavailableOperation,
 };
+use formualizer_eval::reference::CellRef;
 use formualizer_eval::{
     engine::affected_closure::{
         AffectedRoot, ClosureError, ClosureLimits, ClosureResource, RegionPiece,
     },
-    operation_diagnostics::UnavailableOperation,
+    operation_diagnostics::{OperationDiagnostics, OperationRoot, UnavailableOperation},
 };
 use std::collections::BTreeMap;
 
@@ -162,6 +163,61 @@ fn source_operation(operation: &UnavailableOperation) -> SourceUnavailableOperat
     }
 }
 
+/// What earlier passes could not calculate, kept for the passes after them.
+/// The engine reports an unavailable operation once, in the request that
+/// evaluated the cell, and a later pass re-evaluates only what changed: a
+/// cell it skips still holds the result the earlier evidence is about.
+#[derive(Default)]
+pub(super) struct Carried {
+    roots: Vec<OperationRoot>,
+}
+impl Carried {
+    pub(super) fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+    /// Add the evidence of a request no pass collected (a partial
+    /// evaluation, or a pass that failed after evaluating).
+    pub(super) fn absorb(&mut self, engine: &mut Engine<WBResolver>) {
+        if let Ok(Some(events)) = engine.take_operation_diagnostics() {
+            let known: std::collections::BTreeSet<OperationRoot> =
+                self.roots.iter().cloned().collect();
+            self.roots
+                .extend(events.roots.into_iter().filter(|r| !known.contains(r)));
+        }
+    }
+    /// The cells with evidence, each once.
+    pub(super) fn cells(&self) -> std::collections::BTreeSet<CellRef> {
+        self.roots.iter().filter_map(|root| root.cell).collect()
+    }
+    /// Forget the evidence about `gone` cells: each is a literal now, or is
+    /// about to be evaluated again and will report for itself.
+    pub(super) fn forget(&mut self, gone: &dyn Fn(CellRef) -> bool) {
+        self.roots.retain(|root| !root.cell.is_some_and(gone));
+    }
+    /// Add what is carried to this request's `events`, counted once.
+    fn merge_into(&self, events: &mut OperationDiagnostics) {
+        if self.roots.is_empty() {
+            return;
+        }
+        let known: std::collections::BTreeSet<OperationRoot> =
+            events.roots.iter().cloned().collect();
+        let mut cells: std::collections::BTreeSet<CellRef> =
+            events.roots.iter().filter_map(|root| root.cell).collect();
+        for root in self.roots.iter().filter(|root| !known.contains(root)) {
+            if let Some(cell) = root.cell {
+                events.logical_cell_reason_count += 1;
+                if cells.insert(cell) {
+                    events.logical_root_cell_count += 1;
+                }
+            } else if root.named_vertex.is_some() {
+                events.logical_named_reason_count += 1;
+            }
+            events.roots.push(root.clone());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
     engine: &mut Engine<WBResolver>,
     sheets: &[package::Sheet],
@@ -169,16 +225,20 @@ pub(super) fn collect(
     options: &XlsxRecalculateOptions,
     cycle_errors: usize,
     precision_gap: Option<&'static str>,
+    carried: &mut Carried,
 ) -> Result<Coverage, IoError> {
     let mut out = Coverage::default();
     // Fallible and one-shot: capacity/collector failure must reach the caller
     // before publication, never become an empty Complete diagnostic report.
-    let events = engine
+    let mut events = engine
         .take_operation_diagnostics()?
         .ok_or_else(|| IoError::Backend {
             backend: "source-execution-evidence".into(),
             message: "calculation evidence is unavailable".into(),
         })?;
+    carried.merge_into(&mut events);
+    // Kept before any refusal below, so a refused pass loses no evidence.
+    carried.roots.clone_from(&events.roots);
     out.diagnostics.logical_cell_reason_count = events.logical_cell_reason_count;
     out.diagnostics.logical_root_cell_count = events.logical_root_cell_count;
     out.diagnostics.logical_named_reason_count = events.logical_named_reason_count;
@@ -471,7 +531,16 @@ mod evidence_boundary_tests {
             )
             .unwrap();
         engine.evaluate_all_for_snapshot(None).unwrap();
-        let coverage = collect(&mut engine, &[], &[], &options, 0, None).unwrap();
+        let coverage = collect(
+            &mut engine,
+            &[],
+            &[],
+            &options,
+            0,
+            None,
+            &mut Carried::default(),
+        )
+        .unwrap();
         assert!(coverage.has_gaps);
         assert!(coverage.diagnostics.logical_named_reason_count > 0);
         assert!(
@@ -488,7 +557,15 @@ mod evidence_boundary_tests {
     fn source_policy_boundary_missing_collector_cannot_be_complete() {
         // Private invariant probe; source ingestion normally installs a collector.
         let mut engine = Engine::new(WBResolver::default(), Default::default());
-        let result = collect(&mut engine, &[], &[], &Default::default(), 0, None);
+        let result = collect(
+            &mut engine,
+            &[],
+            &[],
+            &Default::default(),
+            0,
+            None,
+            &mut Carried::default(),
+        );
         assert!(
             matches!(result, Err(IoError::Backend { .. })),
             "missing evidence must not be empty Complete"
