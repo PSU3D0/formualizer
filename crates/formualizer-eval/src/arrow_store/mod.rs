@@ -5156,6 +5156,44 @@ impl ArrowSheet {
             .filter(|id| *id != FormatId::GENERAL)
     }
 
+    /// A spill writes only the computed value lane, leaving formats alone.
+    /// A user override (including an Empty tombstone) or absent computed
+    /// entry requires publication even if the currently visible value matches.
+    pub(crate) fn spill_value_already_installed(
+        &self,
+        row: usize,
+        col: usize,
+        value: &LiteralValue,
+    ) -> bool {
+        let Some((chunk, offset)) = self.cell_chunk(row, col) else {
+            return false;
+        };
+        if chunk.overlay.get_scalar(offset).is_some() {
+            return false;
+        }
+        let Some(old) = chunk.computed_overlay.get_scalar(offset) else {
+            return false;
+        };
+        if let LiteralValue::Text(text) = value {
+            return old.text_lane_value() == Some(text.as_str());
+        }
+        match (
+            old.overlay_value_ref(),
+            OverlayValue::from_literal_value(value, self.date_system),
+        ) {
+            (Some(OverlayValue::Number(a)), OverlayValue::Number(b))
+            | (Some(OverlayValue::DateTime(a)), OverlayValue::DateTime(b))
+            | (Some(OverlayValue::Duration(a)), OverlayValue::Duration(b)) => {
+                a.to_bits() == b.to_bits()
+            }
+            (Some(OverlayValue::Empty), OverlayValue::Empty) => true,
+            (Some(OverlayValue::Boolean(a)), OverlayValue::Boolean(b)) => *a == b,
+            (Some(OverlayValue::Error(a)), OverlayValue::Error(b)) => *a == b,
+            // Publish pending or exceptional values through the normal path.
+            _ => false,
+        }
+    }
+
     /// Fast single-cell read (0-based row/col) with overlay precedence.
     ///
     /// This avoids constructing a 1x1 RangeView and is intended for tight read loops.

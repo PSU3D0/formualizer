@@ -737,6 +737,10 @@ impl<R: EvaluationContext> Engine<R> {
             }
     }
 
+    pub(super) fn freshness_allows_spill_reuse(&self) -> bool {
+        self.freshness.armed && !self.freshness.journal_spill_regions
+    }
+
     /// Record a successful spill publication or clear. Full settlement needs
     /// only a flag. Targeted and held schedules also use both extents to find
     /// affected readers, including readers of a shrinking tail.

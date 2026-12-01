@@ -20516,6 +20516,7 @@ impl ShimSpillManager {
         anchor_vertex: VertexId,
         targets: &[CellRef],
         rows: Vec<Vec<LiteralValue>>,
+        changed_children: Option<&[CellRef]>,
         mut value_probe: F,
     ) -> Result<(), ExcelError>
     where
@@ -20600,12 +20601,12 @@ impl ShimSpillManager {
             }
         }
 
-        let commit_res = graph.commit_spill_region_atomic_with_fault(
-            anchor_vertex,
-            targets.to_vec(),
-            rows,
-            None,
-        );
+        let commit_res = if let Some(changed) = changed_children {
+            graph.refresh_spill_children(anchor_vertex, &rows[0][0], changed);
+            Ok(())
+        } else {
+            graph.commit_spill_region_atomic_with_fault(anchor_vertex, targets.to_vec(), rows, None)
+        };
         if let Some(id) = self.active_locks.remove(&anchor_vertex) {
             self.region_locks.release(id);
         }
@@ -23387,6 +23388,60 @@ where
         Ok(())
     }
 
+    /// Return the changed or unproven children of a same-footprint spill.
+    /// The normal anchor write still publishes its value and read receipt.
+    fn changed_owned_spill_children(
+        &self,
+        anchor: VertexId,
+        targets: &[CellRef],
+        rows: &[Vec<LiteralValue>],
+    ) -> Option<Vec<CellRef>> {
+        if !self.freshness_allows_spill_reuse()
+            || self.graph.value_cache_enabled()
+            || !self.config.arrow_storage_enabled
+            || !self.config.delta_overlay_enabled
+            || !self.config.write_formula_overlay_enabled
+            || self.computed_overlay_mirroring_disabled
+            || self.config.max_overlay_memory_bytes.is_some()
+            || !self.graph.can_refresh_spill_children(anchor, targets)
+        {
+            return None;
+        }
+        let first = targets.first()?;
+        let last = targets.last()?;
+        let width = rows.first()?.len();
+        if self.graph.get_cell_ref(anchor) != Some(*first)
+            || last
+                .coord
+                .col()
+                .checked_sub(first.coord.col())
+                .map(|n| n as usize + 1)
+                != Some(width)
+            || width.checked_mul(rows.len()) != Some(targets.len())
+            || rows.iter().any(|row| row.len() != width)
+        {
+            return None;
+        }
+        let sheet = self
+            .arrow_sheets
+            .sheet(self.graph.sheet_name(first.sheet_id))?;
+        Some(
+            targets
+                .iter()
+                .zip(rows.iter().flatten())
+                .skip(1)
+                .filter_map(|(cell, value)| {
+                    (!sheet.spill_value_already_installed(
+                        cell.coord.row() as usize,
+                        cell.coord.col() as usize,
+                        value,
+                    ))
+                    .then_some(*cell)
+                })
+                .collect(),
+        )
+    }
+
     /// Commit spill via shim and mirror resulting cells into Arrow overlay.
     fn commit_spill_and_mirror(
         &mut self,
@@ -23397,6 +23452,12 @@ where
     ) -> Result<(), ExcelError> {
         self.guard_pending_spill_commit(anchor_vertex, targets)?;
         let prev_spill_cells = self.graph.spill_cells_to_clear(anchor_vertex);
+
+        let changed_children = if delta.is_none() {
+            self.changed_owned_spill_children(anchor_vertex, targets, &rows)
+        } else {
+            None
+        };
 
         if let Some(delta) = delta
             && delta.mode != DeltaMode::Off
@@ -23460,6 +23521,7 @@ where
             anchor_vertex,
             targets,
             rows.clone(),
+            changed_children.as_deref(),
             |g, cell| {
                 let sheet_name = g.sheet_name(cell.sheet_id);
                 let asheet = arrow_sheets.sheet(sheet_name)?;
@@ -23474,7 +23536,11 @@ where
             },
         )?;
 
-        self.freshness_note_spill_change(&prev_spill_cells, targets);
+        if let Some(changed) = &changed_children {
+            self.freshness_note_spill_change(&[], changed);
+        } else {
+            self.freshness_note_spill_change(&prev_spill_cells, targets);
+        }
         self.blocked_pending_spills
             .retain(|entry| entry.0 != anchor_vertex);
         self.spill_blocker_waiters.forget(anchor_vertex);
@@ -23489,7 +23555,7 @@ where
             && self.config.delta_overlay_enabled
             && self.config.write_formula_overlay_enabled
         {
-            if !prev_spill_cells.is_empty() {
+            if changed_children.is_none() && !prev_spill_cells.is_empty() {
                 let target_set: std::collections::HashSet<CellRef, CoordBuildHasher> =
                     targets.iter().copied().collect();
                 let empty = LiteralValue::Empty;
@@ -23506,7 +23572,16 @@ where
                 }
             }
 
+            let mut changed = changed_children
+                .as_ref()
+                .map(|cells| cells.iter().peekable());
             for (idx, cell) in targets.iter().enumerate() {
+                if idx != 0
+                    && let Some(changed) = &mut changed
+                    && changed.next_if_eq(&cell).is_none()
+                {
+                    continue;
+                }
                 if rows.is_empty() || rows[0].is_empty() {
                     break;
                 }

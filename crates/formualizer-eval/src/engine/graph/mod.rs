@@ -5304,6 +5304,37 @@ impl DependencyGraph {
         result
     }
 
+    /// Same-footprint publication can avoid graph rewrites only while the
+    /// anchor owns the full registered rectangle and its children are value
+    /// cells. Admission limits keep their ordinary materialization checks.
+    pub(crate) fn can_refresh_spill_children(&self, anchor: VertexId, targets: &[CellRef]) -> bool {
+        !crate::engine::resource_ledger::graph_admission_enabled(&self.self_admission_budgets())
+            && !self.spill_may_be_intruded(anchor)
+            && self.spill_cells_for_anchor(anchor) == Some(targets)
+            && self.spill_extent_for_anchor(anchor).is_some()
+            && targets.iter().enumerate().all(|(index, cell)| {
+                self.spill_registry_anchor_for_cell(*cell) == Some(anchor)
+                    && (index == 0 || self.cell_vertex(cell).is_none())
+            })
+    }
+
+    /// Update an existing full projection after the caller validates ownership
+    /// and spill blockers. The children have no graph vertices to retire.
+    pub(crate) fn refresh_spill_children(
+        &mut self,
+        anchor: VertexId,
+        anchor_value: &LiteralValue,
+        changed: &[CellRef],
+    ) {
+        self.update_vertex_value_ref(anchor, anchor_value);
+        self.mark_dirty_regions(changed.iter().map(|cell| {
+            (
+                cell.sheet_id,
+                crate::engine::authority::geom::Rect::cell(cell.coord.row(), cell.coord.col()),
+            )
+        }));
+    }
+
     /// History snapshots can omit cells relinquished to user edits while
     /// retaining the old rectangle's dimensions in their dense value matrix.
     pub(crate) fn restore_spill_snapshot(

@@ -443,3 +443,33 @@ fn resource_failure_mid_request_keeps_spill_readers_retryable() {
         "failed={failed} succeeded={succeeded}"
     );
 }
+
+#[test]
+fn same_footprint_spill_only_wakes_readers_of_changed_children() {
+    for parallel in [false, true] {
+        let mut engine = Engine::new(TestWorkbook::new(), cfg(parallel));
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(1))
+            .unwrap();
+        set_formula(&mut engine, "Sheet1", 1, 2, "=IF(A1,{0,10,#N/A},{0,10,88})");
+        set_formula(&mut engine, "Sheet1", 2, 3, "=C1+1");
+        set_formula(&mut engine, "Sheet1", 2, 4, "=D1+1");
+        engine.evaluate_all().unwrap();
+        assert_eq!(val(&engine, "Sheet1", 2, 3), n(11.0));
+        assert!(matches!(
+            val(&engine, "Sheet1", 2, 4),
+            Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Na
+        ));
+
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(0))
+            .unwrap();
+        let edited = engine.evaluate_all().unwrap();
+        assert_eq!(
+            edited.computed_vertices, 2,
+            "anchor and changed child reader"
+        );
+        assert_eq!(val(&engine, "Sheet1", 2, 3), n(11.0));
+        assert_eq!(val(&engine, "Sheet1", 2, 4), n(89.0));
+    }
+}
