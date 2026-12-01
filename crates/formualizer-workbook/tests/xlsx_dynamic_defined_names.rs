@@ -237,3 +237,34 @@ fn legacy_readers_of_names_consuming_offset_values_recalculate() {
         );
     }
 }
+
+#[test]
+fn range_with_a_sheet_qualified_end_is_grounded() {
+    // Excel writes `Data!$B$1:'Data'!$B$3`, which parses as a range operator.
+    let bytes = book(
+        &[
+            Ws::new("Summary", vec![formula("A1", "SUM(Scenarios)")]),
+            Ws::new(
+                "Data",
+                vec![
+                    num("A1", 10.0),
+                    num("A2", 20.0),
+                    num("B1", 1.0),
+                    num("B2", 1.0),
+                ],
+            ),
+        ],
+        r#"<definedName name="Scenarios">TRANSPOSE(OFFSET(Data!$A$1,0,0,1,COUNTIF(Data!$B$1:'Data'!$B$3,"&gt;0")))</definedName>"#,
+    );
+    let mut wb = Workbook::from_reader(
+        NativeXlsxAdapter::open_bytes(bytes).unwrap(),
+        LoadStrategy::EagerAll,
+        WorkbookConfig::interactive(),
+    )
+    .unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Summary", 1, 1),
+        Some(LiteralValue::Number(11.0))
+    );
+}

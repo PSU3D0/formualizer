@@ -320,6 +320,51 @@ impl CalculationNames {
         }
         impl Grounding<'_> {
             fn ground(&self, ast: &mut ASTNode, parameters: &[String]) -> bool {
+                // `Sheet!A1:Sheet!B2` parses as a range operator over two cells
+                // of one sheet; it is the plain range `Sheet!A1:B2`.
+                if let N::BinaryOp { op, left, right } = &ast.node_type
+                    && op.as_str() == ":"
+                    && let (
+                        N::Reference {
+                            original: left_original,
+                            reference:
+                                ReferenceType::Cell {
+                                    sheet: Some(left_sheet),
+                                    row: left_row,
+                                    col: left_col,
+                                    row_abs: left_row_abs,
+                                    col_abs: left_col_abs,
+                                },
+                        },
+                        N::Reference {
+                            original: right_original,
+                            reference:
+                                ReferenceType::Cell {
+                                    sheet: Some(right_sheet),
+                                    row: right_row,
+                                    col: right_col,
+                                    row_abs: right_row_abs,
+                                    col_abs: right_col_abs,
+                                },
+                        },
+                    ) = (&left.node_type, &right.node_type)
+                    && left_sheet == right_sheet
+                {
+                    ast.node_type = N::Reference {
+                        original: format!("{left_original}:{right_original}"),
+                        reference: ReferenceType::Range {
+                            sheet: Some(left_sheet.clone()),
+                            start_row: Some((*left_row).min(*right_row)),
+                            start_col: Some((*left_col).min(*right_col)),
+                            end_row: Some((*left_row).max(*right_row)),
+                            end_col: Some((*left_col).max(*right_col)),
+                            start_row_abs: *left_row_abs,
+                            start_col_abs: *left_col_abs,
+                            end_row_abs: *right_row_abs,
+                            end_col_abs: *right_col_abs,
+                        },
+                    };
+                }
                 match &mut ast.node_type {
                     N::Literal(LiteralValue::Number(n)) => n.is_finite(),
                     N::Literal(_) => true,
