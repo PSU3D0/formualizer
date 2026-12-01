@@ -229,13 +229,22 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
 /// node id can occur at several positions.
 pub fn template_literal_nodes(ds: &DataStore, ast: AstNodeId) -> SmallVec<[AstNodeId; 4]> {
     let mut out = SmallVec::new();
+    visit_literal_nodes(ds, ast, |id, _| out.push(id));
+    out
+}
+
+pub(crate) fn visit_literal_nodes(
+    ds: &DataStore,
+    ast: AstNodeId,
+    mut visit: impl FnMut(AstNodeId, ValueRef),
+) {
     let mut stack: Vec<AstNodeId> = vec![ast];
     while let Some(id) = stack.pop() {
         let Some(node) = ds.get_node(id) else {
             continue;
         };
         match *node {
-            AstNodeData::Literal(_) => out.push(id),
+            AstNodeData::Literal(value) => visit(id, value),
             AstNodeData::UnaryOp { expr_id, .. } => stack.push(expr_id),
             AstNodeData::BinaryOp {
                 left_id, right_id, ..
@@ -256,5 +265,4 @@ pub fn template_literal_nodes(ds: &DataStore, ast: AstNodeId) -> SmallVec<[AstNo
             AstNodeData::Omitted | AstNodeData::Reference { .. } => {}
         }
     }
-    out
 }

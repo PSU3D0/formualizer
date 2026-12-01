@@ -265,7 +265,19 @@ impl LiftProgram {
         id: AstNodeId,
         names: &dyn Fn(&str, bool) -> bool,
     ) -> bool {
-        Self::invariant_in(functions, ds, id, false, names)
+        Self::invariant_in(functions, ds, id, false, None, names)
+    }
+
+    /// Root calls can be broadcast only through sealed, context-free builtins.
+    /// A user implementation's purity flag does not certify placement independence.
+    pub(super) fn broadcast_root(
+        functions: &crate::interpreter::ResolvedFunctions,
+        ds: &DataStore,
+        id: AstNodeId,
+        names: &dyn Fn(&str, bool) -> bool,
+    ) -> bool {
+        matches!(ds.get_node(id), Some(AstNodeData::Function { .. }))
+            && Self::invariant_in(functions, ds, id, false, Some(id), names)
     }
 
     /// `as_arg`: `id` is a direct argument of a call. A range only there: as
@@ -276,6 +288,7 @@ impl LiftProgram {
         ds: &DataStore,
         id: AstNodeId,
         as_arg: bool,
+        broadcast_root: Option<AstNodeId>,
         names: &dyn Fn(&str, bool) -> bool,
     ) -> bool {
         match ds.get_node(id) {
@@ -298,21 +311,69 @@ impl LiftProgram {
                 CompactRefType::NamedRange(name) => names(ds.resolve_ast_string(*name), as_arg),
                 _ => false,
             },
-            Some(AstNodeData::UnaryOp { expr_id, .. }) => {
-                Self::invariant_in(functions, ds, *expr_id, false, names)
+            Some(AstNodeData::UnaryOp { operator, expr_id }) => {
+                (broadcast_root.is_none() || static_unary(*operator).is_some())
+                    && Self::invariant_in(functions, ds, *expr_id, false, broadcast_root, names)
             }
             Some(AstNodeData::BinaryOp {
-                left_id, right_id, ..
+                operator,
+                left_id,
+                right_id,
             }) => {
-                Self::invariant_in(functions, ds, *left_id, false, names)
-                    && Self::invariant_in(functions, ds, *right_id, false, names)
+                (broadcast_root.is_none() || static_binary(*operator).is_some())
+                    && Self::invariant_in(functions, ds, *left_id, false, broadcast_root, names)
+                    && Self::invariant_in(functions, ds, *right_id, false, broadcast_root, names)
             }
             Some(AstNodeData::Function { name_id, .. }) => {
-                pure_listed_function(functions, ds.resolve_ast_string(*name_id))
-                    && ds.get_args(id).is_some_and(|args| {
-                        args.iter()
-                            .all(|&a| Self::invariant_in(functions, ds, a, true, names))
+                let name = ds.resolve_ast_string(*name_id);
+                if !pure_listed_function(functions, name)
+                    || broadcast_root.is_some_and(|root| {
+                        functions
+                            .get_for_optimized_call(*name_id, true)
+                            .is_none_or(|fun| {
+                                root != id
+                                    && fun
+                                        .caps()
+                                        .contains(crate::function::FnCaps::RETURNS_REFERENCE)
+                            })
                     })
+                {
+                    return false;
+                }
+                ds.get_args(id).is_some_and(|args| {
+                    if let Some(root) = broadcast_root
+                        && name.eq_ignore_ascii_case("MATCH")
+                    {
+                        // Standalone MATCH stays on its normal cache admission
+                        // path. Only an explicit exact selector inside INDEX
+                        // is a candidate here.
+                        let index_root = matches!(
+                            ds.get_node(root),
+                            Some(AstNodeData::Function { name_id, .. })
+                                if ds.resolve_ast_string(*name_id).eq_ignore_ascii_case("INDEX")
+                        );
+                        let exact = matches!(
+                            args.get(2).and_then(|&mode| ds.get_node(mode)),
+                            Some(AstNodeData::Literal(value))
+                                if matches!(ds.retrieve_value(*value), LiteralValue::Int(0) | LiteralValue::Number(0.0))
+                        );
+                        if !index_root || !exact {
+                            return false;
+                        }
+                    }
+                    args.iter().enumerate().all(|(index, &arg)| {
+                        // Only positions known to consume the entire range may
+                        // admit one. Scalar coercion can depend on the caller.
+                        let range_ok = broadcast_root.is_none()
+                            || matches!(
+                                name,
+                                "SUM" | "COUNT" | "COUNTA" | "MIN" | "MAX" | "AVERAGE"
+                            )
+                            || (name == "INDEX" && index == 0)
+                            || (name == "MATCH" && index == 1);
+                        Self::invariant_in(functions, ds, arg, range_ok, broadcast_root, names)
+                    })
+                })
             }
             _ => false,
         }
