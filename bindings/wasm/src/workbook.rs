@@ -34,14 +34,14 @@ impl JsCallbackRegistry {
         self.callbacks.remove(&callback_id);
     }
 
-    fn call(&self, callback_id: u64, args: &js_sys::Array) -> Result<JsValue, ExcelError> {
-        let callback = self.callbacks.get(&callback_id).ok_or_else(|| {
+    /// The callback registered under `callback_id`. The caller invokes it
+    /// after releasing the registry: a callback may register or unregister
+    /// functions, or free a workbook, while it runs.
+    fn get(&self, callback_id: u64) -> Result<js_sys::Function, ExcelError> {
+        self.callbacks.get(&callback_id).cloned().ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::Value)
                 .with_message("JS callback is no longer registered")
-        })?;
-        callback
-            .apply(&JsValue::UNDEFINED, args)
-            .map_err(js_exception_to_excel_value)
+        })
     }
 }
 
@@ -321,8 +321,12 @@ impl formualizer::workbook::CustomFnHandler for JsCustomFnHandler {
             js_args.push(&literal_to_js(arg));
         }
 
-        let value = JS_CALLBACK_REGISTRY
-            .with(|registry| registry.borrow().call(self.callback_id, &js_args))?;
+        // The registry is not borrowed while JavaScript runs.
+        let callback =
+            JS_CALLBACK_REGISTRY.with(|registry| registry.borrow().get(self.callback_id))?;
+        let value = callback
+            .apply(&JsValue::UNDEFINED, &js_args)
+            .map_err(js_exception_to_excel_value)?;
         js_to_literal(&value).map_err(js_exception_to_excel_value)
     }
 }
@@ -1182,8 +1186,8 @@ impl Workbook {
     #[wasm_bindgen(js_name = "addSheet")]
     pub fn add_sheet(&self, name: String) -> Result<(), JsValue> {
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .add_sheet(&name)
             .map_err(|e| js_error(format!("add_sheet failed: {e}")))
     }
@@ -1193,8 +1197,8 @@ impl Workbook {
         let arr = js_sys::Array::new();
         let names = self
             .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?
+            .try_read()
+            .map_err(crate::recalc::lock_error)?
             .sheet_names();
         for s in names.into_iter() {
             arr.push(&JsValue::from_str(&s));
@@ -1212,14 +1216,12 @@ impl Workbook {
     ) -> Result<(), JsValue> {
         let canonical_name = normalize_custom_function_name(&name)?;
         let options = parse_custom_function_options(options)?;
-        let callback_id = register_js_callback(callback);
-        let handler = Arc::new(JsCustomFnHandler::new(callback_id));
-
+        let callback_id;
         {
-            let mut wb = self
-                .inner
-                .write()
-                .map_err(|_| js_error("failed to lock workbook for write"))?;
+            // Locked first: a refused lock leaves no callback registered.
+            let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
+            callback_id = register_js_callback(callback);
+            let handler = Arc::new(JsCustomFnHandler::new(callback_id));
             if let Err(err) = wb.register_custom_function(&name, options, handler) {
                 unregister_js_callback(callback_id);
                 return Err(js_error(format!(
@@ -1234,8 +1236,8 @@ impl Workbook {
                 unregister_js_callback(callback_id);
                 let _ = self
                     .inner
-                    .write()
-                    .map_err(|_| js_error("failed to lock workbook for write"))?
+                    .try_write()
+                    .map_err(crate::recalc::lock_error)?
                     .unregister_custom_function(&name);
                 return Err(js_error("failed to lock callback registry for write"));
             }
@@ -1253,8 +1255,8 @@ impl Workbook {
         let canonical_name = normalize_custom_function_name(&name)?;
 
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .unregister_custom_function(&name)
             .map_err(|err| js_error(format!("unregister_function failed for {name}: {err}")))?;
 
@@ -1273,10 +1275,7 @@ impl Workbook {
     /// List workbook-local custom functions and metadata.
     #[wasm_bindgen(js_name = "listFunctions")]
     pub fn list_functions(&self) -> Result<js_sys::Array, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
 
         let out = js_sys::Array::new();
         for info in wb.list_custom_functions() {
@@ -1345,8 +1344,8 @@ impl Workbook {
             .map_err(|err| js_error(format!("invalid table definition: {err}")))?;
         validate_table_range(definition.range)?;
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .define_table(
                 &definition.name,
                 &definition.sheet,
@@ -1361,10 +1360,7 @@ impl Workbook {
     /// Metadata for every defined table, ordered by name.
     #[wasm_bindgen(js_name = "getTables")]
     pub fn get_tables(&self) -> Result<TableMetadataArray, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         let out = js_sys::Array::new();
         for table in wb.tables() {
             let obj = js_sys::Object::new();
@@ -1390,10 +1386,7 @@ impl Workbook {
 
     #[wasm_bindgen(js_name = "getNamedRanges")]
     pub fn get_named_ranges(&self, sheet: Option<String>) -> Result<js_sys::Array, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         let engine = wb.engine();
 
         let entries = if let Some(sheet_name) = sheet.as_deref() {
@@ -1499,8 +1492,8 @@ impl Workbook {
     #[wasm_bindgen(js_name = "sheet")]
     pub fn sheet(&self, name: String) -> Result<Sheet, JsValue> {
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .add_sheet(&name)
             .map_err(|e| js_error(format!("failed to ensure sheet exists: {e}")))?;
 
@@ -1525,8 +1518,8 @@ impl Workbook {
             _ => return Err(js_error("temporal egress must be 'native' or 'serial'")),
         };
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .set_temporal_egress(policy)
             .map_err(workbook_error_to_js)
     }
@@ -1543,8 +1536,8 @@ impl Workbook {
 
         let lv = js_to_scalar_literal(&value)?;
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .set_value(&sheet, row, col, lv)
             .map_err(|e| js_error(format!("set_value failed for {sheet}!R{row}C{col}: {e}")))
     }
@@ -1560,8 +1553,8 @@ impl Workbook {
         validate_cell_coords(row, col)?;
 
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .set_formula(&sheet, row, col, &formula)
             .map_err(|e| js_error(format!("set_formula failed for {sheet}!R{row}C{col}: {e}")))
     }
@@ -1571,10 +1564,7 @@ impl Workbook {
         validate_cell_coords(row, col)?;
 
         let result = {
-            let mut wb = self
-                .inner
-                .write()
-                .map_err(|_| js_error("failed to lock workbook for write"))?;
+            let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
             if self
                 .driver_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1593,10 +1583,7 @@ impl Workbook {
 
     #[wasm_bindgen(js_name = "evaluateAll")]
     pub fn evaluate_all(&self) -> Result<(), JsValue> {
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         if wb.has_active_recalc_job()
             || self
                 .driver_generation
@@ -1639,10 +1626,7 @@ impl Workbook {
             .map(|(sheet, row, col)| (sheet.as_str(), *row, *col))
             .collect();
 
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         if wb.has_active_recalc_job()
             || self
                 .driver_generation
@@ -1698,10 +1682,7 @@ impl Workbook {
         let options = parse_eval_plan_options(options)?;
         let build_graph_if_needed = options.build_graph_if_needed.unwrap_or(true);
 
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         let plan = wb
             .get_eval_plan_with_options(&refs, build_graph_if_needed)
             .map_err(|e| js_error(format!("get_eval_plan failed: {e}")))?;
@@ -1723,57 +1704,39 @@ impl Workbook {
     // ----- Changelog / Undo / Redo -----
     #[wasm_bindgen(js_name = "changelogEnabled")]
     pub fn changelog_enabled(&self) -> Result<bool, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         Ok(wb.changelog_enabled())
     }
 
     #[wasm_bindgen(js_name = "canUndo")]
     pub fn can_undo(&self) -> Result<bool, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         Ok(wb.can_undo())
     }
 
     #[wasm_bindgen(js_name = "canRedo")]
     pub fn can_redo(&self) -> Result<bool, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         Ok(wb.can_redo())
     }
 
     #[wasm_bindgen(js_name = "setChangelogEnabled")]
     pub fn set_changelog_enabled(&self, enabled: bool) -> Result<(), JsValue> {
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         wb.set_changelog_enabled(enabled);
         Ok(())
     }
 
     #[wasm_bindgen(js_name = "beginAction")]
     pub fn begin_action(&self, description: String) -> Result<(), JsValue> {
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         wb.begin_action(description);
         Ok(())
     }
 
     #[wasm_bindgen(js_name = "endAction")]
     pub fn end_action(&self) -> Result<(), JsValue> {
-        let mut wb = self
-            .inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         wb.end_action();
         Ok(())
     }
@@ -1785,8 +1748,8 @@ impl Workbook {
     #[wasm_bindgen]
     pub fn undo(&self) -> Result<(), JsValue> {
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .undo()
             .map_err(workbook_error_to_js)
     }
@@ -1798,8 +1761,8 @@ impl Workbook {
     #[wasm_bindgen]
     pub fn redo(&self) -> Result<(), JsValue> {
         self.inner
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .redo()
             .map_err(workbook_error_to_js)
     }
@@ -1813,10 +1776,7 @@ impl Workbook {
     /// detection is `"static"` or nothing cyclic was evaluated.
     #[wasm_bindgen(js_name = "lastCycleTelemetry")]
     pub fn last_cycle_telemetry(&self) -> Result<JsValue, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         let t = wb.engine().last_cycle_telemetry();
 
         let obj = js_sys::Object::new();
@@ -1887,10 +1847,7 @@ impl Workbook {
     /// so JS/TS bulk packers convert JS `Date` values using the workbook's actual epoch.
     #[wasm_bindgen(js_name = "_dateSystem", skip_typescript)]
     pub fn date_system(&self) -> Result<String, JsValue> {
-        let wb = self
-            .inner
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.inner.try_read().map_err(crate::recalc::lock_error)?;
         Ok(match wb.eval_config().date_system {
             formualizer::DateSystem::Excel1900 => "1900".to_string(),
             formualizer::DateSystem::Excel1904 => "1904".to_string(),
@@ -1917,8 +1874,8 @@ impl Sheet {
 
         let lv = js_to_scalar_literal(&value)?;
         self.wb
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .set_value(&self.name, row, col, lv)
             .map_err(|e| {
                 js_error(format!(
@@ -1933,8 +1890,8 @@ impl Sheet {
         validate_cell_coords(row, col)?;
 
         self.wb
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?
+            .try_write()
+            .map_err(crate::recalc::lock_error)?
             .set_formula(&self.name, row, col, &formula)
             .map_err(|e| {
                 js_error(format!(
@@ -1950,8 +1907,8 @@ impl Sheet {
 
         let v = self
             .wb
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?
+            .try_read()
+            .map_err(crate::recalc::lock_error)?
             .get_value(&self.name, row, col)
             .unwrap_or(formualizer::LiteralValue::Empty);
         Ok(literal_to_js(&v))
@@ -1962,8 +1919,8 @@ impl Sheet {
         validate_cell_coords(row, col)?;
         Ok(self
             .wb
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?
+            .try_read()
+            .map_err(crate::recalc::lock_error)?
             .get_formula(&self.name, row, col))
     }
 
@@ -1991,10 +1948,7 @@ impl Sheet {
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         validate_block(start_row, start_col, rows.len(), width)?;
 
-        let mut wb = self
-            .wb
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.wb.try_write().map_err(crate::recalc::lock_error)?;
         let report = wb
             .set_values(&self.name, start_row, start_col, &rows)
             .map_err(workbook_error_to_js)?;
@@ -2005,10 +1959,7 @@ impl Sheet {
     /// so JS/TS bulk packers convert JS `Date` values using the workbook's actual epoch.
     #[wasm_bindgen(js_name = "_dateSystem", skip_typescript)]
     pub fn date_system(&self) -> Result<String, JsValue> {
-        let wb = self
-            .wb
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let wb = self.wb.try_read().map_err(crate::recalc::lock_error)?;
         Ok(match wb.eval_config().date_system {
             formualizer::DateSystem::Excel1900 => "1900".to_string(),
             formualizer::DateSystem::Excel1904 => "1904".to_string(),
@@ -2068,8 +2019,8 @@ impl Sheet {
                     text_offsets: string_offsets,
                 };
                 self.wb
-                    .write()
-                    .map_err(|_| js_error("failed to lock workbook for write"))?
+                    .try_write()
+                    .map_err(crate::recalc::lock_error)?
                     .set_cells(&self.name, &batch)
                     .map_err(workbook_error_to_js)?
             }
@@ -2117,8 +2068,8 @@ impl Sheet {
                         }
                     }
                     self.wb
-                        .write()
-                        .map_err(|_| js_error("failed to lock workbook for write"))?
+                        .try_write()
+                        .map_err(crate::recalc::lock_error)?
                         .set_columns(&self.name, start_row, start_col, &columns)
                         .map_err(workbook_error_to_js)?
                 }
@@ -2173,8 +2124,8 @@ impl Sheet {
                         text_offsets: string_offsets,
                     };
                     self.wb
-                        .write()
-                        .map_err(|_| js_error("failed to lock workbook for write"))?
+                        .try_write()
+                        .map_err(crate::recalc::lock_error)?
                         .set_cells(&self.name, &batch)
                         .map_err(workbook_error_to_js)?
                 } else if ncols_usize == 1 {
@@ -2194,8 +2145,8 @@ impl Sheet {
                         })
                     };
                     self.wb
-                        .write()
-                        .map_err(|_| js_error("failed to lock workbook for write"))?
+                        .try_write()
+                        .map_err(crate::recalc::lock_error)?
                         .set_columns(&self.name, start_row, start_col, &[col])
                         .map_err(workbook_error_to_js)?
                 } else {
@@ -2243,8 +2194,8 @@ impl Sheet {
                         }
                     }
                     self.wb
-                        .write()
-                        .map_err(|_| js_error("failed to lock workbook for write"))?
+                        .try_write()
+                        .map_err(crate::recalc::lock_error)?
                         .set_columns(&self.name, start_row, start_col, &columns)
                         .map_err(workbook_error_to_js)?
                 }
@@ -2278,10 +2229,7 @@ impl Sheet {
             return Err(js_error("setArrowIpc: Arrow IPC payload is empty"));
         }
 
-        let mut wb = self
-            .wb
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.wb.try_write().map_err(crate::recalc::lock_error)?;
         let cursor = std::io::Cursor::new(bytes);
         let report = if bytes.len() >= 6 && &bytes[..6] == b"ARROW1" {
             let reader = arrow_ipc::reader::FileReader::try_new(cursor, None)
@@ -2329,10 +2277,7 @@ impl Sheet {
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         validate_block(start_row, start_col, rows.len(), width)?;
 
-        let mut wb = self
-            .wb
-            .write()
-            .map_err(|_| js_error("failed to lock workbook for write"))?;
+        let mut wb = self.wb.try_write().map_err(crate::recalc::lock_error)?;
         wb.begin_action("batch: set formulas".to_string());
         let res = wb
             .set_formulas(&self.name, start_row, start_col, &rows)
@@ -2351,10 +2296,7 @@ impl Sheet {
         validate_cell_coords(row, col)?;
 
         let result = {
-            let mut wb = self
-                .wb
-                .write()
-                .map_err(|_| js_error("failed to lock workbook for write"))?;
+            let mut wb = self.wb.try_write().map_err(crate::recalc::lock_error)?;
             if self
                 .driver_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -2387,8 +2329,8 @@ impl Sheet {
         .map_err(JsValue::from)?;
         let vals = self
             .wb
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?
+            .try_read()
+            .map_err(crate::recalc::lock_error)?
             .read_range(&addr);
         let outer = js_sys::Array::new();
         for row in vals {
