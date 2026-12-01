@@ -363,6 +363,38 @@ fn zone_label(zone: &TimeZoneSpec) -> String {
     }
 }
 
+/// Text that came from the workbook (a sheet name, a function name, an
+/// engine message), made safe for one line of the human-readable report:
+/// control characters, line and paragraph separators and bidirectional
+/// formatting characters are written as `\u{..}` escapes, so a workbook
+/// cannot start a line or reorder what a terminal shows. The JSON report
+/// carries the original text, escaped by the serializer.
+fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    };
+    if !text.contains(unsafe_char) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn emit(
     report: &Report,
     json: bool,
@@ -558,8 +590,14 @@ where
                 .unwrap()
                 .iter()
                 .map(|e| match &e.message {
-                    Some(message) => format!("{}!{} {} ({message})", e.sheet, e.cell, e.error),
-                    None => format!("{}!{} {}", e.sheet, e.cell, e.error),
+                    Some(message) => format!(
+                        "{}!{} {} ({})",
+                        printable(&e.sheet),
+                        e.cell,
+                        e.error,
+                        printable(message)
+                    ),
+                    None => format!("{}!{} {}", printable(&e.sheet), e.cell, e.error),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -571,7 +609,7 @@ where
                 .map(|f| {
                     format!(
                         "{} ({} cell{})",
-                        f.name,
+                        printable(&f.name),
                         f.cells,
                         if f.cells == 1 { "" } else { "s" }
                     )
@@ -608,7 +646,11 @@ where
         Err(error) => {
             let (status, code) = classify(&error);
             report.status = status;
-            report.message = format!("{}: {error}. Nothing was written.", input.display());
+            report.message = format!(
+                "{}: {}. Nothing was written.",
+                input.display(),
+                printable(&error.to_string())
+            );
             if let IoError::Unsupported { feature, .. } = &error
                 && feature == EXTERNAL_LINK_VALUES
             {
