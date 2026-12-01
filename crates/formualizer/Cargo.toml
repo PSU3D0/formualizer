@@ -80,6 +80,10 @@ sheetport-spec = { path = "../sheetport-spec", version = "0.3.4", optional = tru
 name = "sheetport_quickstart"
 required-features = ["sheetport"]
 
+[[example]]
+name = "sheetport_preserving"
+required-features = ["sheetport", "xlsx-recalc"]
+
 [[test]]
 name = "examples"
 required-features = ["sheetport"]

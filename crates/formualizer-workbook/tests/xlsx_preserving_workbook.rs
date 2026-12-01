@@ -1329,6 +1329,20 @@ fn every_pass_and_every_setter_observes_the_instant_pinned_at_open() {
         wb.to_preserved_xlsx_bytes().unwrap().clock_now_utc,
         Some(instant)
     );
+    // Leaving the fixed timestamp comes back to the instant sampled at open,
+    // not to the timestamp in the system clock's timezone: a caller that
+    // sets a mode for one evaluation and restores the one before (a
+    // SheetPort `evaluate_once` with an override) is where it was.
+    wb.set_deterministic_mode(DeterministicMode::Disabled {
+        timezone: TimeZoneSpec::Utc,
+    })
+    .unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(now(&wb), utc);
+    assert_eq!(
+        wb.to_preserved_xlsx_bytes().unwrap().clock_now_utc,
+        Some(pinned)
+    );
 }
 
 #[test]

@@ -68,9 +68,13 @@ pub(crate) struct XlsxPreservingSink<'a> {
     held: Option<Box<Held<'a>>>,
     /// The caller's options, with the resolved calculation settings applied.
     options: XlsxRecalculateOptions,
-    /// The instant every pass's `NOW()`/`TODAY()` observe, sampled once when
-    /// the source is opened (see [`clock_instant`]).
+    /// The instant every pass's `NOW()`/`TODAY()` observe: the one sampled
+    /// when the source is opened (see [`clock_instant`]), or the fixed
+    /// timestamp of a deterministic mode set since.
     pinned_clock_utc: Option<DateTime<Utc>>,
+    /// The instant sampled when the source was opened. A fixed timestamp set
+    /// later moves [`Self::pinned_clock_utc`]; leaving it comes back here.
+    opened_clock_utc: Option<DateTime<Utc>>,
     state: PreservationState,
     /// Completed passes.
     pass: u32,
@@ -183,6 +187,9 @@ impl<'a> XlsxPreservingSink<'a> {
             Some(Ingested { source, engine }) => (Some(source), Some(engine)),
             None => (None, None),
         };
+        // Sampled last, so a single pass reports the instant immediately
+        // before its evaluation.
+        let opened_clock_utc = clock_instant(&options);
         Ok((
             Self {
                 held: Some(Box::new(Held {
@@ -199,9 +206,8 @@ impl<'a> XlsxPreservingSink<'a> {
                     volatile,
                     clock,
                 })),
-                // Sampled last, so a single pass reports the instant immediately
-                // before its evaluation.
-                pinned_clock_utc: clock_instant(&options),
+                pinned_clock_utc: opened_clock_utc,
+                opened_clock_utc,
                 options,
                 state: PreservationState::Ingested,
                 pass: 0,
@@ -291,9 +297,13 @@ impl<'a> XlsxPreservingSink<'a> {
     /// pinned instant; a system clock stays pinned to the instant sampled at
     /// open, in the new timezone.
     pub(crate) fn repin(&mut self, engine: &mut Engine<WBResolver>, mode: &DeterministicMode) {
-        if let DeterministicMode::Enabled { timestamp_utc, .. } = mode {
-            self.pinned_clock_utc = Some(*timestamp_utc);
-        }
+        self.pinned_clock_utc = match mode {
+            DeterministicMode::Enabled { timestamp_utc, .. } => Some(*timestamp_utc),
+            // Not the fixed timestamp of a mode set in between: a caller that
+            // overrides the mode for one evaluation and puts it back (a
+            // SheetPort `evaluate_once`) is where it was.
+            _ => self.opened_clock_utc,
+        };
         self.options.eval_config.deterministic_mode = mode.clone();
         pin_clock(engine, &self.options, self.pinned_clock_utc);
         self.mark_dirty();
@@ -1048,6 +1058,7 @@ impl PreservingCore<'_> {
     /// Move the pinned instant, as if the source had been opened then.
     pub(crate) fn set_pinned_clock_utc(&mut self, instant: DateTime<Utc>) {
         self.sink.pinned_clock_utc = Some(instant);
+        self.sink.opened_clock_utc = Some(instant);
     }
 
     /// The engine's evaluation time for the last completed pass.

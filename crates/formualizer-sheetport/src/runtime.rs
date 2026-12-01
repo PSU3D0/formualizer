@@ -1549,6 +1549,11 @@ impl<'a> SheetPort<'a> {
         Ok(())
     }
 
+    /// Apply the overrides of `options` for one evaluation and return what
+    /// puts the workbook's own settings back. Every setting goes through a
+    /// `Workbook` setter, never `engine_mut()`: a workbook opened with
+    /// `Workbook::open_preserving` keeps its source package through an
+    /// evaluation with overrides.
     fn apply_eval_options(
         &mut self,
         options: &EvalOptions,
@@ -1571,16 +1576,14 @@ impl<'a> SheetPort<'a> {
 
         if let Some(mode) = deterministic_override {
             self.workbook
-                .engine_mut()
                 .set_deterministic_mode(mode)
-                .map_err(SheetPortError::from)?;
+                .map_err(deterministic_mode_error)?;
             deterministic_overridden = true;
         }
 
         let effective_budgets = options.budgets.clone().unwrap_or_else(|| budgets.clone());
         if effective_budgets != budgets {
             self.workbook
-                .engine_mut()
                 .set_evaluation_resource_budgets(effective_budgets);
             budgets_overridden = true;
         }
@@ -1588,14 +1591,12 @@ impl<'a> SheetPort<'a> {
         if let Some(desired_seed) = options.rng_seed
             && desired_seed != seed
         {
-            self.workbook.engine_mut().set_workbook_seed(desired_seed);
+            self.workbook.set_workbook_seed(desired_seed);
             seed_overridden = true;
         }
 
         if options.freeze_volatile && volatile_level != VolatileLevel::OnOpen {
-            self.workbook
-                .engine_mut()
-                .set_volatile_level(VolatileLevel::OnOpen);
+            self.workbook.set_volatile_level(VolatileLevel::OnOpen);
             volatile_overridden = true;
         }
 
@@ -1613,27 +1614,32 @@ impl<'a> SheetPort<'a> {
 
     fn restore_eval_options(&mut self, restore: EvalConfigRestore) {
         if restore.seed_overridden {
-            self.workbook.engine_mut().set_workbook_seed(restore.seed);
+            self.workbook.set_workbook_seed(restore.seed);
         }
 
         if restore.volatile_overridden {
-            self.workbook
-                .engine_mut()
-                .set_volatile_level(restore.volatile_level);
+            self.workbook.set_volatile_level(restore.volatile_level);
         }
 
         if restore.deterministic_overridden {
             let _ = self
                 .workbook
-                .engine_mut()
                 .set_deterministic_mode(restore.deterministic_mode);
         }
 
         if restore.budgets_overridden {
             self.workbook
-                .engine_mut()
                 .set_evaluation_resource_budgets(restore.budgets);
         }
+    }
+}
+
+/// An engine refusal of a deterministic mode is [`SheetPortError::Engine`],
+/// whichever layer the mode was set through.
+fn deterministic_mode_error(error: formualizer_workbook::error::IoError) -> SheetPortError {
+    match error {
+        formualizer_workbook::error::IoError::Engine(source) => SheetPortError::Engine { source },
+        other => SheetPortError::from(other),
     }
 }
 
