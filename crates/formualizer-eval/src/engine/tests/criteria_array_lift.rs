@@ -508,3 +508,169 @@ fn criteria_along_a_row_add_up_cell_by_cell() {
         }
     }
 }
+
+/// A criteria range that is an operator over a mostly blank range keeps its blank part as a
+/// uniform tail. Its mask for each column must be built from that column, not from every column
+/// of the view: the latter made `COUNTIF(8&A2:DMJ3,"x*")` take time quadratic in the width.
+#[test]
+fn criteria_masks_over_a_tailed_array_read_one_column_each() {
+    use crate::engine::range_view::range_work;
+    let cols = 200usize;
+    let last = formualizer_common::coord::col_letters_from_1based(cols as u32).unwrap();
+    let config = EvalConfig {
+        enable_parallel: false,
+        ..EvalConfig::default()
+    };
+    let mut quadratic = Vec::new();
+    for (formula, want) in [
+        (format!("=COUNTIF(8&A2:{last}3,\"x*\")"), n(0.0)),
+        (
+            format!("=COUNTIF(8&A2:{last}3,\"8\")"),
+            n(2.0 * cols as f64 - 1.0),
+        ),
+        (format!("=SUMIF(8&A2:{last}3,\"x\")"), n(0.0)),
+        (format!("=COUNTIF(8&A2:{last}3,\">1\")"), n(0.0)),
+        (
+            format!("=COUNTIFS(8&A2:{last}3,\"<>x\")"),
+            n(2.0 * cols as f64),
+        ),
+        (format!("=COUNTIF(A2:{last}9*1,0)"), n(8.0 * cols as f64)),
+    ] {
+        let mut e = Engine::new(TestWorkbook::default(), config.clone());
+        // One value, so the sheet has rows and the views have a core, a right tail and,
+        // for the second, a bottom tail too.
+        e.set_cell_value("Sheet1", 2, 1, n(0.0)).unwrap();
+        e.set_cell_formula("Sheet1", 1, 1, parse(&formula).unwrap())
+            .unwrap();
+        range_work::begin();
+        e.evaluate_all().unwrap();
+        let work = range_work::take();
+        assert_eq!(e.get_cell_value("Sheet1", 1, 1), Some(want), "{formula}");
+        if work.tail_arrays > 64 * cols {
+            quadratic.push(format!("{formula}: {} tail arrays", work.tail_arrays));
+        }
+    }
+    assert!(quadratic.is_empty(), "for {cols} columns: {quadratic:#?}");
+}
+
+/// Over an operator result with a core, a right tail, a bottom tail and a corner, the criteria
+/// functions give the sum of what they give over each of its columns alone (a one-column view
+/// is not narrowed, so it is read whole), for every kind of cell and criterion.
+#[test]
+fn criteria_over_a_tailed_array_add_up_column_by_column() {
+    use chrono::NaiveDate;
+    use formualizer_common::coord::col_letters_from_1based as letters;
+    let date = NaiveDate::from_ymd_opt(2002, 2, 1).unwrap();
+    let cells = [
+        n(5.0),
+        LiteralValue::Int(5),
+        n(-0.0),
+        n(0.0),
+        t("5"),
+        t("05"),
+        t("50%"),
+        t("Ab"),
+        t("ab "),
+        t(""),
+        LiteralValue::Empty,
+        LiteralValue::Boolean(true),
+        LiteralValue::Boolean(false),
+        t("TRUE"),
+        n(0.5),
+        LiteralValue::Date(date),
+        t("2/1/2002"),
+        t("Straße"),
+        LiteralValue::Error(formualizer_common::ExcelErrorKind::Na.into()),
+    ];
+    let criteria = [
+        "5",
+        "\"5\"",
+        "\"<>5\"",
+        "\">=5\"",
+        "\"<=-0\"",
+        "\"0\"",
+        "\"50%\"",
+        "\"ab\"",
+        "\"a*\"",
+        "\"*\"",
+        "\"?b\"",
+        "\"<>ab\"",
+        "\"\"",
+        "\"=\"",
+        "\"<>\"",
+        "TRUE",
+        "\"2/1/2002\"",
+        "\"strasse\"",
+        "\"x*\"",
+    ];
+    let ops = [
+        "{r}&\"\"",
+        "{r}&\"a\"",
+        "-{r}",
+        "{r}=5",
+        "IF({r}=\"\",\"\",{r})&\"\"",
+    ];
+    // Data in A2:S3; the range runs to Z9, so its blank columns T:Z and rows 4:9 are tails.
+    let (data_cols, range_cols) = (cells.len() as u32, 26u32);
+    let mut e = Engine::new(TestWorkbook::default(), EvalConfig::default());
+    for (c, value) in (1..).zip(&cells) {
+        e.set_cell_value("Sheet1", 2, c, value.clone()).unwrap();
+        e.set_cell_value("Sheet1", 3, c, value.clone()).unwrap();
+    }
+    assert!(data_cols < range_cols);
+    let range =
+        |from: u32, to: u32| format!("{}2:{}9", letters(from).unwrap(), letters(to).unwrap());
+    let mut row = 20u32;
+    let mut cases = Vec::new();
+    for op in ops {
+        for criterion in criteria {
+            for f in ["COUNTIF", "SUMIF", "COUNTIFS"] {
+                let call = |r: String| format!("={f}({},{criterion})", op.replace("{r}", &r));
+                e.set_cell_formula("Sheet1", row, 1, parse(call(range(1, range_cols))).unwrap())
+                    .unwrap();
+                for col in 1..=range_cols {
+                    e.set_cell_formula(
+                        "Sheet1",
+                        row,
+                        1 + col,
+                        parse(call(range(col, col))).unwrap(),
+                    )
+                    .unwrap();
+                }
+                cases.push((row, call(range(1, range_cols))));
+                row += 1;
+            }
+        }
+    }
+    e.evaluate_all().unwrap();
+    for (row, formula) in cases {
+        let whole = e.get_cell_value("Sheet1", row, 1);
+        let parts: Vec<_> = (1..=range_cols)
+            .map(|col| e.get_cell_value("Sheet1", row, 1 + col))
+            .collect();
+        if let Some(err) = parts
+            .iter()
+            .find(|v| matches!(v, Some(LiteralValue::Error(_))))
+        {
+            assert_eq!(&whole, err, "{formula}: parts {parts:?}");
+            continue;
+        }
+        let sum: f64 = parts
+            .iter()
+            .map(|v| match v {
+                Some(LiteralValue::Number(x)) => *x,
+                Some(LiteralValue::Int(x)) => *x as f64,
+                other => panic!("{formula}: part {other:?}"),
+            })
+            .sum();
+        match whole {
+            Some(LiteralValue::Number(x)) => {
+                assert!(
+                    (x - sum).abs() <= 1e-9 * sum.abs().max(1.0),
+                    "{formula}: {x} vs {sum}"
+                )
+            }
+            other => panic!("{formula}: {other:?}, parts sum {sum}"),
+        }
+    }
+}
