@@ -487,7 +487,7 @@ fn unknown_functions_to_py(
 /// `SheetPortSession.evaluate_once` (same names, types and defaults), plus
 /// the recalc-only `external_links` policy.
 #[allow(clippy::too_many_arguments)]
-fn xlsx_recalc_options(
+pub(crate) fn xlsx_recalc_options(
     error_location_limit: Option<usize>,
     rng_seed: Option<u64>,
     deterministic_timestamp_utc: Option<chrono::DateTime<chrono::FixedOffset>>,
@@ -606,7 +606,7 @@ fn set_replay_info(
     Ok(())
 }
 
-fn xlsx_result_to_py(
+pub(crate) fn xlsx_result_to_py(
     py: Python<'_>,
     result: formualizer::workbook::XlsxRecalculateResult,
     config: &formualizer::eval::engine::EvalConfig,

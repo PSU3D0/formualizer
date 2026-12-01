@@ -347,7 +347,7 @@ fn unregister_js_callback(callback_id: u64) {
 const MAX_ROW: u32 = 1_048_576;
 const MAX_COL: u32 = 16_384;
 
-fn validate_cell_coords(row: u32, col: u32) -> Result<(), JsValue> {
+pub(crate) fn validate_cell_coords(row: u32, col: u32) -> Result<(), JsValue> {
     if row == 0 || col == 0 {
         return Err(js_error(format!(
             "row/col are 1-based (row={row}, col={col})"
@@ -406,7 +406,11 @@ fn validate_table_range(range: (u32, u32, u32, u32)) -> Result<(), JsValue> {
     validate_range_coords(start_row, start_col, end_row, end_col)
 }
 
-fn parse_target_coord(raw: Option<f64>, label: &str, index: u32) -> Result<u32, JsValue> {
+pub(crate) fn parse_target_coord(
+    raw: Option<f64>,
+    label: &str,
+    index: u32,
+) -> Result<u32, JsValue> {
     let value = raw.ok_or_else(|| js_error(format!("invalid {label} at index {index}")))?;
     if !value.is_finite() || value.fract() != 0.0 || value < 1.0 || value > u32::MAX as f64 {
         return Err(js_error(format!(
@@ -1025,6 +1029,20 @@ impl Drop for Workbook {
     }
 }
 
+impl Workbook {
+    /// A handle on a workbook the core built.
+    #[cfg(feature = "xlsx-recalc")]
+    pub(crate) fn from_core(workbook: formualizer::workbook::Workbook) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(workbook)),
+            job_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            driver_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            callback_ids: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl Workbook {
     /// Construct an empty workbook, optionally with load options, e.g.
@@ -1494,6 +1512,11 @@ impl Workbook {
     }
 
     /// Choose temporal output as native JS dates (default) or numeric serials.
+    ///
+    /// A workbook from `Workbook.openPreserving` reads dates and times as
+    /// serial numbers (what an XLSX cache stores): `"native"` throws there and
+    /// changes nothing, while `"serial"` is accepted and keeps the source
+    /// attached.
     #[wasm_bindgen(js_name = "setTemporalEgress")]
     pub fn set_temporal_egress(&self, policy: String) -> Result<(), JsValue> {
         let policy = match policy.to_ascii_lowercase().as_str() {
@@ -1504,9 +1527,8 @@ impl Workbook {
         self.inner
             .write()
             .map_err(|_| js_error("failed to lock workbook for write"))?
-            .engine_mut()
-            .set_temporal_egress(policy);
-        Ok(())
+            .set_temporal_egress(policy)
+            .map_err(workbook_error_to_js)
     }
 
     #[wasm_bindgen(js_name = "setValue")]

@@ -1,6 +1,6 @@
 import * as wasm from '../pkg/formualizer_wasm.js';
 import { recalc, evaluateWithYield } from './recalc.js';
-import type { RecalcJob, RecalcJobOptions, RecalcOptions, EvaluateWithYieldOptions, RecalcOutcome } from './recalc.js';
+import type { RecalcJob, RecalcJobOptions, RecalcOptions, EvaluateWithYieldOptions, RecalcOutcome, RecalcResult } from './recalc.js';
 import {
   executeSetValues,
   executeSetColumns,
@@ -701,6 +701,65 @@ export interface SheetApi extends Omit<wasm.Sheet, 'setValues'> {
   setArrowIpc?(startRow: number, startCol: number, bytes: Uint8Array, options?: SetArrowIpcOptions): WriteRangeReport;
 }
 
+/** What one full evaluation changed; see {@link WorkbookApi.evaluateAllWithDelta}. */
+export interface EvaluationDelta {
+  /** Coalesced, bounded, 1-based rectangles, as in a `StepReport`. */
+  changed: FiniteRangeAddress[];
+  /** Sheets that changed, when more than `maxDeltaRecords` rectangles did. */
+  overflowSheets: string[];
+  result: RecalcResult;
+}
+
+export interface EvaluateAllWithDeltaOptions {
+  /** Rectangles reported before falling back to `overflowSheets` (default 1,024). */
+  maxDeltaRecords?: number;
+}
+
+/**
+ * Where a workbook stands with respect to a source-preserving save:
+ * `none` (no source attached), `ingested` (opened, no pass yet), `clean` (a
+ * full pass stands; the bytes can be taken), `dirty` (edited or partially
+ * evaluated since), `invalidated` (a call released the source) or `poisoned`.
+ */
+export type PreservationState = 'none' | 'ingested' | 'clean' | 'dirty' | 'poisoned' | 'invalidated';
+
+export interface PreservationPassReport {
+  pass: number;
+  computedVertices: number;
+  cycleErrors: number;
+  elapsedMs: number;
+  /** The pass recomputed RAND-like formulas: their values differ from the pass before. */
+  volatileRecomputed: boolean;
+  /** RFC 3339 instant NOW()/TODAY() observed, the same in every pass. */
+  clockNowUtc: string | null;
+}
+
+export interface PreservationStatus {
+  state: PreservationState;
+  /** Completed full passes. */
+  pass: number;
+  /** Cells that differ from the source. */
+  edits: number;
+  /** Why `toPreservedXlsxBytes()` would throw now, or null. */
+  saveBlockedBy: string | null;
+  lastPass: PreservationPassReport | null;
+}
+
+/**
+ * One cell edit of a source-preserving workbook, with 1-based coordinates
+ * and a value as `setValue` takes it (`null` clears the cell). The `formula`
+ * form is refused until formula edits are available.
+ */
+export type PreservingEdit =
+  | readonly [sheet: string, row: number, column: number, value: CellScalar]
+  | { sheet: string; row: number; column: number; value: CellScalar; formula?: never }
+  | { sheet: string; row: number; column: number; formula: string; value?: never };
+
+/** A source-preserving state error: no source attached, or no full pass standing. */
+export interface PreservingStateError extends Error {
+  kind: 'PreservingState';
+}
+
 /** Bulk methods use the input validation and per-chunk commit semantics of {@link SheetApi}. */
 export interface WorkbookApi extends Omit<wasm.Workbook, 'sheet' | 'beginRecalc' | 'pendingCellsInRect' | 'hasPendingInRect' | '_beginRecalcDriver'> {
   sheet(name: string): SheetApi;
@@ -726,6 +785,43 @@ export interface WorkbookApi extends Omit<wasm.Workbook, 'sheet' | 'beginRecalc'
   pendingCellsInRect(area: FiniteRangeAddress): CellAddress[];
   recalc(options?: RecalcOptions): RecalcOutcome;
   evaluateWithYield(options?: EvaluateWithYieldOptions): Promise<RecalcOutcome>;
+  /**
+   * Evaluate everything pending, as `evaluateAll()` does, and return what
+   * changed. Available on every workbook; on one from
+   * {@link WorkbookConstructor.openPreserving} it is a full pass. It does not
+   * observe `cancel()`.
+   */
+  evaluateAllWithDelta(options?: EvaluateAllWithDeltaOptions): EvaluationDelta;
+  /** True while the source package of `openPreserving` is attached. */
+  readonly hasPreservingSink: boolean;
+  preservationStatus(): PreservationStatus;
+  /**
+   * Edit cells of a source-preserving workbook, all or none: one refused edit
+   * throws and leaves the workbook as it was. `setValue` and the bulk setters
+   * go through the same check.
+   */
+  applyPreservingEdits(edits: readonly PreservingEdit[]): void;
+  /** Give one cell back the value or formula of the source. Returns whether it had been edited. */
+  revertPreservingCell(sheet: string, row: number, column: number): boolean;
+  /**
+   * The source package with the edited cells and the last full pass's formula
+   * caches written into it, as {@link recalculateXlsxBytes} returns it.
+   * Needs `preservationStatus().state === 'clean'` and never evaluates;
+   * otherwise it throws a {@link PreservingStateError} with the reason.
+   */
+  toPreservedXlsxBytes(): XlsxRecalculateResult;
+  /**
+   * Release the source package and everything kept for a source-preserving
+   * save. Nothing is written. Returns whether a source was attached. The
+   * workbook stays readable; `toPreservedXlsxBytes()` throws afterwards.
+   */
+  closePreserving(): boolean;
+  /**
+   * `closePreserving()`, then `free()`. This is what a `using` declaration
+   * runs. `free()` alone drops this handle but not the source package while a
+   * `Sheet`, `RecalcJob` or `SheetPortSession` of the workbook is alive.
+   */
+  [Symbol.dispose](): void;
   registerFunction(
     name: string,
     callback: (...args: CellValue[]) => CellValue,
@@ -1013,6 +1109,44 @@ export type WorkbookConstructor = {
   new (options?: WorkbookLoadOptions): WorkbookApi;
   fromJson(json: string, options?: WorkbookLoadOptions): WorkbookApi;
   fromXlsxBytes(bytes: XlsxBytesSource, options?: WorkbookLoadOptions): WorkbookApi;
+  /**
+   * Open XLSX bytes for editing and recalculation that keeps everything it
+   * does not touch. Use the workbook like any other (`evaluateAll`,
+   * `sheet(..).getValue`, `setValue`, for as many rounds as needed), then
+   * take the package back with `toPreservedXlsxBytes()`: only the edited
+   * cells and the recalculated formula caches differ from the input.
+   *
+   * `options` and `errorLocationLimit` are those of
+   * {@link recalculateXlsxBytes}, and the package is admitted as that
+   * function admits it. This is a stricter reader than `fromXlsxBytes`, and
+   * it evaluates formulas as Excel stored them, so the two can compute
+   * different values for one file.
+   *
+   * While the source is attached: a cell write the source cannot take (an
+   * array formula's cells, a shared formula's first cell, a data table, a
+   * table header, a merged cell other than its top-left, a formula) throws
+   * and changes nothing; a call that changes anything else the package stores
+   * (sheets, names, tables) works and releases the source, with the reason in
+   * `preservationStatus().saveBlockedBy`; `undo`, `redo`, `beginRecalc`,
+   * `recalc` and `evaluateWithYield` throw; dates read as serial numbers.
+   *
+   * Memory: the input bytes and the expanded worksheets stay in WASM linear
+   * memory until `closePreserving()`. Scope the workbook with `using`, or
+   * call `closePreserving()` and `free()` in a `finally`:
+   *
+   * ```ts
+   * using wb = Workbook.openPreserving(bytes, { profile: 'workbook' });
+   * wb.evaluateAll();
+   * wb.setValue('BS', 41, 4, wb.sheet('BS').getValue(40, 4));
+   * wb.evaluateAll();
+   * const { bytes: output } = wb.toPreservedXlsxBytes();
+   * ```
+   */
+  openPreserving(
+    bytes: XlsxBytesSource,
+    options?: XlsxRecalculateOptions,
+    errorLocationLimit?: number,
+  ): WorkbookApi;
   prototype: WorkbookApi;
 };
 
@@ -1040,6 +1174,11 @@ const rawWorkbookFromJson = rawWorkbookCtor.fromJson.bind(rawWorkbookCtor);
 const rawWorkbookFromJsonWithOptions = wasm.Workbook.fromJsonWithOptions.bind(wasm.Workbook);
 const rawWorkbookFromXlsxBytes = rawWorkbookCtor.fromXlsxBytes.bind(rawWorkbookCtor);
 const rawWorkbookFromXlsxBytesWithOptions = rawWorkbookCtor.fromXlsxBytesWithOptions.bind(rawWorkbookCtor);
+// Absent from a build without the `xlsx-recalc` Cargo feature.
+const rawWorkbookOpenPreserving = (wasm.Workbook as unknown as {
+  openPreserving?: (bytes: Uint8Array, options?: XlsxRecalculateOptions, errorLocationLimit?: number) => WorkbookApi;
+}).openPreserving?.bind(wasm.Workbook);
+const rawWorkbookFree = wasm.Workbook.prototype.free;
 
 const rawSheetProto = wasm.Sheet.prototype as unknown as PackedBlockTarget & {
   setValues: SheetApi['setValues'];
@@ -1122,6 +1261,23 @@ if (typeof rawSheetProto.setArrowIpc === 'function') {
 
 Object.assign(rawWorkbookCtor.prototype, workbookBulkMethods);
 
+// wasm-bindgen disposes with `free()`, which drops this handle's reference
+// only: the source package of a preserving workbook lives until every Sheet,
+// RecalcJob and SheetPortSession sharing it is gone. Detach it first.
+if (typeof Symbol.dispose === 'symbol') {
+  Object.defineProperty(rawWorkbookCtor.prototype, Symbol.dispose, {
+    configurable: true,
+    writable: true,
+    value: function dispose(this: WorkbookApi): void {
+      try {
+        if (typeof this.closePreserving === 'function') this.closePreserving();
+      } finally {
+        rawWorkbookFree.call(this);
+      }
+    },
+  });
+}
+
 export const Workbook = Object.assign(rawWorkbookCtor, {
   fromJson(json: string, options?: WorkbookLoadOptions): WorkbookApi {
     return options === undefined ? rawWorkbookFromJson(json) : rawWorkbookFromJsonWithOptions(json, options) as unknown as WorkbookApi;
@@ -1131,6 +1287,20 @@ export const Workbook = Object.assign(rawWorkbookCtor, {
     return options === undefined
       ? rawWorkbookFromXlsxBytes(input)
       : rawWorkbookFromXlsxBytesWithOptions(input, options);
+  },
+  openPreserving(
+    bytes: XlsxBytesSource,
+    options?: XlsxRecalculateOptions,
+    errorLocationLimit?: number,
+  ): WorkbookApi {
+    if (!rawWorkbookOpenPreserving) {
+      throw new Error('Workbook.openPreserving requires the xlsx-recalc feature');
+    }
+    return rawWorkbookOpenPreserving(
+      bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+      options,
+      errorLocationLimit,
+    );
   },
 }) as WorkbookConstructor;
 export const SheetPortSession = wasm.SheetPortSession as unknown as SheetPortSessionConstructor;

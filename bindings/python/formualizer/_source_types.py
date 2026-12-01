@@ -14,6 +14,7 @@ __all__ = [
     "SourceOperationDiagnostics",
     "SourceUnavailableOperation",
     "SourceDependencyEvidence",
+    "PreservationStatus",
 ]
 
 PhysicalCounter = int | str | None
@@ -226,3 +227,30 @@ class SourceRecalculateResult(SourceOptionalResult):
     caches_invalidated: int
     calculation_flags_changed: bool
     operation_diagnostics: SourceOperationDiagnostics
+
+
+# `pass` is a keyword, so these two use the functional form.
+PreservationPassReport = TypedDict(
+    "PreservationPassReport",
+    {
+        "pass": int,
+        "computed_vertices": int,
+        "cycle_errors": int,
+        "elapsed_ms": float,
+        "volatile_recomputed": bool,
+        "clock_now_utc": datetime | None,
+    },
+)
+
+PreservationStatus = TypedDict(
+    "PreservationStatus",
+    {
+        "state": Literal[
+            "none", "ingested", "clean", "dirty", "poisoned", "invalidated", "unknown"
+        ],
+        "pass": int,
+        "edits": int,
+        "save_blocked_by": str | None,
+        "last_pass": PreservationPassReport | None,
+    },
+)

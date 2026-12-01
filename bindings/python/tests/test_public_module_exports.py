@@ -38,6 +38,7 @@ def test_public_reexports_match_native_module() -> None:
         "SourceOperationDiagnostics",
         "SourceUnavailableOperation",
         "SourceDependencyEvidence",
+        "PreservationStatus",
     }
     for name in expected | exceptions:
         assert getattr(formualizer, name) is getattr(native, name)
@@ -106,3 +107,34 @@ def test_installed_stubs_match_public_exports_and_source_signatures() -> None:
                 }
                 assert keywords["limits"] == "SourceRecalculateLimits | None"
                 assert keywords["calculation"] == "SourceCalculationPolicy | None"
+            # The preserving `Workbook` methods carry the same records.
+            workbook = next(
+                node
+                for node in module.body
+                if isinstance(node, ast.ClassDef) and node.name == "Workbook"
+            )
+            methods = {
+                node.name: node
+                for node in workbook.body
+                if isinstance(node, ast.FunctionDef)
+            }
+            opened = methods["open_preserving"]
+            assert ast.unparse(opened.args.args[1].annotation) == (
+                "builtins.str | os.PathLike[builtins.str] | builtins.bytes"
+                " | builtins.bytearray | builtins.memoryview"
+            )
+            assert [arg.arg for arg in opened.args.kwonlyargs] == [
+                arg.arg for arg in functions["recalculate_xlsx_file"].args.kwonlyargs
+            ]
+            assert [ast.unparse(arg.annotation) for arg in opened.args.kwonlyargs] == [
+                ast.unparse(arg.annotation)
+                for arg in functions["recalculate_xlsx_file"].args.kwonlyargs
+            ]
+            for method in ["save_preserving", "to_preserved_xlsx_bytes"]:
+                assert ast.unparse(methods[method].returns) == "SourceRecalculateResult"
+            assert ast.unparse(methods["preservation_status"].returns) == (
+                "PreservationStatus"
+            )
+            assert ast.unparse(methods["evaluate_all_with_delta"].returns) == (
+                "EvaluationDelta"
+            )

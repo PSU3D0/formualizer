@@ -211,6 +211,59 @@ impl PyStepReport {
         }
     }
 }
+/// What one full evaluation changed, as `Workbook.evaluate_all_with_delta`
+/// returns it.
+///
+/// `changed` holds coalesced `(sheet, r0, c0, r1, c1)` rectangles, 1-based
+/// and inclusive, in the shape `StepReport.changed` and
+/// `Workbook.pending_cells_in_rect` use. When the evaluation changed more
+/// rectangles than `max_delta_records`, `changed` is empty and
+/// `overflow_sheets` names the sheets that changed instead. `result` is the
+/// evaluation's own count of computed formulas, cycle errors and elapsed time.
+#[cfg_attr(not(target_os = "emscripten"), gen_stub_pyclass)]
+#[pyclass(
+    name = "EvaluationDelta",
+    module = "formualizer.formualizer_py",
+    from_py_object,
+    frozen,
+    get_all
+)]
+#[derive(Clone)]
+pub struct PyEvaluationDelta {
+    pub changed: Vec<Rect>,
+    pub overflow_sheets: Vec<String>,
+    pub result: PyRecalcResult,
+}
+impl PyEvaluationDelta {
+    /// Cap the delta as a recalculation step does: past `max_delta_records`
+    /// rectangles, report the changed sheets and no rectangles.
+    pub(crate) fn from_engine(
+        wb: &formualizer::workbook::Workbook,
+        evaluated: engine::EvalResult,
+        mut delta: engine::TargetEvalDelta,
+        max_delta_records: usize,
+    ) -> Self {
+        let mut overflow = Vec::new();
+        if delta.records.len() > max_delta_records {
+            overflow.extend(delta.records.iter().map(|record| record.sheet_id()));
+            overflow.sort_unstable();
+            overflow.dedup();
+            delta.records.clear();
+        }
+        Self {
+            changed: rectangles(wb, &delta),
+            overflow_sheets: overflow
+                .into_iter()
+                .map(|sheet| wb.engine().sheet_name(sheet).to_owned())
+                .collect(),
+            result: PyRecalcResult {
+                computed_vertices: evaluated.computed_vertices,
+                cycle_errors: evaluated.cycle_errors,
+                elapsed_ms: evaluated.elapsed.as_secs_f64() * 1000.0,
+            },
+        }
+    }
+}
 pub(crate) fn targets(ranges: Vec<Rect>) -> PyResult<Vec<EvaluationTarget>> {
     ranges
         .into_iter()
@@ -437,6 +490,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRecalcResult>()?;
     m.add_class::<PySlowUnitReport>()?;
     m.add_class::<PyStepReport>()?;
+    m.add_class::<PyEvaluationDelta>()?;
     m.add_class::<PyRecalcJob>()?;
     m.add_class::<PyRecalcIter>()?;
     Ok(())

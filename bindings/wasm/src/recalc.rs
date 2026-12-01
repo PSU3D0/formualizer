@@ -368,6 +368,49 @@ impl Workbook {
     pub fn begin_recalc_driver(&self, value: Option<JsValue>) -> Result<RecalcJob, JsValue> {
         self.begin_job(value, true)
     }
+    /// Evaluate everything that is pending, as `evaluateAll()` does, and
+    /// return what changed: `{ changed, overflowSheets, result }`.
+    ///
+    /// `changed` holds coalesced, bounded, 1-based rectangles in the shape a
+    /// `StepReport` uses; no per-cell list and no old values are kept. When
+    /// more than `maxDeltaRecords` (default 1,024) rectangles changed,
+    /// `changed` is empty and `overflowSheets` names the sheets that changed.
+    /// `result.computedVertices` counts the formulas this call computed.
+    ///
+    /// Available on every workbook. On one from `Workbook.openPreserving` it
+    /// is a full pass, like `evaluateAll()`. It does not observe `cancel()`.
+    #[wasm_bindgen(js_name = evaluateAllWithDelta)]
+    pub fn evaluate_all_with_delta(&self, options: Option<JsValue>) -> Result<JsValue, JsValue> {
+        let mut cap = engine::RecalcJobOptions::default().max_delta_records;
+        if let Some(options) = options.filter(|v| !v.is_null() && !v.is_undefined()) {
+            keys(&options, &["maxDeltaRecords"], false)?;
+            let max = js_sys::Reflect::get(&options, &"maxDeltaRecords".into())?;
+            if !max.is_undefined() {
+                let max = max
+                    .as_f64()
+                    .ok_or_else(|| invalid_options("maxDeltaRecords must be an integer"))?;
+                if !max.is_finite() || max.fract() != 0.0 || max < 0.0 || max > isize::MAX as f64 {
+                    return Err(invalid_options("maxDeltaRecords exceeds host count bounds"));
+                }
+                cap = max as usize;
+            }
+        }
+        let detached = {
+            let mut wb = self.job_write()?;
+            if wb.has_active_recalc_job() || self.driver_generation.load(Ordering::SeqCst) != 0 {
+                drop(wb);
+                return Err(crate::errors::workbook_error_to_js(
+                    formualizer::workbook::IoError::Engine(
+                        crate::workbook::recalc_job_active_error(),
+                    ),
+                ));
+            }
+            // Conversion to JS runs after unlock, as for a step report.
+            wb.evaluate_all_with_target_delta()
+                .map(|(result, delta)| delta_value(&wb, result, delta, cap))
+        };
+        to_js(&detached.map_err(crate::errors::workbook_error_to_js)?)
+    }
     #[wasm_bindgen(getter, js_name = hasActiveRecalcJob)]
     pub fn has_active_recalc_job(&self) -> Result<bool, JsValue> {
         Ok(self.job_read()?.has_active_recalc_job())
@@ -421,10 +464,47 @@ impl Workbook {
     }
 }
 
-fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
+pub(crate) fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
     value
         .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
         .map_err(|error| job_error("EVALUATION", &error.to_string()))
+}
+
+/// One full evaluation's changes, capped as a step's are: past `cap`
+/// rectangles the changed sheets are named and no rectangle is reported.
+fn delta_value(
+    wb: &CoreWorkbook,
+    result: engine::EvalResult,
+    mut delta: engine::TargetEvalDelta,
+    cap: usize,
+) -> Value {
+    let mut overflow = Vec::new();
+    if delta.records.len() > cap {
+        overflow.extend(delta.records.iter().map(|record| record.sheet_id()));
+        overflow.sort_unstable();
+        overflow.dedup();
+        delta.records.clear();
+    }
+    let changed: Vec<_> = delta
+        .records
+        .iter()
+        .map(|record| {
+            let (r0, c0, r1, c1) = record.bounds();
+            json!({"sheet": wb.engine().sheet_name(record.sheet_id()),
+            "startRow": r0 + 1, "startColumn": c0 + 1, "endRow": r1 + 1, "endColumn": c1 + 1})
+        })
+        .collect();
+    let overflow: Vec<_> = overflow
+        .into_iter()
+        .map(|sheet| wb.engine().sheet_name(sheet).to_owned())
+        .collect();
+    json!({
+        "changed": changed, "overflowSheets": overflow,
+        "result": {
+            "computedVertices": result.computed_vertices, "cycleErrors": result.cycle_errors,
+            "elapsedMs": result.elapsed.as_secs_f64() * 1000.0
+        }
+    })
 }
 
 fn report_value(wb: &CoreWorkbook, report: engine::StepReport) -> Value {

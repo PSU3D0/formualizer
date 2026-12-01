@@ -173,6 +173,59 @@ unrelated package members are retained, while formula cached values are updated.
 Safe core resource limits apply; `errorLocationLimit` only limits stored error
 locations.
 
+### Editing between passes
+
+`Workbook.openPreserving` opens XLSX bytes through the same admission and gives
+back an ordinary `Workbook` with the source package attached. Evaluate it, read
+it and set values for as many rounds as you need; `toPreservedXlsxBytes()` then
+returns the source with only the edited cells and the recalculated caches
+changed, as the object `recalculateXlsxBytes` returns. It takes the same
+`options` (and optional `errorLocationLimit`).
+
+```typescript
+import { Workbook } from 'formualizer';
+
+{
+  using wb = Workbook.openPreserving(input, { profile: 'workbook' });
+  wb.evaluateAll();                                    // pass 1
+  const bs = wb.sheet('BS');
+  wb.setValue('BS', 41, 4, bs.getValue(40, 4));        // an existing, styled cell
+  bs.free();
+  const delta = wb.evaluateAllWithDelta();             // pass 2, incremental
+  console.log(delta.changed);                          // [{ sheet, startRow, ... }]
+  const { bytes } = wb.toPreservedXlsxBytes();
+} // closePreserving(), then free()
+```
+
+**Memory.** The input bytes and the expanded worksheets stay in WASM linear
+memory until `closePreserving()`. `free()` alone drops the handle, not the
+package, while a `Sheet`, `RecalcJob` or `SheetPortSession` of the workbook is
+alive. `[Symbol.dispose]` (a `using` declaration) calls `closePreserving()` and
+then `free()`; without `using`, do the same in a `finally`. Nothing is ever
+written implicitly, and after `closePreserving()` the workbook stays readable
+while `toPreservedXlsxBytes()` throws.
+
+- A write the source cannot take (an array formula's cells, a shared formula's
+  first cell, a data table, a table header, a merged cell other than its
+  top-left, a formula) throws and changes nothing. `applyPreservingEdits([[sheet,
+  row, column, value], ...])` applies a batch all or none, and
+  `revertPreservingCell(sheet, row, column)` gives a cell back its source.
+- `toPreservedXlsxBytes()` needs a completed `evaluateAll()` with nothing
+  changed since; otherwise it throws an error with `kind: 'PreservingState'`
+  and the reason. `preservationStatus()` reports the state, the edit count and
+  that reason.
+- Adding a sheet, changing a name or a table and similar structural calls work
+  as on any workbook and release the source (`wb.sheet(name)` creates a
+  missing sheet).
+- While the source is attached, dates read as serial numbers
+  (`setTemporalEgress('native')` throws), and `undo`, `redo`, `beginRecalc`,
+  `recalc` and `evaluateWithYield` throw.
+
+`evaluateAllWithDelta()` is available on every workbook. There is no
+`savePreserving`: there is no file system to save to. See
+[Editing between passes](../../docs/cache-only-xlsx.md#editing-between-passes)
+for what an edit writes and what is refused.
+
 Supported inputs include ordinary/shared scalar formulas, supported calculation
 names, new multi-cell spills from ordinary non-shared formulas, and existing
 XLDAPR anchors with validated `cm`/array-`ref` metadata. Growth, shrink, collapse

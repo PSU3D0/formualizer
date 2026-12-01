@@ -2,22 +2,26 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from . import (
     CellSnapshotReport,
     DependentsReport,
+    EvaluationDelta,
     ExcelEvaluationError,
     FormualizerHostError,
     InspectionError,
     ParserError,
     PrecedentReport,
+    PreservationStatus,
     RangePage,
     SheetPortConstraintError,
     SheetPortError,
     SheetPortManifestError,
     SheetPortSession,
     SheetPortWorkbookError,
+    SourceRecalculateResult,
     TokenizerError,
     TraceGraph,
     Workbook,
@@ -37,6 +41,41 @@ def _ordinary_limits_smoke(path: str, data: bytes, manifest: str) -> None:
     Workbook.load_path(path, load_limits=limits)
     NativeWorkbook.from_bytes(data, load_limits=limits)
     SheetPortSession.from_manifest_path(manifest, path, load_limits=limits)
+
+
+def _preserving_smoke(path: str, data: bytes) -> PreservationStatus:
+    sources = (path, Path(path), data, bytearray(data), memoryview(data))
+    for source in sources:
+        with Workbook.open_preserving(
+            source,
+            profile="workbook",
+            rng_seed=7,
+            limits={"maxInputBytes": 1024},
+            calculation={"timezone": "utc"},
+        ) as wb:
+            delta: EvaluationDelta = wb.evaluate_all_with_delta(max_delta_records=8)
+            rects: list[tuple[str, int, int, int, int]] = delta.changed
+            sheets: list[str] = delta.overflow_sheets
+            computed: int = delta.result.computed_vertices
+            wb.apply_preserving_edits(
+                [
+                    ("S", 1, 1, 2.0),
+                    ["S", 1, 2, "text"],
+                    {"sheet": "S", "row": 1, "col": 3, "value": None},
+                ]
+            )
+            reverted: bool = wb.revert_preserving_cell("S", 1, 1)
+            attached: bool = wb.has_preserving_sink
+            result: SourceRecalculateResult = wb.save_preserving(Path(path))
+            payload: bytes = wb.to_preserved_xlsx_bytes()["bytes"]
+            closed: bool = wb.close_preserving()
+            del rects, sheets, computed, reverted, attached, result, payload, closed
+    status = wb.preservation_status()
+    last = status["last_pass"]
+    if last is not None and status["state"] == "clean":
+        passes: int = last["pass"] + status["pass"]
+        del passes
+    return status
 
 
 def _builder_smoke(wb: Workbook) -> SheetPortSession:
