@@ -947,6 +947,94 @@ fn a_chain_left_empty_goes_with_its_relationship_and_content_type() {
 }
 
 #[test]
+fn a_chain_that_cannot_be_patched_with_confidence_is_removed() {
+    // A chain entry left for a cell that is now a literal is what the chain
+    // patch exists to prevent. When the chain cannot be located as one
+    // member, or holds an entry that names no known cell, no entry can be
+    // shown to be the overwritten formula's or not: the chain goes (it is
+    // optional; a reader rebuilds it) rather than stay stale.
+    let plain = rows("A1:B2", BASIC);
+    let chained = |body: &str| with_chain(&plain, body);
+    let whole = "<c r=\"B1\" i=\"1\"/><c r=\"B2\"/>";
+    let relinked = |from: &str, to: &str| {
+        let parts = unpack(&chained(whole));
+        pack(&edit(parts, WB_RELS, from, to))
+    };
+    let second_rel = CHAIN_REL.replace("rIdChain", "rIdChainAgain");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // Two relationships of the chain's type.
+        (
+            "two relationships",
+            relinked(CHAIN_REL, &format!("{CHAIN_REL}{second_rel}")),
+        ),
+        // The member is a chain by content type; its relationship is of
+        // another type.
+        (
+            "other relationship type",
+            relinked("relationships/calcChain", "relationships/customProperty"),
+        ),
+        // The first entry has no sheet id.
+        ("no sheet id", chained("<c r=\"B1\"/><c r=\"B2\"/>")),
+        // A coordinate that is not one.
+        (
+            "padded coordinate",
+            chained("<c r=\" B1 \" i=\"1\"/><c r=\"B2\"/>"),
+        ),
+        // A sheet id the workbook does not have.
+        (
+            "unknown sheet id",
+            chained("<c r=\"B1\" i=\"7\"/><c r=\"B2\" i=\"1\"/>"),
+        ),
+        // An entry under another element of the root.
+        (
+            "nested entry",
+            chained("<extLst><c r=\"B1\" i=\"1\"/></extLst><c r=\"B2\" i=\"1\"/>"),
+        ),
+        // The chain has no entry for the overwritten formula at all.
+        ("missing entry", chained("<c r=\"B2\" i=\"1\"/>")),
+    ];
+    for (case, source) in cases {
+        let mut wb = open(&source);
+        wb.evaluate_all().unwrap();
+        // While every formula is a formula the chain is the source's.
+        wb.set_value("Sheet1", 1, 1, n(10.0)).unwrap();
+        wb.evaluate_all().unwrap();
+        assert_other_parts_unchanged(&source, &save(&wb), &[SHEET]);
+        // B1 becomes a literal.
+        wb.set_value("Sheet1", 1, 2, n(7.0)).unwrap();
+        wb.evaluate_all().unwrap();
+        let result = wb.to_preserved_xlsx_bytes().unwrap();
+        let parts = unpack(&result.bytes);
+        assert!(!parts.contains_key(CHAIN), "{case}");
+        assert!(
+            !parts[WB_RELS].contains("calcChain.xml"),
+            "{case}: {}",
+            parts[WB_RELS]
+        );
+        assert!(
+            !parts[TYPES].contains("calcChain"),
+            "{case}: {}",
+            parts[TYPES]
+        );
+        assert_other_parts_unchanged(&source, &result.bytes, &[SHEET, CHAIN, WB_RELS, TYPES]);
+        // The package is whole: it opens, here and through the one-shot.
+        let mut reopened = open(&result.bytes);
+        reopened.evaluate_all().unwrap();
+        assert_eq!(reopened.get_value("Sheet1", 1, 2), Some(n(7.0)), "{case}");
+        assert_eq!(
+            reopened.get_value("Sheet1", 2, 2),
+            wb.get_value("Sheet1", 2, 2),
+            "{case}"
+        );
+        recalculate_xlsx_bytes(&result.bytes, Default::default()).unwrap();
+        // Reverting the edit keeps the source's chain.
+        assert!(wb.revert_preserving_cell("Sheet1", 1, 2).unwrap());
+        wb.evaluate_all().unwrap();
+        assert_other_parts_unchanged(&source, &save(&wb), &[SHEET]);
+    }
+}
+
+#[test]
 fn formula_edits_are_refused_until_they_go_through_the_source_pipeline() {
     // R7: every route that could set a formula says no, and changes nothing.
     let source = rows("A1:B2", BASIC);

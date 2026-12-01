@@ -234,6 +234,9 @@ pub(super) struct CalcChain {
     pub part: String,
     pub data: Vec<u8>,
     entries: Vec<ChainEntry>,
+    /// The root has a child that is not a chain entry (an extension list,
+    /// say): what it holds is not known, so the chain is not patched.
+    opaque: bool,
 }
 #[derive(Debug, Default)]
 enum ChainState {
@@ -241,6 +244,9 @@ enum ChainState {
     Unread,
     Absent,
     Present(CalcChain),
+    /// Members declared as a chain that cannot be patched with confidence:
+    /// they go when a formula leaves the sheet.
+    Unclear(Vec<String>),
 }
 
 /// An undo record of one overlay change inside an open action.
@@ -256,8 +262,18 @@ struct Undo {
 pub(super) enum ChainEdit {
     Unchanged,
     Replace(Vec<u8>),
-    /// No entry is left: the part goes, with its relationship.
+    /// The part goes, with its relationship: no entry is left, or the
+    /// chain cannot be shown to stop naming every cell that left it.
     Remove,
+}
+/// What the edits do to the package's calculation chain members.
+#[derive(Debug, PartialEq)]
+pub(super) enum ChainPlan {
+    Unchanged,
+    Replace(String, Vec<u8>),
+    /// These members go, with every workbook relationship and content-type
+    /// declaration that names them.
+    Remove(Vec<String>),
 }
 /// Whether an entry adds a cell to the serialized source.
 fn inserts(entry: &OverlayEntry) -> u64 {
@@ -376,12 +392,35 @@ impl Overlay {
         }
         out
     }
-    /// The chain as read for the first formula edit, if the package has one.
-    pub(super) fn chain(&self) -> Option<&CalcChain> {
-        match &self.chain {
-            ChainState::Present(chain) => Some(chain),
-            _ => None,
+    /// What the edits do to the calculation chain: nothing while every
+    /// source formula is still a formula. A chain that cannot be shown to
+    /// stop naming an overwritten formula is removed rather than left stale
+    /// (it is optional; a reader rebuilds it).
+    pub(super) fn chain_plan(&self, limit: usize) -> Result<ChainPlan, IoError> {
+        let gone = |sheet: usize, row: u32, col: u32| {
+            self.sheets[sheet]
+                .cells
+                .get(&(row, col))
+                .is_some_and(|entry| entry.source_formula.is_some())
+        };
+        let overwritten = self
+            .sheets
+            .iter()
+            .flat_map(|sheet| sheet.cells.values())
+            .filter(|entry| entry.source_formula.is_some())
+            .count();
+        if overwritten == 0 {
+            return Ok(ChainPlan::Unchanged);
         }
+        Ok(match &self.chain {
+            ChainState::Unread | ChainState::Absent => ChainPlan::Unchanged,
+            ChainState::Unclear(parts) => ChainPlan::Remove(parts.clone()),
+            ChainState::Present(chain) => match chain.without(&gone, overwritten, limit)? {
+                ChainEdit::Unchanged => ChainPlan::Unchanged,
+                ChainEdit::Replace(data) => ChainPlan::Replace(chain.part.clone(), data),
+                ChainEdit::Remove => ChainPlan::Remove(vec![chain.part.clone()]),
+            },
+        })
     }
 
     /// Index the rows of `rows` on worksheet `sheet`, in one scan when any is
@@ -720,17 +759,25 @@ impl Overlay {
         if !matches!(self.chain, ChainState::Unread) {
             return Ok(());
         }
-        let Some(part) = package::calc_chain_part(archive, options) else {
-            self.chain = ChainState::Absent;
-            return Ok(());
+        let part = match package::calc_chain_parts(archive, options)? {
+            package::CalcChainParts::Absent => {
+                self.chain = ChainState::Absent;
+                return Ok(());
+            }
+            package::CalcChainParts::Unclear(parts) => {
+                self.chain = ChainState::Unclear(parts);
+                return Ok(());
+            }
+            package::CalcChainParts::One(part) => part,
         };
         let data = package::read_part(archive, &part, options.limits.max_worksheet_bytes)?;
-        let entries = chain_entries(&data, sheets)
+        let (entries, opaque) = chain_entries(&data, sheets)
             .ok_or_else(|| unsupported("unreadable calculation chain", part.clone()))?;
         self.chain = ChainState::Present(CalcChain {
             part,
             data,
             entries,
+            opaque,
         });
         Ok(())
     }
@@ -784,9 +831,10 @@ impl EditIndex {
     }
 }
 
-/// Every `<c>` of a calculation chain with its place in the part. `None`
-/// when the part is not a readable chain.
-fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntry>> {
+/// Every `<c>` of a calculation chain with its place in the part, and
+/// whether the root has any other child. `None` when the part is not a
+/// readable chain.
+fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<(Vec<ChainEntry>, bool)> {
     use quick_xml::events::Event;
     use quick_xml::name::ResolveResult;
     let text = std::str::from_utf8(data).ok()?;
@@ -801,6 +849,7 @@ fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntr
     let mut depth = 0usize;
     let mut roots = 0usize;
     let mut current: Option<u32> = None;
+    let mut opaque = false;
     // An entry written as a start and end tag pair, until its end tag.
     let mut open: Option<usize> = None;
     loop {
@@ -867,31 +916,45 @@ fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntr
                 span: start..end,
                 name_end: start + 1 + element.name().as_ref().len(),
             });
+        } else if depth == 1 {
+            opaque = true;
         }
         if !empty {
             depth += 1;
         }
     }
-    (roots == 1 && depth == 0).then_some(entries)
+    (roots == 1 && depth == 0).then_some((entries, opaque))
 }
 
 impl CalcChain {
-    /// The chain without the entries of `gone` (worksheet, row, column), or
-    /// `None` when no entry is left. An entry that inherited its sheet id
-    /// from a removed one is given that id.
+    /// The chain without the entries of `gone` (worksheet, row, column).
+    /// `overwritten` is how many cells `gone` holds for: the chain is
+    /// removed unless an entry was found for each of them and every entry
+    /// names a known cell, so no entry that may name one of them is kept.
+    /// An entry that inherited its sheet id from a removed one is given
+    /// that id.
     pub(super) fn without(
         &self,
         gone: &dyn Fn(usize, u32, u32) -> bool,
+        overwritten: usize,
         limit: usize,
     ) -> Result<ChainEdit, IoError> {
+        if overwritten == 0 {
+            return Ok(ChainEdit::Unchanged);
+        }
+        if self.opaque || self.entries.iter().any(|entry| entry.cell.is_none()) {
+            return Ok(ChainEdit::Remove);
+        }
         let mut patches = Vec::new();
+        let mut removed = std::collections::BTreeSet::new();
         let mut kept = 0usize;
         let mut inherited: Option<u32> = None;
         for entry in &self.entries {
-            if entry
+            if let Some(cell) = entry
                 .cell
-                .is_some_and(|(sheet, row, col)| gone(sheet, row, col))
+                .filter(|&(sheet, row, col)| gone(sheet, row, col))
             {
+                removed.insert(cell);
                 patches.push(super::Patch {
                     span: entry.span.clone(),
                     replacement: Vec::new(),
@@ -910,10 +973,7 @@ impl CalcChain {
             }
             inherited = entry.id;
         }
-        if patches.is_empty() {
-            return Ok(ChainEdit::Unchanged);
-        }
-        if kept == 0 {
+        if kept == 0 || removed.len() != overwritten {
             return Ok(ChainEdit::Remove);
         }
         super::apply_patches(&self.data, patches, limit).map(ChainEdit::Replace)
@@ -967,16 +1027,17 @@ mod tests {
             super::super::xml::MAIN
         )
         .into_bytes();
-        let entries = chain_entries(&data, &sheets()).expect("readable chain");
+        let (entries, opaque) = chain_entries(&data, &sheets()).expect("readable chain");
         CalcChain {
             part: "xl/calcChain.xml".into(),
             data,
             entries,
+            opaque,
         }
     }
     fn without(chain: &CalcChain, gone: &[(usize, u32, u32)]) -> ChainEdit {
         chain
-            .without(&|s, r, c| gone.contains(&(s, r, c)), 1 << 20)
+            .without(&|s, r, c| gone.contains(&(s, r, c)), gone.len(), 1 << 20)
             .unwrap()
     }
     fn text(edit: ChainEdit) -> String {
@@ -991,8 +1052,11 @@ mod tests {
         let c = chain(
             "<c r=\"B1\" i=\"1\"/><c r=\"B2\"/><c r=\"A1\" i=\"4\"/><c r=\"A2\"/><c r=\"A3\" l=\"1\"></c>",
         );
-        // Nothing listed: no rewrite.
-        assert_eq!(without(&c, &[(0, 9, 9)]), ChainEdit::Unchanged);
+        // No formula was overwritten: no rewrite.
+        assert_eq!(without(&c, &[]), ChainEdit::Unchanged);
+        // An overwritten formula the chain has no entry for: the chain
+        // cannot be trusted to list what is left.
+        assert_eq!(without(&c, &[(0, 9, 9)]), ChainEdit::Remove);
         // A2 inherited sheet 4 from A1; without A1 it would read as sheet 1.
         let out = text(without(&c, &[(1, 1, 1)]));
         assert!(
@@ -1030,9 +1094,22 @@ mod tests {
                 "{data}"
             );
         }
-        // An entry for a sheet the workbook does not list is kept as it is.
-        let c = chain("<c r=\"A1\" i=\"9\"/><c r=\"B1\" i=\"1\"/>");
-        assert_eq!(text(without(&c, &[(0, 1, 2)])).matches("<c ").count(), 1);
+        // An entry that names no known cell may name the overwritten one:
+        // an unlisted sheet id, no sheet id at all, a coordinate that is
+        // not one, or anything else under the root.
+        for body in [
+            "<c r=\"A1\" i=\"9\"/><c r=\"B1\" i=\"1\"/>",
+            "<c r=\"A1\"/><c r=\"B1\" i=\"1\"/>",
+            "<c r=\" A1 \" i=\"1\"/><c r=\"B1\"/>",
+            "<extLst><c r=\"A1\" i=\"1\"/></extLst><c r=\"B1\" i=\"1\"/>",
+        ] {
+            assert_eq!(
+                without(&chain(body), &[(0, 1, 2)]),
+                ChainEdit::Remove,
+                "{body}"
+            );
+            assert_eq!(without(&chain(body), &[]), ChainEdit::Unchanged, "{body}");
+        }
     }
 
     #[test]
