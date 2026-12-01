@@ -88,6 +88,7 @@ mod tables;
 mod target_preparation;
 mod tarjan_differential;
 mod tarjan_scc;
+mod text_array_args;
 mod text_coverage;
 mod text_number_formats;
 mod topo_layers;

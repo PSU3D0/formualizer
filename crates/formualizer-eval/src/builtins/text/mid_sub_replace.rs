@@ -1,4 +1,4 @@
-use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
+use super::{super::utils::ARG_ANY_ONE, scalar_text_value, value_text};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -365,7 +365,7 @@ fn to_text<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<String, ExcelError> {
         LiteralValue::Number(f) => crate::coercion::number_to_text(f),
         LiteralValue::Int(i) => i.to_string(),
         LiteralValue::Error(e) => return Err(e),
-        other => other.to_string(),
+        other => value_text(&other),
     })
 }
 fn number_like<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<i64, ExcelError> {
