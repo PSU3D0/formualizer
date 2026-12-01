@@ -6,6 +6,8 @@ All notable changes to Formualizer will be documented in this file.
 
 - Added `Workbook::open_preserving` / `open_preserving_file` (Rust): a workbook that edits literal cells and recalculates an XLSX package over as many passes as needed, then writes it back with `save_preserving` / `to_preserved_xlsx_bytes`, keeping every part it does not touch byte for byte. Edits the source cannot take are refused without changing anything; structural calls release the source with a reason reported by `preservation_status`. See [Editing between passes](docs/cache-only-xlsx.md#editing-between-passes). Based on the edit vocabulary and tests of #669 by @bahhajf.
 - Added `Workbook::set_workbook_seed`, `set_volatile_level`, `set_evaluation_resource_budgets` and `set_temporal_egress`, so these settings no longer need `engine_mut()`.
+- SheetPort keeps a workbook opened with `Workbook::open_preserving` saveable: `evaluate_once`, `evaluate_with_plan` and batch runs with `EvalOptions` overrides (seed, deterministic mode, frozen volatiles, budgets) no longer release the source package, so a session can write typed inputs, evaluate and save back into the original `.xlsx` with `session.workbook().save_preserving(..)` after a full `evaluate_all()`. No SheetPort API changed. See [Saving back into the source workbook](crates/formualizer-sheetport/README.md#saving-back-into-the-source-workbook).
+- Fixed a source-preserving workbook keeping a fixed deterministic timestamp as its clock after the mode was set back: `NOW()`/`TODAY()` observe the instant sampled at open again.
 - Added `Engine::evaluate_all_for_snapshot_with_target_delta` / `evaluate_all_for_snapshot_with_delta_policy` and `EngineAction::engine`.
 
 ## [0.16.0] - 2026-11-28

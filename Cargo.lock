@@ -1665,12 +1665,14 @@ dependencies = [
  "formualizer-parse",
  "formualizer-testkit",
  "formualizer-workbook",
+ "quick-xml 0.41.0",
  "regex",
  "serde_json",
  "sheetport-spec",
  "tempfile",
  "thiserror 2.0.21",
  "umya-spreadsheet 2.3.2",
+ "zip 9.4.2",
 ]
 
 [[package]]
