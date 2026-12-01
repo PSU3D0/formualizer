@@ -794,3 +794,166 @@ fn imported_offset_in_inactive_probe_branch_uses_affine_selector() {
     assert_eq!(e.freshness_counters_for_test().1, 0);
     assert_eq!(e.recalc_reuse_probe().loaded_offset_edges, 1);
 }
+
+#[test]
+fn full_replan_reuses_an_unaffected_volatile_but_next_request_refreshes_it() {
+    use crate::engine::{CancelToken, graph::editor::change_log::ChangeLog};
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, VolatileLevel};
+    use formualizer_common::ExcelError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ReplanCounter(Arc<AtomicUsize>);
+    impl Function for ReplanCounter {
+        fn name(&self) -> &'static str {
+            "REPLAN_COUNTER"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::VOLATILE
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _: &'c [ArgumentHandle<'a, 'b>],
+            _: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            let calls = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(CalcValue::Scalar(LiteralValue::Number(calls as f64)))
+        }
+    }
+
+    for route in 0..4 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            TestWorkbook::new().with_function(Arc::new(ReplanCounter(Arc::clone(&calls))));
+        let mut engine = Engine::new(
+            provider,
+            EvalConfig {
+                enable_parallel: false,
+                enable_virtual_dep_telemetry: true,
+                volatile_level: VolatileLevel::OnRecalc,
+                ..EvalConfig::default()
+            },
+        );
+        formula(&mut engine, 1, 1, "=2+2");
+        formula(&mut engine, 1, 2, "=REPLAN_COUNTER()");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 1, 4, "=RAND()");
+        let counter = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+            .unwrap();
+        assert!(engine.graph.is_volatile(counter));
+
+        engine.force_virtual_dep_changes_for_test(1);
+        match route {
+            0 => {
+                engine.evaluate_all().unwrap();
+            }
+            1 => {
+                engine.evaluate_all_with_target_delta().unwrap();
+            }
+            2 => {
+                engine.evaluate_all_cancellable(CancelToken::new()).unwrap();
+            }
+            3 => {
+                engine.evaluate_all_logged(&mut ChangeLog::new()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "route {route}");
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+        let first_rand = num(&engine, 1, 4).unwrap();
+
+        engine
+            .evaluate_targets(&[EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 1,
+                col: 3,
+            }])
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(2.0), Some(3.0))
+        );
+        assert_eq!(num(&engine, 1, 4), Some(first_rand));
+        engine.evaluate_all().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(3.0), Some(4.0))
+        );
+        assert_ne!(num(&engine, 1, 4), Some(first_rand));
+    }
+}
+
+#[test]
+fn forced_full_replan_reuses_an_unaffected_volatile_scc() {
+    use crate::engine::CycleConfig;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_virtual_dep_telemetry: true,
+            ..EvalConfig::default().with_cycle(CycleConfig::iterate(1, 0.00001))
+        },
+    );
+    formula(&mut engine, 1, 1, "=2+2");
+    formula(&mut engine, 1, 2, "=B1+1+RAND()*0");
+    formula(&mut engine, 1, 3, "=B1+1");
+    engine.force_virtual_dep_changes_for_test(1);
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(1.0), Some(2.0))
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(2.0), Some(3.0))
+    );
+}
+
+#[test]
+fn full_replan_recomputes_a_volatile_when_a_spill_grows_under_its_new_read() {
+    for enable_parallel in [false, true] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel,
+                enable_virtual_dep_telemetry: true,
+                ..EvalConfig::default()
+            },
+        );
+        set(&mut engine, 1, 1, 1.0);
+        formula(&mut engine, 2, 1, "=SUM(A1,1)");
+        formula(&mut engine, 3, 1, "=A2+1");
+        formula(&mut engine, 4, 1, "=1+A3");
+        formula(&mut engine, 1, 4, "=IF(A1>1,\"G6\",\"A1\")");
+        formula(&mut engine, 1, 2, "=INDIRECT(D1)+RAND()*0");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 2, 7, "=SEQUENCE(IF(A4>4,5,2))");
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+
+        set(&mut engine, 1, 1, 5.0);
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, 6, 7), Some(5.0));
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(5.0), Some(6.0))
+        );
+        assert!(engine.last_virtual_dep_telemetry().replan_iterations > 0);
+    }
+}

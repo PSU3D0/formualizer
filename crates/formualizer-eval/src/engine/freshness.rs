@@ -196,6 +196,16 @@ impl<R: EvaluationContext> Engine<R> {
         self.freshness = Freshness::default();
     }
 
+    /// Volatility seeds the first pass of a request. Freshness keeps skipped
+    /// and stale candidates dirty for retries within that same request.
+    pub(super) fn full_pass_candidates(&self, replan_iterations: usize) -> Vec<VertexId> {
+        if replan_iterations == 0 {
+            self.graph.get_evaluation_vertices()
+        } else {
+            self.graph.dirty_evaluation_vertices()
+        }
+    }
+
     /// Start a pass: every pass under the authority is armed (commit-time
     /// clearing costs what legacy's end-of-pass clear of the same vertices
     /// costs, and it is what lets FR5 re-dirties survive).
@@ -642,6 +652,23 @@ impl<R: EvaluationContext> Engine<R> {
             .filter(|v| !keep.contains(v) && !self.freshness.committed.contains(v))
             .collect();
         self.graph.clear_dirty_flags(&clear);
+        if whole_workbook && !keep.is_empty() {
+            // A volatile can enter the first pass while clean. If a barrier
+            // prevented its commit, retry its readers as well: a reader may
+            // have observed its old value while the producer was still clean.
+            let missed: Vec<_> = keep
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    self.graph.is_volatile(v)
+                        && !self.graph.is_dirty(v)
+                        && !self.freshness.committed.contains(&v)
+                })
+                .collect();
+            if !missed.is_empty() {
+                self.graph.mark_dirty_many(&missed);
+            }
+        }
         // FR5 re-dirtied committed vertices (a spill committed or cleared
         // over their reads after their commit). Their dependents that ran
         // later in this pass read the stale value and cleared themselves at
@@ -943,5 +970,78 @@ impl<R: EvaluationContext> Engine<R> {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+#[cfg(test)]
+mod replan_tests {
+    use super::*;
+    use crate::engine::{EvalConfig, scheduler::Layer};
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_parse::parser::parse;
+
+    #[test]
+    fn full_replan_retries_skipped_and_stale_clean_volatiles_without_other_dirty_work() {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        let mut vertices = Vec::new();
+        for col in 1..=3 {
+            engine
+                .set_cell_formula("Sheet1", 1, col, parse("=RAND()").unwrap())
+                .unwrap();
+            vertices.push(
+                engine
+                    .graph
+                    .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, col))
+                    .unwrap(),
+            );
+        }
+        engine
+            .set_cell_formula("Sheet1", 1, 4, parse("=B1+1").unwrap())
+            .unwrap();
+        let dependent = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 4))
+            .unwrap();
+        engine.graph.authority_sync();
+        engine.graph.clear_dirty_flags(&vertices);
+        engine.graph.clear_dirty_flags(&[dependent]);
+        assert_eq!(engine.full_pass_candidates(0), vertices);
+        let [committed, stale, skipped] = vertices.as_slice() else {
+            unreachable!()
+        };
+        let schedule = Schedule {
+            units: vec![ScheduleUnit::Layer(0), ScheduleUnit::Layer(1)],
+            layers: vec![
+                Layer {
+                    vertices: vec![*committed, *stale],
+                    runs: Vec::new(),
+                    sequential: false,
+                },
+                Layer {
+                    vertices: vec![*skipped],
+                    runs: Vec::new(),
+                    sequential: false,
+                },
+            ],
+            cycles: Vec::new(),
+        };
+        engine.freshness_begin_pass(&schedule);
+        engine.freshness_mark_committed(*committed);
+        // A freshness check found an unflushed read in the current layer.
+        engine
+            .freshness
+            .stale
+            .get_mut()
+            .unwrap()
+            .insert(*stale, vec![*committed]);
+        assert!(engine.freshness_drop_stale(*stale));
+        assert!(engine.freshness_stop_after_unit(&schedule, 0));
+
+        assert!(engine.freshness_finish_pass(&vertices, &[], true));
+        assert_eq!(
+            engine.full_pass_candidates(1),
+            [*stale, *skipped, dependent]
+        );
+        assert!(!engine.graph.is_dirty(*committed));
     }
 }

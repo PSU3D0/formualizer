@@ -3763,12 +3763,7 @@ impl DependencyGraph {
 
     /// Get all vertices that need evaluation
     pub fn get_evaluation_vertices(&self) -> Vec<VertexId> {
-        let mut result = Vec::with_capacity(self.formula_dirty.legacy_len());
-        result.extend(
-            self.formula_dirty
-                .legacy_iter()
-                .filter(|&id| self.is_evaluation_vertex(id)),
-        );
+        let mut result = self.dirty_evaluation_vertices();
         // The dirty bitmap already yields ascending, unique IDs. Full
         // recalculations generally include every volatile in this prefix.
         let dirty_count = result.len();
@@ -3779,6 +3774,16 @@ impl DependencyGraph {
             result.sort_unstable();
         }
         result
+    }
+
+    pub(super) fn dirty_evaluation_vertices(&self) -> Vec<VertexId> {
+        let mut vertices = Vec::with_capacity(self.formula_dirty.legacy_len());
+        vertices.extend(
+            self.formula_dirty
+                .legacy_iter()
+                .filter(|&id| self.is_evaluation_vertex(id)),
+        );
+        vertices
     }
 
     fn is_evaluation_vertex(&self, id: VertexId) -> bool {
