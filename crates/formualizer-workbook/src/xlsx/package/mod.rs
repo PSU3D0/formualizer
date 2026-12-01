@@ -1341,7 +1341,7 @@ pub(super) fn remove_relationships(
         node.value("TargetMode") != Some("External")
             && node.value("Target").is_some_and(|t| {
                 crate::xlsx_path::resolve(source, t)
-                    .is_ok_and(|resolved| targets.iter().any(|target| *target == resolved))
+                    .is_ok_and(|resolved| targets.contains(&resolved))
             })
     })?;
     if spans.is_empty() {
