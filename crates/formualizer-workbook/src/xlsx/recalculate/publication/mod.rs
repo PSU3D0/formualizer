@@ -61,17 +61,18 @@ fn replace_sheet(
     Ok(())
 }
 /// Validate every evaluated result, build the worksheet edits and write the
-/// package. Nothing is published before every check passed.
+/// package. Nothing is published before every check passed. The ingested
+/// source is only read: its bytes, plans and spans are the same afterwards,
+/// so the same source can be published again.
 pub(super) fn publish_caches(
-    bytes: &[u8],
-    ingested: Ingested<'_>,
+    ingested: &Ingested<'_>,
     formula_count: usize,
     options: &XlsxRecalculateOptions,
     coverage: &availability::Coverage,
     clock: &mut PhaseClock,
 ) -> Result<XlsxRecalculateResult, IoError> {
     let Ingested {
-        mut archive,
+        archive,
         sheets,
         plans,
         engine,
@@ -80,6 +81,8 @@ pub(super) fn publish_caches(
         external_links_used,
         external_first_read: _,
     } = ingested;
+    let external_links_used = *external_links_used;
+    let bytes: &[u8] = archive.source();
     let coerced: HashSet<_> = engine
         .formula_parse_diagnostics()
         .iter()
@@ -88,7 +91,7 @@ pub(super) fn publish_caches(
         .collect();
     // Declared central-directory sizes: the zip crate's decompressed_size() is None
     // for members with data descriptors, which admission accepts.
-    let mut expanded = package::expanded_size(&mut archive)?;
+    let mut expanded = package::expanded_size(archive)?;
     let Publication {
         mut summary,
         changed,
@@ -96,10 +99,10 @@ pub(super) fn publish_caches(
         mut edits,
         worksheets,
     } = publish_spill_caches(
-        &engine,
-        &mut archive,
-        &sheets,
-        &plans,
+        engine,
+        archive,
+        sheets,
+        plans,
         metadata.as_ref(),
         &coerced,
         &mut expanded,
@@ -108,8 +111,8 @@ pub(super) fn publish_caches(
     )?;
     let mut calculation_flags_changed = false;
     if coverage.has_gaps && options.profile == crate::XlsxRecalculateProfile::Workbook {
-        let workbook = package::read_part(
-            &mut archive,
+        let workbook = package::read_part_shared(
+            archive,
             "xl/workbook.xml",
             options.limits.max_worksheet_bytes,
         )?;
@@ -135,7 +138,7 @@ pub(super) fn publish_caches(
         result.caches_invalidated = invalidated;
         return Ok(result);
     }
-    let output = package::rewrite(bytes, &mut archive, &edits, options)?;
+    let output = package::rewrite(archive, &edits, options)?;
     clock.lap("package rewrite");
     if !edits.add.is_empty() {
         // An added part must agree with its relationship and content type.
@@ -165,7 +168,7 @@ pub(super) fn publish_caches(
 #[allow(clippy::too_many_arguments)]
 fn publish_spill_caches(
     engine: &Engine<WBResolver>,
-    archive: &mut package::Archive<'_>,
+    archive: &package::Archive<'_>,
     sheets: &[package::Sheet],
     plans: &[SheetPlan],
     metadata: Option<&dynamic_metadata::DynamicMetadata>,
@@ -236,11 +239,8 @@ fn publish_spill_caches(
                     )?,
                 ),
             ] {
-                let old = archive
-                    .by_name(name)
-                    .map_err(|e| IoError::from_backend("zip", e))?
-                    .size();
-                expand(expanded, old as usize, data.len(), options)?;
+                let old = package::declared_size(archive, name)?;
+                expand(expanded, old, data.len(), options)?;
                 edits.replace.insert(name.to_owned(), data);
             }
             edits.add.insert(part.part, part.bytes);

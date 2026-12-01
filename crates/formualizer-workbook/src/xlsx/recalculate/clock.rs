@@ -2,6 +2,7 @@
 //! like `FZ_DEBUG_LOAD` for loading. A development aid, not a receipt field.
 use formualizer_eval::instant::FzInstant as Instant;
 
+#[derive(Clone)]
 pub(super) struct PhaseClock {
     /// `(run start, last lap)`; `None` when disabled, so no clock is read.
     marks: Option<(Instant, Instant)>,

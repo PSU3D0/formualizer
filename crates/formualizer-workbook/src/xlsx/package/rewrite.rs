@@ -80,12 +80,16 @@ fn zip32(value: usize, name: &str) -> Result<[u8; 4], IoError> {
         .ok_or_else(|| unsupported("ZIP32 size or offset overflow", name.to_owned()))
 }
 
+/// The source package with `edits` applied, as new bytes. The archive and
+/// its source bytes are only read (through a second read handle), so the
+/// same archive can be rewritten again with other edits.
 pub(in crate::xlsx) fn rewrite(
-    bytes: &[u8],
-    archive: &mut Archive<'_>,
+    archive: &Archive<'_>,
     edits: &Edits,
     options: &XlsxRecalculateOptions,
 ) -> Result<Vec<u8>, IoError> {
+    let bytes: &[u8] = archive.source();
+    let mut zip = archive.reopen();
     let replacements = &edits.replace;
     let directory = audit_directory(bytes, options)?;
     let directory_start = directory.start;
@@ -107,7 +111,7 @@ pub(in crate::xlsx) fn rewrite(
         let Some(data) = replacements.get(name) else {
             continue;
         };
-        let source = archive
+        let source = zip
             .by_name(name)
             .map_err(|e| IoError::from_backend("zip", e))?;
         if source.data_start() != Some(member.data as u64)
@@ -200,7 +204,7 @@ pub(in crate::xlsx) fn rewrite(
     }
     // New members: local records before the original central directory,
     // central records after its last entry.
-    let entries = archive
+    let entries = zip
         .len()
         .checked_add(edits.add.len())
         .filter(|n| *n <= options.limits.max_entries && *n < u16::MAX as usize)
