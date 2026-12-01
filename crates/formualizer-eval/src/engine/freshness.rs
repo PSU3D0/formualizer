@@ -178,6 +178,8 @@ pub(crate) struct Freshness {
     /// A spill existed when the pass began (it may have been cleared
     /// since): only then can a spill re-dirty a committed vertex (FR5).
     had_spills: bool,
+    spill_changed: bool,
+    journal_spill_regions: bool,
     // Changed spill regions in this slice, never the cumulative installed set.
     spill_changes: smallvec::SmallVec<[(u16, Rect); 2]>,
     /// Stale readers dropped over the request (tests, telemetry).
@@ -214,6 +216,8 @@ impl<R: EvaluationContext> Engine<R> {
         f.barrier = false;
         f.skipped.clear();
         f.committed.clear();
+        f.spill_changed = false;
+        f.journal_spill_regions = self.resumable.is_some();
         f.spill_changes.clear();
         f.stale_this_pass.clear();
         f.group_dropped.clear();
@@ -223,6 +227,11 @@ impl<R: EvaluationContext> Engine<R> {
         f.armed = true;
         f.pass_token = std::sync::Arc::new(());
         f.had_spills = self.graph.has_spill_anchors();
+    }
+
+    pub(super) fn freshness_begin_target_pass(&mut self, schedule: &Schedule) {
+        self.freshness_begin_pass(schedule);
+        self.freshness.journal_spill_regions = true;
     }
 
     /// DirtyExtents (design §8.2, FR2 for static reads): order every dirty
@@ -669,20 +678,43 @@ impl<R: EvaluationContext> Engine<R> {
                 self.graph.mark_dirty_many(&missed);
             }
         }
-        // FR5 re-dirtied committed vertices (a spill committed or cleared
-        // over their reads after their commit). Their dependents that ran
-        // later in this pass read the stale value and cleared themselves at
-        // their own commit: propagate from the re-dirtied set once, so the
-        // replan re-evaluates them in order (FORM-192). Only a pass that
-        // had or made a spill scans its committed set; the set is empty
-        // unless a spill changed under a committed reader.
-        if self.freshness.had_spills || self.graph.has_spill_anchors() {
-            let redirtied: Vec<VertexId> = self
+        // A spill can dirty an already committed reader or a previously
+        // clean reader missing from the schedule. A later dependent can
+        // consume that reader's old result and clear its own dirty flag.
+        // Propagate from the still-dirty readers again before replanning.
+        if self.freshness.had_spills
+            || self.graph.has_spill_anchors()
+            || self.freshness.spill_changed
+        {
+            let mut redirtied: Vec<VertexId> = self
                 .freshness
                 .committed
                 .iter()
                 .filter(|&v| self.graph.is_dirty(v))
                 .collect();
+            if self.freshness.spill_changed {
+                // Full candidates already included every previously dirty
+                // formula. Scoped candidates need the spill-reader closure
+                // to exclude unrelated dirty work outside the target.
+                let affected = if whole_workbook {
+                    self.graph.dirty_evaluation_vertices()
+                } else {
+                    self.graph
+                        .authority_closure_of_rects(&self.freshness.spill_changes)
+                };
+                let scheduled = if to_evaluate.is_sorted() {
+                    std::borrow::Cow::Borrowed(to_evaluate)
+                } else {
+                    let mut scheduled = to_evaluate.to_vec();
+                    scheduled.sort_unstable();
+                    std::borrow::Cow::Owned(scheduled)
+                };
+                redirtied.extend(
+                    affected.into_iter().filter(|&v| {
+                        self.graph.is_dirty(v) && scheduled.binary_search(&v).is_err()
+                    }),
+                );
+            }
             if !redirtied.is_empty() {
                 self.graph.mark_dirty_many(&redirtied);
             }
@@ -705,12 +737,15 @@ impl<R: EvaluationContext> Engine<R> {
             }
     }
 
-    /// Journal successful spill publications and clears while the held-schedule
-    /// driver is armed. Ordinary evaluation keeps its existing FR5 path. The
-    /// regions cover both the old and new extents, including a shrinking tail.
-    /// Resolve their reader closure at settlement, after observed-read commits.
+    /// Record a successful spill publication or clear. Full settlement needs
+    /// only a flag. Targeted and held schedules also use both extents to find
+    /// affected readers, including readers of a shrinking tail.
     pub(super) fn freshness_note_spill_change(&mut self, old: &[CellRef], new: &[CellRef]) {
-        if !self.freshness.armed || self.resumable.is_none() {
+        if !self.freshness.armed || (old.is_empty() && new.is_empty()) {
+            return;
+        }
+        self.freshness.spill_changed = true;
+        if !self.freshness.journal_spill_regions {
             return;
         }
         for cells in [old, new] {

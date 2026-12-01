@@ -17412,7 +17412,7 @@ where
                 self.active_resource_ledger = ledger;
                 result?
             };
-            self.begin_pass(&schedule);
+            self.freshness_begin_target_pass(&schedule);
             for (unit_index, &unit) in schedule.units.iter().enumerate() {
                 self.cancellation_checkpoint("Evaluation cancelled before target schedule unit")?;
                 match unit {

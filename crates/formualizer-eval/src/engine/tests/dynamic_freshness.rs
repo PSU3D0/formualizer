@@ -957,3 +957,65 @@ fn full_replan_recomputes_a_volatile_when_a_spill_grows_under_its_new_read() {
         assert!(engine.last_virtual_dep_telemetry().replan_iterations > 0);
     }
 }
+
+#[test]
+fn spill_dirties_clean_reader_before_its_dirty_dependent_runs() {
+    use crate::engine::inspect::Staleness;
+    use formualizer_common::CellAddress;
+
+    for parallel in [false, true] {
+        for targeted in [false, true] {
+            let mut engine = Engine::new(
+                TestWorkbook::new(),
+                EvalConfig {
+                    enable_parallel: parallel,
+                    ..EvalConfig::default()
+                },
+            );
+            set(&mut engine, 1, 1, 1.0);
+            formula(&mut engine, 1, 2, "=IF(A1,{0,#N/A},{0,0})");
+            formula(&mut engine, 1, 4, "=SUM(C1:C2)");
+            formula(&mut engine, 1, 5, "=SUM(C1:C2)+D1+0*A1+F1");
+            formula(&mut engine, 1, 6, "=RAND()*0");
+            engine.evaluate_all().unwrap();
+            let reader = CellAddress::new("Sheet1", 1, 4).unwrap();
+            let dependent = CellAddress::new("Sheet1", 1, 5).unwrap();
+            assert!(matches!(
+                engine.inspect_cell_result(&dependent).unwrap().value,
+                Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Na
+            ));
+
+            set(&mut engine, 1, 1, 0.0);
+            assert_eq!(
+                engine.inspect_cell_result(&reader).unwrap().staleness,
+                Staleness::Current
+            );
+            assert_eq!(
+                engine.inspect_cell_result(&dependent).unwrap().staleness,
+                Staleness::Dirty
+            );
+            if targeted {
+                engine
+                    .evaluate_targets(&[EvaluationTarget::Cell {
+                        sheet: "Sheet1".into(),
+                        row: 1,
+                        col: 5,
+                    }])
+                    .unwrap();
+            } else {
+                engine.evaluate_all_for_snapshot(None).unwrap();
+                assert_eq!(
+                    engine.inspect_cell_result(&dependent).unwrap().staleness,
+                    Staleness::Current
+                );
+            }
+            assert_eq!(num(&engine, 1, 3), Some(0.0));
+            assert_eq!(num(&engine, 1, 4), Some(0.0));
+            assert_eq!(
+                num(&engine, 1, 5),
+                Some(0.0),
+                "parallel={parallel}, targeted={targeted}"
+            );
+        }
+    }
+}
