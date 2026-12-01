@@ -1,5 +1,5 @@
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 #[cfg(not(target_os = "emscripten"))]
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
@@ -13,7 +13,7 @@ use crate::engine::{
     PyEvaluationConfig, apply_binding_eval_defaults, eval_plan_to_py, merge_python_eval_config,
 };
 use crate::enums::{PyWorkbookMode, PyXlsxPathSource};
-use crate::errors::workbook_error_to_pyerr;
+use crate::errors::{preserving_error_to_pyerr, workbook_error_to_pyerr};
 use crate::value::{literal_to_py, py_to_cell_literal, py_to_literal};
 
 type PyObject = pyo3::Py<pyo3::PyAny>;
@@ -73,6 +73,167 @@ fn xlsx_load_limits(
         *target = value;
     }
     Ok(limits)
+}
+
+/// What `Workbook.open_preserving` was given.
+enum PreservingSource {
+    Path(std::path::PathBuf),
+    Bytes(std::sync::Arc<[u8]>),
+}
+
+/// Read the `source` of `Workbook.open_preserving`: a path (`str` or
+/// `os.PathLike`) or XLSX bytes (`bytes`, `bytearray`, `memoryview`). Bytes
+/// above the input limit are refused before they are copied.
+fn preserving_source(
+    source: &Bound<'_, PyAny>,
+    max_input_bytes: usize,
+) -> PyResult<PreservingSource> {
+    let too_large = || {
+        pyo3::exceptions::PyValueError::new_err("open_preserving failed: input size limit exceeded")
+    };
+    if let Ok(bytes) = source.cast::<PyBytes>() {
+        let bytes = bytes.as_bytes();
+        if bytes.len() > max_input_bytes {
+            return Err(too_large());
+        }
+        return Ok(PreservingSource::Bytes(bytes.into()));
+    }
+    let is_memoryview = source.get_type().name().is_ok_and(|n| n == "memoryview");
+    if is_memoryview || source.is_instance_of::<PyByteArray>() {
+        let size: usize = if is_memoryview {
+            source.getattr("nbytes")?.extract()?
+        } else {
+            source.len()?
+        };
+        if size > max_input_bytes {
+            return Err(too_large());
+        }
+        // `bytes(source)` is the one abi3-safe way out of a caller's buffer;
+        // the workbook keeps its own copy, so later writes to the buffer are
+        // not seen.
+        let copied = source.py().get_type::<PyBytes>().call1((source,))?;
+        return Ok(PreservingSource::Bytes(
+            copied.cast::<PyBytes>()?.as_bytes().into(),
+        ));
+    }
+    if source.is_instance_of::<PyString>() || source.hasattr("__fspath__")? {
+        return Ok(PreservingSource::Path(source.extract()?));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "source must be a path (str or os.PathLike) or XLSX bytes (bytes, bytearray or memoryview)",
+    ))
+}
+
+/// `Workbook::open_preserving_file`, which the core has on native targets
+/// only; in Pyodide the path is read from the virtual filesystem here.
+fn open_preserving_path(
+    path: &std::path::Path,
+    options: formualizer::workbook::XlsxRecalculateOptions,
+) -> Result<formualizer::workbook::Workbook, formualizer::workbook::IoError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        formualizer::workbook::Workbook::open_preserving_file(path, options)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::io::Read;
+        let mut source = Vec::new();
+        std::fs::File::open(path)?
+            .take((options.limits.max_input_bytes as u64).saturating_add(1))
+            .read_to_end(&mut source)?;
+        formualizer::workbook::Workbook::open_preserving(source, options)
+    }
+}
+
+/// The content of one `apply_preserving_edits` entry, converted as
+/// `Workbook.set_value` converts a value: `None` clears the cell, and dates
+/// and times become serial numbers in the workbook's date system.
+fn preserving_content(
+    value: &Bound<'_, PyAny>,
+    date_system: formualizer::eval::engine::DateSystem,
+) -> PyResult<formualizer::workbook::XlsxCellContent> {
+    use formualizer::workbook::XlsxCellContent;
+    Ok(match py_to_cell_literal(value, None)? {
+        LiteralValue::Empty => XlsxCellContent::Clear,
+        LiteralValue::Boolean(b) => XlsxCellContent::Boolean(b),
+        LiteralValue::Text(text) => XlsxCellContent::Text(text),
+        LiteralValue::Error(_) | LiteralValue::Array(_) | LiteralValue::Pending => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "an error value (a non-finite number is #NUM!), an array or a pending value cannot be written to a source-preserving workbook",
+            ));
+        }
+        other => {
+            XlsxCellContent::Number(other.as_serial_number_for(date_system).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("the value has no XLSX cell form")
+            })?)
+        }
+    })
+}
+
+/// One `apply_preserving_edits` entry: `(sheet, row, col, value)`, or a dict
+/// with `sheet`, `row`, `col` and exactly one of `value` and `formula`.
+fn preserving_edit(
+    item: &Bound<'_, PyAny>,
+    date_system: formualizer::eval::engine::DateSystem,
+) -> PyResult<formualizer::workbook::XlsxCellEdit> {
+    use formualizer::workbook::{XlsxCellContent, XlsxCellEdit};
+    let (sheet, row, col, content) = if let Ok(fields) = item.cast::<PyDict>() {
+        let mut value = None;
+        let mut formula = None;
+        let (mut sheet, mut row, mut col) = (None, None, None);
+        for (key, field) in fields.iter() {
+            match key.extract::<String>().unwrap_or_default().as_str() {
+                "sheet" => sheet = Some(field.extract::<String>()?),
+                "row" => row = Some(field.extract::<u32>()?),
+                "col" => col = Some(field.extract::<u32>()?),
+                "value" => value = Some(field),
+                "formula" => formula = Some(field.extract::<String>()?),
+                _ => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "unknown edit field {}; expected sheet, row, col and value or formula",
+                        key.repr()?
+                    )));
+                }
+            }
+        }
+        let content = match (value, formula) {
+            (Some(value), None) => preserving_content(&value, date_system)?,
+            (None, Some(formula)) => XlsxCellContent::Formula(formula),
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "an edit needs exactly one of value and formula",
+                ));
+            }
+        };
+        let missing =
+            |name: &str| pyo3::exceptions::PyValueError::new_err(format!("an edit needs {name}"));
+        (
+            sheet.ok_or_else(|| missing("sheet"))?,
+            row.ok_or_else(|| missing("row"))?,
+            col.ok_or_else(|| missing("col"))?,
+            content,
+        )
+    } else if (item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>())
+        && item.len()? == 4
+    {
+        (
+            item.get_item(0)?.extract::<String>()?,
+            item.get_item(1)?.extract::<u32>()?,
+            item.get_item(2)?.extract::<u32>()?,
+            preserving_content(&item.get_item(3)?, date_system)?,
+        )
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "an edit is (sheet, row, col, value) or a dict with sheet, row, col and value or formula",
+        ));
+    };
+    validate_cell_coords(row, col)?;
+    Ok(XlsxCellEdit {
+        sheet,
+        row,
+        col,
+        content,
+    })
 }
 
 fn validate_cell_coords(row: u32, col: u32) -> PyResult<()> {
@@ -544,6 +705,97 @@ impl PyWorkbook {
         }
         let cfg = resolve_workbook_config(mode, config, enable_changelog, span_evaluation)?;
         Self::from_bytes_impl(data.as_bytes().to_vec(), backend, cfg, limits)
+    }
+
+    /// Class method: open an XLSX workbook for editing and recalculation that
+    /// keeps everything it does not touch.
+    ///
+    /// The workbook is used like any other: `evaluate_all()`, `get_value()`
+    /// and `set_value()`, for as many rounds as needed. `save_preserving(path)`
+    /// then writes the source package back with only the edited cells and the
+    /// recalculated formula caches changed; names, styles, hidden rows, merges,
+    /// page setup and every part the engine does not model are byte for byte
+    /// the source.
+    ///
+    /// Args:
+    ///     source: A path (`str` or `os.PathLike`) or the XLSX bytes (`bytes`,
+    ///         `bytearray` or `memoryview`; the workbook keeps its own copy).
+    ///
+    /// The keyword options are those of `recalculate_xlsx_file`, with the same
+    /// meanings and defaults, and the package is admitted as that function
+    /// admits it: a file it refuses raises `OSError` here. This is a stricter
+    /// reader than `Workbook.from_path`, and it evaluates formulas as Excel
+    /// stored them, so the two can compute different values for one file.
+    ///
+    /// While the source is attached (`has_preserving_sink`):
+    ///
+    /// - A cell write the source cannot take raises `RuntimeError` and changes
+    ///   nothing: an array formula's cells, a shared formula's first cell, a
+    ///   data table, a table's header or totals row, a merged cell other than
+    ///   its top-left, a chartsheet, an error value, a formula.
+    /// - A call that changes anything else the package stores (sheets, names,
+    ///   tables, row visibility) works as on any workbook and releases the
+    ///   source; `preservation_status()` then reports why a save is refused.
+    ///   `sheet(name)` creates a missing sheet, so a misspelt name does this.
+    /// - `undo()`, `redo()`, `recalc()`, `evaluate_async()` and
+    ///   `begin_recalc()` raise.
+    /// - Dates and times read as serial numbers, `set_temporal_egress("native")`
+    ///   raises, and `NOW()`/`TODAY()` observe one instant in every pass.
+    ///
+    /// The workbook holds the source package and its expanded worksheets until
+    /// `close_preserving()` or the end of a `with` block, which never writes
+    /// anything; afterwards it is an ordinary readable workbook.
+    ///
+    /// Example:
+    /// ```python
+    ///     import formualizer as fz
+    ///
+    ///     with fz.Workbook.open_preserving("in.xlsx", profile="workbook") as wb:
+    ///         wb.evaluate_all()
+    ///         wb.set_value("BS", 41, 4, wb.get_value("BS", 40, 4))
+    ///         changed = wb.evaluate_all_with_delta().changed
+    ///         wb.save_preserving("out.xlsx")
+    /// ```
+    #[classmethod]
+    #[pyo3(signature = (source, *, error_location_limit=None, rng_seed=None, deterministic_timestamp_utc=None, deterministic_timezone=None, external_links="cached", profile="strict", calculation=None, require_complete=false, limits=None, physical_telemetry=false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_preserving(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        error_location_limit: Option<usize>,
+        rng_seed: Option<u64>,
+        deterministic_timestamp_utc: Option<chrono::DateTime<chrono::FixedOffset>>,
+        deterministic_timezone: Option<&Bound<'_, PyAny>>,
+        external_links: &str,
+        profile: &str,
+        calculation: Option<&Bound<'_, PyAny>>,
+        require_complete: bool,
+        limits: Option<&Bound<'_, PyAny>>,
+        physical_telemetry: bool,
+    ) -> PyResult<Self> {
+        let options = crate::xlsx_recalc_options(
+            error_location_limit,
+            rng_seed,
+            deterministic_timestamp_utc,
+            deterministic_timezone,
+            external_links,
+            profile,
+            calculation,
+            require_complete,
+            limits,
+            physical_telemetry,
+        )?;
+        let source = preserving_source(source, options.limits.max_input_bytes)?;
+        let workbook = py
+            .detach(move || match source {
+                PreservingSource::Bytes(bytes) => {
+                    formualizer::workbook::Workbook::open_preserving(bytes, options)
+                }
+                PreservingSource::Path(path) => open_preserving_path(&path, options),
+            })
+            .map_err(|error| preserving_error_to_pyerr(Some("open_preserving"), error))?;
+        Ok(Self::from_inner_workbook(workbook))
     }
 
     /// Serialize the current workbook contents into XLSX bytes.
@@ -1219,6 +1471,50 @@ impl PyWorkbook {
         Ok(())
     }
 
+    /// Evaluate everything that is pending, as `evaluate_all()` does, and
+    /// return what changed.
+    ///
+    /// The result's `changed` is a list of coalesced `(sheet, r0, c0, r1, c1)`
+    /// rectangles, 1-based and inclusive, in the shape
+    /// `pending_cells_in_rect` and `StepReport.changed` use; no per-cell list
+    /// and no old values are kept. When more than `max_delta_records`
+    /// rectangles changed, `changed` is empty and `overflow_sheets` names the
+    /// sheets that changed. `result.computed_vertices` counts the formulas
+    /// this call computed: after an edit it is the edit's dependents, not the
+    /// workbook.
+    ///
+    /// Available on every workbook. On a workbook opened with
+    /// `Workbook.open_preserving` it is a full pass, like `evaluate_all()`.
+    /// Unlike `evaluate_all()` it does not observe `cancel()`: a pending
+    /// request stays pending for the next `evaluate_all()`.
+    ///
+    /// Example:
+    /// ```python
+    ///     wb.evaluate_all()
+    ///     wb.set_value("Sheet1", 1, 1, 5)
+    ///     delta = wb.evaluate_all_with_delta()
+    ///     for sheet, r0, c0, r1, c1 in delta.changed:
+    ///         ...
+    /// ```
+    #[pyo3(signature = (*, max_delta_records=1024))]
+    pub fn evaluate_all_with_delta(
+        &self,
+        py: Python<'_>,
+        max_delta_records: usize,
+    ) -> PyResult<crate::recalc::PyEvaluationDelta> {
+        py.detach(|| {
+            let mut wb = self.write_inner_detached()?;
+            let (evaluated, delta) = wb.evaluate_all_with_target_delta()?;
+            Ok(crate::recalc::PyEvaluationDelta::from_engine(
+                &wb,
+                evaluated,
+                delta,
+                max_delta_records,
+            ))
+        })
+        .map_err(workbook_error_to_pyerr)
+    }
+
     /// Telemetry from runtime SCC / iterative-calculation evaluation during
     /// the most recent evaluation request (RFC #113, spec §10).
     ///
@@ -1376,6 +1672,11 @@ impl PyWorkbook {
     }
 
     /// Choose temporal output as native Python datetime values (default) or floats.
+    ///
+    /// A workbook opened with `Workbook.open_preserving` reads dates and times
+    /// as serial numbers (what an XLSX cache stores): `"native"` raises there
+    /// and changes nothing, while `"serial"` is accepted and keeps the source
+    /// attached.
     pub fn set_temporal_egress(&self, policy: &str) -> PyResult<()> {
         let policy = match policy.to_ascii_lowercase().as_str() {
             "native" => formualizer::eval::engine::TemporalEgress::Native,
@@ -1386,8 +1687,9 @@ impl PyWorkbook {
                 ));
             }
         };
-        self.write_inner()?.engine_mut().set_temporal_egress(policy);
-        Ok(())
+        self.write_inner()?
+            .set_temporal_egress(policy)
+            .map_err(workbook_error_to_pyerr)
     }
 
     pub fn get_value(
@@ -1662,6 +1964,166 @@ impl PyWorkbook {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()));
         wb.end_action();
         res?;
+        Ok(())
+    }
+
+    /// Whether the source package of `Workbook.open_preserving` is attached:
+    /// a `save_preserving()` will be possible after a full `evaluate_all()`.
+    /// False on any other workbook and once a call released the source.
+    #[getter]
+    pub fn has_preserving_sink(&self) -> PyResult<bool> {
+        Ok(self.read_inner()?.has_preserving_sink())
+    }
+
+    /// Where the workbook stands with respect to a source-preserving save.
+    ///
+    /// Returns a dict:
+    ///
+    /// - `state`: `"none"` (no source attached), `"ingested"` (opened, no
+    ///   pass yet), `"clean"` (a full pass stands; a save is possible),
+    ///   `"dirty"` (edited or partially evaluated since), `"invalidated"`
+    ///   (a call released the source) or `"poisoned"`.
+    /// - `pass`: the number of completed full passes.
+    /// - `edits`: the number of cells that differ from the source.
+    /// - `save_blocked_by`: why `save_preserving()` would raise now, or
+    ///   `None` when it would not.
+    /// - `last_pass`: `None`, or a dict with `pass`, `computed_vertices`,
+    ///   `cycle_errors`, `elapsed_ms`, `volatile_recomputed` (the pass
+    ///   recomputed `RAND`-like formulas, so their values differ from the
+    ///   pass before) and `clock_now_utc` (what `NOW()` observed).
+    pub fn preservation_status(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        use formualizer::workbook::PreservationState;
+        let status = self.read_inner()?.preservation_status();
+        let out = PyDict::new(py);
+        out.set_item(
+            "state",
+            match status.state {
+                PreservationState::None => "none",
+                PreservationState::Ingested => "ingested",
+                PreservationState::Clean => "clean",
+                PreservationState::Dirty => "dirty",
+                PreservationState::Poisoned => "poisoned",
+                PreservationState::Invalidated => "invalidated",
+                _ => "unknown",
+            },
+        )?;
+        out.set_item("pass", status.pass)?;
+        out.set_item("edits", status.edits)?;
+        out.set_item("save_blocked_by", status.save_blocked_by)?;
+        let last_pass = match status.last_pass {
+            Some(report) => {
+                let last = PyDict::new(py);
+                last.set_item("pass", report.pass)?;
+                last.set_item("computed_vertices", report.computed_vertices)?;
+                last.set_item("cycle_errors", report.cycle_errors)?;
+                last.set_item("elapsed_ms", report.elapsed.as_secs_f64() * 1000.0)?;
+                last.set_item("volatile_recomputed", report.volatile_recomputed)?;
+                last.set_item("clock_now_utc", report.clock_now_utc)?;
+                Some(last)
+            }
+            None => None,
+        };
+        out.set_item("last_pass", last_pass)?;
+        Ok(out.unbind())
+    }
+
+    /// Edit cells of a workbook opened with `Workbook.open_preserving`, all
+    /// or none.
+    ///
+    /// `edits` is an iterable whose entries are either
+    ///
+    /// - `(sheet, row, col, value)`, with 1-based `row` and `col` and a value
+    ///   as `set_value` takes it (`None` clears the cell, dates and times are
+    ///   written as serial numbers), or
+    /// - a dict with `sheet`, `row`, `col` and exactly one of `value` and
+    ///   `formula`. Formula edits are not available yet and are refused.
+    ///
+    /// Every edit is checked against the source before anything changes: one
+    /// refused edit raises `RuntimeError` and leaves the workbook as it was.
+    /// An edit that gives a cell the value the source already has is not
+    /// recorded. `set_value` and the bulk setters go through the same check.
+    ///
+    /// Example:
+    /// ```python
+    ///     wb.apply_preserving_edits([
+    ///         ("BS", 41, 4, 0.01),
+    ///         {"sheet": "Notes", "row": 3, "col": 1, "value": "Note 1"},
+    ///     ])
+    /// ```
+    pub fn apply_preserving_edits(&self, py: Python<'_>, edits: &Bound<'_, PyAny>) -> PyResult<()> {
+        let date_system = self.read_inner()?.engine().config.date_system;
+        let edits = edits
+            .try_iter()?
+            .map(|item| preserving_edit(&item?, date_system))
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(move || self.write_inner_detached()?.apply_preserving_edits(&edits))
+            .map_err(|error| preserving_error_to_pyerr(None, error))
+    }
+
+    /// Undo every edit of one cell: it gets back the value or formula it had
+    /// when the workbook was opened, and a save writes the source cell again.
+    /// Returns whether the cell had been edited. This is the undo of a
+    /// source-preserving workbook; `undo()` raises there.
+    pub fn revert_preserving_cell(&self, sheet: &str, row: u32, col: u32) -> PyResult<bool> {
+        validate_cell_coords(row, col)?;
+        self.write_inner()?
+            .revert_preserving_cell(sheet, row, col)
+            .map_err(|error| preserving_error_to_pyerr(None, error))
+    }
+
+    /// Write the workbook to `path` as its source package with the edited
+    /// cells and the last full pass's formula caches written into it.
+    ///
+    /// Needs a completed `evaluate_all()` with nothing changed since
+    /// (`preservation_status()["state"] == "clean"`); it never evaluates, and
+    /// raises `RuntimeError` with the reason otherwise. The file is replaced
+    /// atomically: a failure leaves no partial output, and a symlink
+    /// destination is refused. Returns the same dict as
+    /// `recalculate_xlsx_file`.
+    pub fn save_preserving(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<PyObject> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (py, path);
+            Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "save_preserving is unavailable in the Pyodide build; write to_preserved_xlsx_bytes()[\"bytes\"]",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.preserved_result(py, "save_preserving", move |wb| wb.save_preserving(&path))
+        }
+    }
+
+    /// `save_preserving` in memory: the result dict's `bytes` holds the
+    /// package. Calling it again in the same state gives the same bytes.
+    pub fn to_preserved_xlsx_bytes(&self, py: Python<'_>) -> PyResult<PyObject> {
+        self.preserved_result(py, "to_preserved_xlsx_bytes", |wb| {
+            wb.to_preserved_xlsx_bytes()
+        })
+    }
+
+    /// Release the source package and everything kept for a
+    /// source-preserving save. Nothing is written. Returns whether a source
+    /// was attached. The workbook keeps its values and stays readable;
+    /// `save_preserving()` raises afterwards.
+    pub fn close_preserving(&self) -> PyResult<bool> {
+        Ok(self.write_inner()?.detach_preserving())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Release the source package as `close_preserving()` does. Nothing is
+    /// saved and an exception raised in the block propagates. The release
+    /// does not wait for `Sheet` handles or sessions that share the workbook.
+    fn __exit__(
+        &self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.close_preserving()?;
         Ok(())
     }
 
@@ -2066,6 +2528,31 @@ impl PyWorkbook {
                 generation,
             })
         })
+    }
+
+    /// Materialize a source-preserving result under the read lock with the
+    /// GIL released, and report it as the one-shot recalculation does.
+    fn preserved_result(
+        &self,
+        py: Python<'_>,
+        action: &str,
+        materialize: impl FnOnce(
+            &formualizer::workbook::Workbook,
+        ) -> Result<
+            formualizer::workbook::XlsxRecalculateResult,
+            formualizer::workbook::IoError,
+        > + Send,
+    ) -> PyResult<PyObject> {
+        self.check_reentrancy()?;
+        let (result, config) = py
+            .detach(|| {
+                let wb = self.inner.read().map_err(|e| lock_error_to_io(&e))?;
+                // The engine's configuration is what the passes ran under:
+                // its seed and clock mode are what replays this result.
+                Ok((materialize(&wb)?, wb.engine().config.clone()))
+            })
+            .map_err(|error| preserving_error_to_pyerr(Some(action), error))?;
+        crate::xlsx_result_to_py(py, result, &config)
     }
 
     fn from_inner_workbook(inner: formualizer::workbook::Workbook) -> Self {

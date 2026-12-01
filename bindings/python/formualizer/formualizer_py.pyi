@@ -4,6 +4,8 @@
 import builtins
 import datetime
 import enum
+import os
+import pathlib
 import typing
 __all__ = [
     "ASTNode",
@@ -16,6 +18,7 @@ __all__ = [
     "Dependent",
     "DependentsReport",
     "EvaluationConfig",
+    "EvaluationDelta",
     "EvaluationPlan",
     "ExcelError",
     "FormulaDialect",
@@ -558,6 +561,26 @@ class EvaluationConfig:
         Create a new evaluation configuration
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class EvaluationDelta:
+    r"""
+    What one full evaluation changed, as `Workbook.evaluate_all_with_delta`
+    returns it.
+    
+    `changed` holds coalesced `(sheet, r0, c0, r1, c1)` rectangles, 1-based
+    and inclusive, in the shape `StepReport.changed` and
+    `Workbook.pending_cells_in_rect` use. When the evaluation changed more
+    rectangles than `max_delta_records`, `changed` is empty and
+    `overflow_sheets` names the sheets that changed instead. `result` is the
+    evaluation's own count of computed formulas, cycle errors and elapsed time.
+    """
+    @property
+    def changed(self) -> builtins.list[tuple[builtins.str, builtins.int, builtins.int, builtins.int, builtins.int]]: ...
+    @property
+    def overflow_sheets(self) -> builtins.list[builtins.str]: ...
+    @property
+    def result(self) -> RecalcResult: ...
 
 @typing.final
 class EvaluationPlan:
@@ -1728,6 +1751,13 @@ class Workbook:
         r"""
         Whether `redo()` currently has an undone action/change to replay.
         """
+    @property
+    def has_preserving_sink(self) -> builtins.bool:
+        r"""
+        Whether the source package of `Workbook.open_preserving` is attached:
+        a `save_preserving()` will be possible after a full `evaluate_all()`.
+        False on any other workbook and once a call released the source.
+        """
     def inspect_cell(self, address: builtins.str, *, include_values: builtins.bool = True) -> CellSnapshotReport:
         r"""
         Inspect one cell without evaluating it. Raises `InspectionError`; inspect its `code` attribute for a stable category.
@@ -1809,6 +1839,59 @@ class Workbook:
             backend: Backend name. Defaults to `native` on all platforms. `calamine` is a compatibility alias.
             mode/config: Optional workbook configuration.
             load_limits: Optional native XLSX package limits; see `load_workbook`.
+        """
+    @classmethod
+    def open_preserving(cls, source: builtins.str | os.PathLike[builtins.str] | builtins.bytes | builtins.bytearray | builtins.memoryview, *, error_location_limit: typing.Optional[builtins.int] = None, rng_seed: typing.Optional[builtins.int] = None, deterministic_timestamp_utc: typing.Optional[datetime.datetime] = None, deterministic_timezone: typing.Optional[typing.Any] = None, external_links: builtins.str = 'cached', profile: builtins.str = 'strict', calculation: SourceCalculationPolicy | None = None, require_complete: builtins.bool = False, limits: SourceRecalculateLimits | None = None, physical_telemetry: builtins.bool = False) -> Workbook:
+        r"""
+        Class method: open an XLSX workbook for editing and recalculation that
+        keeps everything it does not touch.
+        
+        The workbook is used like any other: `evaluate_all()`, `get_value()`
+        and `set_value()`, for as many rounds as needed. `save_preserving(path)`
+        then writes the source package back with only the edited cells and the
+        recalculated formula caches changed; names, styles, hidden rows, merges,
+        page setup and every part the engine does not model are byte for byte
+        the source.
+        
+        Args:
+            source: A path (`str` or `os.PathLike`) or the XLSX bytes (`bytes`,
+                `bytearray` or `memoryview`; the workbook keeps its own copy).
+        
+        The keyword options are those of `recalculate_xlsx_file`, with the same
+        meanings and defaults, and the package is admitted as that function
+        admits it: a file it refuses raises `OSError` here. This is a stricter
+        reader than `Workbook.from_path`, and it evaluates formulas as Excel
+        stored them, so the two can compute different values for one file.
+        
+        While the source is attached (`has_preserving_sink`):
+        
+        - A cell write the source cannot take raises `RuntimeError` and changes
+          nothing: an array formula's cells, a shared formula's first cell, a
+          data table, a table's header or totals row, a merged cell other than
+          its top-left, a chartsheet, an error value, a formula.
+        - A call that changes anything else the package stores (sheets, names,
+          tables, row visibility) works as on any workbook and releases the
+          source; `preservation_status()` then reports why a save is refused.
+          `sheet(name)` creates a missing sheet, so a misspelt name does this.
+        - `undo()`, `redo()`, `recalc()`, `evaluate_async()` and
+          `begin_recalc()` raise.
+        - Dates and times read as serial numbers, `set_temporal_egress("native")`
+          raises, and `NOW()`/`TODAY()` observe one instant in every pass.
+        
+        The workbook holds the source package and its expanded worksheets until
+        `close_preserving()` or the end of a `with` block, which never writes
+        anything; afterwards it is an ordinary readable workbook.
+        
+        Example:
+        ```python
+            import formualizer as fz
+        
+            with fz.Workbook.open_preserving("in.xlsx", profile="workbook") as wb:
+                wb.evaluate_all()
+                wb.set_value("BS", 41, 4, wb.get_value("BS", 40, 4))
+                changed = wb.evaluate_all_with_delta().changed
+                wb.save_preserving("out.xlsx")
+        ```
         """
     def to_xlsx_bytes(self, backend: typing.Optional[builtins.str] = None) -> bytes:
         r"""
@@ -2026,6 +2109,34 @@ class Workbook:
         Conservative pending rectangles; coordinates are 1-based inclusive.
         """
     def evaluate_all(self) -> None: ...
+    def evaluate_all_with_delta(self, *, max_delta_records: builtins.int = 1024) -> EvaluationDelta:
+        r"""
+        Evaluate everything that is pending, as `evaluate_all()` does, and
+        return what changed.
+        
+        The result's `changed` is a list of coalesced `(sheet, r0, c0, r1, c1)`
+        rectangles, 1-based and inclusive, in the shape
+        `pending_cells_in_rect` and `StepReport.changed` use; no per-cell list
+        and no old values are kept. When more than `max_delta_records`
+        rectangles changed, `changed` is empty and `overflow_sheets` names the
+        sheets that changed. `result.computed_vertices` counts the formulas
+        this call computed: after an edit it is the edit's dependents, not the
+        workbook.
+        
+        Available on every workbook. On a workbook opened with
+        `Workbook.open_preserving` it is a full pass, like `evaluate_all()`.
+        Unlike `evaluate_all()` it does not observe `cancel()`: a pending
+        request stays pending for the next `evaluate_all()`.
+        
+        Example:
+        ```python
+            wb.evaluate_all()
+            wb.set_value("Sheet1", 1, 1, 5)
+            delta = wb.evaluate_all_with_delta()
+            for sheet, r0, c0, r1, c1 in delta.changed:
+                ...
+        ```
+        """
     def last_cycle_telemetry(self) -> CycleTelemetry:
         r"""
         Telemetry from runtime SCC / iterative-calculation evaluation during
@@ -2106,6 +2217,11 @@ class Workbook:
     def set_temporal_egress(self, policy: builtins.str) -> None:
         r"""
         Choose temporal output as native Python datetime values (default) or floats.
+        
+        A workbook opened with `Workbook.open_preserving` reads dates and times
+        as serial numbers (what an XLSX cache stores): `"native"` raises there
+        and changes nothing, while `"serial"` is accepted and keeps the source
+        attached.
         """
     def get_value(self, sheet: builtins.str, row: builtins.int, col: builtins.int) -> typing.Optional[typing.Any]: ...
     def get_formula(self, sheet: builtins.str, row: builtins.int, col: builtins.int) -> typing.Optional[builtins.str]: ...
@@ -2188,6 +2304,89 @@ class Workbook:
         Deprecated alias for [`Workbook.set_values`].
         """
     def set_formulas_batch(self, sheet: builtins.str, start_row: builtins.int, start_col: builtins.int, formulas: list) -> None: ...
+    def preservation_status(self) -> PreservationStatus:
+        r"""
+        Where the workbook stands with respect to a source-preserving save.
+        
+        Returns a dict:
+        
+        - `state`: `"none"` (no source attached), `"ingested"` (opened, no
+          pass yet), `"clean"` (a full pass stands; a save is possible),
+          `"dirty"` (edited or partially evaluated since), `"invalidated"`
+          (a call released the source) or `"poisoned"`.
+        - `pass`: the number of completed full passes.
+        - `edits`: the number of cells that differ from the source.
+        - `save_blocked_by`: why `save_preserving()` would raise now, or
+          `None` when it would not.
+        - `last_pass`: `None`, or a dict with `pass`, `computed_vertices`,
+          `cycle_errors`, `elapsed_ms`, `volatile_recomputed` (the pass
+          recomputed `RAND`-like formulas, so their values differ from the
+          pass before) and `clock_now_utc` (what `NOW()` observed).
+        """
+    def apply_preserving_edits(self, edits: typing.Iterable[tuple[builtins.str, builtins.int, builtins.int, typing.Any] | builtins.list[typing.Any] | builtins.dict[builtins.str, typing.Any]]) -> None:
+        r"""
+        Edit cells of a workbook opened with `Workbook.open_preserving`, all
+        or none.
+        
+        `edits` is an iterable whose entries are either
+        
+        - `(sheet, row, col, value)`, with 1-based `row` and `col` and a value
+          as `set_value` takes it (`None` clears the cell, dates and times are
+          written as serial numbers), or
+        - a dict with `sheet`, `row`, `col` and exactly one of `value` and
+          `formula`. Formula edits are not available yet and are refused.
+        
+        Every edit is checked against the source before anything changes: one
+        refused edit raises `RuntimeError` and leaves the workbook as it was.
+        An edit that gives a cell the value the source already has is not
+        recorded. `set_value` and the bulk setters go through the same check.
+        
+        Example:
+        ```python
+            wb.apply_preserving_edits([
+                ("BS", 41, 4, 0.01),
+                {"sheet": "Notes", "row": 3, "col": 1, "value": "Note 1"},
+            ])
+        ```
+        """
+    def revert_preserving_cell(self, sheet: builtins.str, row: builtins.int, col: builtins.int) -> builtins.bool:
+        r"""
+        Undo every edit of one cell: it gets back the value or formula it had
+        when the workbook was opened, and a save writes the source cell again.
+        Returns whether the cell had been edited. This is the undo of a
+        source-preserving workbook; `undo()` raises there.
+        """
+    def save_preserving(self, path: builtins.str | os.PathLike | pathlib.Path) -> SourceRecalculateResult:
+        r"""
+        Write the workbook to `path` as its source package with the edited
+        cells and the last full pass's formula caches written into it.
+        
+        Needs a completed `evaluate_all()` with nothing changed since
+        (`preservation_status()["state"] == "clean"`); it never evaluates, and
+        raises `RuntimeError` with the reason otherwise. The file is replaced
+        atomically: a failure leaves no partial output, and a symlink
+        destination is refused. Returns the same dict as
+        `recalculate_xlsx_file`.
+        """
+    def to_preserved_xlsx_bytes(self) -> SourceRecalculateResult:
+        r"""
+        `save_preserving` in memory: the result dict's `bytes` holds the
+        package. Calling it again in the same state gives the same bytes.
+        """
+    def close_preserving(self) -> builtins.bool:
+        r"""
+        Release the source package and everything kept for a
+        source-preserving save. Nothing is written. Returns whether a source
+        was attached. The workbook keeps its values and stays readable;
+        `save_preserving()` raises afterwards.
+        """
+    def __enter__(self) -> Workbook: ...
+    def __exit__(self, _exc_type: typing.Any, _exc: typing.Any, _traceback: typing.Any) -> None:
+        r"""
+        Release the source package as `close_preserving()` does. Nothing is
+        saved and an exception raised in the block propagates. The release
+        does not wait for `Sheet` handles or sessions that share the workbook.
+        """
     def __getitem__(self, name: builtins.str, /) -> Sheet:
         r"""
         Indexing to get a Sheet view (compatibility)
@@ -2633,4 +2832,4 @@ if typing.TYPE_CHECKING:
         NameResolutionKind.Cell, NameResolutionKind.Range, NameResolutionKind.Literal, NameResolutionKind.Formula, NameResolutionKind.Unresolved, NameResolutionKind.Unknown,
         TraceLinkKindType.Formula, TraceLinkKindType.SpillAnchor, TraceLinkKindType.SpillReader, TraceLinkKindType.Unknown,
     )
-from ._source_types import SourceCalculationPolicy, SourceRecalculateLimits, SourceRecalculateResult
+from ._source_types import PreservationStatus, SourceCalculationPolicy, SourceRecalculateLimits, SourceRecalculateResult

@@ -201,7 +201,7 @@ if typing.TYPE_CHECKING:
     // The runtime records live in Python, while native functions transport the
     // shared Rust DTOs. Keep generated signatures precise without inventing
     // native runtime exports for these typing-only declarations.
-    let source_imports = "from ._source_types import SourceCalculationPolicy, SourceRecalculateLimits, SourceRecalculateResult\n";
+    let source_imports = "from ._source_types import PreservationStatus, SourceCalculationPolicy, SourceRecalculateLimits, SourceRecalculateResult\n";
     contents.push_str(source_imports);
     // Python's iterator protocol raises StopIteration rather than returning
     // None; PyO3 uses Option only to encode that boundary in Rust.
@@ -212,10 +212,15 @@ if typing.TYPE_CHECKING:
     let lines: Vec<String> = contents
         .lines()
         .map(|line| {
+            let method = line.trim_start();
             if line.starts_with("def recalculate_xlsx_bytes(")
                 || line.starts_with("def recalculate_xlsx_file(")
+                || method.starts_with("def open_preserving(")
             {
-                let mut line = line.to_owned();
+                let mut line = line.replace(
+                    "source: typing.Any,",
+                    "source: builtins.str | os.PathLike[builtins.str] | builtins.bytes | builtins.bytearray | builtins.memoryview,",
+                );
                 for (name, shape) in [
                     ("calculation", "SourceCalculationPolicy"),
                     ("limits", "SourceRecalculateLimits"),
@@ -248,6 +253,20 @@ if typing.TYPE_CHECKING:
                     "-> typing.Any:",
                     "-> typing.Coroutine[typing.Any, typing.Any, RecalcResult | None]:",
                 )
+            } else if method.starts_with("def save_preserving(")
+                || method.starts_with("def to_preserved_xlsx_bytes(")
+            {
+                assert!(line.contains("-> typing.Any:"), "preserving result");
+                line.replace("-> typing.Any:", "-> SourceRecalculateResult:")
+            } else if method.starts_with("def preservation_status(") {
+                assert!(line.contains("-> dict:"), "preservation status");
+                line.replace("-> dict:", "-> PreservationStatus:")
+            } else if method.starts_with("def apply_preserving_edits(") {
+                assert!(line.contains("edits: typing.Any"), "preserving edits");
+                line.replace(
+                    "edits: typing.Any",
+                    "edits: typing.Iterable[tuple[builtins.str, builtins.int, builtins.int, typing.Any] | builtins.list[typing.Any] | builtins.dict[builtins.str, typing.Any]]",
+                )
             } else if line.trim_start().starts_with("def recalc(") {
                 line.replace(
                     "on_step: typing.Optional[typing.Any]",
@@ -260,7 +279,7 @@ if typing.TYPE_CHECKING:
         .collect();
     contents = lines.join("\n") + "\n";
     public_all.insert_str(public_all.len() - 1,
-        "    \"SourceCalculationPolicy\",\n    \"SourceRecalculateLimits\",\n    \"SourceRecalculateResult\",\n    \"SourceOperationDiagnostics\",\n    \"SourceUnavailableOperation\",\n    \"SourceDependencyEvidence\",\n");
+        "    \"SourceCalculationPolicy\",\n    \"SourceRecalculateLimits\",\n    \"SourceRecalculateResult\",\n    \"SourceOperationDiagnostics\",\n    \"SourceUnavailableOperation\",\n    \"SourceDependencyEvidence\",\n    \"PreservationStatus\",\n");
     fs::write(&private_stub_path, contents)?;
     fs::write(
         &public_stub_path,
