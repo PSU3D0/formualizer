@@ -34,7 +34,10 @@ mod retained_tests {
         let parsed = native
             .scan_sheet_produced(
                 &native.sheets[0],
-                &limits,
+                ScanLimits {
+                    limits: &limits,
+                    text_bytes_before: 0,
+                },
                 DateSystem::Excel1900,
                 false,
                 Some(&mut emit),
@@ -68,7 +71,10 @@ mod retained_tests {
             let parsed = native
                 .scan_sheet_produced(
                     &sheet,
-                    &limits,
+                    ScanLimits {
+                        limits: &limits,
+                        text_bytes_before: 0,
+                    },
                     DateSystem::Excel1900,
                     false,
                     Some(&mut emit),
@@ -106,7 +112,10 @@ mod retained_tests {
             let parsed = native
                 .scan_sheet_produced(
                     &sheet,
-                    &limits,
+                    ScanLimits {
+                        limits: &limits,
+                        text_bytes_before: 0,
+                    },
                     DateSystem::Excel1900,
                     false,
                     Some(&mut emit),
@@ -653,12 +662,18 @@ impl NativeXlsxAdapter {
     fn prepare_external(&mut self) -> Result<Arc<crate::CachedExternalLinkValues>, IoError> {
         self.budget.check()?;
         let mut formulas = Vec::new();
+        let limits = Default::default();
         for sheet in &self.sheets {
             // External-link admission records original source formulas, not
             // the evaluation text later used by engine staging.
+            // Only the formulas are kept; each sheet's values are dropped
+            // before the next is scanned, so each has the whole text budget.
             let parsed = self.scan_sheet_produced(
                 sheet,
-                &Default::default(),
+                ScanLimits {
+                    limits: &limits,
+                    text_bytes_before: 0,
+                },
                 DateSystem::Excel1900,
                 false,
                 None,
@@ -716,7 +731,23 @@ impl NativeXlsxAdapter {
             return Ok(reader);
         }
         if sheet.reader_parsed.get().is_none() {
-            let parsed = self.scan_sheet(sheet, &Default::default(), self.date_system, true)?;
+            // Reader values are kept per sheet, so the text budget is shared
+            // with the sheets already read.
+            let text_bytes_before = self
+                .sheets
+                .iter()
+                .filter_map(|sheet| sheet.reader_parsed.get())
+                .map(ParsedSheet::text_bytes)
+                .fold(0u64, u64::saturating_add);
+            let parsed = self.scan_sheet(
+                sheet,
+                ScanLimits {
+                    limits: &Default::default(),
+                    text_bytes_before,
+                },
+                self.date_system,
+                true,
+            )?;
             let _ = sheet.reader_parsed.set(parsed);
         }
         let parsed = sheet
@@ -825,7 +856,7 @@ impl NativeXlsxAdapter {
     fn scan_sheet(
         &self,
         sheet: &SheetSource,
-        limits: &formualizer_eval::engine::WorkbookLoadLimits,
+        limits: ScanLimits<'_>,
         date_system: DateSystem,
         retain_reader_values: bool,
     ) -> Result<ParsedSheet, IoError> {
@@ -841,12 +872,16 @@ impl NativeXlsxAdapter {
     fn scan_sheet_produced<'a>(
         &'a self,
         sheet: &'a SheetSource,
-        limits: &'a formualizer_eval::engine::WorkbookLoadLimits,
+        limits: ScanLimits<'a>,
         date_system: DateSystem,
         retain_reader_values: bool,
         emit: Option<&'a mut dyn FnMut(OwnedSpoolFormulaRecord) -> Result<(), IoError>>,
         lower_legacy: bool,
     ) -> Result<ParsedSheet, IoError> {
+        let ScanLimits {
+            limits,
+            text_bytes_before,
+        } = limits;
         let scan_timer = timing::Timer::start(self.debug_load);
         let mut xml = cells::CellXml::new(&sheet.data, &self.options);
         let dimensions = cells::header(&mut xml)?;
@@ -859,6 +894,7 @@ impl NativeXlsxAdapter {
             chunk_rows: 32 * 1024,
             date_system,
             limits,
+            text_bytes_before,
         })?;
         let reader_values = if retain_reader_values {
             Some(ValueSink::new(Context {
@@ -870,6 +906,7 @@ impl NativeXlsxAdapter {
                 chunk_rows: 32 * 1024,
                 date_system,
                 limits,
+                text_bytes_before,
             })?)
         } else {
             None
@@ -1056,6 +1093,24 @@ struct ParsedSheet {
     value_error: Option<DeferredReadError>,
     formula_error: Option<DeferredReadError>,
     stream_error: Option<DeferredReadError>,
+}
+/// The engine's load limits for one sheet scan, with the cell text the sheets
+/// before it stored in the same load: `limits.max_text_bytes` is a workbook
+/// total.
+#[derive(Clone, Copy)]
+struct ScanLimits<'a> {
+    limits: &'a formualizer_eval::engine::WorkbookLoadLimits,
+    text_bytes_before: u64,
+}
+impl ParsedSheet {
+    /// Cell text this scan stored, as charged to the load's text budget.
+    fn text_bytes(&self) -> u64 {
+        self.values.text_bytes.saturating_add(
+            self.reader_values
+                .as_ref()
+                .map_or(0, |values| values.text_bytes),
+        )
+    }
 }
 struct LoadSink<'a> {
     lowerer: Option<crate::legacy_formula::Lowerer>,
@@ -1336,6 +1391,8 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
             let mut formulas_observed = 0;
             let mut formulas_handed = 0;
             let mut shared = 0;
+            // Cell text installed so far: the budget covers the workbook.
+            let mut text_bytes = 0u64;
             for index in 0..self.sheets.len() {
                 let sheet = &self.sheets[index];
                 let refused: HashSet<_> = self
@@ -1356,7 +1413,10 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     |emit| {
                         let mut parsed = self.scan_sheet_produced(
                             sheet,
-                            &limits,
+                            ScanLimits {
+                                limits: &limits,
+                                text_bytes_before: text_bytes,
+                            },
                             date_system,
                             false,
                             Some(emit),
@@ -1376,6 +1436,7 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     &refused,
                 )?;
                 let parsed = parsed_result.expect("producer completed");
+                text_bytes = text_bytes.saturating_add(parsed.text_bytes());
                 arrays.extend(
                     parsed
                         .arrays

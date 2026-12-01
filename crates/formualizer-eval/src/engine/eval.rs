@@ -15576,7 +15576,46 @@ where
         ))
     }
 
+    /// [`Self::get_range_values`] for a rectangle the caller did not choose
+    /// (a host API argument, a manifest, a model's tool call).
+    ///
+    /// The result is dense, `height x width` values whatever the sheet
+    /// holds, so the rectangle is charged against the same budget as an array
+    /// a formula materialises
+    /// (`evaluation_budgets.scratch.materialized_array_cells`, 2^24 cells by
+    /// default). A larger rectangle is refused with `#NUM!` before anything
+    /// is allocated: the whole grid, `A1:XFD1048576`, is 17 billion cells.
+    pub fn try_get_range_values(
+        &self,
+        sheet: &str,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+    ) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
+        let height = er.saturating_sub(sr).saturating_add(1) as usize;
+        let width = ec.saturating_sub(sc).saturating_add(1) as usize;
+        let budget = self
+            .config
+            .evaluation_budgets
+            .scratch
+            .materialized_array_cells
+            .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS);
+        if let Some(error) =
+            crate::engine::resource_ledger::materialized_cells_exceed(height, width, budget)
+        {
+            return Err(error.with_message(format!(
+                "range read of {height} x {width} cells exceeds the materialized-cell budget of {budget}"
+            )));
+        }
+        Ok(self.get_range_values(sheet, sr, sc, er, ec))
+    }
+
     /// Read a rectangular range through the temporal egress boundary.
+    ///
+    /// Allocates `height x width` values without a limit. Use
+    /// [`Self::try_get_range_values`] when the rectangle is not the caller's
+    /// own.
     pub fn get_range_values(
         &self,
         sheet: &str,

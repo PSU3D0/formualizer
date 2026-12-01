@@ -218,10 +218,28 @@ pub fn formualizer_workbook::backends::csv::CsvAdapter::write_to<W: core::io::wr
 impl<R> formualizer_eval::engine::ingest::EngineLoadStream<R> for formualizer_workbook::backends::csv::CsvAdapter where R: formualizer_eval::traits::EvaluationContext
 pub type formualizer_workbook::backends::csv::CsvAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::backends::csv::CsvAdapter::stream_into_engine(&mut self, &mut formualizer_eval::engine::eval::Engine<R>) -> core::result::Result<(), Self::Error>
+pub struct formualizer_workbook::backends::csv::CsvReadLimits
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_cells: u64
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_columns: u32
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_field_bytes: usize
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_input_bytes: u64
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_rows: u32
+pub formualizer_workbook::backends::csv::CsvReadLimits::max_text_bytes: u64
+impl core::clone::Clone for formualizer_workbook::backends::csv::CsvReadLimits
+pub fn formualizer_workbook::backends::csv::CsvReadLimits::clone(&self) -> formualizer_workbook::backends::csv::CsvReadLimits
+impl core::cmp::Eq for formualizer_workbook::backends::csv::CsvReadLimits
+impl core::cmp::PartialEq for formualizer_workbook::backends::csv::CsvReadLimits
+pub fn formualizer_workbook::backends::csv::CsvReadLimits::eq(&self, &formualizer_workbook::backends::csv::CsvReadLimits) -> bool
+impl core::default::Default for formualizer_workbook::backends::csv::CsvReadLimits
+pub fn formualizer_workbook::backends::csv::CsvReadLimits::default() -> Self
+impl core::fmt::Debug for formualizer_workbook::backends::csv::CsvReadLimits
+pub fn formualizer_workbook::backends::csv::CsvReadLimits::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_workbook::backends::csv::CsvReadLimits
 pub struct formualizer_workbook::backends::csv::CsvReadOptions
 pub formualizer_workbook::backends::csv::CsvReadOptions::delimiter: u8
 pub formualizer_workbook::backends::csv::CsvReadOptions::encoding: formualizer_workbook::backends::csv::CsvEncoding
 pub formualizer_workbook::backends::csv::CsvReadOptions::has_headers: bool
+pub formualizer_workbook::backends::csv::CsvReadOptions::limits: formualizer_workbook::backends::csv::CsvReadLimits
 pub formualizer_workbook::backends::csv::CsvReadOptions::trim: formualizer_workbook::backends::csv::CsvTrim
 pub formualizer_workbook::backends::csv::CsvReadOptions::type_inference: formualizer_workbook::backends::csv::CsvTypeInference
 impl core::clone::Clone for formualizer_workbook::backends::csv::CsvReadOptions
@@ -937,6 +955,7 @@ pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_input_by
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_operation_roots: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_operation_text_bytes: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_output_bytes: usize
+pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_text_bytes: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_worksheet_bytes: usize
 pub formualizer_workbook::cache_recalculate::XlsxRecalculateLimits::max_xml_depth: usize
 impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxRecalculateLimits
@@ -2284,6 +2303,7 @@ pub fn formualizer_workbook::workbook::Workbook::table_metadata(&self, &str) -> 
 pub fn formualizer_workbook::workbook::Workbook::tables(&self) -> alloc::vec::Vec<formualizer_eval::engine::eval::TableMetadata>
 pub fn formualizer_workbook::workbook::Workbook::to_preserved_xlsx_bytes(&self) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::to_xlsx_bytes(&self) -> core::result::Result<alloc::vec::Vec<u8>, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::try_read_range(&self, &formualizer_common::range::RangeAddress) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::undo(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_wasm_module(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -2367,6 +2387,7 @@ pub fn formualizer_workbook::worksheet::WorksheetHandle::set_formula(&self, u32,
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_formulas(&self, u32, u32, &[alloc::vec::Vec<alloc::string::String>]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_value(&self, u32, u32, formualizer_common::value::LiteralValue) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_values(&self, u32, u32, &[alloc::vec::Vec<formualizer_common::value::LiteralValue>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::worksheet::WorksheetHandle::try_read_range(&self, &formualizer_common::range::RangeAddress) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::write_range(&self, alloc::collections::btree::map::BTreeMap<(u32, u32), formualizer_workbook::traits::CellData>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 impl core::clone::Clone for formualizer_workbook::worksheet::WorksheetHandle
 pub fn formualizer_workbook::worksheet::WorksheetHandle::clone(&self) -> formualizer_workbook::worksheet::WorksheetHandle
@@ -3834,6 +3855,7 @@ pub fn formualizer_workbook::workbook::Workbook::table_metadata(&self, &str) -> 
 pub fn formualizer_workbook::workbook::Workbook::tables(&self) -> alloc::vec::Vec<formualizer_eval::engine::eval::TableMetadata>
 pub fn formualizer_workbook::workbook::Workbook::to_preserved_xlsx_bytes(&self) -> core::result::Result<formualizer_workbook::cache_recalculate::XlsxRecalculateResult, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::to_xlsx_bytes(&self) -> core::result::Result<alloc::vec::Vec<u8>, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::workbook::Workbook::try_read_range(&self, &formualizer_common::range::RangeAddress) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::undo(&mut self) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::unregister_wasm_module(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
@@ -3888,6 +3910,7 @@ pub fn formualizer_workbook::worksheet::WorksheetHandle::set_formula(&self, u32,
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_formulas(&self, u32, u32, &[alloc::vec::Vec<alloc::string::String>]) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_value(&self, u32, u32, formualizer_common::value::LiteralValue) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::set_values(&self, u32, u32, &[alloc::vec::Vec<formualizer_common::value::LiteralValue>]) -> core::result::Result<formualizer_eval::engine::eval::bulk_write::WriteRangeReport, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::worksheet::WorksheetHandle::try_read_range(&self, &formualizer_common::range::RangeAddress) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::worksheet::WorksheetHandle::write_range(&self, alloc::collections::btree::map::BTreeMap<(u32, u32), formualizer_workbook::traits::CellData>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 impl core::clone::Clone for formualizer_workbook::worksheet::WorksheetHandle
 pub fn formualizer_workbook::worksheet::WorksheetHandle::clone(&self) -> formualizer_workbook::worksheet::WorksheetHandle
@@ -3958,6 +3981,7 @@ pub formualizer_workbook::XlsxRecalculateLimits::max_input_bytes: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_operation_roots: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_operation_text_bytes: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_output_bytes: usize
+pub formualizer_workbook::XlsxRecalculateLimits::max_text_bytes: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_worksheet_bytes: usize
 pub formualizer_workbook::XlsxRecalculateLimits::max_xml_depth: usize
 impl core::clone::Clone for formualizer_workbook::cache_recalculate::XlsxRecalculateLimits

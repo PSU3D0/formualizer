@@ -793,6 +793,12 @@ pub struct WorkbookLoadLimits {
     pub max_formula_spool_memory_bytes: u64,
     /// Whether formula replay data may use secure native temporary storage.
     pub formula_spool_disk_policy: FormulaSpoolDiskPolicy,
+    /// Most UTF-8 bytes of cell text one workbook load may store, summed over
+    /// every cell of every sheet. A shared string is charged once per cell
+    /// that refers to it, because that is how it is stored: a 51 KB XLSX with
+    /// one 1 MB string and 20,000 references to it is 20 GB of cell text.
+    /// Default 256 MiB.
+    pub max_text_bytes: u64,
 }
 
 impl Default for WorkbookLoadLimits {
@@ -814,6 +820,7 @@ impl Default for WorkbookLoadLimits {
             } else {
                 FormulaSpoolDiskPolicy::NativeSpill
             },
+            max_text_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -1339,6 +1346,10 @@ impl CyclePolicy {
     pub const EXCEL_DEFAULT_MAX_ITERATIONS: u32 = 100;
     /// Excel's default maximum-change threshold.
     pub const EXCEL_DEFAULT_MAX_CHANGE: f64 = 0.001;
+    /// The most iterations Excel accepts (File > Options > Formulas >
+    /// Maximum Iterations). Loaders clamp a workbook's own `iterateCount` to
+    /// it; a host that builds a [`CycleConfig`] itself is not limited.
+    pub const EXCEL_MAX_ITERATIONS: u32 = 32_767;
 
     /// `Iterate` with Excel's defaults (100 iterations, 0.001 max change).
     pub fn iterate_excel_defaults() -> Self {

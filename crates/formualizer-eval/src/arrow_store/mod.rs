@@ -1066,6 +1066,8 @@ pub struct IngestBuilder {
     lane_counts: Vec<LaneCounts>,
     // Text payload bytes the previous chunk used per column; sizes the next reserve.
     next_text_bytes: Vec<usize>,
+    // Most text bytes one column's chunk may hold. See `MAX_CHUNK_TEXT_BYTES`.
+    max_chunk_text_bytes: usize,
     // Builders were consumed by a chunk flush and must be re-created before the next row.
     needs_provision: bool,
 
@@ -1085,6 +1087,11 @@ struct LaneCounts {
 
 /// Initial lane capacity (rows) of a sheet's first ingest chunk.
 const FIRST_CHUNK_ROWS: usize = 1024;
+
+/// Most text bytes one column may hold in one chunk. A text lane is an Arrow
+/// `StringArray`, whose offsets are `i32`: its builder panics on the append
+/// that would pass 2 GiB, so the append is refused before it is made.
+const MAX_CHUNK_TEXT_BYTES: usize = i32::MAX as usize;
 
 impl IngestBuilder {
     pub fn new(
@@ -1125,6 +1132,7 @@ impl IngestBuilder {
             format_builders: (0..ncols).map(|_| Vec::with_capacity(cap)).collect(),
             lane_counts: vec![LaneCounts::default(); ncols],
             next_text_bytes: vec![0; ncols],
+            max_chunk_text_bytes: MAX_CHUNK_TEXT_BYTES,
             needs_provision: false,
             chunks,
             row_in_chunk: 0,
@@ -1132,12 +1140,46 @@ impl IngestBuilder {
         }
     }
 
+    /// Whether column `c`'s current chunk can take `len` more bytes of text.
+    #[inline]
+    fn text_fits(&self, c: usize, len: usize) -> bool {
+        self.text_builders[c]
+            .values_slice()
+            .len()
+            .saturating_add(len)
+            <= self.max_chunk_text_bytes
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn text_overflow_error(&self) -> ExcelError {
+        ExcelError::new(ExcelErrorKind::Value).with_message(format!(
+            "sheet {}: one column holds more than {} bytes of text within {} rows",
+            self.name, self.max_chunk_text_bytes, self.chunk_rows
+        ))
+    }
+
     /// Zero-allocation row append from typed cell tokens (no LiteralValue).
     /// Text borrows are copied into the internal StringBuilder.
+    ///
+    /// # Errors
+    ///
+    /// A column chunk holds at most 2 GiB of text (Arrow's `i32` offsets).
+    /// The row that would pass it is appended with that text left out, so the
+    /// lanes stay aligned, and the append returns `#VALUE!`. The same holds
+    /// for [`Self::append_row_cells_iter`] and [`Self::append_row`].
     pub fn append_row_cells<'a>(&mut self, row: &[CellIngest<'a>]) -> Result<(), ExcelError> {
         assert_eq!(row.len(), self.ncols, "row width mismatch");
         self.provision_if_needed();
+        let mut overflow = false;
         for (c, cell) in row.iter().enumerate() {
+            let cell = match cell {
+                CellIngest::Text(s) if !self.text_fits(c, s.len()) => {
+                    overflow = true;
+                    &CellIngest::Empty
+                }
+                cell => cell,
+            };
             self.format_builders[c].push(match cell {
                 CellIngest::DateSerial(serial) if serial.fract().abs() > f64::EPSILON => {
                     FormatId::DATETIME.0
@@ -1217,6 +1259,9 @@ impl IngestBuilder {
         if self.row_in_chunk >= self.chunk_rows {
             self.finish_chunk();
         }
+        if overflow {
+            return Err(self.text_overflow_error());
+        }
         Ok(())
     }
 
@@ -1228,7 +1273,15 @@ impl IngestBuilder {
     {
         assert_eq!(iter.len(), self.ncols, "row width mismatch");
         self.provision_if_needed();
+        let mut overflow = false;
         for (c, cell) in iter.enumerate() {
+            let cell = match cell {
+                CellIngest::Text(s) if !self.text_fits(c, s.len()) => {
+                    overflow = true;
+                    CellIngest::Empty
+                }
+                cell => cell,
+            };
             self.format_builders[c].push(match cell {
                 CellIngest::DateSerial(serial) if serial.fract().abs() > f64::EPSILON => {
                     FormatId::DATETIME.0
@@ -1308,6 +1361,9 @@ impl IngestBuilder {
         if self.row_in_chunk >= self.chunk_rows {
             self.finish_chunk();
         }
+        if overflow {
+            return Err(self.text_overflow_error());
+        }
         Ok(())
     }
 
@@ -1316,7 +1372,16 @@ impl IngestBuilder {
         assert_eq!(row.len(), self.ncols, "row width mismatch");
         self.provision_if_needed();
 
+        let mut overflow = false;
+        let empty = LiteralValue::Empty;
         for (c, v) in row.iter().enumerate() {
+            let v = match v {
+                LiteralValue::Text(s) if !self.text_fits(c, s.len()) => {
+                    overflow = true;
+                    &empty
+                }
+                v => v,
+            };
             self.format_builders[c].push(match v {
                 LiteralValue::Date(_) => FormatId::DATE.0,
                 LiteralValue::DateTime(_) => FormatId::DATETIME.0,
@@ -1434,6 +1499,9 @@ impl IngestBuilder {
             self.finish_chunk();
         }
 
+        if overflow {
+            return Err(self.text_overflow_error());
+        }
         Ok(())
     }
 
@@ -7049,6 +7117,52 @@ mod tests {
         ] {
             let row = run_phase4_probe_fixture(rows, fixture);
             println!("{}", serde_json::to_string(&row).unwrap());
+        }
+    }
+
+    #[test]
+    fn text_past_a_chunks_offset_range_is_refused_and_lanes_stay_aligned() {
+        // A text lane's offsets are i32: Arrow's builder panics on the append
+        // that passes 2 GiB in one column chunk. The limit is lowered here so
+        // the test does not have to allocate that much.
+        fn append(b: &mut IngestBuilder, mode: u8, text: &str, n: f64) -> Result<(), ExcelError> {
+            match mode {
+                0 => b.append_row(&[LiteralValue::Text(text.into()), LiteralValue::Number(n)]),
+                1 => b.append_row_cells(&[CellIngest::Text(text), CellIngest::Number(n)]),
+                _ => b.append_row_cells_iter(
+                    [CellIngest::Text(text), CellIngest::Number(n)].into_iter(),
+                ),
+            }
+        }
+        for mode in 0..3 {
+            let mut b = IngestBuilder::new("Sheet1", 2, 4, crate::engine::DateSystem::Excel1900);
+            b.max_chunk_text_bytes = 10;
+            append(&mut b, mode, "12345", 1.0).unwrap();
+            // Exactly at the limit is still admitted.
+            append(&mut b, mode, "12345", 2.0).unwrap();
+            let error = append(&mut b, mode, "x", 3.0).unwrap_err();
+            assert_eq!(error.kind, ExcelErrorKind::Value, "mode {mode}");
+            assert!(
+                error.message().is_some_and(|m| m.contains("Sheet1")),
+                "mode {mode}: {error:?}"
+            );
+            append(&mut b, mode, "", 4.0).unwrap();
+            // The limit is per chunk: the next chunk starts from zero.
+            append(&mut b, mode, "1234567890", 5.0).unwrap();
+            let sheet = b.finish();
+            assert_eq!(sheet.nrows, 5, "mode {mode}");
+            assert_eq!(
+                sheet.get_cell_value(1, 0),
+                LiteralValue::Text("12345".into())
+            );
+            // The refused text is left out; its row and the other lane are intact.
+            assert_eq!(sheet.get_cell_value(2, 0), LiteralValue::Empty);
+            assert_eq!(sheet.get_cell_value(2, 1), LiteralValue::Number(3.0));
+            assert_eq!(
+                sheet.get_cell_value(4, 0),
+                LiteralValue::Text("1234567890".into())
+            );
+            assert_eq!(sheet.get_cell_value(4, 1), LiteralValue::Number(5.0));
         }
     }
 

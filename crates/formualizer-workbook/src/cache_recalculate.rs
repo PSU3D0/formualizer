@@ -21,6 +21,12 @@ pub struct XlsxRecalculateLimits {
     pub max_cells: usize,
     /// Limits the width of the native per-column ingestion builders.
     pub max_columns: u32,
+    /// Most UTF-8 bytes of cell text the workbook's values may hold, summed
+    /// over every cell of every sheet. A shared string is charged once per
+    /// cell that refers to it, because that is how it is stored: the other
+    /// limits bound the string table and the cell count, not their product.
+    /// Default 256 MiB.
+    pub max_text_bytes: usize,
     /// Exact logical operation evidence roots and distinct owned text capacity.
     pub max_operation_roots: usize,
     pub max_operation_text_bytes: usize,
@@ -43,6 +49,7 @@ impl Default for XlsxRecalculateLimits {
             max_xml_depth: 128,
             max_cells: 8_000_000,
             max_columns: 256,
+            max_text_bytes: 256 << 20,
             max_operation_roots: 100_000,
             max_operation_text_bytes: 8 << 20,
             max_affected_work: 10_000_000,

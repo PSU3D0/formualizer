@@ -175,11 +175,25 @@ impl SourceCalculationPolicy {
                     "invalid source value; Excel default applied".into()
                 },
             })
+            .chain(
+                properties
+                    .filter(|properties| properties.iterate_count_clamped)
+                    .map(|_| SourceCalculationWarning {
+                        field: "iterateCount",
+                        message: format!(
+                            "source value exceeds Excel's maximum; clamped to {}",
+                            CyclePolicy::EXCEL_MAX_ITERATIONS
+                        ),
+                    }),
+            )
             .collect();
         let enabled_source = source.as_ref().filter(|s| s.iterate);
+        // The workbook's own count never exceeds Excel's maximum; a count the
+        // caller requests is the caller's to choose.
         let source_count = enabled_source
             .and_then(|s| s.iterate_count)
-            .filter(|v| *v > 0);
+            .filter(|v| *v > 0)
+            .map(|v| v.min(CyclePolicy::EXCEL_MAX_ITERATIONS));
         let source_delta = enabled_source
             .and_then(|s| s.iterate_delta)
             .filter(|v| v.is_finite() && *v >= 0.0);

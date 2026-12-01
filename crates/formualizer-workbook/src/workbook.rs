@@ -3949,8 +3949,28 @@ impl Workbook {
     }
 
     // Ranges
+    /// Read a rectangle of values as dense rows, empty cells included.
+    ///
+    /// The rectangle is charged against the engine's materialized-cell budget
+    /// (`evaluation_budgets.scratch.materialized_array_cells`, 2^24 cells by
+    /// default). A larger one is not read: the result is a single `#NUM!`
+    /// cell, where it used to be an allocation of the whole rectangle (the
+    /// full grid is 17 billion cells). [`Self::try_read_range`] reports the
+    /// same refusal as an error.
     pub fn read_range(&self, addr: &RangeAddress) -> Vec<Vec<LiteralValue>> {
-        self.engine.get_range_values(
+        self.read_range_bounded(addr)
+            .unwrap_or_else(|error| vec![vec![LiteralValue::Error(error)]])
+    }
+    /// [`Self::read_range`], with a rectangle over the materialized-cell
+    /// budget refused as [`IoError::Engine`] (`#NUM!`).
+    pub fn try_read_range(&self, addr: &RangeAddress) -> Result<Vec<Vec<LiteralValue>>, IoError> {
+        self.read_range_bounded(addr).map_err(IoError::Engine)
+    }
+    fn read_range_bounded(
+        &self,
+        addr: &RangeAddress,
+    ) -> Result<Vec<Vec<LiteralValue>>, formualizer_common::ExcelError> {
+        self.engine.try_get_range_values(
             &addr.sheet,
             addr.start_row,
             addr.start_col,

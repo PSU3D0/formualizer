@@ -85,6 +85,7 @@ fn load(data: &[u8], config: EvalConfig, native: bool) -> Engine<WBResolver> {
         chunk_rows: 16384,
         date_system: DateSystem::Excel1900,
         limits: &limits,
+        text_bytes_before: 0,
     })
     .unwrap();
     sheet::scanner::scan_emitting(
