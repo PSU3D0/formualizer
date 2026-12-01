@@ -2,7 +2,8 @@
 
 use crate::guard::{catch_ffi, catch_unwind_silent};
 use crate::{
-    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, fz_buffer, fz_encoding_format, fz_status, validate_cffi_range,
+    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, Encoding, checked_bool, fz_buffer, fz_encoding_format,
+    fz_status, validate_cffi_range,
 };
 
 use formualizer_common::{LiteralValue, RangeAddress};
@@ -125,28 +126,22 @@ fn formula_block_dimensions(rows: &[Vec<String>]) -> (usize, usize) {
 fn decode_payload<T: DeserializeOwned>(
     payload: *const u8,
     len: usize,
-    format: fz_encoding_format,
+    format: Encoding,
 ) -> Result<T, String> {
     if payload.is_null() || len == 0 {
         return Err("empty payload".to_string());
     }
     let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
     match format {
-        fz_encoding_format::FZ_ENCODING_JSON => {
-            serde_json::from_slice(bytes).map_err(|e| e.to_string())
-        }
-        fz_encoding_format::FZ_ENCODING_CBOR => {
-            ciborium::from_reader(bytes).map_err(|e| e.to_string())
-        }
+        Encoding::Json => serde_json::from_slice(bytes).map_err(|e| e.to_string()),
+        Encoding::Cbor => ciborium::from_reader(bytes).map_err(|e| e.to_string()),
     }
 }
 
-fn encode_payload<T: Serialize>(value: &T, format: fz_encoding_format) -> Result<Vec<u8>, String> {
+fn encode_payload<T: Serialize>(value: &T, format: Encoding) -> Result<Vec<u8>, String> {
     match format {
-        fz_encoding_format::FZ_ENCODING_JSON => {
-            serde_json::to_vec(value).map_err(|e| e.to_string())
-        }
-        fz_encoding_format::FZ_ENCODING_CBOR => {
+        Encoding::Json => serde_json::to_vec(value).map_err(|e| e.to_string()),
+        Encoding::Cbor => {
             let mut buf = Vec::new();
             ciborium::into_writer(value, &mut buf)
                 .map_err(|e| e.to_string())
@@ -177,16 +172,17 @@ pub unsafe extern "C" fn fz_workbook_open_xlsx(
     path: *const c_char,
     status: *mut fz_status,
 ) -> fz_workbook_h {
-    unsafe { fz_workbook_open_xlsx_with_span_evaluation(path, false, status) }
+    unsafe { fz_workbook_open_xlsx_with_span_evaluation(path, 0, status) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fz_workbook_open_xlsx_with_span_evaluation(
     path: *const c_char,
-    span_evaluation: bool,
+    span_evaluation: u8,
     status: *mut fz_status,
 ) -> fz_workbook_h {
     catch_ffi(status, fz_workbook_h(ptr::null_mut()), || {
+        let span_evaluation = checked_bool(span_evaluation, "span_evaluation")?;
         if path.is_null() {
             return Err("invalid arguments".to_string());
         }
@@ -243,6 +239,7 @@ pub unsafe extern "C" fn fz_workbook_set_cell_value(
     status: *mut fz_status,
 ) {
     catch_ffi(status, (), || {
+        let format = format.checked()?;
         if sheet.is_null() || value_payload.is_null() {
             return Err("invalid arguments".to_string());
         }
@@ -251,12 +248,8 @@ pub unsafe extern "C" fn fz_workbook_set_cell_value(
         let sheet_str = unsafe { CStr::from_ptr(sheet).to_string_lossy() };
         let payload = unsafe { std::slice::from_raw_parts(value_payload, len) };
         let value: LiteralValue = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::from_slice(payload).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
-                ciborium::from_reader(payload).map_err(|e| e.to_string())?
-            }
+            Encoding::Json => serde_json::from_slice(payload).map_err(|e| e.to_string())?,
+            Encoding::Cbor => ciborium::from_reader(payload).map_err(|e| e.to_string())?,
         };
         opaque
             .write()?
@@ -322,6 +315,7 @@ pub unsafe extern "C" fn fz_workbook_get_cell_value(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if sheet.is_null() {
             return Err("invalid arguments".to_string());
         }
@@ -344,6 +338,7 @@ pub unsafe extern "C" fn fz_workbook_evaluate_all(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         let opaque = opaque_ref(wb)?;
         let mut wb_lock = opaque.write()?;
         wb_lock.prepare_graph_all().map_err(|e| e.to_string())?;
@@ -366,6 +361,7 @@ pub unsafe extern "C" fn fz_workbook_evaluate_cells(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if targets_payload.is_null() || len == 0 {
             return Err("invalid arguments".to_string());
         }
@@ -405,6 +401,7 @@ pub unsafe extern "C" fn fz_workbook_sheet_names(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         let opaque = opaque_ref(wb)?;
         let names = opaque.read()?.sheet_names();
         Ok(fz_buffer::from_vec(encode_payload(&names, format)?))
@@ -439,6 +436,7 @@ pub unsafe extern "C" fn fz_workbook_sheet_dimensions(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if name.is_null() {
             return Err("invalid arguments".to_string());
         }
@@ -502,6 +500,7 @@ pub unsafe extern "C" fn fz_workbook_read_range(
     status: *mut fz_status,
 ) -> fz_buffer {
     catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         let opaque = opaque_ref(wb)?;
         let addr: RangeAddress = decode_payload(range_payload, len, format)?;
         validate_cffi_range(&addr)?;
@@ -522,6 +521,7 @@ pub unsafe extern "C" fn fz_workbook_set_values(
     status: *mut fz_status,
 ) {
     catch_ffi(status, (), || {
+        let format = format.checked()?;
         if sheet.is_null() || values_payload.is_null() {
             return Err("invalid arguments".to_string());
         }
@@ -549,6 +549,7 @@ pub unsafe extern "C" fn fz_workbook_set_formulas(
     status: *mut fz_status,
 ) {
     catch_ffi(status, (), || {
+        let format = format.checked()?;
         if sheet.is_null() || formulas_payload.is_null() {
             return Err("invalid arguments".to_string());
         }
