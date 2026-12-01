@@ -2,9 +2,9 @@
 //! (RFC #112/#113, spec §6 type rules).
 //!
 //! Text never "converges" while it keeps changing (exact-equality rule), so
-//! string-growth cycles always run to the cap — including on every later
-//! recalc (perf note for the report: O(cap² · seed) bytes copied per recalc
-//! for a self-concat with a long seed).
+//! string-growth cycles run to the cap — including on every later recalc —
+//! unless the text first passes the 32,767 characters a cell holds: that pass
+//! is `#VALUE!`, which then feeds itself, and the cycle converges on it.
 
 use crate::engine::{CycleConfig, Engine, EvalConfig};
 use crate::test_workbook::TestWorkbook;
@@ -68,13 +68,11 @@ fn self_concat_grows_one_char_per_pass_and_always_caps() {
 }
 
 #[test]
-fn self_concat_with_long_seed_allocates_linearly_per_pass_and_survives() {
-    // A1 = A1 & B1 with an 8 KiB seed: pass k holds k·8 KiB; at cap 64 the
-    // final string is 512 KiB and total bytes copied ≈ cap²/2 · seed
-    // (~16 MiB) — memory-sane, but quadratic in the cap (report flag).
+fn self_concat_with_long_seed_stops_at_the_cell_text_limit() {
+    // A1 = A1 & B1 with an 8 KiB seed: pass k holds k·8 KiB. Three passes
+    // are 24,576 characters and fit a cell.
     let seed = "s".repeat(8 * 1024);
-    let cap = 64u32;
-    let mut engine = iterate_engine(cap, 0.001);
+    let mut engine = iterate_engine(3, 0.001);
     set_value(
         &mut engine,
         "Sheet1",
@@ -85,11 +83,29 @@ fn self_concat_with_long_seed_allocates_linearly_per_pass_and_survives() {
     set_formula(&mut engine, "Sheet1", 1, 1, "=A1&B1");
     engine.evaluate_all().unwrap();
     let got = text(&engine, "Sheet1", 1, 1);
-    assert_eq!(got.len(), cap as usize * seed.len());
+    assert_eq!(got.len(), 3 * seed.len());
     assert!(got.starts_with(&seed) && got.ends_with(&seed));
     let t = engine.last_cycle_telemetry();
     assert_eq!(t.capped_sccs, 1);
-    assert_eq!(t.settle_passes_total, cap as usize);
+    assert_eq!(t.settle_passes_total, 3);
+
+    // The fourth pass is 32,768 characters, one more than a cell holds: it
+    // is #VALUE!, as in Excel, and the error then feeds itself. The cycle
+    // settles on it instead of growing to cap × seed (512 KiB at a cap of
+    // 64, and quadratic copying on the way).
+    let mut engine = iterate_engine(64, 0.001);
+    set_value(&mut engine, "Sheet1", 1, 2, LiteralValue::Text(seed));
+    set_formula(&mut engine, "Sheet1", 1, 1, "=A1&B1");
+    engine.evaluate_all().unwrap();
+    match engine.get_cell_value("Sheet1", 1, 1) {
+        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Value),
+        other => panic!("expected #VALUE!, got {other:?}"),
+    }
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.iterated_sccs, 1);
+    assert_eq!(t.converged_sccs, 1);
+    assert_eq!(t.capped_sccs, 0);
+    assert_eq!(t.settle_passes_total, 5);
 }
 
 #[test]

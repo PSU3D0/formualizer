@@ -535,6 +535,7 @@ fn error_guard<'a, 'b, 'c>(
             ctx.date_system(),
             token,
             ctx.materialized_array_cells(),
+            ctx.materialized_array_text_bytes(),
             |pos| {
                 let (cell, fb) = match pos {
                     crate::engine::range_view::TailPos::Core(r, c) => {
@@ -562,6 +563,7 @@ fn error_guard<'a, 'b, 'c>(
         guard,
         &mut CancelPoll::new(&is_cancelled),
         ctx.materialized_array_cells(),
+        ctx.materialized_array_text_bytes(),
     )? {
         Ok(rows) => Ok(CalcValue::Scalar(LiteralValue::Array(rows))),
         Err(error) => Ok(CalcValue::Scalar(LiteralValue::Error(error))),
@@ -625,6 +627,7 @@ fn select_elementwise(
     guard: ErrorGuard,
     poll: &mut CancelPoll<'_>,
     cell_budget: u64,
+    text_budget: u64,
 ) -> Result<Result<Vec<Vec<LiteralValue>>, ExcelError>, ExcelError> {
     let value_shape = value.shape();
     let fallback_shape = fallback.shape();
@@ -636,6 +639,7 @@ fn select_elementwise(
         return Ok(Err(error));
     }
     poll.advance(0)?;
+    let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(text_budget);
     let mut out = Vec::with_capacity(shape.0);
     for r in 0..shape.0 {
         let mut row = Vec::with_capacity(shape.1);
@@ -643,12 +647,16 @@ fn select_elementwise(
             poll.advance(1)?;
             let (vr, vc) = project_index((r, c), value_shape);
             let cell = value.get(vr, vc);
-            row.push(if guard.matches(&cell) {
+            let selected = if guard.matches(&cell) {
                 let (fr, fc) = project_index((r, c), fallback_shape);
                 fallback.get(fr, fc)
             } else {
                 cell
-            });
+            };
+            if let Err(error) = text.charge(&selected) {
+                return Ok(Err(error));
+            }
+            row.push(selected);
         }
         out.push(row);
     }
@@ -1482,6 +1490,7 @@ mod error_guard_tests {
             ErrorGuard::AnyError,
             &mut CancelPoll::new(&is_cancelled),
             crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
         )
         .unwrap();
         assert_eq!(result.unwrap_err().kind, ExcelErrorKind::Num);
@@ -1499,6 +1508,7 @@ mod error_guard_tests {
             ErrorGuard::NaOnly,
             &mut CancelPoll::new(&is_cancelled),
             crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
         )
         .unwrap();
         assert_eq!(result.unwrap_err().kind, ExcelErrorKind::Value);
@@ -1522,6 +1532,7 @@ mod error_guard_tests {
             ErrorGuard::AnyError,
             &mut CancelPoll::new(&is_cancelled),
             crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
         );
         assert_eq!(result.unwrap_err().kind, ExcelErrorKind::Cancelled);
         assert_eq!(polls.get(), 3);

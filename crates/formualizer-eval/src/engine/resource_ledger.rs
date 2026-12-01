@@ -177,10 +177,61 @@ pub struct ScratchResourceBudget {
     /// `None` means the default, 2^24 (16,777,216) cells, the bound the
     /// generated-array functions (SEQUENCE, RANDARRAY, MAKEARRAY, ...) use.
     pub materialized_array_cells: Option<u64>,
+    /// Most UTF-8 bytes of text one array may hold while an operator or a
+    /// function builds it (`"x"&A1:A9`, `REPT("x",B1:B9)`, `MAKEARRAY`, ...).
+    /// The cell budget alone does not bound memory: one cell may hold 32,767
+    /// characters. Exceeding it gives `#NUM!`; the array is refused as soon
+    /// as its text passes the budget, and before anything is allocated when
+    /// one value fills it. `None` means the default, 256 MiB.
+    pub materialized_array_text_bytes: Option<u64>,
 }
 
 /// Default for [`ScratchResourceBudget::materialized_array_cells`].
 pub(crate) const DEFAULT_MATERIALIZED_ARRAY_CELLS: u64 = 1 << 24;
+
+/// Default for [`ScratchResourceBudget::materialized_array_text_bytes`].
+pub(crate) const DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES: u64 = 256 << 20;
+
+/// The text one array under construction holds, charged against
+/// [`ScratchResourceBudget::materialized_array_text_bytes`] as its elements
+/// are produced. Only text is charged: every other value has a fixed size,
+/// which the cell budget already bounds.
+#[derive(Debug)]
+pub(crate) struct ArrayTextMeter {
+    used: u64,
+    budget: u64,
+}
+
+impl ArrayTextMeter {
+    #[inline]
+    pub(crate) fn new(budget: u64) -> Self {
+        Self { used: 0, budget }
+    }
+
+    /// Charges one element. `#NUM!` once the array's text exceeds the budget.
+    #[inline]
+    pub(crate) fn charge(
+        &mut self,
+        value: &formualizer_common::LiteralValue,
+    ) -> Result<(), ExcelError> {
+        match value {
+            formualizer_common::LiteralValue::Text(text) => self.charge_bytes(text.len() as u64, 1),
+            _ => Ok(()),
+        }
+    }
+
+    /// Charges `count` elements of `bytes` each, before any of them exists:
+    /// the check for a value that is repeated across an array (a scalar
+    /// operand of `&`, a pad value).
+    #[inline]
+    pub(crate) fn charge_bytes(&mut self, bytes: u64, count: u64) -> Result<(), ExcelError> {
+        self.used = self.used.saturating_add(bytes.saturating_mul(count));
+        if self.used > self.budget {
+            return Err(materialization_budget_error());
+        }
+        Ok(())
+    }
+}
 
 /// What one column of a materialised array costs, in cells, whatever its
 /// height. With the default budget this caps a one-row array at 131,072
@@ -310,6 +361,7 @@ impl ResourceEnvelope {
                 spill_overlay_bytes: Some(spill_overlay),
                 disk_scratch_policy: Some(self.disk_scratch),
                 materialized_array_cells: None,
+                materialized_array_text_bytes: None,
             },
             work: WorkResourceBudget {
                 max_work_units: Some(self.max_work_units),
@@ -877,5 +929,65 @@ impl ResourceLedger {
             deadline_checkpoints: self.deadline_checkpoints,
             exhaustion: self.exhaustion,
         }
+    }
+}
+
+#[cfg(test)]
+mod array_text_meter_tests {
+    use super::*;
+    use formualizer_common::LiteralValue;
+
+    #[test]
+    fn only_text_is_charged_and_the_budget_is_inclusive() {
+        let mut meter = ArrayTextMeter::new(10);
+        for value in [
+            LiteralValue::Number(1.0),
+            LiteralValue::Boolean(true),
+            LiteralValue::Empty,
+            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+        ] {
+            meter.charge(&value).unwrap();
+        }
+        // Bytes, not characters: `é` is two.
+        meter.charge(&LiteralValue::Text("ééé".into())).unwrap();
+        meter.charge(&LiteralValue::Text("abcd".into())).unwrap();
+        let error = meter.charge(&LiteralValue::Text("x".into())).unwrap_err();
+        assert_eq!(error.kind, ExcelErrorKind::Num);
+        // Once over, it stays over.
+        assert!(meter.charge(&LiteralValue::Text(String::new())).is_err());
+    }
+
+    #[test]
+    fn a_repeated_value_is_charged_before_it_exists() {
+        assert!(
+            ArrayTextMeter::new(1 << 20)
+                .charge_bytes(1024, 1024)
+                .is_ok()
+        );
+        assert!(
+            ArrayTextMeter::new(1 << 20)
+                .charge_bytes(1024, 1025)
+                .is_err()
+        );
+        // Products that do not fit `u64` are over any budget.
+        assert!(
+            ArrayTextMeter::new(u64::MAX - 1)
+                .charge_bytes(u64::MAX, u64::MAX)
+                .is_err()
+        );
+        assert!(ArrayTextMeter::new(0).charge_bytes(0, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn the_default_budget_holds_a_thousand_full_cells() {
+        // 32,767 four-byte characters is the most one cell's text can take.
+        let full_cell = 32_767 * 4;
+        assert!(DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES / full_cell >= 1_000);
+        assert_eq!(
+            EvaluationBudgets::default()
+                .scratch
+                .materialized_array_text_bytes,
+            None
+        );
     }
 }

@@ -781,6 +781,7 @@ fn eval_array_if<'b>(
             ctx.date_system(),
             token,
             ctx.materialized_array_cells(),
+            ctx.materialized_array_text_bytes(),
             |pos| match pos {
                 crate::engine::range_view::TailPos::Core(r, c) => select_cell(
                     condition.get_core(r, c),
@@ -807,16 +808,22 @@ fn eval_array_if<'b>(
         return Ok(CalcValue::Range(view));
     }
 
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
     let mut output = Vec::with_capacity(shape.0);
     for r in 0..shape.0 {
         let mut row = Vec::with_capacity(shape.1);
         for c in 0..shape.1 {
             poll.advance(1)?;
-            row.push(select_cell(
+            let selected = select_cell(
                 condition.get_core(r, c),
                 || yes.get_core(r, c),
                 || no.get_core(r, c),
-            )?);
+            )?;
+            if let Err(error) = text.charge(&selected) {
+                return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+            row.push(selected);
         }
         output.push(row);
     }

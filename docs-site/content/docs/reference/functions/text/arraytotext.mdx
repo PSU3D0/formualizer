@@ -31,6 +31,10 @@ Can return text.
  - Cells are converted using the same scalar text rules used by `VALUETOTEXT`.
  - Errors in scalar-only input propagate immediately.
 
+## Error cases
+
+ - Results longer than 32,767 characters return `#VALUE!`.
+
 ## Examples
 
 <FunctionExample

@@ -133,6 +133,10 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
         .map(|(arg, op)| op.is_none().then(|| arg.value()))
         .collect();
 
+    // The cell budget does not bound text: each element may be as long as a
+    // cell allows (`REPT("x",B1:B9)`, `LEFT(A1,C1:C9)`).
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
@@ -161,6 +165,9 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
                 Ok(value) => first_value(value),
                 Err(error) => LiteralValue::Error(error),
             };
+            if let Err(error) = text.charge(&element) {
+                return Some(Ok(CalcValue::Scalar(LiteralValue::Error(error))));
+            }
             row.push(element);
         }
         out.push(row);

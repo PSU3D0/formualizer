@@ -237,6 +237,10 @@ impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> 
         self.engine.materialized_array_cells()
     }
 
+    fn materialized_array_text_bytes(&self) -> u64 {
+        self.engine.materialized_array_text_bytes()
+    }
+
     fn resolve_cell_format(
         &self,
         sheet: Option<&str>,

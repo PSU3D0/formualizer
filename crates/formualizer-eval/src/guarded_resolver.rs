@@ -280,6 +280,15 @@ impl<R: EvaluationContext> EvaluationContext for GuardedResolver<R> {
             || self.inner.materialized_array_cells(),
         )
     }
+    fn materialized_array_text_bytes(&self) -> u64 {
+        let label = Label("materialized_array_text_bytes", None);
+        external_callbacks::optional_callback(
+            &self.callbacks,
+            label,
+            || FALLBACK.materialized_array_text_bytes(),
+            || self.inner.materialized_array_text_bytes(),
+        )
+    }
     fn resolve_range_view<'c>(
         &'c self,
         _reference: &ReferenceType,
