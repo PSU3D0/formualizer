@@ -460,6 +460,8 @@ impl CalculationNames {
                                 | "OR"
                                 | "NOT"
                                 | "INDEX"
+                                | "COUNTIF"
+                                | "TRANSPOSE"
                         ) || (function == "OFFSET"
                             && args.first().is_some_and(|arg| {
                                 matches!(
