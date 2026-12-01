@@ -7,7 +7,7 @@
 //! footprints, the data-table and table rectangles, and a worksheet index
 //! that keeps only the rows being edited. A refused edit changes nothing.
 //! Publication reads the overlay through [`SheetEdits::cells`].
-use super::sheet::{CellStartTag, RowWindow, SourceIndex, SourceRect};
+use super::sheet::{CellStartTag, IndexedCell, RowWindow, SourceIndex, SourceRect};
 use super::{IoError, SheetPlan, XlsxRecalculateOptions, package, unsupported};
 use crate::cache_recalculate::{XlsxCellContent, XlsxCellEdit};
 use crate::workbook::WBResolver;
@@ -203,6 +203,76 @@ pub(super) struct EditIndex {
     /// The header row and the totals row of every table: what the table
     /// part says these cells hold.
     table_rows: RectSet,
+    /// What a block of rows is scanned inside; `None` when the worksheet's
+    /// own start tags could not be taken apart, and every new block then
+    /// costs a scan of the whole worksheet.
+    frame: Option<Frame>,
+}
+
+/// The start tags a row of the worksheet is read under (the root's and
+/// `sheetData`'s, with their namespace declarations) and the end tags that
+/// close them. A block of rows between the two is a well-formed worksheet
+/// that reads as it does in place.
+#[derive(Debug)]
+struct Frame {
+    open: Vec<u8>,
+    close: Vec<u8>,
+    /// The `sheetData` prefix (`p:` or empty): what a row may be written in.
+    prefix: String,
+}
+impl Frame {
+    fn new(data: &[u8], index: &SourceIndex) -> Option<Self> {
+        use quick_xml::events::Event;
+        if index.sheet_data_empty {
+            return None;
+        }
+        let mut reader = quick_xml::Reader::from_reader(data);
+        let (root, root_name) = loop {
+            let start = usize::try_from(reader.buffer_position()).ok()?;
+            match reader.read_event().ok()? {
+                Event::Start(element) => {
+                    let end = usize::try_from(reader.buffer_position()).ok()?;
+                    break (start..end, element.name().as_ref().to_vec());
+                }
+                Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_) => {}
+                _ => return None,
+            }
+        };
+        if root.end > index.sheet_data.start {
+            return None;
+        }
+        let sheet_data = data.get(index.sheet_data.start..index.sheet_data_open_end)?;
+        let name: Vec<u8> = sheet_data
+            .get(1..)?
+            .iter()
+            .take_while(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
+            .copied()
+            .collect();
+        let prefix = match std::str::from_utf8(&name).ok()?.rsplit_once(':') {
+            Some((prefix, _)) => format!("{prefix}:"),
+            None => String::new(),
+        };
+        let mut open = data.get(root)?.to_vec();
+        open.extend_from_slice(sheet_data);
+        let mut close = b"</".to_vec();
+        close.extend_from_slice(&name);
+        close.extend_from_slice(b"></");
+        close.extend_from_slice(&root_name);
+        close.push(b'>');
+        Some(Self {
+            open,
+            close,
+            prefix,
+        })
+    }
+}
+
+/// The cells of one block of rows, as a scan of that block alone found them.
+struct Block {
+    first_row: u32,
+    cells: Vec<IndexedCell>,
+    tags: Vec<CellStartTag>,
+    unaddressed_rows: Vec<u32>,
 }
 
 /// One worksheet's edits.
@@ -234,6 +304,9 @@ pub(super) struct CalcChain {
     pub part: String,
     pub data: Vec<u8>,
     entries: Vec<ChainEntry>,
+    /// The root has a child that is not a chain entry (an extension list,
+    /// say): what it holds is not known, so the chain is not patched.
+    opaque: bool,
 }
 #[derive(Debug, Default)]
 enum ChainState {
@@ -241,6 +314,9 @@ enum ChainState {
     Unread,
     Absent,
     Present(CalcChain),
+    /// Members declared as a chain that cannot be patched with confidence:
+    /// they go when a formula leaves the sheet.
+    Unclear(Vec<String>),
 }
 
 /// An undo record of one overlay change inside an open action.
@@ -256,8 +332,18 @@ struct Undo {
 pub(super) enum ChainEdit {
     Unchanged,
     Replace(Vec<u8>),
-    /// No entry is left: the part goes, with its relationship.
+    /// The part goes, with its relationship: no entry is left, or the
+    /// chain cannot be shown to stop naming every cell that left it.
     Remove,
+}
+/// What the edits do to the package's calculation chain members.
+#[derive(Debug, PartialEq)]
+pub(super) enum ChainPlan {
+    Unchanged,
+    Replace(String, Vec<u8>),
+    /// These members go, with every workbook relationship and content-type
+    /// declaration that names them.
+    Remove(Vec<String>),
 }
 /// Whether an entry adds a cell to the serialized source.
 fn inserts(entry: &OverlayEntry) -> u64 {
@@ -376,16 +462,43 @@ impl Overlay {
         }
         out
     }
-    /// The chain as read for the first formula edit, if the package has one.
-    pub(super) fn chain(&self) -> Option<&CalcChain> {
-        match &self.chain {
-            ChainState::Present(chain) => Some(chain),
-            _ => None,
+    /// What the edits do to the calculation chain: nothing while every
+    /// source formula is still a formula. A chain that cannot be shown to
+    /// stop naming an overwritten formula is removed rather than left stale
+    /// (it is optional; a reader rebuilds it).
+    pub(super) fn chain_plan(&self, limit: usize) -> Result<ChainPlan, IoError> {
+        let gone = |sheet: usize, row: u32, col: u32| {
+            self.sheets[sheet]
+                .cells
+                .get(&(row, col))
+                .is_some_and(|entry| entry.source_formula.is_some())
+        };
+        let overwritten = self
+            .sheets
+            .iter()
+            .flat_map(|sheet| sheet.cells.values())
+            .filter(|entry| entry.source_formula.is_some())
+            .count();
+        if overwritten == 0 {
+            return Ok(ChainPlan::Unchanged);
         }
+        Ok(match &self.chain {
+            ChainState::Unread | ChainState::Absent => ChainPlan::Unchanged,
+            ChainState::Unclear(parts) => ChainPlan::Remove(parts.clone()),
+            ChainState::Present(chain) => match chain.without(&gone, overwritten, limit)? {
+                ChainEdit::Unchanged => ChainPlan::Unchanged,
+                ChainEdit::Replace(data) => ChainPlan::Replace(chain.part.clone(), data),
+                ChainEdit::Remove => ChainPlan::Remove(vec![chain.part.clone()]),
+            },
+        })
     }
 
-    /// Index the rows of `rows` on worksheet `sheet`, in one scan when any is
-    /// missing. Classification facts are gathered with the first index.
+    /// Index the rows of `rows` on worksheet `sheet`. The first call scans
+    /// the worksheet once, for every row's place and the cells of the rows
+    /// asked for; classification facts are gathered then. A later call
+    /// scans only the blocks of rows it adds, so however the edits are
+    /// spread, the bytes scanned stay within a small multiple of the
+    /// worksheet.
     pub(super) fn index_rows(
         &mut self,
         sheet: usize,
@@ -394,31 +507,16 @@ impl Overlay {
         options: &XlsxRecalculateOptions,
     ) -> Result<(), IoError> {
         let edits = &mut self.sheets[sheet];
-        let mut window = edits
-            .index
-            .as_ref()
-            .map(|index| index.window.clone())
-            .unwrap_or_default();
-        let mut grew = edits.index.is_none();
-        for row in rows {
-            grew |= window.insert(row);
-        }
-        if !grew {
-            return Ok(());
-        }
-        let scan = super::sheet::scan_window(&plan.data, options, &window)?;
-        let index = scan
-            .index
-            .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
-        edits.index = Some(match edits.index.take() {
-            Some(previous) => EditIndex {
-                index,
-                tags: scan.cell_tags,
-                unaddressed_rows: scan.unaddressed_rows,
-                window,
-                ..previous
-            },
-            None => EditIndex {
+        let Some(facts) = edits.index.as_mut() else {
+            let mut window = RowWindow::default();
+            for row in rows {
+                window.insert(row);
+            }
+            let scan = super::sheet::scan_window(&plan.data, options, &window)?;
+            let index = scan
+                .index
+                .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
+            edits.index = Some(EditIndex {
                 merges: RectSet::new(index.merges.clone()),
                 footprints: RectSet::new(
                     plan.ownership
@@ -449,12 +547,41 @@ impl Overlay {
                         })
                         .collect(),
                 ),
+                frame: Frame::new(&plan.data, &index),
                 index,
                 tags: scan.cell_tags,
                 unaddressed_rows: scan.unaddressed_rows,
                 window,
-            },
-        });
+            });
+            return Ok(());
+        };
+        let missing: std::collections::BTreeSet<u32> = rows
+            .into_iter()
+            .filter(|row| !facts.window.contains(*row))
+            .map(|row| row.saturating_sub(1) / RowWindow::BLOCK)
+            .collect();
+        for &block in &missing {
+            let first_row = block * RowWindow::BLOCK + 1;
+            match facts.scan_block(&plan.data, first_row, options) {
+                Some(found) => facts.absorb(found),
+                None => {
+                    // The block does not read alone as it does in place:
+                    // scan the worksheet for everything still missing.
+                    let mut window = facts.window.clone();
+                    for &block in &missing {
+                        window.insert(block * RowWindow::BLOCK + 1);
+                    }
+                    let scan = super::sheet::scan_window(&plan.data, options, &window)?;
+                    facts.index = scan
+                        .index
+                        .ok_or_else(|| unsupported("unindexed edited worksheet", "worksheet"))?;
+                    facts.tags = scan.cell_tags;
+                    facts.unaddressed_rows = scan.unaddressed_rows;
+                    facts.window = window;
+                    return Ok(());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -720,17 +847,25 @@ impl Overlay {
         if !matches!(self.chain, ChainState::Unread) {
             return Ok(());
         }
-        let Some(part) = package::calc_chain_part(archive, options) else {
-            self.chain = ChainState::Absent;
-            return Ok(());
+        let part = match package::calc_chain_parts(archive, options)? {
+            package::CalcChainParts::Absent => {
+                self.chain = ChainState::Absent;
+                return Ok(());
+            }
+            package::CalcChainParts::Unclear(parts) => {
+                self.chain = ChainState::Unclear(parts);
+                return Ok(());
+            }
+            package::CalcChainParts::One(part) => part,
         };
         let data = package::read_part(archive, &part, options.limits.max_worksheet_bytes)?;
-        let entries = chain_entries(&data, sheets)
+        let (entries, opaque) = chain_entries(&data, sheets)
             .ok_or_else(|| unsupported("unreadable calculation chain", part.clone()))?;
         self.chain = ChainState::Present(CalcChain {
             part,
             data,
             entries,
+            opaque,
         });
         Ok(())
     }
@@ -749,6 +884,122 @@ impl SheetEdits {
 }
 
 impl EditIndex {
+    /// The cells of the rows `first_row..first_row + BLOCK`, from a scan of
+    /// their bytes alone inside the worksheet's own start tags. `None` when
+    /// that scan cannot be shown to read the rows as the whole worksheet
+    /// does; the caller then scans the worksheet.
+    fn scan_block(
+        &self,
+        data: &[u8],
+        first_row: u32,
+        options: &XlsxRecalculateOptions,
+    ) -> Option<Block> {
+        let frame = self.frame.as_ref()?;
+        let rows = &self.index.rows;
+        let lo = rows.partition_point(|r| r.row < first_row);
+        let hi = rows.partition_point(|r| r.row < first_row.saturating_add(RowWindow::BLOCK));
+        let mut found = Block {
+            first_row,
+            cells: Vec::new(),
+            tags: Vec::new(),
+            unaddressed_rows: Vec::new(),
+        };
+        let (Some(first), Some(last)) = (rows.get(lo), hi.checked_sub(1).and_then(|i| rows.get(i)))
+        else {
+            return Some(found);
+        };
+        if lo >= hi {
+            return Some(found);
+        }
+        // A row written without a number takes it from the row before: an
+        // empty row with the number before the block's first stands in for
+        // everything the block leaves out.
+        let anchor = if first.row > 1 {
+            format!("<{}row r=\"{}\"/>", frame.prefix, first.row - 1)
+        } else {
+            String::new()
+        };
+        let source = data.get(first.span.start..last.span.end)?;
+        let at = frame.open.len() + anchor.len();
+        let mut document = Vec::with_capacity(at + source.len() + frame.close.len());
+        document.extend_from_slice(&frame.open);
+        document.extend_from_slice(anchor.as_bytes());
+        document.extend_from_slice(source);
+        document.extend_from_slice(&frame.close);
+        let mut window = RowWindow::default();
+        window.insert(first_row);
+        let scan = super::sheet::scan_window(&document, options, &window).ok()?;
+        let index = scan.index?;
+        // Where a place in the document is in the worksheet.
+        let place = |offset: usize| -> Option<usize> {
+            offset.checked_sub(at)?.checked_add(first.span.start)
+        };
+        let span = |span: &Range<usize>| Some(place(span.start)?..place(span.end)?);
+        let within = |span: &Option<Range<usize>>| match span {
+            Some(inner) => span_of(inner, &place).map(Some),
+            None => Some(None),
+        };
+        // The same rows, at the same places, as the worksheet scan found.
+        let scanned = index.rows.get(usize::from(!anchor.is_empty())..)?;
+        if scanned.len() != hi - lo
+            || scan.cell_tags.len() != index.cells.len()
+            || !scanned.iter().zip(&rows[lo..hi]).all(|(block, sheet)| {
+                block.row == sheet.row && span(&block.span).as_ref() == Some(&sheet.span)
+            })
+        {
+            return None;
+        }
+        for (cell, tag) in index.cells.into_iter().zip(scan.cell_tags) {
+            found.cells.push(IndexedCell {
+                span: span(&cell.span)?,
+                open_end: place(cell.open_end)?,
+                kind_span: within(&cell.kind_span)?,
+                value: within(&cell.value)?,
+                inline: within(&cell.inline)?,
+                array_follower_formula: within(&cell.array_follower_formula)?,
+                ..cell
+            });
+            let mut content = tag.content;
+            for attribute in &mut content {
+                *attribute = within(attribute)?;
+            }
+            found.tags.push(CellStartTag {
+                addressed: tag.addressed,
+                content,
+            });
+        }
+        found.unaddressed_rows = scan
+            .unaddressed_rows
+            .into_iter()
+            .filter(|row| *row >= first_row)
+            .collect();
+        Some(found)
+    }
+
+    /// Add a scanned block to the index: its cells go in coordinate order
+    /// and every row is given its cells again.
+    fn absorb(&mut self, block: Block) {
+        let at = self
+            .index
+            .cells
+            .partition_point(|cell| cell.row < block.first_row);
+        self.index.cells.splice(at..at, block.cells);
+        self.tags.splice(at..at, block.tags);
+        let cells = &self.index.cells;
+        let mut next = 0;
+        for row in &mut self.index.rows {
+            let start = next;
+            while cells.get(next).is_some_and(|cell| cell.row == row.row) {
+                next += 1;
+            }
+            row.cells = start..next;
+        }
+        self.unaddressed_rows.extend(block.unaddressed_rows);
+        self.unaddressed_rows.sort_unstable();
+        self.unaddressed_rows.dedup();
+        self.window.insert(block.first_row);
+    }
+
     /// A cell or row written without an address takes its place from the one
     /// before it: an insertion in front of it that changed that place is
     /// refused.
@@ -784,9 +1035,14 @@ impl EditIndex {
     }
 }
 
-/// Every `<c>` of a calculation chain with its place in the part. `None`
-/// when the part is not a readable chain.
-fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntry>> {
+fn span_of(span: &Range<usize>, place: &dyn Fn(usize) -> Option<usize>) -> Option<Range<usize>> {
+    Some(place(span.start)?..place(span.end)?)
+}
+
+/// Every `<c>` of a calculation chain with its place in the part, and
+/// whether the root has any other child. `None` when the part is not a
+/// readable chain.
+fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<(Vec<ChainEntry>, bool)> {
     use quick_xml::events::Event;
     use quick_xml::name::ResolveResult;
     let text = std::str::from_utf8(data).ok()?;
@@ -801,6 +1057,7 @@ fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntr
     let mut depth = 0usize;
     let mut roots = 0usize;
     let mut current: Option<u32> = None;
+    let mut opaque = false;
     // An entry written as a start and end tag pair, until its end tag.
     let mut open: Option<usize> = None;
     loop {
@@ -867,31 +1124,45 @@ fn chain_entries(data: &[u8], sheets: &[package::Sheet]) -> Option<Vec<ChainEntr
                 span: start..end,
                 name_end: start + 1 + element.name().as_ref().len(),
             });
+        } else if depth == 1 {
+            opaque = true;
         }
         if !empty {
             depth += 1;
         }
     }
-    (roots == 1 && depth == 0).then_some(entries)
+    (roots == 1 && depth == 0).then_some((entries, opaque))
 }
 
 impl CalcChain {
-    /// The chain without the entries of `gone` (worksheet, row, column), or
-    /// `None` when no entry is left. An entry that inherited its sheet id
-    /// from a removed one is given that id.
+    /// The chain without the entries of `gone` (worksheet, row, column).
+    /// `overwritten` is how many cells `gone` holds for: the chain is
+    /// removed unless an entry was found for each of them and every entry
+    /// names a known cell, so no entry that may name one of them is kept.
+    /// An entry that inherited its sheet id from a removed one is given
+    /// that id.
     pub(super) fn without(
         &self,
         gone: &dyn Fn(usize, u32, u32) -> bool,
+        overwritten: usize,
         limit: usize,
     ) -> Result<ChainEdit, IoError> {
+        if overwritten == 0 {
+            return Ok(ChainEdit::Unchanged);
+        }
+        if self.opaque || self.entries.iter().any(|entry| entry.cell.is_none()) {
+            return Ok(ChainEdit::Remove);
+        }
         let mut patches = Vec::new();
+        let mut removed = std::collections::BTreeSet::new();
         let mut kept = 0usize;
         let mut inherited: Option<u32> = None;
         for entry in &self.entries {
-            if entry
+            if let Some(cell) = entry
                 .cell
-                .is_some_and(|(sheet, row, col)| gone(sheet, row, col))
+                .filter(|&(sheet, row, col)| gone(sheet, row, col))
             {
+                removed.insert(cell);
                 patches.push(super::Patch {
                     span: entry.span.clone(),
                     replacement: Vec::new(),
@@ -910,10 +1181,7 @@ impl CalcChain {
             }
             inherited = entry.id;
         }
-        if patches.is_empty() {
-            return Ok(ChainEdit::Unchanged);
-        }
-        if kept == 0 {
+        if kept == 0 || removed.len() != overwritten {
             return Ok(ChainEdit::Remove);
         }
         super::apply_patches(&self.data, patches, limit).map(ChainEdit::Replace)
@@ -967,16 +1235,17 @@ mod tests {
             super::super::xml::MAIN
         )
         .into_bytes();
-        let entries = chain_entries(&data, &sheets()).expect("readable chain");
+        let (entries, opaque) = chain_entries(&data, &sheets()).expect("readable chain");
         CalcChain {
             part: "xl/calcChain.xml".into(),
             data,
             entries,
+            opaque,
         }
     }
     fn without(chain: &CalcChain, gone: &[(usize, u32, u32)]) -> ChainEdit {
         chain
-            .without(&|s, r, c| gone.contains(&(s, r, c)), 1 << 20)
+            .without(&|s, r, c| gone.contains(&(s, r, c)), gone.len(), 1 << 20)
             .unwrap()
     }
     fn text(edit: ChainEdit) -> String {
@@ -991,8 +1260,11 @@ mod tests {
         let c = chain(
             "<c r=\"B1\" i=\"1\"/><c r=\"B2\"/><c r=\"A1\" i=\"4\"/><c r=\"A2\"/><c r=\"A3\" l=\"1\"></c>",
         );
-        // Nothing listed: no rewrite.
-        assert_eq!(without(&c, &[(0, 9, 9)]), ChainEdit::Unchanged);
+        // No formula was overwritten: no rewrite.
+        assert_eq!(without(&c, &[]), ChainEdit::Unchanged);
+        // An overwritten formula the chain has no entry for: the chain
+        // cannot be trusted to list what is left.
+        assert_eq!(without(&c, &[(0, 9, 9)]), ChainEdit::Remove);
         // A2 inherited sheet 4 from A1; without A1 it would read as sheet 1.
         let out = text(without(&c, &[(1, 1, 1)]));
         assert!(
@@ -1030,9 +1302,22 @@ mod tests {
                 "{data}"
             );
         }
-        // An entry for a sheet the workbook does not list is kept as it is.
-        let c = chain("<c r=\"A1\" i=\"9\"/><c r=\"B1\" i=\"1\"/>");
-        assert_eq!(text(without(&c, &[(0, 1, 2)])).matches("<c ").count(), 1);
+        // An entry that names no known cell may name the overwritten one:
+        // an unlisted sheet id, no sheet id at all, a coordinate that is
+        // not one, or anything else under the root.
+        for body in [
+            "<c r=\"A1\" i=\"9\"/><c r=\"B1\" i=\"1\"/>",
+            "<c r=\"A1\"/><c r=\"B1\" i=\"1\"/>",
+            "<c r=\" A1 \" i=\"1\"/><c r=\"B1\"/>",
+            "<extLst><c r=\"A1\" i=\"1\"/></extLst><c r=\"B1\" i=\"1\"/>",
+        ] {
+            assert_eq!(
+                without(&chain(body), &[(0, 1, 2)]),
+                ChainEdit::Remove,
+                "{body}"
+            );
+            assert_eq!(without(&chain(body), &[]), ChainEdit::Unchanged, "{body}");
+        }
     }
 
     #[test]

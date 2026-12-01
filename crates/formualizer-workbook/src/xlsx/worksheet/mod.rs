@@ -301,6 +301,8 @@ thread_local! {
     /// Indexed scans on this thread (tests prove scalar workbooks build none).
     pub(in crate::xlsx) static INDEXED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::xlsx) static MACHINE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes handed to [`scan_window`]: what indexing rows for cell edits costs.
+    pub(in crate::xlsx) static WINDOW_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 pub(in crate::xlsx) fn scan(
     bytes: &[u8],
@@ -334,6 +336,8 @@ pub(in crate::xlsx) fn scan_window(
     options: &XlsxRecalculateOptions,
     window: &RowWindow,
 ) -> Result<Scan, IoError> {
+    #[cfg(test)]
+    WINDOW_SCAN_BYTES.with(|n| n.set(n.get() + bytes.len()));
     scanner::scan_window(bytes, options, window)
 }
 /// Native admission's same counter/shadow seam, with ephemeral value emission.

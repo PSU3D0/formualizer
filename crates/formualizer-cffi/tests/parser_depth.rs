@@ -64,7 +64,7 @@ fn buffer_as_bytes(buffer: &fz_buffer) -> Vec<u8> {
 
 fn parse_options() -> fz_parse_options {
     fz_parse_options {
-        include_spans: false,
+        include_spans: 0,
         dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
     }
 }

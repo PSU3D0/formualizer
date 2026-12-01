@@ -44,7 +44,7 @@ pub(crate) fn engine_error(error: RecalcJobError) -> JsValue {
     out
 }
 
-fn lock_error<T>(error: TryLockError<T>) -> JsValue {
+pub(crate) fn lock_error<T>(error: TryLockError<T>) -> JsValue {
     match error {
         TryLockError::WouldBlock => job_error(
             "REENTRANT_CALL",

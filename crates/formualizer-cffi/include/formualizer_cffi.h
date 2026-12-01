@@ -25,6 +25,8 @@ typedef struct fz_status {
     fz_buffer error;
 } fz_status;
 
+/* Enum and bool arguments are validated: a value not declared here makes the
+ * call fail with FZ_STATUS_ERROR instead of being interpreted. */
 typedef enum fz_encoding_format {
     FZ_ENCODING_JSON = 0,
     FZ_ENCODING_CBOR = 1,

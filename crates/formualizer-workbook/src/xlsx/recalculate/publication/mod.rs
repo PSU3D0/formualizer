@@ -137,31 +137,30 @@ pub(super) fn publish_source(
         coverage,
     )?;
     // A source formula that is now a literal leaves the calculation chain;
-    // a chain left empty goes, with its relationship and content type.
-    if let Some((overlay, chain)) = overlay.and_then(|o| Some((o, o.chain()?))) {
-        let gone = |sheet: usize, row: u32, col: u32| {
-            overlay.sheets[sheet]
-                .cells
-                .get(&(row, col))
-                .is_some_and(|entry| entry.source_formula.is_some())
-        };
-        let old = package::declared_size(archive, &chain.part)?;
-        match chain.without(&gone, options.limits.max_worksheet_bytes)? {
-            edits::ChainEdit::Unchanged => {}
-            edits::ChainEdit::Replace(data) => {
+    // a chain left empty, or one that cannot be patched with confidence,
+    // goes with its relationships and content type.
+    if let Some(overlay) = overlay {
+        match overlay.chain_plan(options.limits.max_worksheet_bytes)? {
+            edits::ChainPlan::Unchanged => {}
+            edits::ChainPlan::Replace(part, data) => {
+                let old = package::declared_size(archive, &part)?;
                 expand(&mut expanded, old, data.len(), options)?;
-                edits.replace.insert(chain.part.clone(), data);
+                edits.replace.insert(part, data);
             }
-            edits::ChainEdit::Remove => {
-                expand(&mut expanded, old, 0, options)?;
-                edits.remove.insert(chain.part.clone());
-                let relationships =
-                    package::remove_relationship(archive, "xl/workbook.xml", &chain.part, options)?;
-                let mut replaced = vec![(package::WORKBOOK_RELS, relationships)];
-                if let Some(types) = package::remove_override(archive, &chain.part, options)? {
-                    replaced.push(("[Content_Types].xml", types));
+            edits::ChainPlan::Remove(parts) => {
+                for part in &parts {
+                    let old = package::declared_size(archive, part)?;
+                    expand(&mut expanded, old, 0, options)?;
+                    edits.remove.insert(part.clone());
                 }
-                for (name, data) in replaced {
+                let relationships =
+                    package::remove_relationships(archive, "xl/workbook.xml", &parts, options)?;
+                let types = package::remove_overrides(archive, &parts, options)?;
+                for (name, data) in [
+                    (package::WORKBOOK_RELS, relationships),
+                    ("[Content_Types].xml", types),
+                ] {
+                    let Some(data) = data else { continue };
                     let old = package::declared_size(archive, name)?;
                     expand(&mut expanded, old, data.len(), options)?;
                     edits.replace.insert(name.to_owned(), data);

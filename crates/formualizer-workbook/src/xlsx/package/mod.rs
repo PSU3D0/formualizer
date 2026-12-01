@@ -10,7 +10,7 @@ pub(crate) use consumption::{ConsumptionBudget, read_selected};
 mod ownership;
 mod rewrite;
 use crate::xlsx::recalculate::{IoError, XlsxRecalculateOptions, checkpoint, unsupported, xml};
-pub(super) use content_types::{add_override, remove_override};
+pub(super) use content_types::{add_override, remove_overrides};
 pub(super) use rewrite::{Edits, rewrite};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Seek};
@@ -1326,25 +1326,26 @@ pub(super) fn add_relationship(
     };
     append_child(&data, &part, element, options)
 }
-/// Remove the relationships of `source` whose target is the part `target`.
-/// Every other byte is kept. A part that has none is refused: the caller is
-/// removing a part it found through one.
-pub(super) fn remove_relationship(
+/// The relationship part of `source` without the relationships whose target
+/// is one of `targets`, or `None` when it has none. Every other byte is
+/// kept.
+pub(super) fn remove_relationships(
     archive: &Archive<'_>,
     source: &str,
-    target: &str,
+    targets: &[String],
     options: &XlsxRecalculateOptions,
-) -> Result<Vec<u8>, IoError> {
+) -> Result<Option<Vec<u8>>, IoError> {
     let part = relationships_part(source);
     let data = read_part_shared(archive, &part, options.limits.max_worksheet_bytes)?;
     let spans = element_spans(&data, options, |node| {
         node.value("TargetMode") != Some("External")
             && node.value("Target").is_some_and(|t| {
-                crate::xlsx_path::resolve(source, t).is_ok_and(|resolved| resolved == target)
+                crate::xlsx_path::resolve(source, t)
+                    .is_ok_and(|resolved| targets.contains(&resolved))
             })
     })?;
     if spans.is_empty() {
-        return Err(unsupported("missing package relationship", &part));
+        return Ok(None);
     }
     let patches = spans
         .into_iter()
@@ -1354,6 +1355,7 @@ pub(super) fn remove_relationship(
         })
         .collect();
     crate::xlsx::recalculate::apply_patches(&data, patches, options.limits.max_worksheet_bytes)
+        .map(Some)
 }
 /// The spans of the root's child elements that `matches`, each from its
 /// start tag through its end tag (or the whole self-closing element).
@@ -1550,3 +1552,47 @@ pub(super) fn calc_chain_part(
     }
     Some(target)
 }
+/// What the package says about its calculation chain.
+#[derive(Debug, PartialEq)]
+pub(super) enum CalcChainParts {
+    /// No relationship and no content type names one.
+    Absent,
+    /// One workbook relationship of the calculation-chain type names this
+    /// member, and no other member is declared as a chain.
+    One(String),
+    /// Members named as a chain some other way: by several relationships,
+    /// or by content type alone. They cannot be patched with confidence and
+    /// are removed when a formula leaves the sheet.
+    Unclear(Vec<String>),
+}
+
+/// The calculation chain members of the package: the targets of workbook
+/// relationships of the calculation-chain type (transitional or strict) and
+/// the members whose content type is the calculation chain's.
+pub(super) fn calc_chain_parts(
+    archive: &mut Archive<'_>,
+    options: &XlsxRecalculateOptions,
+) -> Result<CalcChainParts, IoError> {
+    let relations = relationships(archive, "xl/workbook.xml", options)?;
+    let related: Vec<String> = relations
+        .values()
+        .filter(|r| r.kind.ends_with("/relationships/calcChain"))
+        .filter_map(|r| r.target.clone())
+        .collect();
+    let typed = content_types::overrides_of_type(archive, CALC_CHAIN_CONTENT_TYPE, options)?;
+    let mut parts: Vec<String> = related
+        .iter()
+        .chain(&typed)
+        .filter(|name| archive.file_names().any(|n| n == name.as_str()))
+        .cloned()
+        .collect();
+    parts.sort();
+    parts.dedup();
+    Ok(match (related.as_slice(), parts.as_slice()) {
+        (_, []) => CalcChainParts::Absent,
+        ([target], [part]) if target == part => CalcChainParts::One(part.clone()),
+        _ => CalcChainParts::Unclear(parts),
+    })
+}
+const CALC_CHAIN_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml";

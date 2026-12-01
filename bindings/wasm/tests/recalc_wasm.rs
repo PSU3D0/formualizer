@@ -492,6 +492,64 @@ fn raw_udf_reentry_fails_promptly_and_lock_free_cancel_is_honored() {
     slot.borrow_mut().take();
 }
 #[wasm_bindgen_test]
+fn raw_udf_reentry_through_ordinary_methods_is_a_typed_error() {
+    let wb = workbook();
+    let other = workbook();
+    let sheet = wb.sheet("S".into()).unwrap();
+    let held = wb.sheet("S".into()).unwrap();
+    let (alias, other_alias) = (wb.clone(), other.clone());
+    let calls = Rc::new(RefCell::new(0u32));
+    let seen = calls.clone();
+    let callback = Closure::<dyn FnMut() -> f64>::new(move || {
+        *seen.borrow_mut() += 1;
+        // Reads, writes and evaluation of the workbook being evaluated.
+        assert_eq!(
+            code(alias.sheet("S".into()).err().unwrap()),
+            "REENTRANT_CALL"
+        );
+        assert_eq!(code(held.get_value(1, 1).unwrap_err()), "REENTRANT_CALL");
+        assert_eq!(code(alias.sheet_names().unwrap_err()), "REENTRANT_CALL");
+        assert_eq!(code(alias.evaluate_all().unwrap_err()), "REENTRANT_CALL");
+        assert_eq!(
+            code(alias.add_sheet("T".into()).unwrap_err()),
+            "REENTRANT_CALL"
+        );
+        // The function registry is not held while a callback runs.
+        assert_eq!(
+            code(
+                alias
+                    .register_function("INNER".into(), Function::new_no_args("return 1"), None)
+                    .unwrap_err()
+            ),
+            "REENTRANT_CALL"
+        );
+        assert_eq!(
+            code(alias.unregister_function("REENTER".into()).unwrap_err()),
+            "REENTRANT_CALL"
+        );
+        // Another workbook is free to use, its function registry included.
+        other_alias
+            .register_function("ELSEWHERE".into(), Function::new_no_args("return 5"), None)
+            .unwrap();
+        other_alias.unregister_function("ELSEWHERE".into()).unwrap();
+        7.0
+    });
+    wb.register_function(
+        "REENTER".into(),
+        callback.as_ref().unchecked_ref::<Function>().clone(),
+        None,
+    )
+    .unwrap();
+    wb.set_formula("S".into(), 1, 1, "=REENTER()".into())
+        .unwrap();
+    wb.evaluate_all().unwrap();
+    assert!(*calls.borrow() >= 1);
+    assert_eq!(sheet.get_value(1, 1).unwrap().as_f64(), Some(7.0));
+    // Nothing a refused call did is left behind.
+    assert!(!wb.sheet_names().unwrap().includes(&"T".into(), 0));
+    wb.unregister_function("REENTER".into()).unwrap();
+}
+#[wasm_bindgen_test]
 fn raw_udf_throw_remains_an_excel_value_error() {
     let wb = workbook();
     wb.register_function(
