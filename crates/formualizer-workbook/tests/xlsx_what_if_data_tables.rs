@@ -184,6 +184,274 @@ fn table_input_can_reference_a_quoted_sheet_and_deleted_second_input_is_ref_erro
     let cache = parse_sheet(&source_xlsx::unpack(&out.bytes)[SHEET]);
     assert_eq!(cache.cell("B3").v.as_deref(), Some("15"));
     assert_eq!(cache.cell("F3").v.as_deref(), Some("#REF!"));
+
+    // Moving the input on the other sheet moves `r1` with it.
+    wb.engine_mut().insert_rows("Model & Inputs", 1, 1).unwrap();
+    assert_eq!(evaluate(&mut wb, "B3"), LiteralValue::Number(15.0));
+    let exported = wb.to_xlsx_bytes().unwrap();
+    let sheet = parse_sheet(&sheet_xml(&exported));
+    let f = sheet.cell("B3").f.as_ref().unwrap();
+    // `parse_sheet` reports attribute values as written.
+    assert_eq!(f["r1"], "&apos;Model &amp; Inputs&apos;!$A$2");
+    assert_eq!(f["ref"], "B3");
+    let f = sheet.cell("F3").f.as_ref().unwrap();
+    assert_eq!(f.get("del2").map(String::as_str), Some("true"));
+    assert_eq!(
+        evaluate(&mut open(&exported, WorkbookConfig::interactive()), "B3"),
+        LiteralValue::Number(15.0)
+    );
+}
+
+/// A one-cell table C3, a column table E3:F4 and a two-input table C8:D9.
+fn tables_for_structural_edits() -> Vec<u8> {
+    pack(&without_metadata(package(
+        "A1:F9",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>2*A1</f><v>0</v></c><c r="E2"><f>A1*10</f><v>0</v></c><c r="F2"><f>A1*100</f><v>0</v></c></row>"#,
+            r#"<row r="3"><c r="B3"><v>3</v></c><c r="C3"><f t="dataTable" ref="C3" r1="A1"/><v>0</v></c>"#,
+            r#"<c r="E3"><f t="dataTable" ref="E3:F4" dt2D="0" dtr="0" r1="A1"/><v>0</v></c><c r="F3"><v>0</v></c></row>"#,
+            r#"<row r="4"><c r="D4"><v>4</v></c><c r="E4"><v>0</v></c><c r="F4"><v>0</v></c></row>"#,
+            r#"<row r="7"><c r="B7"><f>A1*100+B1</f><v>0</v></c><c r="C7"><v>4</v></c><c r="D7"><v>5</v></c></row>"#,
+            r#"<row r="8"><c r="A8"><v>6</v></c><c r="C8"><f t="dataTable" ref="C8:D9" dt2D="1" r1="B1" r2="A1"/><v>0</v></c><c r="D8"><v>0</v></c></row>"#,
+            r#"<row r="9"><c r="A9"><v>7</v></c><c r="C9"><v>0</v></c><c r="D9"><v>0</v></c></row>"#,
+        ),
+        "",
+    )))
+}
+
+/// Every exported anchor is the top-left cell of its own `ref`.
+fn data_table_anchors(xml: &str) -> Vec<(String, std::collections::BTreeMap<String, String>)> {
+    let sheet = parse_sheet(xml);
+    let anchors: Vec<_> = sheet
+        .cells
+        .iter()
+        .filter_map(|(cell, x)| {
+            let f = x.f.as_ref()?;
+            (f.get("t").map(String::as_str) == Some("dataTable")).then(|| (cell.clone(), f.clone()))
+        })
+        .collect();
+    for (cell, f) in &anchors {
+        let extent = &f["ref"];
+        let first = extent.split(':').next().unwrap();
+        assert_eq!(
+            first, cell,
+            "anchor {cell} is not the top-left of ref {extent}"
+        );
+    }
+    anchors
+}
+
+#[test]
+fn exported_data_table_attributes_follow_structural_edits() {
+    type Edit = fn(&mut Workbook);
+    let attrs = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    type Anchors = Vec<(&'static str, std::collections::BTreeMap<String, String>)>;
+    let edits: [(&str, Edit, Anchors); 5] = [
+        (
+            "insert a row above",
+            |wb| {
+                wb.engine_mut().insert_rows("Sheet1", 1, 1).unwrap();
+            },
+            vec![
+                (
+                    "C4",
+                    attrs(&[("t", "dataTable"), ("ref", "C4"), ("r1", "A2")]),
+                ),
+                (
+                    "E4",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "E4:F5"),
+                        ("dt2D", "0"),
+                        ("dtr", "0"),
+                        ("r1", "A2"),
+                    ]),
+                ),
+                (
+                    "C9",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "C9:D10"),
+                        ("dt2D", "1"),
+                        ("r1", "B2"),
+                        ("r2", "A2"),
+                    ]),
+                ),
+            ],
+        ),
+        (
+            "insert a column left",
+            |wb| {
+                wb.engine_mut().insert_columns("Sheet1", 1, 1).unwrap();
+            },
+            vec![
+                (
+                    "D3",
+                    attrs(&[("t", "dataTable"), ("ref", "D3"), ("r1", "B1")]),
+                ),
+                (
+                    "F3",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "F3:G4"),
+                        ("dt2D", "0"),
+                        ("dtr", "0"),
+                        ("r1", "B1"),
+                    ]),
+                ),
+                (
+                    "D8",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "D8:E9"),
+                        ("dt2D", "1"),
+                        ("r1", "C1"),
+                        ("r2", "B1"),
+                    ]),
+                ),
+            ],
+        ),
+        (
+            "delete an empty row between tables",
+            |wb| {
+                wb.engine_mut().delete_rows("Sheet1", 6, 1).unwrap();
+            },
+            vec![
+                (
+                    "C3",
+                    attrs(&[("t", "dataTable"), ("ref", "C3"), ("r1", "A1")]),
+                ),
+                (
+                    "E3",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "E3:F4"),
+                        ("dt2D", "0"),
+                        ("dtr", "0"),
+                        ("r1", "A1"),
+                    ]),
+                ),
+                (
+                    "C7",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "C7:D8"),
+                        ("dt2D", "1"),
+                        ("r1", "B1"),
+                        ("r2", "A1"),
+                    ]),
+                ),
+            ],
+        ),
+        (
+            // Splits E3:F4. Its result cells keep their values without a table.
+            "insert a row through a table",
+            |wb| {
+                wb.engine_mut().insert_rows("Sheet1", 4, 1).unwrap();
+            },
+            vec![
+                (
+                    "C3",
+                    attrs(&[("t", "dataTable"), ("ref", "C3"), ("r1", "A1")]),
+                ),
+                (
+                    "C9",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "C9:D10"),
+                        ("dt2D", "1"),
+                        ("r1", "B1"),
+                        ("r2", "A1"),
+                    ]),
+                ),
+            ],
+        ),
+        (
+            "delete the input row",
+            |wb| {
+                wb.engine_mut().delete_rows("Sheet1", 1, 1).unwrap();
+            },
+            vec![
+                (
+                    "C2",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "C2"),
+                        ("r1", "A1"),
+                        ("del1", "1"),
+                    ]),
+                ),
+                (
+                    "E2",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "E2:F3"),
+                        ("dt2D", "0"),
+                        ("dtr", "0"),
+                        ("r1", "A1"),
+                        ("del1", "1"),
+                    ]),
+                ),
+                (
+                    "C7",
+                    attrs(&[
+                        ("t", "dataTable"),
+                        ("ref", "C7:D8"),
+                        ("dt2D", "1"),
+                        ("r1", "B1"),
+                        ("r2", "A1"),
+                        ("del1", "1"),
+                        ("del2", "1"),
+                    ]),
+                ),
+            ],
+        ),
+    ];
+    for (name, edit, expected) in edits {
+        for config in [WorkbookConfig::interactive(), WorkbookConfig::ephemeral()] {
+            let mut wb = open(&tables_for_structural_edits(), config);
+            wb.evaluate_all().unwrap();
+            edit(&mut wb);
+            wb.evaluate_all().unwrap();
+            let exported = wb.to_xlsx_bytes().unwrap();
+            let xml = sheet_xml(&exported);
+            let anchors = data_table_anchors(&xml);
+            let mut expected: Vec<_> = expected
+                .iter()
+                .map(|(cell, f)| ((*cell).to_owned(), f.clone()))
+                .collect();
+            expected.sort();
+            assert_eq!(anchors, expected, "{name}");
+
+            // The export reloads, and recalculating it reproduces the values
+            // and formulas the edited workbook wrote.
+            let adapter = NativeXlsxAdapter::open_bytes(exported.clone()).unwrap();
+            let mut reopened = Workbook::from_reader(
+                adapter,
+                LoadStrategy::EagerAll,
+                WorkbookConfig::interactive(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: reopen failed: {e}"));
+            reopened.evaluate_all().unwrap();
+            let again = parse_sheet(&sheet_xml(&reopened.to_xlsx_bytes().unwrap()));
+            let first = parse_sheet(&xml);
+            for (cell, x) in &first.cells {
+                let y = again.cell(cell);
+                assert_eq!(
+                    (&x.f, &x.formula, &x.v),
+                    (&y.f, &y.formula, &y.v),
+                    "{name}: {cell}"
+                );
+            }
+            assert_eq!(first.cells.len(), again.cells.len(), "{name}");
+        }
+    }
 }
 
 #[test]
