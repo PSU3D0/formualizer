@@ -1162,3 +1162,306 @@ fn a_deadline_stops_between_expensive_calls_whatever_the_array_size() {
         LiteralValue::Number(55.0)
     );
 }
+
+// A graph build stopped at its deadline keeps its progress (follow-up to
+// #682). The stop restores every staged formula and leaves the graph
+// untouched, but keeps what it parsed; the next request of the same staged
+// formulas resumes there, so a caller that retries with the same deadline
+// finishes the build instead of repeating its first part.
+
+/// Staged formulas that take seconds to parse in a debug build and
+/// milliseconds to plan and evaluate: each carries an untaken `IF` branch
+/// of 40 terms.
+const SLOW_ROWS: u32 = 10_000;
+
+fn slow_staged_engine(budgets: EvaluationBudgets) -> Engine<TestWorkbook> {
+    let config = EvalConfig {
+        defer_graph_building: true,
+        ..EvalConfig::default()
+    }
+    .with_evaluation_budgets(budgets);
+    let mut engine = Engine::new(TestWorkbook::default(), config);
+    let untaken = vec!["1"; 40].join("+");
+    for row in 1..=SLOW_ROWS {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(row as f64))
+            .unwrap();
+        let (b, k) = slow_operands(row);
+        engine.stage_formula_text("Sheet1", row, 1, format!("=IF(TRUE,B{b}*{k},{untaken})"));
+    }
+    engine
+}
+
+fn slow_operands(row: u32) -> (u32, u32) {
+    ((row * 7) % SLOW_ROWS + 1, row % 23 + 1)
+}
+
+fn assert_slow_values(engine: &Engine<TestWorkbook>) {
+    for row in 1..=SLOW_ROWS {
+        let (b, k) = slow_operands(row);
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 1),
+            Some(LiteralValue::Number((b * k) as f64)),
+            "A{row}"
+        );
+    }
+}
+
+/// Requests that stop while preparing, at most: each one parses at least
+/// one check interval (1,024 formulas) past its first check.
+const MAX_PREPARING_STOPS: usize = (SLOW_ROWS as usize).div_ceil(1024);
+
+/// Drives `request` until it succeeds. Every failure must be a deadline
+/// stop that returned promptly, and at most [`MAX_PREPARING_STOPS`] of them
+/// may leave formulas staged.
+fn retry_until_built(
+    engine: &mut Engine<TestWorkbook>,
+    mut request: impl FnMut(&mut Engine<TestWorkbook>) -> Result<bool, ExcelError>,
+) -> usize {
+    let mut preparing_stops = 0;
+    for _ in 0..MAX_PREPARING_STOPS + 20 {
+        let started = Instant::now();
+        let result = request(engine);
+        let elapsed = started.elapsed();
+        match result {
+            Ok(true) => return preparing_stops,
+            Ok(false) => {}
+            Err(error) => {
+                assert_eq!(
+                    resource_reason(&error),
+                    Some(ResourceExhaustionReason::Deadline),
+                    "{error:?}"
+                );
+                assert!(elapsed < PROMPT, "ran {elapsed:?}");
+            }
+        }
+        if engine.staged_formula_count() > 0 {
+            assert_eq!(engine.graph.formula_vertex_count(), 0);
+            preparing_stops += 1;
+            assert!(
+                preparing_stops <= MAX_PREPARING_STOPS,
+                "{preparing_stops} requests stopped while preparing, \
+                 {} formulas still staged",
+                engine.staged_formula_count()
+            );
+        }
+    }
+    panic!("not complete after {} requests", MAX_PREPARING_STOPS + 20);
+}
+
+#[test]
+fn repeated_requests_with_a_deadline_shorter_than_the_build_complete_it() {
+    let mut engine = slow_staged_engine(deadline(Duration::from_secs(1)));
+    let preparing_stops =
+        retry_until_built(&mut engine, |engine| engine.evaluate_all().map(|_| true));
+    // The deadline is shorter than the build: several requests stopped
+    // while preparing, and the requests that followed continued from them.
+    assert!(preparing_stops >= 2, "{preparing_stops}");
+    assert_eq!(engine.staged_formula_count(), 0);
+    assert_eq!(engine.kept_staged_preparation(), None);
+    assert_slow_values(&engine);
+}
+
+#[test]
+fn resumable_steps_with_a_deadline_shorter_than_the_build_complete_it() {
+    use crate::engine::{EvaluationProgress, EvaluationStop};
+    let mut engine = slow_staged_engine(deadline(Duration::from_secs(1)));
+    let preparing_stops = retry_until_built(&mut engine, |engine| {
+        engine
+            .evaluate_all_until(EvaluationStop::after(Duration::from_millis(30)))
+            .map(|progress| matches!(progress, EvaluationProgress::Complete(_)))
+    });
+    assert!(preparing_stops >= 2, "{preparing_stops}");
+    assert_slow_values(&engine);
+}
+
+#[test]
+fn explicit_recalc_jobs_with_a_deadline_shorter_than_the_build_complete_it() {
+    use crate::engine::{EvaluationStop, RecalcJobOptions, StepPhase};
+    let mut engine = slow_staged_engine(deadline(Duration::from_secs(1)));
+    let preparing_stops = retry_until_built(&mut engine, |engine| {
+        // A hard stop ends the job; the caller starts the next one.
+        if !engine.has_active_recalc_job() {
+            engine.begin_recalc(RecalcJobOptions::default()).unwrap();
+        }
+        match engine.step_recalc(EvaluationStop::after(Duration::from_millis(30))) {
+            Ok(report) => Ok(report.phase == StepPhase::Finished),
+            Err(crate::engine::RecalcJobError::Evaluation(error)) => Err(error),
+            Err(other) => panic!("{other:?}"),
+        }
+    });
+    assert!(preparing_stops >= 2, "{preparing_stops}");
+    assert_slow_values(&engine);
+}
+
+/// Distinct formulas (no two are relative copies, so none share a family):
+/// each reads one cell of column B and one of column C.
+const STAGED_ROWS: u32 = 20_000;
+
+fn staged_operands(row: u32) -> (u32, u32, u32) {
+    (
+        (row * 7) % STAGED_ROWS + 1,
+        (row * 13) % STAGED_ROWS + 1,
+        row % 23 + 1,
+    )
+}
+
+fn staged_engine(budgets: EvaluationBudgets) -> Engine<TestWorkbook> {
+    let config = EvalConfig {
+        defer_graph_building: true,
+        ..EvalConfig::default()
+    }
+    .with_evaluation_budgets(budgets);
+    let mut engine = Engine::new(TestWorkbook::default(), config);
+    for row in 1..=STAGED_ROWS {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(row as f64))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", row, 3, LiteralValue::Number(2.0 * row as f64))
+            .unwrap();
+        let (b, c, k) = staged_operands(row);
+        engine.stage_formula_text("Sheet1", row, 1, format!("=B{b}+C{c}*{k}"));
+    }
+    engine
+}
+
+/// Two engines over [`staged_engine`] with `setup` applied, each with 45
+/// malformed formulas: the first after a 50 ms request that stopped while
+/// preparing and kept what it prepared, the second never stopped.
+fn stopped_and_unstopped(
+    setup: impl Fn(&mut Engine<TestWorkbook>),
+) -> (Engine<TestWorkbook>, Engine<TestWorkbook>) {
+    let engines = [
+        deadline(Duration::from_millis(50)),
+        EvaluationBudgets::default(),
+    ]
+    .map(|budgets| {
+        let mut engine = staged_engine(budgets);
+        engine.config.formula_parse_policy = crate::engine::FormulaParsePolicy::CoerceToError;
+        for row in (1..=STAGED_ROWS).step_by(450) {
+            engine.stage_formula_text("Sheet1", row, 1, format!("=SUM(B{row}"));
+        }
+        setup(&mut engine);
+        engine
+    });
+    let [mut stopped, unstopped] = engines;
+    stopped
+        .evaluate_all()
+        .expect_err("a request past its deadline fails");
+    assert_eq!(stopped.staged_formula_count(), STAGED_ROWS as usize);
+    assert_eq!(stopped.graph.formula_vertex_count(), 0);
+    let kept = stopped.kept_staged_preparation().expect("kept");
+    assert!(kept < STAGED_ROWS as usize, "{kept}");
+    stopped.set_evaluation_budgets_for_test(EvaluationBudgets::default());
+    (stopped, unstopped)
+}
+
+fn assert_same_column_a(left: &Engine<TestWorkbook>, right: &Engine<TestWorkbook>) {
+    for row in 1..=STAGED_ROWS {
+        assert_eq!(
+            left.get_cell_value("Sheet1", row, 1),
+            right.get_cell_value("Sheet1", row, 1),
+            "A{row}"
+        );
+    }
+}
+
+#[test]
+fn a_resumed_graph_build_matches_one_that_never_stopped() {
+    let (mut resumed, mut built) = stopped_and_unstopped(|_| {});
+    resumed.evaluate_all().unwrap();
+    built.evaluate_all().unwrap();
+    assert_eq!(resumed.kept_staged_preparation(), None);
+    // Each parse diagnostic once, in order, including those of the formulas
+    // the stopped request prepared.
+    assert_eq!(built.formula_parse_diagnostics().len(), 45);
+    assert_eq!(
+        resumed.formula_parse_diagnostics(),
+        built.formula_parse_diagnostics()
+    );
+    assert_same_column_a(&resumed, &built);
+    for engine in [&mut resumed, &mut built] {
+        engine
+            .set_cell_value("Sheet1", 7, 2, LiteralValue::Number(-3.0))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+    }
+    assert_same_column_a(&resumed, &built);
+}
+
+#[test]
+fn a_kept_graph_build_preparation_is_dropped_when_a_staged_formula_changes() {
+    let (mut resumed, mut built) = stopped_and_unstopped(|_| {});
+    // Row 5 was prepared by the stopped request.
+    for engine in [&mut resumed, &mut built] {
+        engine.stage_formula_text("Sheet1", 5, 1, "=B1*1000".to_string());
+    }
+    assert_eq!(resumed.kept_staged_preparation(), None);
+    resumed.evaluate_all().unwrap();
+    built.evaluate_all().unwrap();
+    assert_eq!(
+        resumed.get_cell_value("Sheet1", 5, 1),
+        Some(LiteralValue::Number(1000.0))
+    );
+    assert_same_column_a(&resumed, &built);
+}
+
+#[test]
+fn a_graph_build_resumed_after_sheets_change_matches_one_that_never_stopped() {
+    // Row 3, prepared by the stopped request, reads a sheet that is renamed
+    // after the stop, and row 4 one that is added after it.
+    let (mut resumed, mut built) = stopped_and_unstopped(|engine| {
+        engine.add_sheet("Old").unwrap();
+        engine
+            .set_cell_value("Old", 1, 1, LiteralValue::Number(7.0))
+            .unwrap();
+        engine.stage_formula_text("Sheet1", 3, 1, "=Old!A1".to_string());
+        engine.stage_formula_text("Sheet1", 4, 1, "=Late!A1".to_string());
+    });
+    assert!(resumed.kept_staged_preparation().is_some());
+    for engine in [&mut resumed, &mut built] {
+        let old = engine.graph.sheet_id("Old").unwrap();
+        engine.rename_sheet(old, "Renamed").unwrap();
+        engine.add_sheet("Late").unwrap();
+        engine
+            .set_cell_value("Late", 1, 1, LiteralValue::Number(9.0))
+            .unwrap();
+    }
+    resumed.evaluate_all().unwrap();
+    built.evaluate_all().unwrap();
+    assert_same_column_a(&resumed, &built);
+}
+
+#[test]
+fn evaluate_cell_after_a_stopped_graph_build_then_evaluate_all_are_correct() {
+    let (mut resumed, mut built) = stopped_and_unstopped(|_| {});
+    let (b, c, k) = staged_operands(5);
+    assert_eq!(
+        resumed.evaluate_cell("Sheet1", 5, 1).unwrap(),
+        Some(LiteralValue::Number(b as f64 + 2.0 * c as f64 * k as f64))
+    );
+    resumed.evaluate_all().unwrap();
+    built.evaluate_all().unwrap();
+    assert_same_column_a(&resumed, &built);
+}
+
+#[test]
+fn a_kept_graph_build_preparation_is_not_used_after_its_parse_policy_changes() {
+    use crate::engine::FormulaParsePolicy;
+    // Row 2, prepared by the stopped request as an error value, is a parse
+    // error once the policy is strict, as in a build that never stopped.
+    let mut engine = staged_engine(deadline(Duration::from_millis(50)));
+    engine.config.formula_parse_policy = FormulaParsePolicy::CoerceToError;
+    engine.stage_formula_text("Sheet1", 2, 1, "=SUM(B2".to_string());
+    engine
+        .evaluate_all()
+        .expect_err("a request past its deadline fails");
+    assert!(engine.kept_staged_preparation().is_some());
+    engine.set_evaluation_budgets_for_test(EvaluationBudgets::default());
+    engine.config.formula_parse_policy = FormulaParsePolicy::Strict;
+    let error = engine.evaluate_all().expect_err("strict parsing");
+    assert!(error.to_string().contains("Sheet1!A2"), "{error:?}");
+    assert_eq!(engine.staged_formula_count(), STAGED_ROWS as usize);
+    assert_eq!(engine.graph.formula_vertex_count(), 0);
+}
