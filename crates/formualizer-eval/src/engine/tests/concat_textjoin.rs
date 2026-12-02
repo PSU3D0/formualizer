@@ -137,3 +137,41 @@ fn expanded_formula_range_propagates_later_error_and_concatenate_stays_scalar() 
     }
     assert_text(&engine, 3, 5, "first!");
 }
+
+#[test]
+fn small_numbers_are_written_into_text_in_scientific_notation() {
+    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    let cases = [
+        ("=1E-20&\"\"", "1E-20"),
+        ("=1E-19&\"\"", "1E-19"),
+        ("=1E-18&\"\"", "0.000000000000000001"),
+        ("=\"x\"&-1E-300", "x-1E-300"),
+        ("=CONCAT(1E-20)", "1E-20"),
+        ("=CONCATENATE(1E-20,\"|\",1E+20)", "1E-20|1E+20"),
+        ("=TEXTJOIN(\",\",TRUE,1E-20,2)", "1E-20,2"),
+        ("=VALUETOTEXT(1E-20)", "1E-20"),
+        ("=LEFT(1E-25,3)", "1E-"),
+        ("=COMPLEX(1E+20,1E+19)", "1E+20+1E+19i"),
+        ("=COMPLEX(1E-20,1)", "1E-20+i"),
+    ];
+    for (row, (formula, _)) in (1..).zip(cases) {
+        set_formula(&mut engine, row, 1, formula);
+    }
+    set_formula(&mut engine, 1, 2, "=LEN(1E-20)");
+    // A filled-down run of `&` over number cells.
+    for (row, value) in (1..).zip([1e-20, 1e-18, 0.5, 1e20]) {
+        set_value(&mut engine, row, 3, LiteralValue::Number(value));
+        set_formula(&mut engine, row, 4, &format!("=C{row}&\"\""));
+    }
+    engine.evaluate_all().expect("evaluate");
+    for (row, (_, expected)) in (1..).zip(cases) {
+        assert_text(&engine, row, 1, expected);
+    }
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 2),
+        Some(LiteralValue::Number(5.0))
+    );
+    for (row, expected) in (1..).zip(["1E-20", "0.000000000000000001", "0.5", "1E+20"]) {
+        assert_text(&engine, row, 4, expected);
+    }
+}
