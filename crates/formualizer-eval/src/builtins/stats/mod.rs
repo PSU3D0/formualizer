@@ -2343,6 +2343,16 @@ fn eval_maxminifs<'a, 'b>(
         criteria.push((view, predicate));
     }
 
+    // Only a numeric or error target cell can affect the result, so a blank
+    // target cell is skipped whatever the criteria say. A view's cells outside
+    // its used region (a top-left block) are blank, so the walk stops there;
+    // the cells it visits keep their row-major order.
+    let (rows, cols) = if target_view.tail().is_none() {
+        target_view.active_dims()
+    } else {
+        (rows, cols)
+    };
+
     // Iterate through all cells and find max/min where all criteria match
     let mut result: Option<f64> = None;
     let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
