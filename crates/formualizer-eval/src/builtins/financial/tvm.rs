@@ -493,6 +493,7 @@ impl Function for NpvFn {
         let rate = coerce_num(&args[0])?;
         let mut npv = 0.0;
         let mut period = 1;
+        let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
 
         for arg in &args[1..] {
             if arg.is_omitted() {
@@ -510,6 +511,7 @@ impl Function for NpvFn {
                     let (rows, cols) = range.dims();
                     for row in 0..rows {
                         for col in 0..cols {
+                            poll.tick()?;
                             accumulate_npv_cash_flow(
                                 range.get_cell(row, col),
                                 reference_argument,
@@ -524,6 +526,7 @@ impl Function for NpvFn {
                 CalcValue::Scalar(LiteralValue::Array(arr)) => {
                     for row in arr {
                         for cell in row {
+                            poll.tick()?;
                             accumulate_npv_cash_flow(
                                 cell,
                                 reference_argument,

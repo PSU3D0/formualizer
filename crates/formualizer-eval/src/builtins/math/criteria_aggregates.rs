@@ -312,6 +312,16 @@ fn eval_if_family<'a, 'b>(
     multi: bool,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
     let Some(indices) = criteria_arg_indices(args.len(), agg_type, multi) else {
+        if multi {
+            // A criteria range with no criterion after it (Excel refuses the
+            // formula when it is entered).
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value().with_message(format!(
+                    "Function expects criteria range and criterion pairs, got {} arguments",
+                    args.len()
+                )),
+            )));
+        }
         return eval_if_core(args, ctx, agg_type, multi, &[]);
     };
     let mut values = Vec::with_capacity(indices.len());
@@ -438,7 +448,7 @@ fn eval_if_core<'a, 'b>(
                 )),
             )));
         }
-        let pred = preds[0].clone()?;
+        let pred = preds.first().cloned().ok_or_else(ExcelError::new_value)??;
         let (crit_rv, crit_val) = if agg_type == AggregationType::Count {
             let (argument, logical_cells) = resolve_count_argument(&args[0], ctx)?;
             logical_count_cells = logical_cells;
@@ -490,7 +500,7 @@ fn eval_if_core<'a, 'b>(
                 }
                 expected = Some(shape);
             }
-            let pred = preds[k].clone()?;
+            let pred = preds.get(k).cloned().ok_or_else(ExcelError::new_value)??;
             crit_specs.push((rv, pred, val));
         }
     }

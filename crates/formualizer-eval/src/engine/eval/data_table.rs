@@ -22,6 +22,9 @@ impl<R: EvaluationContext> Engine<R> {
         substitutions: &[(ReferenceType, ReferenceType)],
         parent: Option<&DataTableTrial<'_>>,
     ) -> Result<LiteralValue, ExcelError> {
+        if !self.what_if_tables {
+            return Err(ExcelError::new(ExcelErrorKind::Name));
+        }
         let cell = |reference: &ReferenceType| {
             let ReferenceType::Cell {
                 sheet, row, col, ..
@@ -36,6 +39,14 @@ impl<R: EvaluationContext> Engine<R> {
         let header = cell(header)?;
         let depth = parent.map_or(0, |trial| trial.depth + 1);
         if depth >= 32 {
+            return Err(ExcelError::new(ExcelErrorKind::Circ));
+        }
+        // A table whose header is being evaluated in an enclosing trial
+        // depends on itself. Without this check each level starts a trial per
+        // call, so two calls in one formula would run 2^32 trials before the
+        // depth limit ended any of them.
+        if std::iter::successors(parent, |trial| trial.parent).any(|trial| trial.evaluating(header))
+        {
             return Err(ExcelError::new(ExcelErrorKind::Circ));
         }
         let inputs = substitutions
@@ -85,6 +96,13 @@ impl DataTableTrial<'_> {
         )
         .map_err(|_| invalid())?;
         self.read(engine, CellRef::new(id, coord))
+    }
+
+    /// Whether this trial has started `cell`'s formula and not finished it.
+    fn evaluating(&self, cell: CellRef) -> bool {
+        self.values
+            .lock()
+            .is_ok_and(|values| matches!(values.get(&cell), Some(None)))
     }
 
     fn input(&self, cell: CellRef) -> Option<&LiteralValue> {

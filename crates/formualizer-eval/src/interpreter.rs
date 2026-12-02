@@ -1171,6 +1171,7 @@ impl<'a> Interpreter<'a> {
                 references.push(arg.bound_reference_in_env(&self.local_env));
                 values.push(arg.value()?.into_literal());
             }
+            self.callable_checkpoint()?;
             self.function_call(name, || {
                 callable.invoke_with_references(&scoped, &values, &references)
             })
@@ -2108,9 +2109,13 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        // An operand with no rows or columns (an open range whose used rows
+        // end before it starts) has no value at any position: it pads to
+        // `#N/A`, as it does between two arrays that have no tail.
+        let has_no_cells = |(rows, cols): (usize, usize)| rows == 0 || cols == 0;
         let target = match broadcast_shape(&[left_op.dims(), right_op.dims()]) {
-            Ok(s) => s,
-            Err(_) => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
+            Ok(s) if !has_no_cells(left_op.dims()) && !has_no_cells(right_op.dims()) => s,
+            _ => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
         };
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
             target.0,
@@ -3363,6 +3368,7 @@ impl<'a> Interpreter<'a> {
         let mut scoped = self.with_local_env(self.local_env.clone());
         scoped.call_omissions = omissions;
         scoped.allow_missing_trailing_args = allow_missing_trailing_args;
+        self.callable_checkpoint()?;
         self.function_call(name, || {
             callable.invoke_with_references(&scoped, &values, &references)
         })
@@ -3382,7 +3388,16 @@ impl<'a> Interpreter<'a> {
         callable: &dyn crate::traits::CustomCallable,
         args: &[LiteralValue],
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        self.callable_checkpoint()?;
         self.function_call(name, || callable.invoke(self, args))
+    }
+
+    /// The stop check before a LAMBDA body runs. A body may cost anything, so
+    /// each call is checked, whatever the size of the array that drives it
+    /// (`MAP`, `BYROW`, `REDUCE`, ...) and however a callable recurses.
+    #[inline]
+    fn callable_checkpoint(&self) -> Result<(), ExcelError> {
+        crate::engine::cancel::checkpoint(self.context.cancellation_token().as_ref(), 1)
     }
 
     fn eval_function(&self, name: &str, args: &[ASTNode]) -> Result<LiteralValue, ExcelError> {

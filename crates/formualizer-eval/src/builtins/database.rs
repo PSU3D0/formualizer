@@ -24,7 +24,7 @@
 //! - Multiple columns in same row have AND relationship
 //! - Supports comparison operators (>, <, >=, <=, <>), wildcards (*, ?)
 
-use super::utils::{ARG_ANY_ONE, coerce_num, criteria_match_for};
+use super::utils::{ARG_ANY_ONE, WorkPoll, coerce_num, criteria_match_for};
 use crate::args::{ArgSchema, CriteriaPredicate, parse_database_criteria};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -125,6 +125,7 @@ fn parse_criteria_range(
     criteria_view: &crate::engine::range_view::RangeView<'_>,
     db_headers: &[LiteralValue],
     ctx: &dyn FunctionContext<'_>,
+    poll: &mut WorkPoll,
 ) -> Result<Vec<CriteriaRow>, ExcelError> {
     let (crit_rows, crit_cols) = criteria_view.dims();
     if crit_rows < 1 || crit_cols < 1 {
@@ -134,6 +135,8 @@ fn parse_criteria_range(
     // First row is criteria headers - map to database column indices
     let mut crit_col_map: Vec<Option<usize>> = Vec::with_capacity(crit_cols);
     for c in 0..crit_cols {
+        // Each header is compared with every database header.
+        poll.advance(db_headers.len() as u64 + 1)?;
         let crit_header = criteria_view.get_cell(0, c);
         if let LiteralValue::Text(name) = &crit_header {
             let name_lower = name.to_lowercase();
@@ -173,6 +176,7 @@ fn parse_criteria_range(
         let mut never = false;
 
         for (c, db_col) in crit_col_map.iter().enumerate() {
+            poll.tick()?;
             if db_col.is_none()
                 && let Some(origin) = origin
             {
@@ -226,12 +230,15 @@ fn row_matches_criteria(
     criteria_rows: &[CriteriaRow],
     criteria_arg: &ArgumentHandle<'_, '_>,
     criteria_sheet: &str,
+    poll: &mut WorkPoll,
 ) -> Result<bool, ExcelError> {
+    poll.tick()?;
     if criteria_rows.is_empty() {
         return Ok(true);
     }
     'groups: for group in criteria_rows.iter().flatten() {
         for criterion in group {
+            poll.tick()?;
             let matches = match criterion {
                 Criterion::Field { column, predicate } => criteria_match_for(
                     predicate,
@@ -349,7 +356,8 @@ fn eval_d_function<'a, 'b>(
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Collect matching values from the field column
     let mut values: Vec<f64> = Vec::new();
@@ -363,6 +371,7 @@ fn eval_d_function<'a, 'b>(
             &criteria_rows,
             &args[2],
             crit_view.sheet_name(),
+            &mut poll,
         )? {
             let Some(field_idx) = field_idx else {
                 matching_records += 1;
@@ -500,7 +509,8 @@ fn eval_d_stat_function<'a, 'b>(
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Collect matching numeric values from the field column
     let mut values: Vec<f64> = Vec::new();
@@ -512,6 +522,7 @@ fn eval_d_stat_function<'a, 'b>(
             &criteria_rows,
             &args[2],
             crit_view.sheet_name(),
+            &mut poll,
         )? {
             let cell_val = db_view.get_cell(row, field_idx);
 
@@ -611,7 +622,8 @@ fn eval_dget<'a, 'b>(
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Find matching values
     let mut matching_values: Vec<LiteralValue> = Vec::new();
@@ -623,6 +635,7 @@ fn eval_dget<'a, 'b>(
             &criteria_rows,
             &args[2],
             crit_view.sheet_name(),
+            &mut poll,
         )? {
             let field_value = db_view.get_cell(row, field_idx);
             // DGET ignores records whose selected field is genuinely blank.
@@ -689,7 +702,8 @@ fn eval_dcounta<'a, 'b>(
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Count non-blank cells in matching rows
     let mut count = 0;
@@ -701,6 +715,7 @@ fn eval_dcounta<'a, 'b>(
             &criteria_rows,
             &args[2],
             crit_view.sheet_name(),
+            &mut poll,
         )? {
             let Some(field_idx) = field_idx else {
                 count += 1;

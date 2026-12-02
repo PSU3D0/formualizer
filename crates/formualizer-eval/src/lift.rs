@@ -137,10 +137,17 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
     // cell allows (`REPT("x",B1:B9)`, `LEFT(A1,C1:C9)`).
     let mut text =
         crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
+    // One call per element, of whatever the function costs: check the
+    // request's stops before each (a function that takes 0.1 s over 100
+    // elements is 10 s that nothing else would interrupt).
+    let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
         for c in 0..cols {
+            if let Err(error) = poll.tick_and_poll() {
+                return Some(Err(error));
+            }
             let mut handles: Vec<ArgumentHandle<'a, 'b>> = Vec::with_capacity(args.len());
             let mut missing = false;
             for ((arg, op), value) in args.iter().zip(&operands).zip(&fixed) {
@@ -163,6 +170,8 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
             }
             let element = match function.dispatch(&handles, ctx) {
                 Ok(value) => first_value(value),
+                // A stop is the request's, not this element's value.
+                Err(error) if error.kind == ExcelErrorKind::Cancelled => return Some(Err(error)),
                 Err(error) => LiteralValue::Error(error),
             };
             if let Err(error) = text.charge(&element) {

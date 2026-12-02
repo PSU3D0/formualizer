@@ -3490,9 +3490,11 @@ impl<'a> TailedOperand<'a> {
                     rv.corner_tail_cell()
                 }
             }
-            Self::Array(_) | Self::Scalar(_) => {
-                unreachable!("Array/Scalar with cols>1 has no right tail")
-            }
+            // An array holds every column it has, so a tail column is past
+            // its extent. Only an array with no columns is asked for one
+            // (`broadcast_shape` accepts it against any width), and no
+            // position of it has a value.
+            Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
         }
     }
 
@@ -3512,9 +3514,8 @@ impl<'a> TailedOperand<'a> {
                     rv.corner_tail_cell()
                 }
             }
-            Self::Array(_) | Self::Scalar(_) => {
-                unreachable!("Array/Scalar with rows>1 has no bottom tail")
-            }
+            // As for the right tail: a tail row is past an array's extent.
+            Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
         }
     }
 
@@ -3527,9 +3528,7 @@ impl<'a> TailedOperand<'a> {
             (false, true) => self.get_bottom_tail(0),
             (false, false) => match self {
                 Self::Range(rv) => rv.corner_tail_cell(),
-                Self::Array(_) | Self::Scalar(_) => {
-                    unreachable!("Array/Scalar with rows>1 && cols>1 has no corner tail")
-                }
+                Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
             },
         }
     }

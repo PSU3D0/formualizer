@@ -237,6 +237,58 @@ impl<'p> CancelPoll<'p> {
     }
 }
 
+/// The stop check for a builtin's own loop: a walk by `get_cell`, a day or
+/// period stepper, a grouping pass. It charges the request's work budget and
+/// polls the cancel token, the deadline included, on the first step and then
+/// every [`CANCEL_POLL_CELLS`] steps, so a loop whose length is set by the
+/// formula's inputs stops within one stride of any of the three.
+pub(crate) struct WorkPoll {
+    token: Option<crate::engine::CancelToken>,
+    pending: u64,
+    polled: bool,
+}
+
+impl WorkPoll {
+    pub(crate) fn new(token: Option<crate::engine::CancelToken>) -> Self {
+        Self {
+            token,
+            pending: 0,
+            polled: false,
+        }
+    }
+
+    /// Records one step (about one cell read).
+    #[inline]
+    pub(crate) fn tick(&mut self) -> Result<(), ExcelError> {
+        self.advance(1)
+    }
+
+    /// Records `steps` of work done since the last call.
+    #[inline]
+    pub(crate) fn advance(&mut self, steps: u64) -> Result<(), ExcelError> {
+        self.pending = self.pending.saturating_add(steps);
+        if self.polled && self.pending < CANCEL_POLL_CELLS as u64 {
+            return Ok(());
+        }
+        self.poll()
+    }
+
+    /// Records one step and polls now, whatever the stride: before a step of
+    /// unbounded cost, such as one call of a function per array element.
+    #[inline]
+    pub(crate) fn tick_and_poll(&mut self) -> Result<(), ExcelError> {
+        self.pending = self.pending.saturating_add(1);
+        self.poll()
+    }
+
+    #[inline]
+    fn poll(&mut self) -> Result<(), ExcelError> {
+        self.polled = true;
+        let units = std::mem::take(&mut self.pending);
+        crate::engine::cancel::checkpoint(self.token.as_ref(), units)
+    }
+}
+
 /// A 2D argument for elementwise builtins: a view, an owned array, or a
 /// scalar that broadcasts over any shape. Out-of-bounds reads are `Empty`.
 pub(crate) enum Grid<'b> {

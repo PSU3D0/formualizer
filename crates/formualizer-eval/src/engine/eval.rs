@@ -645,6 +645,8 @@ fn buffer_layer_writes(layer: &crate::engine::scheduler::Layer) -> bool {
 /// slower).
 /// Candidate count from which schedule preparation sorts on the pool.
 const PARALLEL_SCHEDULE_MIN_CANDIDATES: usize = 16 * 1024;
+/// Staged formulas parsed between deadline checks while a graph is built.
+const STAGED_PREPARATION_CHECK_INTERVAL: usize = 1024;
 /// Plan reuse: a schedule of more candidates than this can become the
 /// base, and a request takes the base restricted to it when the base is at
 /// most `BASE_SCHEDULE_RATIO` times the request.
@@ -1188,6 +1190,10 @@ pub struct Engine<R> {
     /// When true, RangeView resolution materializes from graph/Arrow base per-cell.
     /// This preserves correctness if we stop mirroring formula/spill outputs into computed overlays.
     pub(crate) force_materialize_range_views: bool,
+    /// Whether a loader installed a What-If data table in this workbook. The
+    /// function its cells call is internal: until a loader asks for it, the
+    /// name is `#NAME?` like any other unknown function.
+    what_if_tables: bool,
     // Pass-scoped cache for Arrow used-row bounds per column
     row_bounds_cache: std::sync::RwLock<Option<RowBoundsCache>>,
     // Snapshot-scoped final used-axis bounds for open-ended references.
@@ -3398,6 +3404,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -3592,6 +3599,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -5800,6 +5808,15 @@ where
                 })
             })
             .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Lets this workbook's formulas evaluate What-If data-table cells. A
+    /// loader calls it when it installs a data table; the function those
+    /// cells call is otherwise `#NAME?`, so formula text from a user cannot
+    /// reach the what-if evaluator in a workbook that has no data table.
+    #[doc(hidden)]
+    pub fn enable_what_if_tables(&mut self) {
+        self.what_if_tables = true;
     }
 
     ///
@@ -11682,6 +11699,13 @@ where
             let mut formulas = Vec::with_capacity(n_entries);
             let staged_order_base = u64::MAX.saturating_sub(n_entries as u64);
             for (entry_index, (row, col, txt, source_proof)) in entries.enumerate() {
+                // Parsing is the first cost of a build and is linear in the
+                // staged formulas: stop on the request's deadline here, where
+                // an error restores every staged formula. No work is charged:
+                // `max_work_units` budgets execution.
+                if entry_index % STAGED_PREPARATION_CHECK_INTERVAL == 0 {
+                    self.resource_checkpoint(0)?;
+                }
                 let key = if txt.starts_with('=') {
                     txt
                 } else {
@@ -18389,6 +18413,14 @@ where
                 .with_message(format!("unified_authority planner: {message}"))
         };
         self.cancellation_checkpoint("Evaluation cancelled before authority planning")?;
+        // A graph build's ingestion and authority build do not stop part-way.
+        // A request whose deadline passed during them ends here, before the
+        // planner (which does not stop part-way either) runs.
+        if let Some(ledger) = ledger.as_deref_mut() {
+            ledger
+                .checkpoint_deadline()
+                .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+        }
         let store = self
             .graph
             .authority_plan_store()
