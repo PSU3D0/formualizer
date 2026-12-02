@@ -709,3 +709,99 @@ fn a_deadline_composed_onto_an_unbudgeted_request_still_stops_a_function() {
     engine.evaluate_all().unwrap();
     assert!(engine.request_limits.is_none());
 }
+
+// ---- #676, #677, #680, #681, #682, #683, #684 ----
+
+fn scratch_cells(cells: u64) -> EvaluationBudgets {
+    EvaluationBudgets {
+        scratch: crate::engine::ScratchResourceBudget {
+            materialized_array_cells: Some(cells),
+            ..Default::default()
+        },
+        ..EvaluationBudgets::default()
+    }
+}
+
+fn eval_a1_with(budgets: EvaluationBudgets, formula: &str) -> LiteralValue {
+    let mut engine = engine_with(budgets, formula);
+    engine.evaluate_all().unwrap();
+    engine
+        .get_cell_value("Sheet1", 1, 1)
+        .unwrap_or(LiteralValue::Empty)
+}
+
+/// The formula is in `Sheet1!A1` with `value` in `Sheet1!Z9`, so the sheet is
+/// in use and an open range over an unused column has no rows.
+fn eval_a1_on_used_sheet(formula: &str) -> LiteralValue {
+    let mut engine = engine_with(EvaluationBudgets::default(), formula);
+    engine
+        .set_cell_value("Sheet1", 9, 26, LiteralValue::Number(1.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    engine
+        .get_cell_value("Sheet1", 1, 1)
+        .unwrap_or(LiteralValue::Empty)
+}
+
+#[test]
+fn an_operand_with_no_cells_next_to_a_tailed_range_pads_to_na() {
+    // #676: an operand with no rows or columns (an open range whose used
+    // extent ends before it starts) met a range with a uniform tail and the
+    // tail accessors reached `unreachable!`. A panic here fails the test.
+    for formula in [
+        "=SUM(-B3:B-B2:D2)",
+        "=SUM(-C2:2-B1:B3)",
+        "=SUM(-B:2-B1:D1)",
+        "=SUM(IF(TRUE,-B:2)+B5:B9)",
+        "=SUM(H3:H-H2:J2)",
+        "=SUM(H2:J2-H3:H)",
+        "=SUM(-B3:B*B2:D2)",
+        "=SUM((-B3:B=B2:D2)*1)",
+        "=SUM(POWER(-B3:B,B2:D2))",
+        "=-B3:B-B2:D2",
+        "=-B:2-2:4",
+    ] {
+        // Evaluating is the assertion; the values depend on the sheet.
+        let _ = (eval_a1(formula), eval_a1_on_used_sheet(formula));
+    }
+    // With H2:J2 holding values, H3:H has no rows on either side of the
+    // operator, and the result is `#N/A` at every position: what two arrays
+    // of those shapes give when neither has a tail.
+    for formula in [
+        "=SUM(-H3:H-H2:J2)",
+        "=SUM(H2:J2- -H3:H)",
+        "=SUM(H3:H-H2:J2)",
+    ] {
+        let mut engine = engine_with(EvaluationBudgets::default(), formula);
+        for (col, value) in [(8, 1.0), (9, 2.0), (10, 3.0)] {
+            engine
+                .set_cell_value("Sheet1", 2, col, LiteralValue::Number(value))
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        let value = engine.get_cell_value("Sheet1", 1, 1);
+        assert!(
+            matches!(&value, Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Na),
+            "{formula}: {value:?}"
+        );
+    }
+    // Rows below the header are unaffected.
+    let mut engine = engine_with(EvaluationBudgets::default(), "=SUM(-H3:H-H2:J2)");
+    for (row, col, value) in [
+        (2, 8, 1.0),
+        (2, 9, 2.0),
+        (2, 10, 3.0),
+        (3, 8, 10.0),
+        (4, 8, 20.0),
+    ] {
+        engine
+            .set_cell_value("Sheet1", row, col, LiteralValue::Number(value))
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(-102.0))
+    );
+}
+

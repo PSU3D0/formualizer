@@ -2108,9 +2108,13 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        // An operand with no rows or columns (an open range whose used rows
+        // end before it starts) has no value at any position: it pads to
+        // `#N/A`, as it does between two arrays that have no tail.
+        let has_no_cells = |(rows, cols): (usize, usize)| rows == 0 || cols == 0;
         let target = match broadcast_shape(&[left_op.dims(), right_op.dims()]) {
-            Ok(s) => s,
-            Err(_) => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
+            Ok(s) if !has_no_cells(left_op.dims()) && !has_no_cells(right_op.dims()) => s,
+            _ => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
         };
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
             target.0,
