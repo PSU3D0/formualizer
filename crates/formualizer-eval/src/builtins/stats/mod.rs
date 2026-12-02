@@ -2215,7 +2215,7 @@ impl Function for MaxIfsFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_maxminifs(args, true, ctx.date_system())
+        eval_maxminifs(args, true, ctx)
     }
 }
 
@@ -2306,7 +2306,7 @@ impl Function for MinIfsFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_maxminifs(args, false, ctx.date_system())
+        eval_maxminifs(args, false, ctx)
     }
 }
 
@@ -2314,8 +2314,9 @@ impl Function for MinIfsFn {
 fn eval_maxminifs<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
     is_max: bool,
-    date_system: crate::engine::DateSystem,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let date_system = ctx.date_system();
     // Validate argument count: must be target_range + N pairs
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -2344,9 +2345,12 @@ fn eval_maxminifs<'a, 'b>(
 
     // Iterate through all cells and find max/min where all criteria match
     let mut result: Option<f64> = None;
+    let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
+    let cells_per_step = criteria.len() as u64 + 1;
 
     for r in 0..rows {
         for c in 0..cols {
+            poll.advance(cells_per_step)?;
             if criteria
                 .iter()
                 .all(|(view, pred)| criteria_match_for(pred, &view.get_cell(r, c), date_system))

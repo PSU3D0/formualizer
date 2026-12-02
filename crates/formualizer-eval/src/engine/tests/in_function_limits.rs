@@ -828,3 +828,69 @@ fn criteria_aggregates_with_an_unpaired_range_are_value_errors_not_panics() {
     assert_eq!(eval_a1("=COUNTIFS(B1:D3,1)"), LiteralValue::Number(0.0));
 }
 
+#[test]
+fn deadline_stops_loops_that_walk_a_range_cell_by_cell() {
+    // #677: each walks billions of cells of an empty sheet unbudgeted.
+    for formula in [
+        "=NPV(1,A1:XFD1048576)",
+        "=MAXIFS(A1:XFD100000,A1:XFD100000,1)",
+        "=MINIFS(A1:XFD100000,A1:XFD100000,1)",
+        "=DSUM(A1:XFD1048576,1,A1:XFD1048576)",
+        "=DCOUNT(A1:XFD100000,1,A1:XFD100000)",
+        "=DGET(A1:XFD1048576,1,A1:XFD1048576)",
+        "=DSTDEV(A1:XFD1048576,1,A1:XFD1048576)",
+        "=DCOUNTA(A1:XFD1048576,1,A1:XFD1048576)",
+    ] {
+        let mut engine = engine_with(deadline(Duration::from_millis(150)), formula);
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all()
+            .expect_err("a request past its deadline fails");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::Deadline),
+            "{formula}: {error:?}"
+        );
+        assert!(
+            elapsed < PROMPT,
+            "{formula} ran {elapsed:?} past a 150 ms deadline"
+        );
+    }
+}
+
+#[test]
+fn workday_is_num_outside_the_date_range_without_stepping_to_it() {
+    // #677: `WORKDAY(1,1E9)` stepped a day at a time to the end of the
+    // calendar. `i64::MIN` days overflowed `abs`.
+    for formula in [
+        "=WORKDAY(1,1E9)",
+        "=WORKDAY(1,-1E9)",
+        "=WORKDAY(1,1E300)",
+        "=WORKDAY(1,-1E300)",
+        "=WORKDAY.INTL(1,1E9)",
+        "=WORKDAY.INTL(1,-1E300,11)",
+        // The last valid date is a Friday; the next workday is past it.
+        "=WORKDAY(DATE(9999,12,31),1)",
+        "=WORKDAY(10,-20)",
+    ] {
+        let started = Instant::now();
+        let value = eval_a1(formula);
+        assert!(
+            is_error(&value, ExcelErrorKind::Num),
+            "{formula}: {value:?}"
+        );
+        assert!(started.elapsed() < PROMPT, "{formula}");
+    }
+    for (formula, expected) in [
+        ("=WORKDAY(45292,5)", 45299.0),
+        ("=WORKDAY(45292,-5)", 45285.0),
+        ("=WORKDAY(45292,0)", 45292.0),
+        ("=WORKDAY.INTL(45292,5,11)", 45297.0),
+        ("=WORKDAY(DATE(9999,12,24),5)", 2_958_465.0),
+        ("=WORKDAY(8,-5)", 1.0),
+    ] {
+        assert_eq!(number(eval_a1(formula)), expected, "{formula}");
+    }
+}
+
