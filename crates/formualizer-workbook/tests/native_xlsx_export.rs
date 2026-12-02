@@ -808,3 +808,84 @@ fn native_xlsx_load_detects_date1904_automatically_and_preserves_on_roundtrip() 
         );
     }
 }
+
+fn first_sheet_xml(bytes: &[u8]) -> String {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    xml
+}
+
+/// Every `<f>` in `xml` parses, so Excel can read the formula.
+fn assert_exported_formulas_parse(xml: &str) {
+    let mut rest = xml;
+    while let Some(start) = rest.find("<f>") {
+        let after = &rest[start + 3..];
+        let end = after.find("</f>").expect("unterminated <f>");
+        let text = after[..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        assert!(
+            formualizer_parse::parser::parse(format!("={text}")).is_ok(),
+            "exported formula does not parse: {text}"
+        );
+        rest = &after[end..];
+    }
+}
+
+#[test]
+fn formula_that_does_not_parse_is_exported_as_its_value() {
+    for evaluate_first in [false, true] {
+        let mut wb = Workbook::new_with_config(WorkbookConfig::interactive());
+        wb.add_sheet("Sheet1").unwrap();
+        wb.set_value("Sheet1", 1, 1, LiteralValue::Number(1.0))
+            .unwrap();
+        // The interactive config accepts text that does not parse; the cell
+        // evaluates to #ERROR!.
+        wb.set_formula("Sheet1", 1, 2, "=SUM(A1").unwrap();
+        wb.set_formula("Sheet1", 1, 3, "=1+").unwrap();
+        wb.set_formula("Sheet1", 1, 4, "=A1*2").unwrap();
+        if evaluate_first {
+            wb.evaluate_all().unwrap();
+        }
+        let bytes = wb.to_xlsx_bytes().unwrap();
+        let xml = first_sheet_xml(&bytes);
+        assert_exported_formulas_parse(&xml);
+        assert!(!xml.contains("Malformed"), "{xml}");
+        assert!(xml.contains(r#"<c r="D1"><f>"#), "{xml}");
+
+        // The strict loader and the cache recalculator accept the file.
+        let mut reopened = Workbook::from_reader(
+            NativeXlsxAdapter::open_bytes(bytes.clone()).unwrap(),
+            LoadStrategy::EagerAll,
+            WorkbookConfig::ephemeral(),
+        )
+        .unwrap();
+        recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::default()).unwrap();
+        Workbook::open_preserving(bytes.clone(), XlsxRecalculateOptions::default()).unwrap();
+        reopened.evaluate_all().unwrap();
+        for col in [2, 3] {
+            assert_eq!(
+                reopened.get_formula("Sheet1", 1, col),
+                None,
+                "{evaluate_first}"
+            );
+            assert_eq!(
+                reopened.get_value("Sheet1", 1, col),
+                Some(LiteralValue::Text("#ERROR!".into())),
+                "{evaluate_first}"
+            );
+        }
+        assert_eq!(
+            reopened.get_value("Sheet1", 1, 4),
+            Some(LiteralValue::Number(2.0))
+        );
+    }
+}
