@@ -2927,14 +2927,8 @@ impl Function for PivotByFn {
         let mut col_key_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // The row fields are read whole; the column fields and the values by
-        // their first column.
-        if let Some(error) = row_fields_view.materialization_error().or_else(|| {
-            crate::engine::resource_ledger::materialized_cells_exceed(
-                rf_rows,
-                2,
-                _ctx.materialized_array_cells(),
-            )
-        }) {
+        // their first column, one cell of each per row of the row fields.
+        if let Some(error) = row_fields_view.materialization_error() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
         let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
@@ -2971,13 +2965,19 @@ impl Function for PivotByFn {
                 col_keys.push(col_key.clone());
             }
 
-            // Add to pivot data. Each row may add a pair of keys to the map.
-            if let Err(error) =
-                key_text.charge_bytes(row_key.len() as u64 + col_key.len() as u64, 1)
-            {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-            }
-            let entry = pivot_data.entry((row_key, col_key)).or_default();
+            // Add to pivot data. A new pair of keys is held by the map.
+            let entry = match pivot_data.entry((row_key, col_key)) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (row_key, col_key) = entry.key();
+                    if let Err(error) =
+                        key_text.charge_bytes(row_key.len() as u64 + col_key.len() as u64, 1)
+                    {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
+                    entry.insert(Vec::new())
+                }
+            };
             if let Some(v) = val {
                 entry.push(v);
             }

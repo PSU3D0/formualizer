@@ -945,6 +945,54 @@ fn grouping_and_splitting_hold_their_inputs_and_results_to_the_array_budget() {
 }
 
 #[test]
+fn pivotby_holds_each_input_to_the_cell_budget_on_its_own() {
+    // Draft 41: the column fields and the values were held to the budget as
+    // one `rows x 2` array, so a PIVOTBY of more than half the budget in rows
+    // was #NUM! although each input and the result are within it.
+    let formula =
+        "=SUM(PIVOTBY(MOD(SEQUENCE(600),10),MOD(SEQUENCE(600),7),SEQUENCE(600),\"SUM\",0))";
+    assert_eq!(
+        eval_a1_with(scratch_cells(1000), formula),
+        LiteralValue::Number(180_300.0)
+    );
+    // An input over the budget is still refused.
+    assert!(is_error(
+        &eval_a1_with(
+            scratch_cells(1000),
+            "=SUM(PIVOTBY(SEQUENCE(1001),SEQUENCE(1001),SEQUENCE(1001),\"SUM\",0))"
+        ),
+        ExcelErrorKind::Num
+    ));
+}
+
+#[test]
+fn pivotby_charges_the_text_of_each_distinct_pair_of_keys_once() {
+    // Draft 41: the key text was charged for every row, not for each pair of
+    // keys the function holds: 3,000 rows of 70 pairs of short keys were more
+    // than 2,000 bytes.
+    let text_budget = || EvaluationBudgets {
+        scratch: crate::engine::ScratchResourceBudget {
+            materialized_array_text_bytes: Some(2_000),
+            ..Default::default()
+        },
+        ..EvaluationBudgets::default()
+    };
+    let formula =
+        "=SUM(PIVOTBY(MOD(SEQUENCE(3000),10),MOD(SEQUENCE(3000),7),SEQUENCE(3000),\"SUM\",0))";
+    assert_eq!(
+        eval_a1_with(text_budget(), formula),
+        LiteralValue::Number(4_501_500.0)
+    );
+    // 1,000 distinct pairs are still more than 2,000 bytes of keys.
+    let formula =
+        "=SUM(PIVOTBY(MOD(SEQUENCE(3000),1000),MOD(SEQUENCE(3000),1),SEQUENCE(3000),\"SUM\",0))";
+    assert!(is_error(
+        &eval_a1_with(text_budget(), formula),
+        ExcelErrorKind::Num
+    ));
+}
+
+#[test]
 fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
     // Found with #680: offsets in the lowercased text were used to slice the
     // original, which panicked (or split in the wrong place) when a character
