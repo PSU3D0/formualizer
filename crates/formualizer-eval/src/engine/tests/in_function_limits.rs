@@ -1125,6 +1125,52 @@ fn a_deadline_stops_a_graph_build_while_it_parses_and_restores_the_staged_formul
 }
 
 #[test]
+fn a_cancel_token_stops_a_graph_build_while_it_parses_and_restores_the_staged_formulas() {
+    // Parsing checked the deadline but not the request's cancel token: a
+    // cancelled request parsed and built the whole graph before it stopped.
+    const FORMULAS: u32 = 100_000;
+    let config = EvalConfig {
+        defer_graph_building: true,
+        ..EvalConfig::default()
+    };
+    let mut engine = Engine::new(TestWorkbook::default(), config);
+    let _ = engine.add_sheet("Sheet1");
+    for row in 0..FORMULAS {
+        engine.stage_formula_text(
+            "Sheet1",
+            row + 1,
+            1,
+            format!(
+                "=B{}+C{}*{}+D{}",
+                row + 1,
+                row % 977 + 1,
+                row + 2,
+                row % 13 + 1
+            ),
+        );
+    }
+    let before = engine.baseline_stats();
+    let token = CancelToken::new();
+    let remote = token.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        remote.cancel();
+    });
+    let error = engine
+        .evaluate_all_cancellable(token)
+        .expect_err("cancelled");
+    canceller.join().unwrap();
+    assert_eq!(error.kind, ExcelErrorKind::Cancelled, "{error:?}");
+    // The build stopped: every formula is still staged and nothing was added.
+    assert_eq!(engine.staged_formula_count(), FORMULAS as usize);
+    let after = engine.baseline_stats();
+    assert_eq!(after.graph_vertex_count, before.graph_vertex_count);
+    assert_eq!(after.graph_edge_count, before.graph_edge_count);
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.staged_formula_count(), 0);
+}
+
+#[test]
 fn a_deadline_stops_between_expensive_calls_whatever_the_array_size() {
     // #681, and the same for a scalar function lifted over an array: each
     // CRITBINOM call here takes a noticeable fraction of a second, and 400
@@ -1464,4 +1510,42 @@ fn a_kept_graph_build_preparation_is_not_used_after_its_parse_policy_changes() {
     assert!(error.to_string().contains("Sheet1!A2"), "{error:?}");
     assert_eq!(engine.staged_formula_count(), STAGED_ROWS as usize);
     assert_eq!(engine.graph.formula_vertex_count(), 0);
+}
+
+#[test]
+fn cancelled_requests_keep_their_graph_build_progress() {
+    // A request cancelled while it parses keeps what it parsed, as a
+    // deadline stop does: retries cancelled at the same point complete.
+    let mut engine = slow_staged_engine(EvaluationBudgets::default());
+    let mut preparing_stops = 0;
+    for _ in 0..MAX_PREPARING_STOPS + 20 {
+        let token = CancelToken::new();
+        let remote = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            remote.cancel();
+        });
+        let started = Instant::now();
+        let result = engine.evaluate_all_cancellable(token);
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        match result {
+            Ok(_) => break,
+            Err(error) => {
+                assert_eq!(error.kind, ExcelErrorKind::Cancelled, "{error:?}");
+                assert!(elapsed < PROMPT, "ran {elapsed:?}");
+            }
+        }
+        if engine.staged_formula_count() > 0 {
+            assert_eq!(engine.graph.formula_vertex_count(), 0);
+            preparing_stops += 1;
+            assert!(
+                preparing_stops <= MAX_PREPARING_STOPS,
+                "{preparing_stops} requests stopped while preparing"
+            );
+        }
+    }
+    assert!(preparing_stops >= 2, "{preparing_stops}");
+    assert_eq!(engine.staged_formula_count(), 0);
+    assert_slow_values(&engine);
 }
