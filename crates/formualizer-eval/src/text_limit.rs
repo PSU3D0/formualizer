@@ -8,7 +8,9 @@
 //! allocated: without the limit one `=A1&A1` per row doubles a string until
 //! the process runs out of memory.
 //!
-//! Characters are Unicode scalar values, as `LEN` counts them.
+//! Characters are Unicode scalar values (`str::chars`). `LEN`, like Excel,
+//! counts UTF-16 code units, so a result of characters outside the Basic
+//! Multilingual Plane (most emoji) passes here at up to 65,534 by `LEN`.
 
 use formualizer_common::ExcelError;
 
