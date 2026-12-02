@@ -1021,6 +1021,71 @@ fn every_lambda_call_is_a_stop_check() {
 }
 
 #[test]
+fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
+    // #684: the name was matched in the interpreter for any formula.
+    for formula in [
+        "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)",
+        "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)+_FZ_XLSX_DATA_TABLE(B1,C1,D1)",
+        "=SUM(_FZ_XLSX_DATA_TABLE(B1,C1,D1,C2,D2))",
+    ] {
+        let value = eval_a1(formula);
+        assert!(
+            is_error(&value, ExcelErrorKind::Name),
+            "{formula}: {value:?}"
+        );
+    }
+
+    // Enabled, a table whose header is its own cell is circular at once: two
+    // calls used to start 2^32 trials before the depth limit ended them.
+    let mut engine = engine_with(deadline(Duration::from_secs(60)), "=B1+1");
+    engine.enable_what_if_tables();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            2,
+            parse("=_FZ_XLSX_DATA_TABLE(A1,C1,D1)+_FZ_XLSX_DATA_TABLE(A1,C1,D1)").unwrap(),
+        )
+        .unwrap();
+    let started = Instant::now();
+    engine.evaluate_all().unwrap();
+    assert!(started.elapsed() < PROMPT, "ran {:?}", started.elapsed());
+    for (row, col) in [(1, 1), (1, 2)] {
+        let value = engine.get_cell_value("Sheet1", row, col);
+        assert!(
+            matches!(&value, Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Circ),
+            "{value:?}"
+        );
+    }
+
+    // A table that reads another cell still evaluates: B1 is `2*D1` with D1
+    // taking C1's value.
+    let mut engine = engine_with(
+        EvaluationBudgets::default(),
+        "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)",
+    );
+    engine.enable_what_if_tables();
+    engine
+        .set_cell_formula("Sheet1", 1, 2, parse("=2*D1").unwrap())
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 3, LiteralValue::Number(21.0))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 4, LiteralValue::Number(1.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(42.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 2),
+        Some(LiteralValue::Number(2.0))
+    );
+}
+
+#[test]
 fn a_deadline_stops_a_graph_build_while_it_parses_and_restores_the_staged_formulas() {
     // #682: parsing 100,000 staged formulas takes far longer than 20 ms, and
     // nothing checked the deadline until the whole graph was built.

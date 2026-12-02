@@ -1190,6 +1190,10 @@ pub struct Engine<R> {
     /// When true, RangeView resolution materializes from graph/Arrow base per-cell.
     /// This preserves correctness if we stop mirroring formula/spill outputs into computed overlays.
     pub(crate) force_materialize_range_views: bool,
+    /// Whether a loader installed a What-If data table in this workbook. The
+    /// function its cells call is internal: until a loader asks for it, the
+    /// name is `#NAME?` like any other unknown function.
+    what_if_tables: bool,
     // Pass-scoped cache for Arrow used-row bounds per column
     row_bounds_cache: std::sync::RwLock<Option<RowBoundsCache>>,
     // Snapshot-scoped final used-axis bounds for open-ended references.
@@ -3400,6 +3404,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -3594,6 +3599,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -5802,6 +5808,15 @@ where
                 })
             })
             .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Lets this workbook's formulas evaluate What-If data-table cells. A
+    /// loader calls it when it installs a data table; the function those
+    /// cells call is otherwise `#NAME?`, so formula text from a user cannot
+    /// reach the what-if evaluator in a workbook that has no data table.
+    #[doc(hidden)]
+    pub fn enable_what_if_tables(&mut self) {
+        self.what_if_tables = true;
     }
 
     ///

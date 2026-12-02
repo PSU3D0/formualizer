@@ -123,8 +123,14 @@ pub(crate) fn install_members<R: EvaluationContext>(
     tables: impl IntoIterator<Item = DataTable>,
     cancel: &Option<CancelToken>,
 ) -> Result<(), IoError> {
+    let mut tables = tables.into_iter().peekable();
+    if tables.peek().is_none() {
+        return Ok(());
+    }
+    // The anchors arrived as ordinary formula text. Their function is
+    // internal, and evaluates only in a workbook a loader enabled it for.
+    engine.enable_what_if_tables();
     let tables: Vec<_> = tables
-        .into_iter()
         .filter(|table| table.rect.cell_count() != Some(1))
         .collect();
     if tables.is_empty() {
