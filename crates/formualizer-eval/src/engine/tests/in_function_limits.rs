@@ -1021,6 +1021,78 @@ fn every_lambda_call_is_a_stop_check() {
 }
 
 #[test]
+fn per_call_work_is_counted_the_same_with_or_without_a_work_budget() {
+    // Without a work budget the per-call charges are batched; what is left
+    // of a batch is charged when the interpreter or the lift is done, so the
+    // request's work count matches the per-call count.
+    for (formula, calls) in [
+        ("=SUM(MAP(SEQUENCE(100),LAMBDA(x,x+1)))", 100),
+        ("=SUM(SCAN(0,SEQUENCE(100),LAMBDA(a,x,a+x)))", 100),
+        (
+            "=SUM(MAP(SEQUENCE(10),LAMBDA(x,SUM(MAP(SEQUENCE(10),LAMBDA(y,x*y))))))",
+            110,
+        ),
+        (
+            "=LET(f,LAMBDA(x,x+1),f(f(f(f(f(f(f(f(f(f(f(f(1)))))))))))))",
+            12,
+        ),
+        ("=SUM(LEN(SEQUENCE(100)))", 100),
+    ] {
+        let work_charged = |budgets: EvaluationBudgets| {
+            let mut engine = engine_with(budgets, formula);
+            engine.evaluate_all().unwrap();
+            engine
+                .last_evaluation_resource_request_stats()
+                .unwrap()
+                .ledger
+                .work_charged
+        };
+        let batched = work_charged(deadline(Duration::from_secs(600)));
+        let per_call = work_charged(EvaluationBudgets {
+            deadline: DeadlineResourceBudget {
+                max_elapsed: Some(Duration::from_secs(600)),
+            },
+            ..work(u64::MAX / 2)
+        });
+        assert_eq!(batched, per_call, "{formula}");
+        assert!(batched >= calls, "{formula}: {batched}");
+    }
+}
+
+#[test]
+fn cancellation_stops_between_calls_while_a_deadline_is_armed() {
+    // With a deadline set, the per-call work charge is batched but the
+    // caller's cancel flag is still read before every call.
+    for formula in [
+        "=SUM(MAP(SEQUENCE(400),LAMBDA(x,CRITBINOM(1E9,0.5,0.5))))",
+        "=SUM(CRITBINOM(1E9,0.5,SEQUENCE(400)/1000))",
+    ] {
+        let mut engine = engine_with(deadline(Duration::from_secs(600)), formula);
+        let token = CancelToken::new();
+        let remote = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            remote.cancel();
+        });
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all_cancellable(token)
+            .expect_err("a cancelled request fails");
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        assert_eq!(
+            error.kind,
+            ExcelErrorKind::Cancelled,
+            "{formula}: {error:?}"
+        );
+        assert!(
+            elapsed < PROMPT,
+            "{formula} ran {elapsed:?} after cancellation"
+        );
+    }
+}
+
+#[test]
 fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
     // #684: the name was matched in the interpreter for any formula.
     for formula in [

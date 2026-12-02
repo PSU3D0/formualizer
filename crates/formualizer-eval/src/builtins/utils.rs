@@ -246,6 +246,8 @@ pub(crate) struct WorkPoll {
     token: Option<crate::engine::CancelToken>,
     pending: u64,
     polled: bool,
+    /// Units [`Self::tick_and_poll`] has not charged yet.
+    deferred: u64,
 }
 
 impl WorkPoll {
@@ -254,6 +256,7 @@ impl WorkPoll {
             token,
             pending: 0,
             polled: false,
+            deferred: 0,
         }
     }
 
@@ -275,10 +278,12 @@ impl WorkPoll {
 
     /// Records one step and polls now, whatever the stride: before a step of
     /// unbounded cost, such as one call of a function per array element.
+    /// Cancellation and the deadline are checked on every step; without a
+    /// work budget the units are charged in batches (see
+    /// [`checkpoint_deferred`](crate::engine::cancel::checkpoint_deferred)).
     #[inline]
     pub(crate) fn tick_and_poll(&mut self) -> Result<(), ExcelError> {
-        self.pending = self.pending.saturating_add(1);
-        self.poll()
+        crate::engine::cancel::checkpoint_deferred(self.token.as_ref(), &mut self.deferred)
     }
 
     #[inline]
@@ -286,6 +291,12 @@ impl WorkPoll {
         self.polled = true;
         let units = std::mem::take(&mut self.pending);
         crate::engine::cancel::checkpoint(self.token.as_ref(), units)
+    }
+}
+
+impl Drop for WorkPoll {
+    fn drop(&mut self) {
+        crate::engine::cancel::flush_deferred_work(self.token.as_ref(), self.deferred);
     }
 }
 
