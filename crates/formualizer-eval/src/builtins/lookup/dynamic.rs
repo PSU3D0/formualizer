@@ -252,56 +252,13 @@ impl Function for XLookupFn {
         match args[0].value()?.into_literal() {
             LiteralValue::Array(needles) => {
                 let cost = super::lookup_utils::lookup_cost(&args[1]);
-                lift_lookup_values(ctx, needles, cost, |needle| {
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
                     XLookupFn::lookup_one(args, ctx, needle)
                 })
             }
             lookup_value => XLookupFn::lookup_one(args, ctx, lookup_value),
         }
     }
-}
-
-/// A lookup whose lookup value is an array (or a multi-cell range): one
-/// lookup per element, as in Excel, giving an array of the same shape. An
-/// element whose own lookup returns several cells (a multi-column return
-/// range) contributes its first cell.
-fn lift_lookup_values<'b>(
-    ctx: &dyn FunctionContext<'b>,
-    needles: Vec<Vec<LiteralValue>>,
-    lookup_cost: u64,
-    mut one: impl FnMut(LiteralValue) -> Result<crate::traits::CalcValue<'b>, ExcelError>,
-) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-    let (rows, cols) = (needles.len(), needles.first().map_or(0, |r| r.len()));
-    if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
-        rows,
-        cols,
-        ctx.materialized_array_cells(),
-    ) {
-        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-    }
-    // One lookup per element is `elements x table` work in a single call:
-    // stop between elements on cancellation, the deadline or the work budget.
-    let token = ctx.cancellation_token();
-    let mut out = Vec::with_capacity(rows);
-    for row in needles {
-        let mut out_row = Vec::with_capacity(row.len());
-        for needle in row {
-            crate::engine::cancel::checkpoint(token.as_ref(), lookup_cost)?;
-            out_row.push(match one(needle) {
-                Ok(value) => match value.into_literal() {
-                    LiteralValue::Array(found) => found
-                        .into_iter()
-                        .next()
-                        .and_then(|r| r.into_iter().next())
-                        .unwrap_or(LiteralValue::Empty),
-                    other => other,
-                },
-                Err(e) => LiteralValue::Error(e),
-            });
-        }
-        out.push(out_row);
-    }
-    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(out)))
 }
 
 impl XLookupFn {
@@ -724,7 +681,7 @@ impl Function for XMatchFn {
         match args[0].value()?.into_literal() {
             LiteralValue::Array(needles) => {
                 let cost = super::lookup_utils::lookup_cost(&args[1]);
-                lift_lookup_values(ctx, needles, cost, |needle| {
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
                     XMatchFn::lookup_one(args, ctx, needle)
                 })
             }
@@ -2221,10 +2178,12 @@ impl Function for GroupByFn {
         }
 
         // Every cell of both ranges is read into the groups: hold them to the
-        // budget a dense copy would have, before anything is allocated.
+        // cell budget a dense copy would have, before anything is allocated.
+        // Key text is charged below, once per distinct key, so a uniform
+        // tail's text is not counted per cell here.
         if let Some(error) = row_fields_view
-            .materialization_error()
-            .or_else(|| values_view.materialization_error())
+            .cell_materialization_error()
+            .or_else(|| values_view.cell_materialization_error())
         {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
@@ -2928,7 +2887,7 @@ impl Function for PivotByFn {
 
         // The row fields are read whole; the column fields and the values by
         // their first column, one cell of each per row of the row fields.
-        if let Some(error) = row_fields_view.materialization_error() {
+        if let Some(error) = row_fields_view.cell_materialization_error() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
         let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
@@ -3269,7 +3228,7 @@ impl Function for FilterFn {
         let include_view = args[1].range_view_or_scalar_with_sheet_bounds()?;
 
         let (array_rows, array_cols) = array_view.dims();
-        if let Some(e) = array_view.materialization_error() {
+        if let Some(e) = array_view.cell_materialization_error() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         if array_rows == 0 || array_cols == 0 {
@@ -3279,7 +3238,7 @@ impl Function for FilterFn {
         }
 
         let (include_rows, include_cols) = include_view.dims();
-        if let Some(e) = include_view.materialization_error() {
+        if let Some(e) = include_view.cell_materialization_error() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         if include_rows != array_rows && include_rows != 1 {
@@ -3384,7 +3343,10 @@ impl Function for FilterFn {
                         LiteralValue::Empty,
                         _ctx.cancellation_token(),
                         _ctx.materialized_array_cells(),
-                    ),
+                    )
+                    // The matched tail is still stored once: keep the budget
+                    // a dense copy of it is charged against.
+                    .with_tail_text_budget(array_view.tail_text_budget()),
                 ));
             }
         }
@@ -4068,8 +4030,12 @@ impl Function for TakeFn {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
-        if let Some(e) = view.shape_materialization_error(row_end - row_start, col_end - col_start)
-        {
+        if let Some(e) = view.window_materialization_error(
+            row_start,
+            col_start,
+            row_end - row_start,
+            col_end - col_start,
+        ) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
@@ -4241,8 +4207,12 @@ impl Function for DropFn {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
-        if let Some(e) = view.shape_materialization_error(row_end - row_start, col_end - col_start)
-        {
+        if let Some(e) = view.window_materialization_error(
+            row_start,
+            col_start,
+            row_end - row_start,
+            col_end - col_start,
+        ) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);

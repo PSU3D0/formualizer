@@ -187,6 +187,11 @@ impl Function for HStackFn {
         ) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
+        // The cell budget does not bound text, and an argument may be stacked
+        // many times (`HSTACK(x,x,x)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            ctx.materialized_array_text_bytes(),
+        );
         let mut result: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_count);
         for _ in 0..row_count {
             result.push(Vec::with_capacity(total_cols));
@@ -198,15 +203,24 @@ impl Function for HStackFn {
                     let (v_rows, v_cols) = v.dims();
                     for (r, row) in result.iter_mut().enumerate() {
                         for c in 0..v_cols {
-                            row.push(if r < v_rows {
+                            let value = if r < v_rows {
                                 v.get_cell(r, c)
                             } else {
                                 LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na))
-                            });
+                            };
+                            if let Err(error) = text.charge(&value) {
+                                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                                    error,
+                                )));
+                            }
+                            row.push(value);
                         }
                     }
                 }
                 HStackEntry::Scalar(s) => {
+                    if let Err(error) = text.charge(&s) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
                     result[0].push(s);
                     for row in result.iter_mut().skip(1) {
                         row.push(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)));
@@ -363,11 +377,23 @@ impl Function for VStackFn {
         ) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
+        // The cell budget does not bound text, and an argument may be stacked
+        // many times (`VSTACK(x,x,x)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            ctx.materialized_array_text_bytes(),
+        );
         let mut result: Vec<Vec<LiteralValue>> = Vec::with_capacity(total_rows);
         for entry in entries {
             match entry {
                 VStackEntry::View(v) => {
-                    v.for_each_row(&mut |row| {
+                    // The budget's `#NUM!` is the result; any other error the
+                    // walk stops on (a cancellation) propagates.
+                    let mut over_budget = None;
+                    let walked = v.for_each_row(&mut |row| {
+                        if let Some(error) = row.iter().find_map(|value| text.charge(value).err()) {
+                            over_budget = Some(error.clone());
+                            return Err(error);
+                        }
                         let mut out = Vec::with_capacity(target_width);
                         out.extend_from_slice(row);
                         out.resize_with(target_width, || {
@@ -375,9 +401,16 @@ impl Function for VStackFn {
                         });
                         result.push(out);
                         Ok(())
-                    })?;
+                    });
+                    if let Some(error) = over_budget {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
+                    walked?;
                 }
                 VStackEntry::Scalar(s) => {
+                    if let Err(error) = text.charge(&s) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
                     let mut row = Vec::with_capacity(target_width);
                     row.push(s);
                     row.resize_with(target_width, || {
