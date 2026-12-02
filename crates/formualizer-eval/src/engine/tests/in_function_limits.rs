@@ -894,3 +894,98 @@ fn workday_is_num_outside_the_date_range_without_stepping_to_it() {
     }
 }
 
+#[test]
+fn grouping_and_splitting_hold_their_inputs_and_results_to_the_array_budget() {
+    // #680: none of these checked `materialized_array_cells`.
+    let budget = || scratch_cells(1 << 20);
+    for formula in [
+        // 30,000 x 16,383 values read into the groups.
+        "=GROUPBY(SEQUENCE(30000),B1:XFD30000,1)",
+        // 1,500 distinct keys on each axis: a 1,500 x 1,500 grid.
+        "=PIVOTBY(SEQUENCE(1500),SEQUENCE(1500),SEQUENCE(1500),1)",
+        // 1,100 pieces in the first row, 1,100 rows: 1,101 x 1,101 padded.
+        "=TEXTSPLIT(REPT(\",\",1100)&REPT(\";a\",1100),\",\",\";\")",
+    ] {
+        let value = eval_a1_with(budget(), &format!("=ROWS({})", &formula[1..]));
+        // ROWS of an error is the error.
+        let value = match value {
+            LiteralValue::Number(_) => eval_a1_with(
+                budget(),
+                &format!("=IFERROR(INDEX({},1,1),\"refused\")", &formula[1..]),
+            ),
+            other => other,
+        };
+        assert!(
+            is_error(&value, ExcelErrorKind::Num) || value == LiteralValue::Text("refused".into()),
+            "{formula}: {value:?}"
+        );
+    }
+    // Within the budget the results are unchanged.
+    assert_eq!(
+        eval_a1_with(
+            budget(),
+            "=ROWS(TEXTSPLIT(REPT(\",\",100)&REPT(\";a\",100),\",\",\";\"))"
+        ),
+        LiteralValue::Number(101.0)
+    );
+    assert_eq!(
+        eval_a1_with(
+            budget(),
+            "=SUM(PIVOTBY(SEQUENCE(40),SEQUENCE(40),SEQUENCE(40),1,0))"
+        ),
+        LiteralValue::Number(820.0)
+    );
+    assert_eq!(
+        eval_a1_with(
+            budget(),
+            "=ROWS(GROUPBY(MOD(SEQUENCE(40),4),SEQUENCE(40),1,0))"
+        ),
+        LiteralValue::Number(4.0)
+    );
+}
+
+#[test]
+fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
+    // Found with #680: offsets in the lowercased text were used to slice the
+    // original, which panicked (or split in the wrong place) when a character
+    // and its lowercase form differ in length.
+    for (formula, expected) in [
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"İİİ,a\",\",\",,,1))",
+            "İİİ|a",
+        ),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"İa,b,c,d\",\",\",,,1))",
+            "İa|b|c|d",
+        ),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"ẞẞẞẞ,b,c\",\",\",,,1))",
+            "ẞẞẞẞ|b|c",
+        ),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"aXbxc\",\"x\",,,1))",
+            "a|b|c",
+        ),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"aẞbßc\",\"ß\",,,1))",
+            "a|b|c",
+        ),
+        ("=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"aXbxc\",\"x\"))", "aXb|c"),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"a--b-c\",{\"-\",\"--\"}))",
+            "a||b|c",
+        ),
+        (
+            "=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"a--b-c\",{\"--\",\"-\"}))",
+            "a|b|c",
+        ),
+        ("=TEXTJOIN(\"|\",FALSE,TEXTSPLIT(\"a,b,\",\",\"))", "a|b|"),
+    ] {
+        assert_eq!(
+            eval_a1(formula),
+            LiteralValue::Text(expected.into()),
+            "{formula}"
+        );
+    }
+}
+
