@@ -805,3 +805,26 @@ fn an_operand_with_no_cells_next_to_a_tailed_range_pads_to_na() {
     );
 }
 
+#[test]
+fn criteria_aggregates_with_an_unpaired_range_are_value_errors_not_panics() {
+    // #683: the pair loop indexed a criterion that was not there.
+    for formula in [
+        "=COUNTIFS(B1:D3,1,1)",
+        "=COUNTIFS(B1:D3,1,B1:D3)",
+        "=SUMIFS(B1:B3,C1:C3)",
+        "=SUMIFS(B1:B3,C1:C3,1,D1:D3)",
+        "=AVERAGEIFS(B1:B3,C1:C3,1,D1:D3)",
+    ] {
+        let value = eval_a1(formula);
+        let LiteralValue::Error(error) = &value else {
+            panic!("{formula}: {value:?}");
+        };
+        assert_eq!(error.kind, ExcelErrorKind::Value, "{formula}");
+        assert!(
+            !matches!(error.extra(), ExcelErrorExtra::FunctionPanicked { .. }),
+            "{formula} panicked: {error:?}"
+        );
+    }
+    assert_eq!(eval_a1("=COUNTIFS(B1:D3,1)"), LiteralValue::Number(0.0));
+}
+
