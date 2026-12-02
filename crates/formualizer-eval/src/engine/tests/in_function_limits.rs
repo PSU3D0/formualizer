@@ -1021,6 +1021,45 @@ fn every_lambda_call_is_a_stop_check() {
 }
 
 #[test]
+fn a_deadline_stops_a_graph_build_while_it_parses_and_restores_the_staged_formulas() {
+    // #682: parsing 100,000 staged formulas takes far longer than 20 ms, and
+    // nothing checked the deadline until the whole graph was built.
+    const FORMULAS: u32 = 100_000;
+    let mut config =
+        EvalConfig::default().with_evaluation_budgets(deadline(Duration::from_millis(20)));
+    config.defer_graph_building = true;
+    let mut engine = Engine::new(TestWorkbook::default(), config);
+    let _ = engine.add_sheet("Sheet1");
+    for row in 0..FORMULAS {
+        // Distinct texts: none is answered from the parse cache.
+        engine.stage_formula_text(
+            "Sheet1",
+            row + 1,
+            1,
+            format!(
+                "=B{}+C{}*{}+D{}",
+                row + 1,
+                row % 977 + 1,
+                row + 2,
+                row % 13 + 1
+            ),
+        );
+    }
+    let before = engine.baseline_stats();
+    let error = engine.evaluate_all().expect_err("deadline");
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::Deadline),
+        "{error:?}"
+    );
+    // The build stopped: every formula is still staged and nothing was added.
+    assert_eq!(engine.staged_formula_count(), FORMULAS as usize);
+    let after = engine.baseline_stats();
+    assert_eq!(after.graph_vertex_count, before.graph_vertex_count);
+    assert_eq!(after.graph_edge_count, before.graph_edge_count);
+}
+
+#[test]
 fn a_deadline_stops_between_expensive_calls_whatever_the_array_size() {
     // #681, and the same for a scalar function lifted over an array: each
     // CRITBINOM call here takes a noticeable fraction of a second, and 400

@@ -645,6 +645,8 @@ fn buffer_layer_writes(layer: &crate::engine::scheduler::Layer) -> bool {
 /// slower).
 /// Candidate count from which schedule preparation sorts on the pool.
 const PARALLEL_SCHEDULE_MIN_CANDIDATES: usize = 16 * 1024;
+/// Staged formulas parsed between deadline checks while a graph is built.
+const STAGED_PREPARATION_CHECK_INTERVAL: usize = 1024;
 /// Plan reuse: a schedule of more candidates than this can become the
 /// base, and a request takes the base restricted to it when the base is at
 /// most `BASE_SCHEDULE_RATIO` times the request.
@@ -11682,6 +11684,13 @@ where
             let mut formulas = Vec::with_capacity(n_entries);
             let staged_order_base = u64::MAX.saturating_sub(n_entries as u64);
             for (entry_index, (row, col, txt, source_proof)) in entries.enumerate() {
+                // Parsing is the first cost of a build and is linear in the
+                // staged formulas: stop on the request's deadline here, where
+                // an error restores every staged formula. No work is charged:
+                // `max_work_units` budgets execution.
+                if entry_index % STAGED_PREPARATION_CHECK_INTERVAL == 0 {
+                    self.resource_checkpoint(0)?;
+                }
                 let key = if txt.starts_with('=') {
                     txt
                 } else {
@@ -18389,6 +18398,14 @@ where
                 .with_message(format!("unified_authority planner: {message}"))
         };
         self.cancellation_checkpoint("Evaluation cancelled before authority planning")?;
+        // A graph build's ingestion and authority build do not stop part-way.
+        // A request whose deadline passed during them ends here, before the
+        // planner (which does not stop part-way either) runs.
+        if let Some(ledger) = ledger.as_deref_mut() {
+            ledger
+                .checkpoint_deadline()
+                .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+        }
         let store = self
             .graph
             .authority_plan_store()
