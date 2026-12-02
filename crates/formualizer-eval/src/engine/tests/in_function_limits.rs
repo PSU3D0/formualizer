@@ -989,3 +989,72 @@ fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
     }
 }
 
+#[test]
+fn every_lambda_call_is_a_stop_check() {
+    // #681: the helpers polled every 4,096 cells, so a small array of
+    // expensive calls was never polled. One work unit is charged per call:
+    // a 100-call MAP cannot finish on a budget of 10.
+    for formula in [
+        "=SUM(MAP(SEQUENCE(100),LAMBDA(x,x+1)))",
+        "=SUM(BYROW(SEQUENCE(100),LAMBDA(r,SUM(r))))",
+        "=SUM(BYCOL(SEQUENCE(1,100),LAMBDA(c,SUM(c))))",
+        "=REDUCE(0,SEQUENCE(100),LAMBDA(a,x,a+x))",
+        "=SUM(SCAN(0,SEQUENCE(100),LAMBDA(a,x,a+x)))",
+        "=SUM(MAKEARRAY(10,10,LAMBDA(r,c,r*c)))",
+        "=LET(f,LAMBDA(x,x+1),f(f(f(f(f(f(f(f(f(f(f(f(1)))))))))))))",
+    ] {
+        let mut engine = engine_with(work(10), formula);
+        let error = engine
+            .evaluate_all()
+            .expect_err("a request over its work budget fails");
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::WorkUnits),
+            "{formula}: {error:?}"
+        );
+        // Unbudgeted, the same formula evaluates.
+        assert!(
+            matches!(eval_a1(formula), LiteralValue::Number(_)),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn a_deadline_stops_between_expensive_calls_whatever_the_array_size() {
+    // #681, and the same for a scalar function lifted over an array: each
+    // CRITBINOM call here takes a noticeable fraction of a second, and 400
+    // of them were not interrupted because 400 is fewer than 4,096.
+    for formula in [
+        "=SUM(MAP(SEQUENCE(400),LAMBDA(x,CRITBINOM(1E9,0.5,0.5))))",
+        "=SUM(BYROW(SEQUENCE(400),LAMBDA(r,CRITBINOM(1E9,0.5,0.5))))",
+        "=REDUCE(0,SEQUENCE(400),LAMBDA(a,x,a+CRITBINOM(1E9,0.5,0.5)))",
+        "=SUM(CRITBINOM(1E9,0.5,SEQUENCE(400)/1000))",
+        "=IFERROR(SUM(CRITBINOM(1E9,0.5,SEQUENCE(400)/1000)),0)",
+    ] {
+        let mut engine = engine_with(deadline(Duration::from_millis(150)), formula);
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all()
+            .expect_err("a request past its deadline fails");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::Deadline),
+            "{formula}: {error:?}"
+        );
+        assert!(
+            elapsed < PROMPT,
+            "{formula} ran {elapsed:?} past a 150 ms deadline"
+        );
+    }
+    // Lifting is unchanged when nothing stops it.
+    assert_eq!(
+        eval_a1("=SUM(ABS(SEQUENCE(100)-50))"),
+        LiteralValue::Number(2500.0)
+    );
+    assert_eq!(
+        eval_a1("=SUM(LEN(REPT(\"a\",SEQUENCE(10))))"),
+        LiteralValue::Number(55.0)
+    );
+}
