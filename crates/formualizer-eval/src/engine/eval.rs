@@ -18419,7 +18419,7 @@ where
         self.cancellation_checkpoint("Evaluation cancelled before authority planning")?;
         // A graph build's ingestion and authority build do not stop part-way.
         // A request whose deadline passed during them ends here, before the
-        // planner (which does not stop part-way either) runs.
+        // planner runs.
         if let Some(ledger) = ledger.as_deref_mut() {
             ledger
                 .checkpoint_deadline()
@@ -18634,8 +18634,29 @@ where
             .as_ref()
             .and_then(|ledger| ledger.schedule_discovery_limit())
             .map(|limit| limit.saturating_sub(checkpoint));
-        let ordered = planner::plan_with_hints(store, &cover, &hints, scratch_limit, None, None)
-            .map_err(|error| failure(format!("{error:?}")))?;
+        // Refinement and topology of a large request take seconds: they stop
+        // at the request's deadline or cancellation, as the adaptation below.
+        let ordered = planner::plan_with_hints_controlled(
+            store,
+            &cover,
+            &hints,
+            scratch_limit,
+            None,
+            None,
+            &mut |_work| {
+                self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
+                if let Some(ledger) = ledger.as_deref_mut() {
+                    ledger
+                        .checkpoint_deadline()
+                        .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| match error.runtime() {
+            Some(stop) => stop.clone(),
+            None => failure(format!("{error:?}")),
+        })?;
         // max_work_units is an execution budget. Planning work must be capped
         // independently: charging it here changes the observable publication
         // boundary (e.g. a spill must commit before the next execution fails).

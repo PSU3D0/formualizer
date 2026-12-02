@@ -3,10 +3,20 @@
 //! one scratch budget. Runtime Schedule adaptation/resources remain separate.
 
 use super::arc_sweep::{Probe, Slice};
-use super::arc_topology::{Topology, TopologyError, topology};
+use super::arc_topology::{Topology, TopologyError, topology_controlled};
 use super::candidates::discover;
 use super::geom::Cover;
+use super::plan_control::PlanControl;
 use super::store::{AuthorityError, EdgeKey, Store};
+use formualizer_common::ExcelError;
+
+/// The planner's request-local checkpoint: called with bounded work deltas
+/// (see [`PlanControl`]); its error stops planning unchanged.
+pub(crate) type PlanCheckpoint<'a> = &'a mut dyn FnMut(u64) -> Result<(), ExcelError>;
+
+fn unchecked(_: u64) -> Result<(), ExcelError> {
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PieceIdentity {
@@ -94,7 +104,20 @@ pub(crate) fn input(
     store: &Store,
     cover: &Cover,
     scratch_limit: Option<u64>,
-) -> Result<PlanningInput, AuthorityError> {
+) -> Result<PlanningInput, TopologyError> {
+    input_controlled(store, cover, scratch_limit, &mut unchecked)
+}
+
+/// [`input`] that calls `checkpoint` as it refines: one refinement per
+/// candidate slice, so a request of many small owners (one per distinct
+/// formula) checks between them (#682).
+fn input_controlled(
+    store: &Store,
+    cover: &Cover,
+    scratch_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<PlanningInput, TopologyError> {
+    let mut control = PlanControl::new(checkpoint).map_err(TopologyError::Runtime)?;
     let candidates = discover(store, cover, scratch_limit)?;
     let held = candidates.heap_bytes();
     let mut peak = candidates.peak_heap_bytes;
@@ -116,6 +139,9 @@ pub(crate) fn input(
             c.r1,
             remaining(scratch_limit, live)?,
         )?;
+        control
+            .charge(1 + refined.work.total())
+            .map_err(TopologyError::Runtime)?;
         peak = peak.max(add(live, refined.peak_heap_bytes)?);
         live = add(live, refined.retained_heap_bytes())?;
         work += refined.work.total();
@@ -186,6 +212,7 @@ pub(crate) fn input(
         }
     }
     drop(refinements);
+    control.flush().map_err(TopologyError::Runtime)?;
     debug_assert_eq!(out.slices.len(), pieces);
     debug_assert_eq!(out.probes.len(), probes);
     out.work = work;
@@ -203,8 +230,26 @@ pub(crate) fn prepare(
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
 ) -> Result<PreparedPlan, TopologyError> {
-    let input = input(store, cover, scratch_limit)?;
-    prepare_input(input, scratch_limit, arc_limit, discovery_limit)
+    prepare_controlled(
+        store,
+        cover,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        &mut unchecked,
+    )
+}
+
+fn prepare_controlled(
+    store: &Store,
+    cover: &Cover,
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<PreparedPlan, TopologyError> {
+    let input = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
+    prepare_input(input, scratch_limit, arc_limit, discovery_limit, checkpoint)
 }
 
 fn prepare_input(
@@ -212,14 +257,16 @@ fn prepare_input(
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
 ) -> Result<PreparedPlan, TopologyError> {
     let held = input.heap_bytes();
-    let topology = topology(
+    let topology = topology_controlled(
         &input.slices,
         &input.probes,
         remaining(scratch_limit, held)?,
         arc_limit,
         discovery_limit,
+        &mut *checkpoint,
     )?;
     let mut peak_heap_bytes = input
         .peak_heap_bytes
@@ -731,8 +778,39 @@ pub(crate) fn plan(
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
 ) -> Result<OrderedPlan, TopologyError> {
-    let prepared = prepare(store, cover, scratch_limit, arc_limit, discovery_limit)?;
-    plan_prepared(prepared, scratch_limit, arc_limit, discovery_limit)
+    plan_controlled(
+        store,
+        cover,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        &mut unchecked,
+    )
+}
+
+fn plan_controlled(
+    store: &Store,
+    cover: &Cover,
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<OrderedPlan, TopologyError> {
+    let prepared = prepare_controlled(
+        store,
+        cover,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        &mut *checkpoint,
+    )?;
+    plan_prepared(
+        prepared,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
 }
 
 /// The plan of a request that is one formula cell without hints, when the
@@ -884,10 +962,41 @@ pub(crate) fn plan_with_hints(
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
 ) -> Result<OrderedPlan, TopologyError> {
+    plan_with_hints_controlled(
+        store,
+        cover,
+        hints,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        &mut unchecked,
+    )
+}
+
+/// [`plan_with_hints`] that calls `checkpoint` during refinement, topology
+/// and fallback; its error stops planning and is returned as
+/// [`TopologyError::Runtime`] (or a stage's `Runtime`). Nothing escapes an
+/// interrupted plan.
+pub(crate) fn plan_with_hints_controlled(
+    store: &Store,
+    cover: &Cover,
+    hints: &[PlanHint],
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<OrderedPlan, TopologyError> {
     if hints.is_empty() {
-        return plan(store, cover, scratch_limit, arc_limit, discovery_limit);
+        return plan_controlled(
+            store,
+            cover,
+            scratch_limit,
+            arc_limit,
+            discovery_limit,
+            checkpoint,
+        );
     }
-    let source = input(store, cover, scratch_limit)?;
+    let source = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
     let n = usize::try_from(source.cells).map_err(|_| AuthorityError::Alloc)?;
     let mut probes = hints.len();
     let mut work = source.work;
@@ -964,8 +1073,21 @@ pub(crate) fn plan_with_hints(
     }
     expanded.work = work;
     drop(source);
-    let prepared = prepare_input(expanded, scratch_limit, arc_limit, discovery_limit)?;
-    plan_prepared(prepared, scratch_limit, arc_limit, discovery_limit)
+    checkpoint(0).map_err(TopologyError::Runtime)?;
+    let prepared = prepare_input(
+        expanded,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        &mut *checkpoint,
+    )?;
+    plan_prepared(
+        prepared,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
 }
 
 fn plan_prepared(
@@ -973,7 +1095,9 @@ fn plan_prepared(
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
+    checkpoint(0).map_err(TopologyError::Runtime)?;
     let count = usize::try_from(prepared.input.cells).map_err(|_| AuthorityError::Alloc)?;
     let output_bytes = bytes::<OrderedCell>(count)?;
     let starts_bytes = bytes::<u64>(prepared.topology.components.len())?;
@@ -1010,12 +1134,13 @@ fn plan_prepared(
             // Existing top charges never exceed these limits (prepare checked).
             let arcs_left = arc_limit.map(|n| n - out.charged);
             let discovery_left = discovery_limit.map(|n| n - out.discoveries);
-            let topo = topology(
+            let topo = topology_controlled(
                 &sub.slices,
                 &sub.probes,
                 remaining(scratch_limit, subheld)?,
                 arcs_left,
                 discovery_left,
+                &mut *checkpoint,
             )?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(add(subheld, topo.peak_heap_bytes)?);
             out.charged = add(out.charged, topo.emission.charged)?;

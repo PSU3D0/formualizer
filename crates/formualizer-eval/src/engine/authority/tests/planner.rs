@@ -5,8 +5,9 @@ use crate::engine::authority::arc_sweep::SweepError;
 use crate::engine::authority::arc_topology::TopologyError;
 use crate::engine::authority::geom::{Cover, Rect};
 use crate::engine::authority::plan_graph::GraphError;
-use crate::engine::authority::planner::{plan, prepare};
+use crate::engine::authority::planner::{plan, plan_with_hints_controlled, prepare};
 use crate::engine::authority::store::{AuthorityError, Store};
+use formualizer_common::{ExcelError, ExcelErrorKind};
 
 #[test]
 fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
@@ -586,4 +587,47 @@ fn oracle_work(
         }
     }
     work
+}
+
+/// #682: a request of many small owners is refined one owner at a time; the
+/// controlled planner checks between them and stops at the first error.
+#[test]
+fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
+    let (store, cover) = fixture(20_000);
+    let unchecked = plan(&store, &cover, None, None, None).unwrap();
+    let mut calls = 0u64;
+    let mut charged = 0u64;
+    let checked = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |work| {
+        assert!(work <= 4096, "a checkpoint delta is bounded: {work}");
+        calls += 1;
+        charged += work;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        checked.cells, unchecked.cells,
+        "checks do not change the plan"
+    );
+    // Refinement alone charges at least one unit per candidate owner.
+    assert!(charged >= 20_000, "charged {charged}");
+    assert!(calls >= 20_000 / 4096, "{calls} checkpoints");
+
+    for stop_at in [1, 2, calls / 2, calls] {
+        let mut seen = 0u64;
+        let error = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |_| {
+            seen += 1;
+            if seen == stop_at {
+                Err(ExcelError::new(ExcelErrorKind::Cancelled))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.runtime().map(|e| e.kind),
+            Some(ExcelErrorKind::Cancelled),
+            "stop at {stop_at}: {error:?}"
+        );
+        assert_eq!(seen, stop_at, "no checkpoint after the stop");
+    }
 }

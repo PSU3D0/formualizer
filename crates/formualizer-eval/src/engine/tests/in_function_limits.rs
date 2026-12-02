@@ -1085,6 +1085,97 @@ fn the_data_table_function_is_a_name_error_until_a_loader_enables_it() {
     );
 }
 
+/// 60,000 distinct formulas with their graph built: planning the first
+/// evaluation takes seconds in a debug build.
+const PLANNED_ROWS: u32 = 60_000;
+
+fn planned_operands(row: u32) -> (u32, u32, u32) {
+    (
+        (row * 7) % PLANNED_ROWS + 1,
+        (row * 13) % PLANNED_ROWS + 1,
+        row % 23 + 1,
+    )
+}
+
+fn planned_engine() -> Engine<TestWorkbook> {
+    let config = EvalConfig {
+        defer_graph_building: true,
+        ..EvalConfig::default()
+    };
+    let mut engine = Engine::new(TestWorkbook::default(), config);
+    for row in 1..=PLANNED_ROWS {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(row as f64))
+            .unwrap();
+        let (b, c, k) = planned_operands(row);
+        engine.stage_formula_text("Sheet1", row, 1, format!("=B{b}+B{c}*{k}"));
+    }
+    engine.build_graph_all().unwrap();
+    engine
+}
+
+fn assert_planned_values(engine: &Engine<TestWorkbook>) {
+    for row in (1..=PLANNED_ROWS).step_by(997).chain([PLANNED_ROWS]) {
+        let (b, c, k) = planned_operands(row);
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 1),
+            Some(LiteralValue::Number((b + c * k) as f64)),
+            "A{row}"
+        );
+    }
+}
+
+/// Far below the unchecked planning time of [`planned_engine`] (about 5 s
+/// in a debug build), far above a 300 ms stop plus its unwinding.
+const PLANNING_STOP: Duration = Duration::from_millis(2500);
+
+#[test]
+fn a_deadline_stops_authority_planning_part_way() {
+    // The planner refined every owner and built the whole topology before
+    // anything checked the deadline again.
+    let mut engine = planned_engine();
+    engine.set_evaluation_budgets_for_test(deadline(Duration::from_millis(300)));
+    let started = Instant::now();
+    let error = engine.evaluate_all().expect_err("deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::Deadline),
+        "{error:?}"
+    );
+    assert!(
+        elapsed < PLANNING_STOP,
+        "ran {elapsed:?} past a 300 ms deadline"
+    );
+    engine.set_evaluation_budgets_for_test(EvaluationBudgets::default());
+    engine.evaluate_all().unwrap();
+    assert_planned_values(&engine);
+}
+
+#[test]
+fn a_cancel_token_stops_authority_planning_part_way() {
+    let mut engine = planned_engine();
+    let token = CancelToken::new();
+    let remote = token.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        remote.cancel();
+    });
+    let started = Instant::now();
+    let error = engine
+        .evaluate_all_cancellable(token)
+        .expect_err("cancelled");
+    let elapsed = started.elapsed();
+    canceller.join().unwrap();
+    assert_eq!(error.kind, ExcelErrorKind::Cancelled, "{error:?}");
+    assert!(
+        elapsed < PLANNING_STOP,
+        "ran {elapsed:?} after cancellation"
+    );
+    engine.evaluate_all().unwrap();
+    assert_planned_values(&engine);
+}
+
 #[test]
 fn a_deadline_stops_a_graph_build_while_it_parses_and_restores_the_staged_formulas() {
     // #682: parsing 100,000 staged formulas takes far longer than 20 ms, and
