@@ -944,6 +944,108 @@ fn grouping_and_splitting_hold_their_inputs_and_results_to_the_array_budget() {
     );
 }
 
+/// `Sheet1!B1:B{records+1}` = "Amt", 1, 2, ...; `D1` = "Calc" (not a database
+/// label) and `D2` = `criterion`, a computed criterion relative to `B2`.
+fn database_with_formula_criterion(
+    budgets: EvaluationBudgets,
+    records: u32,
+    criterion: &str,
+    formula: &str,
+) -> Engine<TestWorkbook> {
+    let mut engine = engine_with(budgets, formula);
+    engine
+        .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("Amt".into()))
+        .unwrap();
+    for row in 2..=records + 1 {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row - 1)))
+            .unwrap();
+    }
+    engine
+        .set_cell_value("Sheet1", 1, 4, LiteralValue::Text("Calc".into()))
+        .unwrap();
+    engine
+        .set_cell_formula("Sheet1", 2, 4, parse(criterion).unwrap())
+        .unwrap();
+    engine
+}
+
+#[test]
+fn every_formula_criterion_evaluation_is_a_stop_check() {
+    // Draft 35: a D-function evaluates a computed criterion once per record
+    // but polled once per 4,096 records. One work unit is charged per
+    // evaluation: 100 records cannot finish on a budget of 10.
+    let formula = "=DCOUNT(B1:B101,\"Amt\",D1:D2)";
+    let mut engine = database_with_formula_criterion(work(10), 100, "=B2>0", formula);
+    let error = engine
+        .evaluate_all()
+        .expect_err("a request over its work budget fails");
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::WorkUnits),
+        "{error:?}"
+    );
+    // Unbudgeted, the same formula counts every record.
+    let mut engine =
+        database_with_formula_criterion(EvaluationBudgets::default(), 100, "=B2>0", formula);
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(100.0))
+    );
+}
+
+#[test]
+fn a_deadline_stops_between_expensive_formula_criteria() {
+    // Draft 35: each CRITBINOM call takes a noticeable fraction of a second,
+    // and 200 records were not interrupted because 200 is fewer than 4,096.
+    // The criterion is cheap for the first record, so evaluating its own
+    // cell does not reach the deadline.
+    for function in ["DCOUNT", "DSUM", "DGET", "DSTDEV", "DCOUNTA"] {
+        let formula = format!("={function}(B1:B201,\"Amt\",D1:D2)");
+        let mut engine = database_with_formula_criterion(
+            deadline(Duration::from_millis(150)),
+            200,
+            "=IF(B2>1,CRITBINOM(1E9,0.5,0.5)>B2,FALSE)",
+            &formula,
+        );
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all()
+            .expect_err("a request past its deadline fails");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::Deadline),
+            "{formula}: {error:?}"
+        );
+        assert!(
+            elapsed < PROMPT,
+            "{formula} ran {elapsed:?} past a 150 ms deadline"
+        );
+    }
+}
+
+#[test]
+fn criteria_labels_map_to_database_columns_in_linear_work() {
+    // Draft 37: each of 4,096 criteria labels was compared with every one of
+    // 4,096 database headers, one work unit per comparison (16.8M units).
+    let mut engine = engine_with(work(1_000_000), "=DSUM(B1:FAO2,1,B1:FAO2)");
+    for col in 2..=4097 {
+        engine
+            .set_cell_value("Sheet1", 1, col, LiteralValue::Text(format!("Label{col}")))
+            .unwrap();
+    }
+    engine
+        .set_cell_value("Sheet1", 2, 2, LiteralValue::Number(5.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(5.0))
+    );
+}
+
 #[test]
 fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
     // Found with #680: offsets in the lowercased text were used to slice the

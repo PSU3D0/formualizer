@@ -31,6 +31,7 @@ use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 use formualizer_parse::{ASTNode, parse, parser::ReferenceType};
+use std::collections::{HashMap, HashSet};
 
 /// Aggregation operation type for database functions
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,36 @@ enum Criterion {
 /// One AND group, or `None` when the group cannot match any record.
 type CriteriaRow = Option<Vec<Criterion>>;
 
+/// The database column each criteria label names: the first database header
+/// equal to it ignoring case. `crit_names` holds the lowercased labels, `None`
+/// for a blank or non-text header.
+///
+/// Linear in both widths: the database headers are read once, and only
+/// until every label is found, as a scan per label would stop.
+fn map_criteria_labels(
+    crit_names: &[Option<String>],
+    db_headers: &[LiteralValue],
+    poll: &mut WorkPoll,
+) -> Result<Vec<Option<usize>>, ExcelError> {
+    let mut pending: HashSet<&str> = crit_names.iter().flatten().map(String::as_str).collect();
+    let mut found: HashMap<&str, usize> = HashMap::with_capacity(pending.len());
+    for (i, h) in db_headers.iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        poll.tick()?;
+        if let LiteralValue::Text(hdr) = h
+            && let Some(name) = pending.take(hdr.to_lowercase().as_str())
+        {
+            found.insert(name, i);
+        }
+    }
+    Ok(crit_names
+        .iter()
+        .map(|name| name.as_deref().and_then(|name| found.get(name).copied()))
+        .collect())
+}
+
 /// Parse criteria range into a list of criteria rows.
 /// Multiple rows have OR relationship; columns within a row have AND relationship.
 ///
@@ -132,29 +163,17 @@ fn parse_criteria_range(
         return Ok(vec![]);
     }
 
-    // First row is criteria headers - map to database column indices
-    let mut crit_col_map: Vec<Option<usize>> = Vec::with_capacity(crit_cols);
+    // First row is criteria headers - map to database column indices.
+    // A blank or non-text header is not a database label.
+    let mut crit_names: Vec<Option<String>> = Vec::with_capacity(crit_cols);
     for c in 0..crit_cols {
-        // Each header is compared with every database header.
-        poll.advance(db_headers.len() as u64 + 1)?;
-        let crit_header = criteria_view.get_cell(0, c);
-        if let LiteralValue::Text(name) = &crit_header {
-            let name_lower = name.to_lowercase();
-            let mut found = None;
-            for (i, h) in db_headers.iter().enumerate() {
-                if let LiteralValue::Text(hdr) = h
-                    && hdr.to_lowercase() == name_lower
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-            crit_col_map.push(found);
-        } else {
-            // Blank or non-text header: not a database label.
-            crit_col_map.push(None);
-        }
+        poll.tick()?;
+        crit_names.push(match criteria_view.get_cell(0, c) {
+            LiteralValue::Text(name) => Some(name.to_lowercase()),
+            _ => None,
+        });
     }
+    let crit_col_map = map_criteria_labels(&crit_names, db_headers, poll)?;
 
     let origin = if criteria_view.is_sheet_backed() && crit_col_map.contains(&None) {
         let reference = ReferenceType::cell(
@@ -238,14 +257,19 @@ fn row_matches_criteria(
     }
     'groups: for group in criteria_rows.iter().flatten() {
         for criterion in group {
-            poll.tick()?;
             let matches = match criterion {
-                Criterion::Field { column, predicate } => criteria_match_for(
-                    predicate,
-                    &db_view.get_cell(row, *column),
-                    db_view.sheet().date_system,
-                ),
+                Criterion::Field { column, predicate } => {
+                    poll.tick()?;
+                    criteria_match_for(
+                        predicate,
+                        &db_view.get_cell(row, *column),
+                        db_view.sheet().date_system,
+                    )
+                }
                 Criterion::Formula { ast, cell } => {
+                    // One evaluation can cost anything, so the limits are
+                    // checked before each one, as for a LAMBDA call.
+                    poll.tick_and_poll()?;
                     match criteria_arg.evaluate_cell_formula_with_row_offset(
                         ast,
                         criteria_sheet,
