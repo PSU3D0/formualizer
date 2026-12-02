@@ -160,9 +160,7 @@ impl SheetPortSession {
         F: FnOnce(&mut formualizer::SheetPort) -> Result<T, formualizer::SheetPortError>,
     {
         let arc = self.workbook.inner_arc();
-        let mut guard = arc
-            .write()
-            .map_err(|_| js_error("failed to lock workbook"))?;
+        let mut guard = arc.try_write().map_err(crate::recalc::lock_error)?;
         let result = (|| {
             let bindings_clone = self.bindings.clone();
             let mut sheetport = formualizer::SheetPort::from_bindings(&mut guard, bindings_clone)?;
@@ -182,9 +180,7 @@ impl SheetPortSession {
 
 fn bind_manifest(workbook: &Workbook, manifest: Manifest) -> Result<ManifestBindings, JsValue> {
     let arc = workbook.inner_arc();
-    let mut guard = arc
-        .write()
-        .map_err(|_| js_error("failed to lock workbook"))?;
+    let mut guard = arc.try_write().map_err(crate::recalc::lock_error)?;
     let result =
         formualizer::SheetPort::new(&mut guard, manifest).map(|sheetport| sheetport.into_parts().1);
     drop(guard);

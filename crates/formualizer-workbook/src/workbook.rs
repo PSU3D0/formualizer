@@ -13,6 +13,16 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(feature = "xlsx-recalc")]
+use crate::cache_recalculate::{
+    PreservationState, PreservationStatus, XlsxCellContent, XlsxCellEdit, XlsxRecalculateOptions,
+    XlsxRecalculateResult,
+};
+#[cfg(feature = "xlsx-recalc")]
+use crate::xlsx::recalculate::edits::Planned;
+#[cfg(feature = "xlsx-recalc")]
+use crate::xlsx::recalculate::preserving::{SourceFormula, XlsxPreservingSink, state_error};
+
 #[cfg(feature = "wasm_plugins")]
 use wasmparser::{Parser, Payload};
 
@@ -839,14 +849,15 @@ impl WBResolver {
         }
     }
 
-    /// A resolver that serves cached external link values.
+    /// This resolver, also serving cached external link values.
     #[cfg(feature = "xlsx-recalc")]
     pub(crate) fn with_external_values(
+        self,
         values: Arc<crate::cached_external_links::ExternalValues>,
     ) -> Self {
         Self {
             external: Some(values),
-            ..Self::default()
+            ..self
         }
     }
 }
@@ -1034,9 +1045,17 @@ pub struct Workbook {
     cached_external_link_indices: Vec<usize>,
     #[cfg(feature = "xlsx-recalc")]
     refused_external_formulas: HashMap<(String, u32, u32), String>,
+    /// The source package this workbook was opened from with
+    /// [`Workbook::open_preserving`], and the edits made on top of it.
+    #[cfg(feature = "xlsx-recalc")]
+    preserving: Option<Box<XlsxPreservingSink<'static>>>,
 }
 
 trait WorkbookActionOps {
+    /// The engine inside the action, with the action's edits so far.
+    #[cfg(feature = "xlsx-recalc")]
+    fn engine(&self) -> &formualizer_eval::engine::Engine<WBResolver>;
+
     fn resize_table_body(
         &mut self,
         name: &str,
@@ -1620,6 +1639,307 @@ fn decode_batch_for_logged_path(
     Ok(out)
 }
 
+fn editor_error(error: formualizer_eval::engine::EditorError) -> IoError {
+    match error {
+        formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+        other => IoError::from_backend("editor", other),
+    }
+}
+
+/// The `WorkbookAction` operations on an open engine transaction.
+struct TxOps<'a, 'e> {
+    tx: &'a mut formualizer_eval::engine::EngineAction<'e, WBResolver>,
+}
+impl WorkbookActionOps for TxOps<'_, '_> {
+    #[cfg(feature = "xlsx-recalc")]
+    fn engine(&self) -> &formualizer_eval::engine::Engine<WBResolver> {
+        self.tx.engine()
+    }
+
+    fn resize_table_body(
+        &mut self,
+        name: &str,
+        new_end_row: u32,
+        empty_body: bool,
+    ) -> Result<formualizer_eval::engine::TableMetadata, IoError> {
+        self.tx
+            .resize_table_body(name, new_end_row, empty_body)
+            .map_err(|e| match e {
+                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+                other => IoError::from_backend("editor", other),
+            })
+    }
+    fn set_value(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        value: LiteralValue,
+    ) -> Result<(), IoError> {
+        self.tx
+            .set_cell_value(sheet, row, col, value)
+            .map_err(|e| match e {
+                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+                other => IoError::from_backend("editor", other),
+            })
+    }
+
+    fn set_formula(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        formula: &str,
+    ) -> Result<(), IoError> {
+        let with_eq = if formula.starts_with('=') {
+            formula.to_string()
+        } else {
+            format!("={formula}")
+        };
+        let ast = formualizer_parse::parser::parse(&with_eq)
+            .map_err(|e| IoError::from_backend("parser", e))?;
+        self.tx
+            .set_cell_formula(sheet, row, col, ast)
+            .map_err(|e| match e {
+                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+                other => IoError::from_backend("editor", other),
+            })
+    }
+
+    fn set_values(
+        &mut self,
+        sheet: &str,
+        start_row: u32,
+        start_col: u32,
+        rows: &[Vec<LiteralValue>],
+    ) -> Result<(), IoError> {
+        for (ri, rvals) in rows.iter().enumerate() {
+            let r = start_row + ri as u32;
+            for (ci, v) in rvals.iter().enumerate() {
+                let c = start_col + ci as u32;
+                self.set_value(sheet, r, c, v.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_range(
+        &mut self,
+        sheet: &str,
+        _start: (u32, u32),
+        cells: BTreeMap<(u32, u32), crate::traits::CellData>,
+    ) -> Result<(), IoError> {
+        for ((r, c), d) in cells.into_iter() {
+            if let Some(v) = d.value {
+                self.set_value(sheet, r, c, v)?;
+            }
+            if let Some(f) = d.formula.as_ref() {
+                self.set_formula(sheet, r, c, f)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_row_hidden(&mut self, sheet: &str, row: u32, hidden: bool) -> Result<(), IoError> {
+        self.tx
+            .set_row_hidden(sheet, row, hidden, RowVisibilitySource::Manual)
+            .map_err(|e| match e {
+                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+                other => IoError::from_backend("editor", other),
+            })
+    }
+
+    fn set_rows_hidden(
+        &mut self,
+        sheet: &str,
+        start_row: u32,
+        end_row: u32,
+        hidden: bool,
+    ) -> Result<(), IoError> {
+        self.tx
+            .set_rows_hidden(
+                sheet,
+                start_row,
+                end_row,
+                hidden,
+                RowVisibilitySource::Manual,
+            )
+            .map_err(|e| match e {
+                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
+                other => IoError::from_backend("editor", other),
+            })
+    }
+}
+
+/// [`TxOps`] on a source-preserving workbook. A cell write is checked against
+/// the source before the engine sees it and recorded in the overlay once the
+/// engine took it; the overlay change is kept or undone with the transaction.
+/// Anything else the action does invalidates the sink when it commits.
+#[cfg(feature = "xlsx-recalc")]
+struct PreservingOps<'o, 's> {
+    inner: &'o mut dyn WorkbookActionOps,
+    sink: &'s mut XlsxPreservingSink<'static>,
+    action: &'o str,
+    /// Why the action, once committed, invalidates the sink.
+    invalidation: Option<String>,
+}
+#[cfg(feature = "xlsx-recalc")]
+impl WorkbookActionOps for PreservingOps<'_, '_> {
+    fn engine(&self) -> &formualizer_eval::engine::Engine<WBResolver> {
+        self.inner.engine()
+    }
+
+    fn resize_table_body(
+        &mut self,
+        name: &str,
+        new_end_row: u32,
+        empty_body: bool,
+    ) -> Result<formualizer_eval::engine::TableMetadata, IoError> {
+        let body = |table: &formualizer_eval::engine::TableMetadata| {
+            if table.empty_body {
+                0
+            } else {
+                (table.end_row + 1)
+                    .saturating_sub(table.start_row)
+                    .saturating_sub(u32::from(table.header_row) + u32::from(table.totals_row))
+            }
+        };
+        let before = self.inner.engine().table_metadata(name);
+        let after = self
+            .inner
+            .resize_table_body(name, new_end_row, empty_body)?;
+        // A resize to the extent the table already has changes nothing.
+        let same = before.as_ref().is_some_and(|before| {
+            before.end_row == after.end_row && before.empty_body == after.empty_body
+        });
+        if !same && self.invalidation.is_none() {
+            self.invalidation = Some(format!(
+                "table \"{name}\" resized: {} to {} body rows (action {})",
+                before.as_ref().map_or(0, body),
+                body(&after),
+                self.action
+            ));
+        }
+        Ok(after)
+    }
+
+    fn set_value(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        value: LiteralValue,
+    ) -> Result<(), IoError> {
+        if self.invalidation.is_some() {
+            // The sink goes with this action: nothing left to mirror.
+            return self.inner.set_value(sheet, row, col, value);
+        }
+        match self
+            .sink
+            .plan_literal(self.inner.engine(), sheet, row, col, &value)?
+        {
+            Planned::Noop => Ok(()),
+            Planned::Write(write) => {
+                self.inner.set_value(sheet, row, col, write.literal())?;
+                self.sink.record(*write);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_formula(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        formula: &str,
+    ) -> Result<(), IoError> {
+        if self.invalidation.is_some() {
+            return self.inner.set_formula(sheet, row, col, formula);
+        }
+        Err(IoError::Unsupported {
+            feature: "formula edit on a source-preserving workbook".into(),
+            context: format!("{sheet}!R{row}C{col} (action {})", self.action),
+        })
+    }
+
+    fn set_values(
+        &mut self,
+        sheet: &str,
+        start_row: u32,
+        start_col: u32,
+        rows: &[Vec<LiteralValue>],
+    ) -> Result<(), IoError> {
+        if self.invalidation.is_none() {
+            // The rows of the block are indexed together, ahead of the
+            // per-cell checks.
+            self.sink.index_edit_rows(
+                (0..rows.len()).map(|ri| (sheet, start_row.saturating_add(ri as u32))),
+            )?;
+        }
+        for (ri, rvals) in rows.iter().enumerate() {
+            let r = start_row + ri as u32;
+            for (ci, v) in rvals.iter().enumerate() {
+                let c = start_col + ci as u32;
+                self.set_value(sheet, r, c, v.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_range(
+        &mut self,
+        sheet: &str,
+        _start: (u32, u32),
+        cells: BTreeMap<(u32, u32), crate::traits::CellData>,
+    ) -> Result<(), IoError> {
+        if self.invalidation.is_none() {
+            self.sink
+                .index_edit_rows(cells.keys().map(|&(row, _)| (sheet, row)))?;
+        }
+        for ((r, c), d) in cells.into_iter() {
+            if let Some(v) = d.value {
+                self.set_value(sheet, r, c, v)?;
+            }
+            if let Some(f) = d.formula.as_ref() {
+                self.set_formula(sheet, r, c, f)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_row_hidden(&mut self, sheet: &str, row: u32, hidden: bool) -> Result<(), IoError> {
+        self.inner.set_row_hidden(sheet, row, hidden)?;
+        if self.invalidation.is_none() {
+            self.invalidation = Some(format!(
+                "row {row} of sheet \"{sheet}\" was {} (action {})",
+                if hidden { "hidden" } else { "shown" },
+                self.action
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_rows_hidden(
+        &mut self,
+        sheet: &str,
+        start_row: u32,
+        end_row: u32,
+        hidden: bool,
+    ) -> Result<(), IoError> {
+        self.inner
+            .set_rows_hidden(sheet, start_row, end_row, hidden)?;
+        if self.invalidation.is_none() {
+            self.invalidation = Some(format!(
+                "rows {start_row} to {end_row} of sheet \"{sheet}\" were {} (action {})",
+                if hidden { "hidden" } else { "shown" },
+                self.action
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Transactional edit surface for `Workbook::action`.
 ///
 /// This wrapper exists to avoid aliasing `&mut Workbook` while an Engine transaction is active.
@@ -1852,6 +2172,8 @@ impl Workbook {
             cached_external_link_indices: Vec::new(),
             #[cfg(feature = "xlsx-recalc")]
             refused_external_formulas: HashMap::new(),
+            #[cfg(feature = "xlsx-recalc")]
+            preserving: None,
         }
     }
     pub fn new_with_mode(mode: WorkbookMode) -> Self {
@@ -1870,7 +2192,424 @@ impl Workbook {
         crate::xlsx_writer::write_workbook_to_xlsx_bytes(self)
     }
 
+    /// Open an XLSX package for editing and recalculation that keeps
+    /// everything it does not touch: the workbook can be saved back with
+    /// [`Workbook::save_preserving`], byte for byte the source but for the
+    /// edited cells and the recalculated formula caches.
+    ///
+    /// The package is admitted and ingested as
+    /// [`recalculate_xlsx_bytes`](crate::recalculate_xlsx_bytes) does, with
+    /// `options`: an input that function refuses is refused here, and a
+    /// refusal that depends on the source alone is raised now rather than
+    /// at the first pass. This is a stricter reader than
+    /// [`Workbook::from_reader`], and it evaluates source formulas as Excel
+    /// stored them (legacy implicit intersection included), so the two can
+    /// compute different values for the same file.
+    ///
+    /// The workbook is used like any other: [`Workbook::evaluate_all`] is a
+    /// full pass, [`Workbook::set_value`] and the other value setters edit
+    /// cells, and both can be repeated as often as needed before a save.
+    /// While the source is attached
+    /// ([`Workbook::has_preserving_sink`]):
+    ///
+    /// - a cell write the source cannot take (an array formula's cells, a
+    ///   shared formula's first cell, a data table, a table's header or
+    ///   totals row, a merged cell other than its top-left, a chartsheet, a
+    ///   formula) fails with
+    ///   [`IoError::Unsupported`] and changes nothing;
+    /// - a call that changes anything else the package stores (sheets,
+    ///   names, tables, row visibility, [`Workbook::engine_mut`]) works as
+    ///   on any workbook and releases the source, with the reason reported
+    ///   by [`Workbook::preservation_status`];
+    /// - `NOW()`/`TODAY()` observe one instant, sampled here, in every pass;
+    /// - temporal values read as serial numbers, undo/redo and stepwise
+    ///   recalculation are refused, and [`Workbook::get_formula`] returns
+    ///   the formula text of the file.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn open_preserving(
+        bytes: impl Into<Arc<[u8]>>,
+        options: XlsxRecalculateOptions,
+    ) -> Result<Self, IoError> {
+        let mut workbook = Self::new_with_config(WorkbookConfig::ephemeral());
+        // The engine is built on this workbook's resolver, so functions
+        // registered on the workbook reach the source's formulas.
+        let resolver = WBResolver::new(
+            workbook.custom_functions.clone(),
+            Arc::clone(&workbook.custom_function_revision),
+        );
+        let (sink, engine) = XlsxPreservingSink::open_workbook(bytes.into(), options, resolver)?;
+        workbook.engine = engine;
+        workbook.preserving = Some(Box::new(sink));
+        Ok(workbook)
+    }
+
+    /// [`Workbook::open_preserving`] of a file, read within
+    /// `options.limits.max_input_bytes`.
+    #[cfg(all(feature = "xlsx-recalc", not(target_arch = "wasm32")))]
+    pub fn open_preserving_file(
+        path: &std::path::Path,
+        options: XlsxRecalculateOptions,
+    ) -> Result<Self, IoError> {
+        use std::io::Read;
+        let mut source = Vec::new();
+        std::fs::File::open(path)?
+            .take((options.limits.max_input_bytes as u64).saturating_add(1))
+            .read_to_end(&mut source)?;
+        Self::open_preserving(source, options)
+    }
+
+    /// Whether the source package is attached: a source-preserving save will
+    /// be possible after a full pass. False once a call released it.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn has_preserving_sink(&self) -> bool {
+        self.preserving_live()
+    }
+
+    /// Where the workbook stands with respect to a source-preserving save,
+    /// and why one would be refused now.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn preservation_status(&self) -> PreservationStatus {
+        match &self.preserving {
+            Some(sink) => {
+                let mut status = sink.status();
+                if sink.is_live() && self.engine.is_poisoned() {
+                    status.state = PreservationState::Poisoned;
+                    status.save_blocked_by = Some("the engine is poisoned".into());
+                }
+                status
+            }
+            None => PreservationStatus {
+                state: PreservationState::None,
+                pass: 0,
+                edits: 0,
+                save_blocked_by: Some(
+                    "the workbook has no source package attached (open_preserving)".into(),
+                ),
+                last_pass: None,
+            },
+        }
+    }
+
+    /// Release the source package and everything kept for a
+    /// source-preserving save. Nothing is written. Returns whether a source
+    /// was attached. The workbook keeps its values and works as any other.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn detach_preserving(&mut self) -> bool {
+        self.preserving.take().is_some_and(|sink| sink.is_live())
+    }
+
+    /// Edit cells of a source-preserving workbook, all or none: every edit
+    /// is checked against the source first, and a refused one leaves the
+    /// workbook as it was. An edit that gives a cell the value the source
+    /// already has is not recorded.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn apply_preserving_edits(&mut self, edits: &[XlsxCellEdit]) -> Result<(), IoError> {
+        if edits.is_empty() && self.preserving_live() {
+            return Ok(());
+        }
+        self.preserving_batch(
+            "apply_preserving_edits",
+            |sink, engine| {
+                sink.index_edit_rows(edits.iter().map(|edit| (edit.sheet.as_str(), edit.row)))?;
+                for edit in edits {
+                    if let Planned::Write(write) = sink.plan_content(engine, edit)? {
+                        sink.record(*write);
+                    }
+                }
+                Ok(())
+            },
+            |action| {
+                for edit in edits {
+                    let value = match &edit.content {
+                        XlsxCellContent::Number(n) => LiteralValue::Number(*n),
+                        XlsxCellContent::Text(text) => LiteralValue::Text(text.clone()),
+                        XlsxCellContent::Boolean(b) => LiteralValue::Boolean(*b),
+                        XlsxCellContent::Clear => LiteralValue::Empty,
+                        XlsxCellContent::Formula(formula) => {
+                            action.set_formula(&edit.sheet, edit.row, edit.col, formula)?;
+                            continue;
+                        }
+                    };
+                    action.set_value(&edit.sheet, edit.row, edit.col, value)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Undo every edit of one cell: the engine gets back the value or
+    /// formula the cell had when the workbook was opened, and the save
+    /// writes the source cell again. Returns whether the cell was edited.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn revert_preserving_cell(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> Result<bool, IoError> {
+        let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) else {
+            return Err(state_error("no source package is attached"));
+        };
+        let Some((at, entry)) = sink.take_edit(sheet, row, col)? else {
+            return Ok(false);
+        };
+        let restored = match &entry.prior_formula {
+            Some(formula) => self
+                .engine
+                .set_cell_formula(sheet, row, col, formula.clone()),
+            None => self
+                .engine
+                .set_cell_value(sheet, row, col, entry.prior_value.clone()),
+        };
+        match restored {
+            Ok(()) => {
+                sink.mark_dirty();
+                self.invalidate_history_for_unjournaled_mutation();
+                Ok(true)
+            }
+            Err(error) => {
+                sink.restore_edit(at, row, col, entry);
+                Err(IoError::Engine(error))
+            }
+        }
+    }
+
+    /// The cells edited since the workbook was opened, in sheet and
+    /// row-major order, each with what it now holds.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn preserving_edits(&self) -> Vec<XlsxCellEdit> {
+        self.preserving
+            .as_deref()
+            .map(XlsxPreservingSink::edits)
+            .unwrap_or_default()
+    }
+
+    /// The source package with the edited cells and the last full pass's
+    /// formula caches written into it; every other byte of every part is the
+    /// source's. Needs a completed full pass with nothing changed since
+    /// ([`PreservationState::Clean`]); it never evaluates. Calling it again
+    /// in the same state gives the same bytes.
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn to_preserved_xlsx_bytes(&self) -> Result<XlsxRecalculateResult, IoError> {
+        let status = self.preservation_status();
+        match (&self.preserving, status.state) {
+            (Some(sink), PreservationState::Clean) => sink.materialize(Some(&self.engine)),
+            _ => {
+                Err(state_error(status.save_blocked_by.unwrap_or_else(|| {
+                    "the workbook cannot be saved now".into()
+                })))
+            }
+        }
+    }
+
+    /// [`Workbook::to_preserved_xlsx_bytes`] written to `output` through a
+    /// temporary file in the same directory and an atomic rename. A symlink
+    /// destination is refused and no failure leaves partial bytes behind.
+    #[cfg(all(feature = "xlsx-recalc", not(target_arch = "wasm32")))]
+    pub fn save_preserving(
+        &self,
+        output: &std::path::Path,
+    ) -> Result<XlsxRecalculateResult, IoError> {
+        let result = self.to_preserved_xlsx_bytes()?;
+        let cancel = self
+            .preserving
+            .as_deref()
+            .and_then(|sink| sink.cancel().clone());
+        crate::xlsx::recalculate::preserving::write_output_atomic(
+            output,
+            &result.bytes,
+            None,
+            &cancel,
+        )?;
+        Ok(result)
+    }
+
+    /// Seed the workbook's random functions, as
+    /// [`Engine::set_workbook_seed`](formualizer_eval::engine::Engine::set_workbook_seed).
+    pub fn set_workbook_seed(&mut self, seed: u64) {
+        self.engine.set_workbook_seed(seed);
+        self.preserving_dirty();
+    }
+
+    /// Set when volatile functions recalculate, as
+    /// [`Engine::set_volatile_level`](formualizer_eval::engine::Engine::set_volatile_level).
+    pub fn set_volatile_level(&mut self, level: formualizer_eval::traits::VolatileLevel) {
+        self.engine.set_volatile_level(level);
+        self.preserving_dirty();
+    }
+
+    /// Set the resource budgets of later evaluations, as
+    /// [`Engine::set_evaluation_resource_budgets`](formualizer_eval::engine::Engine::set_evaluation_resource_budgets).
+    pub fn set_evaluation_resource_budgets(
+        &mut self,
+        budgets: formualizer_eval::engine::EvaluationBudgets,
+    ) {
+        self.engine.set_evaluation_resource_budgets(budgets);
+    }
+
+    /// Choose whether dates and times are read as native values or as serial
+    /// numbers. A source-preserving workbook reads serials (an XLSX cache is
+    /// a serial): native egress is refused while its source is attached.
+    pub fn set_temporal_egress(
+        &mut self,
+        policy: formualizer_eval::engine::TemporalEgress,
+    ) -> Result<(), IoError> {
+        if policy == formualizer_eval::engine::TemporalEgress::Native {
+            self.refuse_on_preserving("native temporal egress", || {
+                "dates and times are read as serial numbers".into()
+            })?;
+        }
+        self.engine.set_temporal_egress(policy);
+        Ok(())
+    }
+
+    /// The source package is attached and can still be saved into.
+    #[inline]
+    fn preserving_live(&self) -> bool {
+        #[cfg(feature = "xlsx-recalc")]
+        {
+            self.preserving
+                .as_deref()
+                .is_some_and(|sink| sink.is_live())
+        }
+        #[cfg(not(feature = "xlsx-recalc"))]
+        {
+            false
+        }
+    }
+
+    /// The call changed something the source package cannot express:
+    /// release the source. `reason` is what a later save is told.
+    #[inline]
+    fn invalidate_preserving(&mut self, reason: impl FnOnce() -> String) {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            sink.invalidate(reason());
+        }
+        #[cfg(not(feature = "xlsx-recalc"))]
+        let _ = reason;
+    }
+
+    /// The engine is no longer in the state the last full pass left.
+    #[inline]
+    fn preserving_dirty(&mut self) {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = &mut self.preserving {
+            sink.mark_dirty();
+        }
+    }
+
+    /// A partial evaluation is about to run: it never completes a pass.
+    #[inline]
+    fn preserving_partial_evaluation(&mut self) {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = &mut self.preserving {
+            sink.partial_evaluation(&mut self.engine);
+        }
+    }
+
+    /// A function was registered or removed: results can change.
+    #[inline]
+    fn preserving_functions_changed(&mut self) {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = &mut self.preserving {
+            sink.functions_changed();
+        }
+    }
+
+    /// Refuse `feature` while the source package is attached.
+    #[inline]
+    fn refuse_on_preserving(
+        &self,
+        feature: &str,
+        context: impl FnOnce() -> String,
+    ) -> Result<(), IoError> {
+        if self.preserving_live() {
+            return Err(IoError::Unsupported {
+                feature: format!("{feature} on a source-preserving workbook"),
+                context: context(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Write literal values to cells of a source-preserving workbook, all or
+    /// none.
+    #[cfg(feature = "xlsx-recalc")]
+    fn preserving_literals(
+        &mut self,
+        action: &str,
+        sheet: &str,
+        cells: Vec<(u32, u32, LiteralValue)>,
+    ) -> Result<(), IoError> {
+        if cells.is_empty() {
+            return Ok(());
+        }
+        self.preserving_batch(
+            action,
+            |sink, engine| {
+                sink.index_edit_rows(cells.iter().map(|(row, _, _)| (sheet, *row)))?;
+                for (row, col, value) in &cells {
+                    if let Planned::Write(write) =
+                        sink.plan_literal(engine, sheet, *row, *col, value)?
+                    {
+                        sink.record(*write);
+                    }
+                }
+                Ok(())
+            },
+            |action| {
+                for (row, col, value) in &cells {
+                    action.set_value(sheet, *row, *col, value.clone())?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Check a batch of edits without changing anything, then apply it in
+    /// one action. `check` plans and records every edit in order, so each is
+    /// checked against the ones before it; what it recorded is discarded.
+    #[cfg(feature = "xlsx-recalc")]
+    fn preserving_batch(
+        &mut self,
+        action: &str,
+        check: impl FnOnce(
+            &mut XlsxPreservingSink<'static>,
+            &formualizer_eval::engine::Engine<WBResolver>,
+        ) -> Result<(), IoError>,
+        apply: impl FnOnce(&mut WorkbookAction<'_>) -> Result<(), IoError>,
+    ) -> Result<(), IoError> {
+        let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) else {
+            return Err(state_error(
+                self.preservation_status()
+                    .save_blocked_by
+                    .unwrap_or_else(|| "no source package is attached".into()),
+            ));
+        };
+        if self.engine.is_poisoned() {
+            return Err(state_error("the engine is poisoned"));
+        }
+        let checked = check(sink, &self.engine);
+        sink.discard_checked();
+        checked?;
+        self.action(action, apply)
+    }
+
     pub fn register_custom_function(
+        &mut self,
+        name: &str,
+        options: CustomFnOptions,
+        handler: Arc<dyn CustomFnHandler>,
+    ) -> Result<(), ExcelError> {
+        let done = self.register_custom_function_inner(name, options, handler);
+        if done.is_ok() {
+            self.preserving_functions_changed();
+        }
+        done
+    }
+
+    fn register_custom_function_inner(
         &mut self,
         name: &str,
         options: CustomFnOptions,
@@ -2058,6 +2797,14 @@ impl Workbook {
     }
 
     pub fn unregister_wasm_module(&mut self, module_id: &str) -> Result<(), ExcelError> {
+        let done = self.unregister_wasm_module_inner(module_id);
+        if done.is_ok() {
+            self.preserving_functions_changed();
+        }
+        done
+    }
+
+    fn unregister_wasm_module_inner(&mut self, module_id: &str) -> Result<(), ExcelError> {
         let canonical_module_id = normalize_wasm_module_id(module_id)?;
 
         #[cfg(feature = "wasm_plugins")]
@@ -2086,6 +2833,19 @@ impl Workbook {
     }
 
     pub fn register_wasm_function(
+        &mut self,
+        name: &str,
+        options: CustomFnOptions,
+        spec: WasmFunctionSpec,
+    ) -> Result<(), ExcelError> {
+        let done = self.register_wasm_function_inner(name, options, spec);
+        if done.is_ok() {
+            self.preserving_functions_changed();
+        }
+        done
+    }
+
+    fn register_wasm_function_inner(
         &mut self,
         name: &str,
         options: CustomFnOptions,
@@ -2187,6 +2947,14 @@ impl Workbook {
     }
 
     pub fn unregister_custom_function(&mut self, name: &str) -> Result<(), ExcelError> {
+        let done = self.unregister_custom_function_inner(name);
+        if done.is_ok() {
+            self.preserving_functions_changed();
+        }
+        done
+    }
+
+    fn unregister_custom_function_inner(&mut self, name: &str) -> Result<(), ExcelError> {
         let canonical_name = normalize_custom_fn_name(name)?;
         {
             let mut registry = self.custom_functions.write();
@@ -2212,7 +2980,13 @@ impl Workbook {
     pub fn engine(&self) -> &formualizer_eval::engine::Engine<WBResolver> {
         &self.engine
     }
+    /// The engine, for anything this type has no method for.
+    ///
+    /// On a workbook opened with [`Workbook::open_preserving`] this gives up
+    /// the source-preserving save: what is done to the engine directly cannot
+    /// be followed. The workbook keeps working as any other.
     pub fn engine_mut(&mut self) -> &mut formualizer_eval::engine::Engine<WBResolver> {
+        self.invalidate_preserving(|| "engine_mut() gave direct access to the engine".into());
         &mut self.engine
     }
     /// Read-only access to the workbook changelog (audit trail of graph/staged mutations).
@@ -2253,6 +3027,15 @@ impl Workbook {
         &mut self,
         mode: formualizer_eval::engine::DeterministicMode,
     ) -> Result<(), IoError> {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            // The engine rebuilds its clock from the mode: pin it again.
+            self.engine
+                .set_deterministic_mode(mode.clone())
+                .map_err(IoError::Engine)?;
+            sink.repin(&mut self.engine, &mode);
+            return Ok(());
+        }
         self.engine
             .set_deterministic_mode(mode)
             .map_err(IoError::Engine)
@@ -2459,329 +3242,84 @@ impl Workbook {
         f: impl FnOnce(&mut WorkbookAction<'_>) -> Result<T, IoError>,
     ) -> Result<T, IoError> {
         let mut user_err: Option<IoError> = None;
-
-        if self.enable_changelog {
-            let res = self.engine.action_with_logger(&mut self.log, name, |tx| {
-                struct TxOps<'a, 'e> {
-                    tx: &'a mut formualizer_eval::engine::EngineAction<'e, WBResolver>,
-                }
-                impl WorkbookActionOps for TxOps<'_, '_> {
-                    fn resize_table_body(
-                        &mut self,
-                        name: &str,
-                        new_end_row: u32,
-                        empty_body: bool,
-                    ) -> Result<formualizer_eval::engine::TableMetadata, IoError>
-                    {
-                        self.tx
-                            .resize_table_body(name, new_end_row, empty_body)
-                            .map_err(|e| match e {
-                                formualizer_eval::engine::EditorError::Excel(excel) => {
-                                    IoError::Engine(excel)
-                                }
-                                other => IoError::from_backend("editor", other),
-                            })
-                    }
-                    fn set_value(
-                        &mut self,
-                        sheet: &str,
-                        row: u32,
-                        col: u32,
-                        value: LiteralValue,
-                    ) -> Result<(), IoError> {
-                        self.tx
-                            .set_cell_value(sheet, row, col, value)
-                            .map_err(|e| match e {
-                                formualizer_eval::engine::EditorError::Excel(excel) => {
-                                    IoError::Engine(excel)
-                                }
-                                other => IoError::from_backend("editor", other),
-                            })
-                    }
-
-                    fn set_formula(
-                        &mut self,
-                        sheet: &str,
-                        row: u32,
-                        col: u32,
-                        formula: &str,
-                    ) -> Result<(), IoError> {
-                        let with_eq = if formula.starts_with('=') {
-                            formula.to_string()
-                        } else {
-                            format!("={formula}")
-                        };
-                        let ast = formualizer_parse::parser::parse(&with_eq)
-                            .map_err(|e| IoError::from_backend("parser", e))?;
-                        self.tx
-                            .set_cell_formula(sheet, row, col, ast)
-                            .map_err(|e| match e {
-                                formualizer_eval::engine::EditorError::Excel(excel) => {
-                                    IoError::Engine(excel)
-                                }
-                                other => IoError::from_backend("editor", other),
-                            })
-                    }
-
-                    fn set_values(
-                        &mut self,
-                        sheet: &str,
-                        start_row: u32,
-                        start_col: u32,
-                        rows: &[Vec<LiteralValue>],
-                    ) -> Result<(), IoError> {
-                        for (ri, rvals) in rows.iter().enumerate() {
-                            let r = start_row + ri as u32;
-                            for (ci, v) in rvals.iter().enumerate() {
-                                let c = start_col + ci as u32;
-                                self.set_value(sheet, r, c, v.clone())?;
-                            }
-                        }
-                        Ok(())
-                    }
-
-                    fn write_range(
-                        &mut self,
-                        sheet: &str,
-                        _start: (u32, u32),
-                        cells: BTreeMap<(u32, u32), crate::traits::CellData>,
-                    ) -> Result<(), IoError> {
-                        for ((r, c), d) in cells.into_iter() {
-                            if let Some(v) = d.value {
-                                self.set_value(sheet, r, c, v)?;
-                            }
-                            if let Some(f) = d.formula.as_ref() {
-                                self.set_formula(sheet, r, c, f)?;
-                            }
-                        }
-                        Ok(())
-                    }
-
-                    fn set_row_hidden(
-                        &mut self,
-                        sheet: &str,
-                        row: u32,
-                        hidden: bool,
-                    ) -> Result<(), IoError> {
-                        self.tx
-                            .set_row_hidden(sheet, row, hidden, RowVisibilitySource::Manual)
-                            .map_err(|e| match e {
-                                formualizer_eval::engine::EditorError::Excel(excel) => {
-                                    IoError::Engine(excel)
-                                }
-                                other => IoError::from_backend("editor", other),
-                            })
-                    }
-
-                    fn set_rows_hidden(
-                        &mut self,
-                        sheet: &str,
-                        start_row: u32,
-                        end_row: u32,
-                        hidden: bool,
-                    ) -> Result<(), IoError> {
-                        self.tx
-                            .set_rows_hidden(
-                                sheet,
-                                start_row,
-                                end_row,
-                                hidden,
-                                RowVisibilitySource::Manual,
-                            )
-                            .map_err(|e| match e {
-                                formualizer_eval::engine::EditorError::Excel(excel) => {
-                                    IoError::Engine(excel)
-                                }
-                                other => IoError::from_backend("editor", other),
-                            })
-                    }
-                }
-
-                let mut ops = TxOps { tx };
-                let mut wtx = WorkbookAction { ops: &mut ops };
-                match f(&mut wtx) {
-                    Ok(v) => Ok(v),
-                    Err(e) => {
-                        user_err = Some(e);
-                        Err(formualizer_eval::engine::EditorError::TransactionFailed {
-                            reason: "Workbook::action aborted".to_string(),
-                        })
-                    }
-                }
-            });
-
-            if let Some(e) = user_err {
-                return Err(e);
-            }
-            let out = res.map_err(|e| match e {
-                formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
-                other => IoError::from_backend("editor", other),
-            })?;
-            self.on_forward_logged_mutation();
-            return Ok(out);
-        }
-
-        let res = self.engine.action_atomic_journal(name.to_string(), |tx| {
-            struct TxOps<'a, 'e> {
-                tx: &'a mut formualizer_eval::engine::EngineAction<'e, WBResolver>,
-            }
-            impl WorkbookActionOps for TxOps<'_, '_> {
-                fn resize_table_body(
-                    &mut self,
-                    name: &str,
-                    new_end_row: u32,
-                    empty_body: bool,
-                ) -> Result<formualizer_eval::engine::TableMetadata, IoError> {
-                    self.tx
-                        .resize_table_body(name, new_end_row, empty_body)
-                        .map_err(|e| match e {
-                            formualizer_eval::engine::EditorError::Excel(excel) => {
-                                IoError::Engine(excel)
-                            }
-                            other => IoError::from_backend("editor", other),
-                        })
-                }
-                fn set_value(
-                    &mut self,
-                    sheet: &str,
-                    row: u32,
-                    col: u32,
-                    value: LiteralValue,
-                ) -> Result<(), IoError> {
-                    self.tx
-                        .set_cell_value(sheet, row, col, value)
-                        .map_err(|e| match e {
-                            formualizer_eval::engine::EditorError::Excel(excel) => {
-                                IoError::Engine(excel)
-                            }
-                            other => IoError::from_backend("editor", other),
-                        })
-                }
-
-                fn set_formula(
-                    &mut self,
-                    sheet: &str,
-                    row: u32,
-                    col: u32,
-                    formula: &str,
-                ) -> Result<(), IoError> {
-                    let with_eq = if formula.starts_with('=') {
-                        formula.to_string()
-                    } else {
-                        format!("={formula}")
-                    };
-                    let ast = formualizer_parse::parser::parse(&with_eq)
-                        .map_err(|e| IoError::from_backend("parser", e))?;
-                    self.tx
-                        .set_cell_formula(sheet, row, col, ast)
-                        .map_err(|e| match e {
-                            formualizer_eval::engine::EditorError::Excel(excel) => {
-                                IoError::Engine(excel)
-                            }
-                            other => IoError::from_backend("editor", other),
-                        })
-                }
-
-                fn set_values(
-                    &mut self,
-                    sheet: &str,
-                    start_row: u32,
-                    start_col: u32,
-                    rows: &[Vec<LiteralValue>],
-                ) -> Result<(), IoError> {
-                    for (ri, rvals) in rows.iter().enumerate() {
-                        let r = start_row + ri as u32;
-                        for (ci, v) in rvals.iter().enumerate() {
-                            let c = start_col + ci as u32;
-                            self.set_value(sheet, r, c, v.clone())?;
-                        }
-                    }
-                    Ok(())
-                }
-
-                fn write_range(
-                    &mut self,
-                    sheet: &str,
-                    _start: (u32, u32),
-                    cells: BTreeMap<(u32, u32), crate::traits::CellData>,
-                ) -> Result<(), IoError> {
-                    for ((r, c), d) in cells.into_iter() {
-                        if let Some(v) = d.value {
-                            self.set_value(sheet, r, c, v)?;
-                        }
-                        if let Some(f) = d.formula.as_ref() {
-                            self.set_formula(sheet, r, c, f)?;
-                        }
-                    }
-                    Ok(())
-                }
-
-                fn set_row_hidden(
-                    &mut self,
-                    sheet: &str,
-                    row: u32,
-                    hidden: bool,
-                ) -> Result<(), IoError> {
-                    self.tx
-                        .set_row_hidden(sheet, row, hidden, RowVisibilitySource::Manual)
-                        .map_err(|e| match e {
-                            formualizer_eval::engine::EditorError::Excel(excel) => {
-                                IoError::Engine(excel)
-                            }
-                            other => IoError::from_backend("editor", other),
-                        })
-                }
-
-                fn set_rows_hidden(
-                    &mut self,
-                    sheet: &str,
-                    start_row: u32,
-                    end_row: u32,
-                    hidden: bool,
-                ) -> Result<(), IoError> {
-                    self.tx
-                        .set_rows_hidden(
-                            sheet,
-                            start_row,
-                            end_row,
-                            hidden,
-                            RowVisibilitySource::Manual,
-                        )
-                        .map_err(|e| match e {
-                            formualizer_eval::engine::EditorError::Excel(excel) => {
-                                IoError::Engine(excel)
-                            }
-                            other => IoError::from_backend("editor", other),
-                        })
-                }
-            }
-
+        // A source-preserving workbook checks every cell write against its
+        // source and mirrors it in the overlay, inside the transaction.
+        #[cfg(feature = "xlsx-recalc")]
+        let mut sink = self.preserving.as_deref_mut().filter(|sink| sink.is_live());
+        #[cfg(feature = "xlsx-recalc")]
+        let preserving = sink.is_some();
+        #[cfg(not(feature = "xlsx-recalc"))]
+        let preserving = false;
+        #[cfg(feature = "xlsx-recalc")]
+        let mut invalidation: Option<String> = None;
+        let run = |tx: &mut formualizer_eval::engine::EngineAction<'_, WBResolver>| {
             let mut ops = TxOps { tx };
-            let mut wtx = WorkbookAction { ops: &mut ops };
-            match f(&mut wtx) {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    user_err = Some(e);
-                    Err(formualizer_eval::engine::EditorError::TransactionFailed {
-                        reason: "Workbook::action aborted".to_string(),
-                    })
+            #[cfg(feature = "xlsx-recalc")]
+            let result = match sink.as_deref_mut() {
+                Some(sink) => {
+                    let mut guarded = PreservingOps {
+                        inner: &mut ops,
+                        sink,
+                        action: name,
+                        invalidation: None,
+                    };
+                    let result = f(&mut WorkbookAction { ops: &mut guarded });
+                    invalidation = guarded.invalidation;
+                    result
                 }
+                None => f(&mut WorkbookAction { ops: &mut ops }),
+            };
+            #[cfg(not(feature = "xlsx-recalc"))]
+            let result = f(&mut WorkbookAction { ops: &mut ops });
+            result.map_err(|e| {
+                user_err = Some(e);
+                formualizer_eval::engine::EditorError::TransactionFailed {
+                    reason: "Workbook::action aborted".to_string(),
+                }
+            })
+        };
+        let outcome = if self.enable_changelog {
+            self.engine
+                .action_with_logger(&mut self.log, name, run)
+                .map(|out| (out, None))
+        } else {
+            self.engine
+                .action_atomic_journal(name.to_string(), run)
+                .map(|(out, journal)| (out, Some(journal)))
+        };
+        // The overlay follows the transaction: kept when it committed,
+        // undone when it rolled back. What the action did beyond cell
+        // content takes effect only with it.
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = sink {
+            let committed = outcome.is_ok();
+            sink.end_action(committed);
+            if let Some(reason) = invalidation.filter(|_| committed) {
+                sink.invalidate(reason);
             }
-        });
-        self.sync_spill_action_history();
-
+        }
+        if !self.enable_changelog {
+            self.sync_spill_action_history();
+        }
         if let Some(e) = user_err {
             return Err(e);
         }
-        let (v, journal) = res.map_err(|e| match e {
-            formualizer_eval::engine::EditorError::Excel(excel) => IoError::Engine(excel),
-            other => IoError::from_backend("editor", other),
-        })?;
-        self.clear_logged_history_if_non_empty();
-        self.undo.push_action(journal);
-        Ok(v)
+        let (out, journal) = outcome.map_err(editor_error)?;
+        match journal {
+            None => self.on_forward_logged_mutation(),
+            Some(journal) => {
+                self.clear_logged_history_if_non_empty();
+                // An edit of a source-preserving workbook is never undone
+                // (the cell is reverted instead): no journal is kept for it.
+                if !preserving {
+                    self.undo.push_action(journal);
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn undo(&mut self) -> Result<(), IoError> {
+        self.refuse_on_preserving("undo", || "revert_preserving_cell reverts one cell".into())?;
         self.engine.begin_deferred_dirty();
         let wb_ptr: *mut Workbook = self;
         let _dirty_guard = WorkbookDeferredDirtyGuard {
@@ -2812,6 +3350,7 @@ impl Workbook {
         Ok(())
     }
     pub fn redo(&mut self) -> Result<(), IoError> {
+        self.refuse_on_preserving("redo", || "revert_preserving_cell reverts one cell".into())?;
         self.engine.begin_deferred_dirty();
         let wb_ptr: *mut Workbook = self;
         let _dirty_guard = WorkbookDeferredDirtyGuard {
@@ -2839,6 +3378,11 @@ impl Workbook {
 
     /// Reserve Arrow storage for a batch without changing any cell values.
     pub fn ensure_sheet_capacity(&mut self, sheet: &str, max_row: usize, max_col: usize) {
+        if self.engine.sheet_store().sheet(sheet).is_none() {
+            self.invalidate_preserving(|| {
+                format!("sheet \"{sheet}\" was created (ensure_sheet_capacity)")
+            });
+        }
         self.ensure_arrow_sheet_capacity(sheet, max_row, max_col);
     }
 
@@ -2967,16 +3511,43 @@ impl Workbook {
         self.engine.sheet_id(name).is_some()
     }
     pub fn add_sheet(&mut self, name: &str) -> Result<(), ExcelError> {
+        let existed = self.has_sheet(name);
+        let done = self.add_sheet_inner(name);
+        if done.is_ok() && !existed {
+            self.invalidate_preserving(|| format!("sheet \"{name}\" was added"));
+        }
+        done
+    }
+
+    fn add_sheet_inner(&mut self, name: &str) -> Result<(), ExcelError> {
         self.engine.add_sheet(name)?;
         self.ensure_arrow_sheet_capacity(name, 0, 0);
         Ok(())
     }
     pub fn duplicate_sheet(&mut self, source: &str, new_name: &str) -> Result<(), ExcelError> {
+        let done = self.duplicate_sheet_inner(source, new_name);
+        if done.is_ok() {
+            self.invalidate_preserving(|| {
+                format!("sheet \"{source}\" was duplicated as \"{new_name}\"")
+            });
+        }
+        done
+    }
+
+    fn duplicate_sheet_inner(&mut self, source: &str, new_name: &str) -> Result<(), ExcelError> {
         self.engine.duplicate_sheet(source, new_name)?;
         self.invalidate_history_for_unjournaled_mutation();
         Ok(())
     }
     pub fn delete_sheet(&mut self, name: &str) -> Result<(), ExcelError> {
+        let done = self.delete_sheet_inner(name);
+        if done.is_ok() {
+            self.invalidate_preserving(|| format!("sheet \"{name}\" was deleted"));
+        }
+        done
+    }
+
+    fn delete_sheet_inner(&mut self, name: &str) -> Result<(), ExcelError> {
         if let Some(id) = self.engine.sheet_id(name) {
             self.engine.remove_sheet(id)?;
         }
@@ -2995,8 +3566,17 @@ impl Workbook {
     /// calculation results only when the host decides it should.
     pub fn set_workbook_path(&mut self, path: Option<String>) {
         self.engine.set_workbook_path(path);
+        self.preserving_dirty();
     }
     pub fn rename_sheet(&mut self, old: &str, new: &str) -> Result<(), ExcelError> {
+        let done = self.rename_sheet_inner(old, new);
+        if done.is_ok() {
+            self.invalidate_preserving(|| format!("sheet \"{old}\" was renamed to \"{new}\""));
+        }
+        done
+    }
+
+    fn rename_sheet_inner(&mut self, old: &str, new: &str) -> Result<(), ExcelError> {
         if let Some(id) = self.engine.sheet_id(old) {
             self.engine.rename_sheet(id, new)?;
         }
@@ -3021,6 +3601,10 @@ impl Workbook {
         // loaders do.
         let value = value.finite_or_num_error();
         reject_cached_external_sheet(sheet)?;
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            return self.preserving_literals("set_value", sheet, vec![(row, col, value)]);
+        }
         self.enforce_write_limits(sheet, row, col, 1)?;
         #[cfg(feature = "xlsx-recalc")]
         if !self.refused_external_formulas.is_empty() {
@@ -3137,6 +3721,7 @@ impl Workbook {
     ) -> Result<(), IoError> {
         let coord = validate_excel_coord(sheet, row, col)?;
         reject_cached_external_sheet(sheet)?;
+        self.refuse_on_preserving("formula edit", || format!("{sheet}!R{row}C{col}"))?;
         self.enforce_write_limits(sheet, row, col, 1)?;
         #[cfg(feature = "xlsx-recalc")]
         if !self.refused_external_formulas.is_empty() {
@@ -3248,6 +3833,19 @@ impl Workbook {
     }
 
     pub fn set_row_hidden(&mut self, sheet: &str, row: u32, hidden: bool) -> Result<(), IoError> {
+        let done = self.set_row_hidden_inner(sheet, row, hidden);
+        if done.is_ok() {
+            self.invalidate_preserving(|| {
+                format!(
+                    "row {row} of sheet \"{sheet}\" was {}",
+                    if hidden { "hidden" } else { "shown" }
+                )
+            });
+        }
+        done
+    }
+
+    fn set_row_hidden_inner(&mut self, sheet: &str, row: u32, hidden: bool) -> Result<(), IoError> {
         if self.enable_changelog {
             self.action("set_row_hidden", |tx| tx.set_row_hidden(sheet, row, hidden))
         } else {
@@ -3260,6 +3858,25 @@ impl Workbook {
     }
 
     pub fn set_rows_hidden(
+        &mut self,
+        sheet: &str,
+        start_row: u32,
+        end_row: u32,
+        hidden: bool,
+    ) -> Result<(), IoError> {
+        let done = self.set_rows_hidden_inner(sheet, start_row, end_row, hidden);
+        if done.is_ok() {
+            self.invalidate_preserving(|| {
+                format!(
+                    "rows {start_row} to {end_row} of sheet \"{sheet}\" were {}",
+                    if hidden { "hidden" } else { "shown" }
+                )
+            });
+        }
+        done
+    }
+
+    fn set_rows_hidden_inner(
         &mut self,
         sheet: &str,
         start_row: u32,
@@ -3304,6 +3921,18 @@ impl Workbook {
     }
 
     pub fn get_formula(&self, sheet: &str, row: u32, col: u32) -> Option<String> {
+        // A source-preserving workbook reports what the file says: the engine
+        // holds the text it evaluates, which can differ.
+        #[cfg(feature = "xlsx-recalc")]
+        match self
+            .preserving
+            .as_deref()
+            .map(|sink| sink.source_formula(sheet, row, col))
+        {
+            Some(SourceFormula::Text(text)) => return Some(text),
+            Some(SourceFormula::Literal) => return None,
+            _ => {}
+        }
         #[cfg(feature = "xlsx-recalc")]
         if let Some(text) = self
             .refused_external_formulas
@@ -3320,8 +3949,28 @@ impl Workbook {
     }
 
     // Ranges
+    /// Read a rectangle of values as dense rows, empty cells included.
+    ///
+    /// The rectangle is charged against the engine's materialized-cell budget
+    /// (`evaluation_budgets.scratch.materialized_array_cells`, 2^24 cells by
+    /// default). A larger one is not read: the result is a single `#NUM!`
+    /// cell, where it used to be an allocation of the whole rectangle (the
+    /// full grid is 17 billion cells). [`Self::try_read_range`] reports the
+    /// same refusal as an error.
     pub fn read_range(&self, addr: &RangeAddress) -> Vec<Vec<LiteralValue>> {
-        self.engine.get_range_values(
+        self.read_range_bounded(addr)
+            .unwrap_or_else(|error| vec![vec![LiteralValue::Error(error)]])
+    }
+    /// [`Self::read_range`], with a rectangle over the materialized-cell
+    /// budget refused as [`IoError::Engine`] (`#NUM!`).
+    pub fn try_read_range(&self, addr: &RangeAddress) -> Result<Vec<Vec<LiteralValue>>, IoError> {
+        self.read_range_bounded(addr).map_err(IoError::Engine)
+    }
+    fn read_range_bounded(
+        &self,
+        addr: &RangeAddress,
+    ) -> Result<Vec<Vec<LiteralValue>>, formualizer_common::ExcelError> {
+        self.engine.try_get_range_values(
             &addr.sheet,
             addr.start_row,
             addr.start_col,
@@ -3339,6 +3988,18 @@ impl Workbook {
             validate_excel_coord(sheet, r, c)?;
         }
         reject_cached_external_sheet(sheet)?;
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            if let Some((&(row, col), _)) = cells.iter().find(|(_, d)| d.formula.is_some()) {
+                return self
+                    .refuse_on_preserving("formula edit", || format!("{sheet}!R{row}C{col}"));
+            }
+            let literals = cells
+                .into_iter()
+                .filter_map(|((row, col), d)| Some((row, col, d.value?.finite_or_num_error())))
+                .collect();
+            return self.preserving_literals("write_range", sheet, literals);
+        }
         if !cells.is_empty() {
             let max_row = cells.keys().map(|&(r, _)| r).max().unwrap_or(0);
             let max_col = cells.keys().map(|&(_, c)| c).max().unwrap_or(0);
@@ -3584,6 +4245,27 @@ impl Workbook {
         let end_row = start_row.saturating_add(last_row_idx as u32);
         let end_col = start_col.saturating_add((width - 1) as u32);
         let written_cells: usize = rows[..=last_row_idx].iter().map(Vec::len).sum();
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            let mut literals = Vec::with_capacity(written_cells);
+            for (ri, rvals) in rows[..=last_row_idx].iter().enumerate() {
+                for (ci, value) in rvals.iter().enumerate() {
+                    literals.push((
+                        start_row + ri as u32,
+                        start_col + ci as u32,
+                        value.clone().finite_or_num_error(),
+                    ));
+                }
+            }
+            self.preserving_literals("set_values", sheet, literals)?;
+            return Ok(crate::WriteRangeReport {
+                start_row: start_row + first_row_idx as u32,
+                start_col,
+                end_row,
+                end_col,
+                history_cleared: false,
+            });
+        }
         self.enforce_write_limits(sheet, end_row, end_col, written_cells)?;
 
         // Q2 changelog policy: when changelog is enabled and batch fits within
@@ -3911,6 +4593,31 @@ impl Workbook {
                 )
             })?;
             validate_excel_coord(sheet, end_row, end_col)?;
+            #[cfg(feature = "xlsx-recalc")]
+            if self.preserving_live() {
+                let date_system = self.engine.config.date_system;
+                let entries = decode_columns_for_logged_path(
+                    start_row,
+                    start_col,
+                    columns,
+                    date_system,
+                    |fmt| {
+                        formualizer_eval::traits::EvaluationContext::format_class(&self.engine, fmt)
+                    },
+                )?;
+                let literals = entries
+                    .into_iter()
+                    .map(|(row, col, value, _)| (row, col, value))
+                    .collect();
+                self.preserving_literals("set_columns", sheet, literals)?;
+                return Ok(crate::WriteRangeReport {
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    history_cleared: false,
+                });
+            }
             self.enforce_write_limits(sheet, end_row, end_col, written_cells)?;
 
             let fits_history = self.bulk_write_fits_history(written_cells);
@@ -3943,6 +4650,11 @@ impl Workbook {
             }
         }
 
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            // No rows: every batch that writes a cell returned above.
+            return Ok(crate::WriteRangeReport::default());
+        }
         let bulk_cols: Vec<formualizer_eval::engine::BulkColumn<'_>> = columns
             .iter()
             .map(crate::ColumnData::as_bulk_column)
@@ -4001,6 +4713,25 @@ impl Workbook {
             max_row = max_row.max(r);
             min_col = min_col.min(c);
             max_col = max_col.max(c);
+        }
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            if n == 0 {
+                return Ok(crate::WriteRangeReport::default());
+            }
+            let entries = decode_batch_for_logged_path(batch, self.engine.config.date_system)?;
+            let literals = entries
+                .into_iter()
+                .map(|(row, col, value, _)| (row, col, value))
+                .collect();
+            self.preserving_literals("set_cells", sheet, literals)?;
+            return Ok(crate::WriteRangeReport {
+                start_row: min_row,
+                start_col: min_col,
+                end_row: max_row,
+                end_col: max_col,
+                history_cleared: false,
+            });
         }
         if n > 0 {
             self.enforce_write_limits(sheet, max_row, max_col, n)?;
@@ -4173,6 +4904,9 @@ impl Workbook {
         start_col: u32,
         rows: &[Vec<String>],
     ) -> Result<(), IoError> {
+        self.refuse_on_preserving("formula edit", || {
+            format!("{sheet}!R{start_row}C{start_col} (set_formulas)")
+        })?;
         validate_excel_block(sheet, start_row, start_col, rows)?;
         reject_cached_external_sheet(sheet)?;
         let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -4429,6 +5163,7 @@ impl Workbook {
         &mut self,
         targets: &[formualizer_eval::engine::EvaluationTarget],
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_targets(targets)
             .map_err(IoError::Engine)
@@ -4439,6 +5174,7 @@ impl Workbook {
         targets: &[formualizer_eval::engine::EvaluationTarget],
         options: formualizer_eval::engine::TargetEvalOptions<'_>,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_targets_with_options(targets, options)
             .map_err(IoError::Engine)
@@ -4449,6 +5185,7 @@ impl Workbook {
         targets: &[formualizer_eval::engine::EvaluationTarget],
         cancel: formualizer_eval::engine::CancelToken,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         // Cancellation now reaches target *preparation* as well as evaluation.
         // Previously this passed only the evaluation-side flag, leaving the
         // preparation checkpoints inert.
@@ -4471,6 +5208,7 @@ impl Workbook {
         ),
         IoError,
     > {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_targets_with_delta(targets)
             .map_err(IoError::Engine)
@@ -4482,6 +5220,7 @@ impl Workbook {
         row: u32,
         col: u32,
     ) -> Result<LiteralValue, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_cell(sheet, row, col)
             .map_err(IoError::Engine)
@@ -4491,6 +5230,7 @@ impl Workbook {
         &mut self,
         targets: &[(&str, u32, u32)],
     ) -> Result<Vec<LiteralValue>, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_cells(targets)
             .map_err(IoError::Engine)
@@ -4507,6 +5247,7 @@ impl Workbook {
         targets: &[(&str, u32, u32)],
         cancel: formualizer_eval::engine::CancelToken,
     ) -> Result<Vec<LiteralValue>, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_cells_cancellable(targets, cancel)
             .map_err(IoError::Engine)
@@ -4521,6 +5262,7 @@ impl Workbook {
         &mut self,
         targets: &[(&str, u32, u32)],
     ) -> Result<(Vec<LiteralValue>, formualizer_eval::engine::EvalDelta), IoError> {
+        self.preserving_partial_evaluation();
         let (values, delta) = self
             .engine
             .evaluate_cells_with_delta(targets)
@@ -4539,6 +5281,7 @@ impl Workbook {
         targets: &[(&str, u32, u32)],
         policy: formualizer_eval::engine::EvalDeltaCompatibilityPolicy,
     ) -> Result<(Vec<LiteralValue>, formualizer_eval::engine::EvalDelta), IoError> {
+        self.preserving_partial_evaluation();
         let (values, delta) = self
             .engine
             .evaluate_cells_with_delta_policy(targets, policy)
@@ -4556,6 +5299,7 @@ impl Workbook {
         &mut self,
         targets: &[(&str, u32, u32)],
     ) -> Result<(Vec<LiteralValue>, formualizer_eval::engine::TargetEvalDelta), IoError> {
+        self.preserving_partial_evaluation();
         let (values, delta) = self
             .engine
             .evaluate_cells_with_target_delta(targets)
@@ -4570,6 +5314,20 @@ impl Workbook {
     }
 
     pub fn evaluate_all(&mut self) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            return sink
+                .pass(
+                    &mut self.engine,
+                    None,
+                    Box::new(|engine, cancel| {
+                        engine
+                            .evaluate_all_for_snapshot(cancel)
+                            .map(|evaluated| (evaluated, ()))
+                    }),
+                )
+                .map(|(evaluated, ())| evaluated);
+        }
         self.engine.evaluate_all().map_err(IoError::Engine)
     }
 
@@ -4582,6 +5340,18 @@ impl Workbook {
         ),
         IoError,
     > {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            return sink.pass(
+                &mut self.engine,
+                None,
+                Box::new(|engine, _| {
+                    engine.evaluate_all_for_snapshot_with_delta_policy(
+                        formualizer_eval::engine::EvalDeltaCompatibilityPolicy::Unlimited,
+                    )
+                }),
+            );
+        }
         self.engine
             .evaluate_all_with_delta()
             .map_err(IoError::Engine)
@@ -4597,6 +5367,16 @@ impl Workbook {
         ),
         IoError,
     > {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            return sink.pass(
+                &mut self.engine,
+                None,
+                Box::new(move |engine, _| {
+                    engine.evaluate_all_for_snapshot_with_delta_policy(policy)
+                }),
+            );
+        }
         self.engine
             .evaluate_all_with_delta_policy(policy)
             .map_err(IoError::Engine)
@@ -4611,6 +5391,14 @@ impl Workbook {
         ),
         IoError,
     > {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            return sink.pass(
+                &mut self.engine,
+                None,
+                Box::new(|engine, _| engine.evaluate_all_for_snapshot_with_target_delta()),
+            );
+        }
         self.engine
             .evaluate_all_with_target_delta()
             .map_err(IoError::Engine)
@@ -4621,6 +5409,7 @@ impl Workbook {
         &mut self,
         stop: formualizer_eval::engine::EvaluationStop,
     ) -> Result<formualizer_eval::engine::EvaluationProgress, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_all_until(stop)
             .map_err(IoError::Engine)
@@ -4631,6 +5420,14 @@ impl Workbook {
         &mut self,
         options: formualizer_eval::engine::RecalcJobOptions,
     ) -> Result<(), formualizer_eval::engine::RecalcJobError> {
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            return Err(formualizer_eval::engine::RecalcJobError::Evaluation(
+                ExcelError::new(ExcelErrorKind::NImpl).with_message(
+                    "stepwise recalculation is not available on a source-preserving workbook: call evaluate_all()",
+                ),
+            ));
+        }
         self.engine.begin_recalc(options)
     }
     /// Step the explicit job. A returned evaluation error ends the job.
@@ -4662,6 +5459,14 @@ impl Workbook {
         ) -> std::ops::ControlFlow<()>,
     ) -> Result<formualizer_eval::engine::RecalcOutcome, formualizer_eval::engine::RecalcJobError>
     {
+        #[cfg(feature = "xlsx-recalc")]
+        if self.preserving_live() {
+            return Err(formualizer_eval::engine::RecalcJobError::Evaluation(
+                ExcelError::new(ExcelErrorKind::NImpl).with_message(
+                    "stepwise recalculation is not available on a source-preserving workbook: call evaluate_all()",
+                ),
+            ));
+        }
         use formualizer_eval::engine::{RecalcOutcome, StepPhase};
         self.begin_recalc(options)?;
         loop {
@@ -4714,6 +5519,20 @@ impl Workbook {
         &mut self,
         cancel: formualizer_eval::engine::CancelToken,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        #[cfg(feature = "xlsx-recalc")]
+        if let Some(sink) = self.preserving.as_deref_mut().filter(|sink| sink.is_live()) {
+            return sink
+                .pass(
+                    &mut self.engine,
+                    Some(cancel),
+                    Box::new(|engine, cancel| {
+                        engine
+                            .evaluate_all_for_snapshot(cancel)
+                            .map(|evaluated| (evaluated, ()))
+                    }),
+                )
+                .map(|(evaluated, ())| evaluated);
+        }
         self.engine
             .evaluate_all_cancellable(cancel)
             .map_err(IoError::Engine)
@@ -4746,6 +5565,7 @@ impl Workbook {
         &mut self,
         plan: &formualizer_eval::engine::RecalcPlan,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_recalc_plan(plan)
             .map_err(IoError::Engine)
@@ -4757,6 +5577,7 @@ impl Workbook {
         cancel: Option<formualizer_eval::engine::CancelToken>,
         deadline: Option<std::time::Instant>,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_recalc_plan_with_controls(plan, cancel, deadline)
             .map_err(IoError::Engine)
@@ -4767,6 +5588,7 @@ impl Workbook {
         plan: &formualizer_eval::engine::RecalcPlan,
         cancel: formualizer_eval::engine::CancelToken,
     ) -> Result<formualizer_eval::engine::EvalResult, IoError> {
+        self.preserving_partial_evaluation();
         self.engine
             .evaluate_recalc_plan_with_controls(plan, Some(cancel), None)
             .map_err(IoError::Engine)
@@ -4794,6 +5616,19 @@ impl Workbook {
         address: &RangeAddress,
         scope: crate::traits::NamedRangeScope,
     ) -> Result<(), IoError> {
+        let done = self.define_named_range_inner(name, address, scope);
+        if done.is_ok() {
+            self.invalidate_preserving(|| format!("defined name \"{name}\" was added"));
+        }
+        done
+    }
+
+    fn define_named_range_inner(
+        &mut self,
+        name: &str,
+        address: &RangeAddress,
+        scope: crate::traits::NamedRangeScope,
+    ) -> Result<(), IoError> {
         let (definition, scope) = self.named_definition_with_scope(address, scope)?;
         if self.enable_changelog {
             self.engine
@@ -4816,6 +5651,19 @@ impl Workbook {
         address: &RangeAddress,
         scope: crate::traits::NamedRangeScope,
     ) -> Result<(), IoError> {
+        let done = self.update_named_range_inner(name, address, scope);
+        if done.is_ok() {
+            self.invalidate_preserving(|| format!("defined name \"{name}\" was changed"));
+        }
+        done
+    }
+
+    fn update_named_range_inner(
+        &mut self,
+        name: &str,
+        address: &RangeAddress,
+        scope: crate::traits::NamedRangeScope,
+    ) -> Result<(), IoError> {
         let (definition, scope) = self.named_definition_with_scope(address, scope)?;
         if self.enable_changelog {
             self.engine
@@ -4833,6 +5681,19 @@ impl Workbook {
     }
 
     pub fn delete_named_range(
+        &mut self,
+        name: &str,
+        scope: crate::traits::NamedRangeScope,
+        sheet: Option<&str>,
+    ) -> Result<(), IoError> {
+        let done = self.delete_named_range_inner(name, scope, sheet);
+        if done.is_ok() {
+            self.invalidate_preserving(|| format!("defined name \"{name}\" was deleted"));
+        }
+        done
+    }
+
+    fn delete_named_range_inner(
         &mut self,
         name: &str,
         scope: crate::traits::NamedRangeScope,
@@ -4880,6 +5741,24 @@ impl Workbook {
     /// Tables do not auto-expand: writing below or beside a table does not grow
     /// it.
     pub fn define_table(
+        &mut self,
+        name: &str,
+        sheet: &str,
+        range: (u32, u32, u32, u32),
+        headers: Vec<String>,
+        header_row: bool,
+        totals_row: bool,
+    ) -> Result<(), ExcelError> {
+        let done = self.define_table_inner(name, sheet, range, headers, header_row, totals_row);
+        if done.is_ok() {
+            self.invalidate_preserving(|| {
+                format!("table \"{name}\" was defined on sheet \"{sheet}\"")
+            });
+        }
+        done
+    }
+
+    fn define_table_inner(
         &mut self,
         name: &str,
         sheet: &str,

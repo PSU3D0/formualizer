@@ -255,6 +255,49 @@ In Pyodide, `recalculate_xlsx_bytes` is available (not `recalculate_xlsx_file`
 or the CLI). Pyodide has no system clock, so workbooks using `TODAY`/`NOW` are
 refused unless `deterministic_timestamp_utc` is passed.
 
+### Editing between passes
+
+`Workbook.open_preserving` opens an XLSX (a path or its bytes) through the same
+admission and gives back an ordinary `Workbook` with the source package
+attached. Evaluate it, read it and set values for as many rounds as you need;
+`save_preserving` then writes the source back with only the edited cells and
+the recalculated caches changed. It takes the keyword options of
+`recalculate_xlsx_file` and returns the same result dict.
+
+```python
+with fz.Workbook.open_preserving("statements.xlsx", profile="workbook") as wb:
+    wb.evaluate_all()  # pass 1
+    difference = wb.get_value("BS", 40, 4)
+    wb.set_value("BS", 41, 4, difference)  # an existing, styled cell
+    delta = wb.evaluate_all_with_delta()  # pass 2, incremental
+    print(delta.changed)  # [(sheet, r0, c0, r1, c1), ...]
+    result = wb.save_preserving("statements.out.xlsx")  # nothing is written before this
+```
+
+- Leaving the `with` block releases the source package and never saves. An
+  exception in the block propagates and writes nothing. The workbook stays
+  readable afterwards; `close_preserving()` does the same without a block.
+- A write the source cannot take (an array formula's cells, a shared formula's
+  first cell, a data table, a table header, a merged cell other than its
+  top-left, a formula) raises `RuntimeError` and changes nothing, so you can
+  skip that cell and carry on. `apply_preserving_edits([(sheet, row, col,
+  value), ...])` applies a batch all or none, and
+  `revert_preserving_cell(sheet, row, col)` gives a cell back its source.
+- `save_preserving` needs a completed `evaluate_all()` with nothing changed
+  since and raises `RuntimeError` with the reason otherwise;
+  `preservation_status()` reports the state, the edit count and that reason.
+- Adding or renaming a sheet, changing a name or a table and hiding rows work
+  as on any workbook and release the source (`wb.sheet(name)` creates a
+  missing sheet). `to_xlsx_bytes()` still exports the workbook afterwards.
+- While the source is attached, dates read as serial numbers
+  (`set_temporal_egress("native")` raises), and `undo()`, `redo()`, `recalc()`,
+  `evaluate_async()` and `begin_recalc()` raise.
+
+`evaluate_all_with_delta()` is available on every workbook. In Pyodide use
+`to_preserved_xlsx_bytes()`; `save_preserving` is not available there. See
+[Editing between passes](../../docs/cache-only-xlsx.md#editing-between-passes)
+for what an edit writes and what is refused.
+
 Supported inputs include ordinary/shared scalar formulas, supported calculation
 names, new multi-cell spills from ordinary non-shared formulas, and existing
 XLDAPR dynamic-array anchors with validated `cm`/array-`ref` metadata. Spills can
@@ -573,7 +616,7 @@ recalculate_xlsx_file(path: str, output: str | None = None, *, error_location_li
 
 ### Core classes
 
-- **`Workbook`** — create, load, evaluate, undo/redo. Supports `from_path()`, `from_bytes()`, `load_path()`, and `to_xlsx_bytes()`.
+- **`Workbook`** — create, load, evaluate, undo/redo. Supports `from_path()`, `from_bytes()`, `load_path()`, and `to_xlsx_bytes()`; `open_preserving()` with `save_preserving()` / `to_preserved_xlsx_bytes()` edits an XLSX and keeps what it does not touch.
 - **`Sheet`** — per-sheet facade for `set_value`, `set_formula`, `get_cell`, batch operations.
 - **`LiteralValue`** — typed values: `.int()`, `.number()`, `.text()`, `.boolean()`, `.date()`, `.time()`, `.datetime()`, `.duration()`, `.empty()`, `.error()`, `.array()`.
 - **`Tokenizer`** — iterable token sequence with `.render()` and `.tokens`.

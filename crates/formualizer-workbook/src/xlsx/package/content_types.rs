@@ -2,7 +2,7 @@
 //! Declarations cannot bypass relationship or directory ownership checks.
 use super::{
     Archive, BTreeMap, IoError, Sheet, XlsxRecalculateOptions, append_child, part_name, read_part,
-    unsupported, xml,
+    read_part_shared, unsupported, xml,
 };
 
 const PART: &str = "[Content_Types].xml";
@@ -11,13 +11,13 @@ const PART: &str = "[Content_Types].xml";
 /// content types, unless any declaration already names it: the result is
 /// refused rather than given a duplicate. All other bytes are kept.
 pub(in crate::xlsx) fn add_override(
-    archive: &mut Archive<'_>,
+    archive: &Archive<'_>,
     part: &str,
     content_type: &str,
     options: &XlsxRecalculateOptions,
 ) -> Result<Vec<u8>, IoError> {
     part_name(part)?;
-    let data = read_part(archive, PART, options.limits.max_worksheet_bytes)?;
+    let data = read_part_shared(archive, PART, options.limits.max_worksheet_bytes)?;
     let name = format!("/{part}");
     xml::walk(&data, options, |_, node| {
         if node
@@ -34,6 +34,56 @@ pub(in crate::xlsx) fn add_override(
         |prefix| format!("<{prefix}Override PartName=\"{name}\" ContentType=\"{content_type}\"/>"),
         options,
     )
+}
+
+/// The content types without the `Override`s of `parts`, or `None` when
+/// they have none (their type then comes from an extension default). All
+/// other bytes are kept.
+pub(in crate::xlsx) fn remove_overrides(
+    archive: &Archive<'_>,
+    parts: &[String],
+    options: &XlsxRecalculateOptions,
+) -> Result<Option<Vec<u8>>, IoError> {
+    let data = read_part_shared(archive, PART, options.limits.max_worksheet_bytes)?;
+    let spans = super::element_spans(&data, options, |node| {
+        node.value("PartName").is_some_and(|p| {
+            p.strip_prefix('/')
+                .is_some_and(|p| parts.iter().any(|part| part.eq_ignore_ascii_case(p)))
+        })
+    })?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let patches = spans
+        .into_iter()
+        .map(|span| crate::xlsx::recalculate::Patch {
+            span,
+            replacement: Vec::new(),
+        })
+        .collect();
+    crate::xlsx::recalculate::apply_patches(&data, patches, options.limits.max_worksheet_bytes)
+        .map(Some)
+}
+
+/// The members an `Override` declares with `content_type`.
+pub(super) fn overrides_of_type(
+    archive: &mut Archive<'_>,
+    content_type: &str,
+    options: &XlsxRecalculateOptions,
+) -> Result<Vec<String>, IoError> {
+    let data = read_part(archive, PART, options.limits.max_worksheet_bytes)?;
+    let mut parts = Vec::new();
+    xml::walk(&data, options, |_, node| {
+        if node
+            .value("ContentType")
+            .is_some_and(|t| t.eq_ignore_ascii_case(content_type))
+            && let Some(name) = node.value("PartName").and_then(|p| p.strip_prefix('/'))
+        {
+            parts.push(name.to_owned());
+        }
+        Ok(())
+    })?;
+    Ok(parts)
 }
 
 /// `metadata` is the relationship-resolved sheet metadata part, if any;

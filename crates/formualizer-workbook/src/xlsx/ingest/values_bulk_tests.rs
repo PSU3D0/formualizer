@@ -16,6 +16,7 @@ fn touched_rows_clear_strings_formats_duplicates_and_chunk_boundaries() {
         chunk_rows: 2,
         date_system: DateSystem::Excel1900,
         limits: &limits,
+        text_bytes_before: 0,
     })
     .unwrap();
     sink.push_decoded(1, 1, Value::Text(Cow::Owned("first".into())), None)
@@ -61,6 +62,7 @@ fn decoded_dimensions_still_reject_growth_and_population_over_budget() {
         chunk_rows: 2,
         date_system: DateSystem::Excel1900,
         limits: &limits,
+        text_bytes_before: 0,
     };
     let mut sink = ValueSink::new(context()).unwrap();
     assert!(sink.push_decoded(0, 1, Value::Number(1.), None).is_err());
@@ -85,6 +87,7 @@ fn decoded_out_of_order_and_undersized_hints_keep_sparse_values() {
         chunk_rows: 2,
         date_system: DateSystem::Excel1900,
         limits: &limits,
+        text_bytes_before: 0,
     })
     .unwrap();
     sink.push_decoded(3, 1, Value::Number(3.), None).unwrap();

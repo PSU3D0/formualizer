@@ -3490,9 +3490,11 @@ impl<'a> TailedOperand<'a> {
                     rv.corner_tail_cell()
                 }
             }
-            Self::Array(_) | Self::Scalar(_) => {
-                unreachable!("Array/Scalar with cols>1 has no right tail")
-            }
+            // An array holds every column it has, so a tail column is past
+            // its extent. Only an array with no columns is asked for one
+            // (`broadcast_shape` accepts it against any width), and no
+            // position of it has a value.
+            Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
         }
     }
 
@@ -3512,9 +3514,8 @@ impl<'a> TailedOperand<'a> {
                     rv.corner_tail_cell()
                 }
             }
-            Self::Array(_) | Self::Scalar(_) => {
-                unreachable!("Array/Scalar with rows>1 has no bottom tail")
-            }
+            // As for the right tail: a tail row is past an array's extent.
+            Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
         }
     }
 
@@ -3527,9 +3528,7 @@ impl<'a> TailedOperand<'a> {
             (false, true) => self.get_bottom_tail(0),
             (false, false) => match self {
                 Self::Range(rv) => rv.corner_tail_cell(),
-                Self::Array(_) | Self::Scalar(_) => {
-                    unreachable!("Array/Scalar with rows>1 && cols>1 has no corner tail")
-                }
+                Self::Array(_) | Self::Scalar(_) => LiteralValue::Empty,
             },
         }
     }
@@ -3587,10 +3586,19 @@ pub(crate) fn build_tailed_range_view(
     date_system: DateSystem,
     cancel_token: Option<CancelToken>,
     cell_budget: u64,
+    text_budget: u64,
     mut eval: impl FnMut(TailPos) -> Result<LiteralValue, ExcelError>,
 ) -> Result<RangeView<'static>, ExcelError> {
     let (rows, cols) = target;
     let (active_rows, active_cols) = active;
+    // Text is charged as each element is produced; a tail element is stored
+    // once however many cells it stands for.
+    let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(text_budget);
+    let mut eval = move |pos: TailPos| -> Result<LiteralValue, ExcelError> {
+        let value = eval(pos)?;
+        text.charge(&value)?;
+        Ok(value)
+    };
     let mut ib = IngestBuilder::new("__tmp", active_cols, 32 * 1024, date_system);
     let mut since_poll = 4096usize;
     let check_cancel = |since_poll: &mut usize| -> Result<(), ExcelError> {

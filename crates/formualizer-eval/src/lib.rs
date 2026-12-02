@@ -18,6 +18,7 @@ pub mod operation_diagnostics;
 pub mod rng;
 pub mod stripes;
 mod text_collation;
+pub(crate) mod text_limit;
 pub mod timezone;
 pub mod traits;
 

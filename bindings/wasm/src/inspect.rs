@@ -856,9 +856,7 @@ impl Workbook {
         .try_into()?;
         let options = snapshot_options(options)?;
         let workbook_arc = self.inner_arc();
-        let workbook = workbook_arc
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let workbook = workbook_arc.try_read().map_err(crate::recalc::lock_error)?;
         let report = workbook
             .engine()
             .inspect_cell(&cell, &options)
@@ -886,9 +884,7 @@ impl Workbook {
         .try_into()?;
         let options = precedent_options(options)?;
         let workbook_arc = self.inner_arc();
-        let workbook = workbook_arc
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let workbook = workbook_arc.try_read().map_err(crate::recalc::lock_error)?;
         let report = workbook
             .engine()
             .precedents(&cell, &options)
@@ -928,9 +924,7 @@ impl Workbook {
         .try_into()?;
         let options = dependents_options(options)?;
         let workbook_arc = self.inner_arc();
-        let workbook = workbook_arc
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let workbook = workbook_arc.try_read().map_err(crate::recalc::lock_error)?;
         let report = workbook
             .engine()
             .dependents(&cell, &options)
@@ -973,9 +967,7 @@ impl Workbook {
         }
         let options = trace_options(options)?;
         let workbook_arc = self.inner_arc();
-        let workbook = workbook_arc
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let workbook = workbook_arc.try_read().map_err(crate::recalc::lock_error)?;
         let report = workbook
             .engine()
             .trace(&parsed_roots, &options)
@@ -1040,9 +1032,7 @@ impl Workbook {
         .try_into()?;
         let options = range_page_options(options)?;
         let workbook_arc = self.inner_arc();
-        let workbook = workbook_arc
-            .read()
-            .map_err(|_| js_error("failed to lock workbook for read"))?;
+        let workbook = workbook_arc.try_read().map_err(crate::recalc::lock_error)?;
         let report = workbook
             .engine()
             .range_page(&area, &options)

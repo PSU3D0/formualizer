@@ -17,6 +17,7 @@ __all__ = [
     "Dependent",
     "DependentsReport",
     "EvaluationConfig",
+    "EvaluationDelta",
     "EvaluationPlan",
     "ExcelError",
     "FormulaDialect",
@@ -117,4 +118,5 @@ __all__ = [
     "SourceOperationDiagnostics",
     "SourceUnavailableOperation",
     "SourceDependencyEvidence",
+    "PreservationStatus",
 ]

@@ -185,3 +185,77 @@ fn table_input_can_reference_a_quoted_sheet_and_deleted_second_input_is_ref_erro
     assert_eq!(cache.cell("B3").v.as_deref(), Some("15"));
     assert_eq!(cache.cell("F3").v.as_deref(), Some("#REF!"));
 }
+
+#[test]
+fn issue_684_the_data_table_function_is_internal_until_a_table_is_loaded() {
+    let is_name = |value: &LiteralValue| matches!(value, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Name);
+
+    // Typed into a workbook that has no data table, the name is unknown.
+    let mut wb = Workbook::new_with_config(WorkbookConfig::interactive());
+    wb.add_sheet("S").unwrap();
+    wb.set_value("S", 1, 3, LiteralValue::Number(5.0)).unwrap();
+    wb.set_formula("S", 1, 2, "=2*D1").unwrap();
+    wb.set_formula("S", 1, 1, "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)")
+        .unwrap();
+    wb.set_formula(
+        "S",
+        2,
+        1,
+        "=_FZ_XLSX_DATA_TABLE(B1,C1,D1)+_FZ_XLSX_DATA_TABLE(B1,C1,D1)",
+    )
+    .unwrap();
+    wb.evaluate_all().unwrap();
+    for row in [1, 2] {
+        let value = wb.get_value("S", row, 1).unwrap();
+        assert!(is_name(&value), "row {row}: {value:?}");
+    }
+
+    // So is ordinary formula text in a file that has no data table.
+    let bytes = pack(&without_metadata(package(
+        "A1:D3",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>_FZ_XLSX_DATA_TABLE(C2,B3,A1)</f><v>7</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>2*A1</f><v>2</v></c></row>"#,
+            r#"<row r="3"><c r="B3"><v>3</v></c></row>"#,
+        ),
+        "",
+    )));
+    for config in [WorkbookConfig::interactive(), WorkbookConfig::ephemeral()] {
+        let mut wb = open(&bytes, config);
+        let value = evaluate(&mut wb, "B1");
+        assert!(is_name(&value), "{value:?}");
+    }
+
+    // In a workbook with a table, a formula that names its own cell as the
+    // header is circular at once. Two calls used to start 2^32 trials.
+    let bytes = pack(&without_metadata(package(
+        "A1:D3",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>2*A1</f><v>99</v></c></row>"#,
+            r#"<row r="3"><c r="B3"><v>3</v></c><c r="C3"><f t="dataTable" ref="C3" r1="A1"/><v>99</v></c></row>"#,
+        ),
+        "",
+    )));
+    let mut wb = open(&bytes, WorkbookConfig::interactive());
+    wb.set_formula("Sheet1", 6, 1, "=A7+1").unwrap();
+    wb.set_formula(
+        "Sheet1",
+        7,
+        1,
+        "=_FZ_XLSX_DATA_TABLE(A6,B3,A1)+_FZ_XLSX_DATA_TABLE(A6,B3,A1)",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    wb.evaluate_all().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "ran {:?}",
+        started.elapsed()
+    );
+    assert_eq!(evaluate(&mut wb, "C3"), LiteralValue::Number(6.0));
+    assert!(matches!(
+        wb.get_value("Sheet1", 7, 1),
+        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Circ
+    ));
+}

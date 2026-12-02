@@ -442,6 +442,12 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             }
             self.row = next_row;
             self.column = 0;
+            if let Some(window) = &self.window {
+                self.row_indexed = window.contains(next_row);
+                if attrs.value("r").is_none() {
+                    self.unaddressed_rows.push(next_row);
+                }
+            }
             if let Some(index) = self.index.as_mut() {
                 let at = index.cells.len();
                 index.rows.push(RowEntry {
@@ -596,6 +602,15 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             self.open_cell.style = style_attribute.map(|a| a.value);
             self.open_cell.literal_text = Cow::Borrowed("");
             self.open_cell.inline_text = emission::DisplayString::default();
+            let windowed = self.window.is_some();
+            if windowed && self.row_indexed {
+                self.open_cell.start_tag = CellStartTag {
+                    addressed: coordinate_attribute.is_some(),
+                    content: ["t", "cm", "vm", "ph"]
+                        .map(|name| attrs.attribute("", name).map(|a| a.span)),
+                };
+            }
+            let row_indexed = self.row_indexed;
             if !empty {
                 self.open_cell.cell = Some(ScalarCell {
                     row: r,
@@ -628,12 +643,16 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                         })
                     }),
                 });
-            } else if let Some(index) = self.index.as_mut() {
+            } else if let Some(index) = self.index.as_mut().filter(|_| row_indexed) {
                 if cm.is_some() {
                     return Err(unsupported(
                         "cell metadata on a non-dynamic-array cell",
                         "worksheet",
                     ));
+                }
+                if windowed {
+                    self.cell_tags
+                        .push(std::mem::take(&mut self.open_cell.start_tag));
                 }
                 index.cells.push(IndexedCell {
                     row: r,
@@ -968,7 +987,12 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     self.generated_data_tables.observe(table.rect);
                 }
             }
-            if let Some(index) = self.index.as_mut() {
+            let row_indexed = self.row_indexed;
+            if let Some(index) = self.index.as_mut().filter(|_| row_indexed) {
+                if self.window.is_some() {
+                    self.cell_tags
+                        .push(std::mem::take(&mut self.open_cell.start_tag));
+                }
                 // Ownership decides later whether a refused literal
                 // is a masked generated child or a refused input.
                 index.cells.push(IndexedCell {
@@ -988,7 +1012,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     literal_refusal: refusal,
                 });
                 index.rows.last_mut().expect("open row").cells.end = index.cells.len();
-            } else if let Some(refusal) = refusal {
+            } else if let Some(refusal) = refusal.filter(|_| self.window.is_none()) {
                 return Err(unsupported(refusal, "worksheet"));
             }
             if let Some(value) = emitted_value {

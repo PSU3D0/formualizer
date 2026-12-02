@@ -18,11 +18,17 @@
 //!   optional row `spans` follow the policy in [`row_spans`];
 //! * a successful spill intersecting a merge rectangle is refused.
 //!
+//! Edited cells (a source-preserving workbook's overlay) go through the same
+//! pass: an existing `<c>` is rewritten whole, keeping its start tag but for
+//! the attributes that described the old content; a missing one is inserted
+//! like a spill member. The dimension and row `spans` grow for them too.
+//!
 //! All insertions at one offset are concatenated in coordinate order into a
 //! single patch, and every cell's edits are coalesced, so `apply_patches`
 //! sees no equal-offset insertions or overlaps.
+use super::edits::{EditValue, ExistingCell};
 use super::ingest_view::{coalesce, mask_child};
-use super::sheet::{IndexedCell, SourceIndex, SourceRect};
+use super::sheet::{IndexedCell, RowEntry, SourceIndex, SourceRect};
 use super::{
     Cache, IoError, Patch, SheetPlan, XlsxRecalculateOptions, cache_patches, checkpoint,
     unsupported,
@@ -79,6 +85,88 @@ impl AnchorEdit {
             last_row: self.row,
             last_col: self.col,
         })
+    }
+}
+
+/// One edited cell of the overlay.
+pub(super) struct EditCell<'e> {
+    pub row: u32,
+    pub col: u32,
+    pub value: &'e EditValue,
+    /// The source `<c>`, when the worksheet serializes one here.
+    pub existing: Option<&'e ExistingCell>,
+}
+
+/// What one generated or edited cell is to hold.
+enum Want<'e> {
+    /// An obsolete old child: its cache is cleared.
+    Clear,
+    /// A member of a current spill.
+    Member(Cache),
+    /// An edited cell. A spill lands on it only when the edit cleared it;
+    /// the cell then carries that member's cache.
+    Edit(&'e EditCell<'e>, Option<Cache>),
+}
+
+/// The content of a `<c>` written whole.
+enum CellBody {
+    Empty,
+    Value {
+        kind: Option<&'static str>,
+        text: String,
+    },
+    /// Text, as an inline string: the shared-string table is never touched.
+    Inline(String),
+}
+impl CellBody {
+    fn cache(cache: &Cache) -> Self {
+        match cache {
+            Cache::Empty => Self::Empty,
+            cache => Self::Value {
+                kind: cache.kind(),
+                text: cache.text(),
+            },
+        }
+    }
+    fn edit(value: &EditValue) -> Self {
+        match value {
+            EditValue::Number(n) => Self::cache(&Cache::Number(*n)),
+            EditValue::Boolean(b) => Self::cache(&Cache::Boolean(*b)),
+            EditValue::Text(text) => Self::Inline(text.clone()),
+            EditValue::Clear => Self::Empty,
+        }
+    }
+    fn kind_attribute(&self) -> &'static str {
+        match self {
+            Self::Empty | Self::Value { kind: None, .. } => "",
+            Self::Value {
+                kind: Some("b"), ..
+            } => " t=\"b\"",
+            Self::Value {
+                kind: Some("e"), ..
+            } => " t=\"e\"",
+            Self::Value { kind: Some(_), .. } => " t=\"str\"",
+            Self::Inline(_) => " t=\"inlineStr\"",
+        }
+    }
+    /// The child elements, in `prefix`.
+    fn children(&self, prefix: &str) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Value { text, .. } => format!("<{prefix}v>{text}</{prefix}v>"),
+            Self::Inline(text) => {
+                // Leading/trailing white space and line breaks are content.
+                let keep = text.starts_with(char::is_whitespace)
+                    || text.ends_with(char::is_whitespace)
+                    || text.contains(['\n', '\r', '\t'])
+                    || text.contains("  ");
+                format!(
+                    "<{prefix}is><{prefix}t{}>{}</{prefix}t></{prefix}is>",
+                    if keep { " xml:space=\"preserve\"" } else { "" },
+                    quick_xml::escape::escape(text.as_str()).replace('\r', "&#13;")
+                )
+            }
+        }
     }
 }
 
@@ -168,14 +256,96 @@ struct Pending {
     tail: Vec<u8>,
 }
 
+/// Missing `<c>` and `<row>` elements, collected in coordinate order.
+struct Insertions<'a> {
+    index: &'a SourceIndex,
+    /// The `sheetData` prefix: what a new row is written in.
+    prefix: String,
+    pending: BTreeMap<usize, Pending>,
+    /// Missing row currently open in `pending`, keyed by its offset.
+    open_row: Option<(u32, usize)>,
+    /// Existing rows (index into `index.rows`) gaining inserted cells.
+    widened: BTreeMap<usize, (u32, u32)>,
+}
+impl Insertions<'_> {
+    /// Close the open new row when the pass moves on from it.
+    fn leave(&mut self, row: Option<u32>) {
+        if let Some((open, key)) = self.open_row
+            && Some(open) != row
+        {
+            close_row(&mut self.pending, key, &self.prefix);
+            self.open_row = None;
+        }
+    }
+    /// Insert the cell at `(row, col)`, which the source does not serialize.
+    fn insert(&mut self, row: u32, col: u32, body: &CellBody) -> Result<(), IoError> {
+        let index = self.index;
+        match index.rows.binary_search_by_key(&row, |r| r.row) {
+            Ok(r) => {
+                let entry: &RowEntry = &index.rows[r];
+                // Namespace bindings are scoped: the row may rebind the
+                // default namespace or the `sheetData` prefix. Its own
+                // prefix is the one proven to resolve to main inside it.
+                let xml = new_cell(&qualified_prefix(&entry.qualified), row, col, body);
+                let cells = &index.cells[entry.cells.clone()];
+                let at = cells.partition_point(|c| c.col < col);
+                let slot = if let Some(next) = cells.get(at) {
+                    insertion(next.span.start)
+                } else if let Some(last) = cells.last() {
+                    insertion(last.span.end)
+                } else if !entry.empty {
+                    insertion(entry.open_end)
+                } else {
+                    expansion(entry.span.end, format!("</{}>", entry.qualified))
+                };
+                push(&mut self.pending, slot)?.body.extend_from_slice(&xml);
+                let w = self.widened.entry(r).or_insert((col, col));
+                w.0 = w.0.min(col);
+                w.1 = w.1.max(col);
+            }
+            Err(r) => {
+                let prefix = &self.prefix;
+                if self.open_row.is_none() {
+                    let slot = if let Some(next) = index.rows.get(r) {
+                        insertion(next.span.start)
+                    } else if let Some(last) = index.rows.last() {
+                        insertion(last.span.end)
+                    } else if !index.sheet_data_empty {
+                        insertion(index.sheet_data_open_end)
+                    } else {
+                        expansion(index.sheet_data.end, format!("</{prefix}sheetData>"))
+                    };
+                    let key = slot.0;
+                    push(&mut self.pending, slot)?
+                        .body
+                        .extend_from_slice(format!("<{prefix}row r=\"{row}\">").as_bytes());
+                    self.open_row = Some((row, key));
+                }
+                // A new row is a `sheetData` child: its prefix applies.
+                let xml = new_cell(prefix, row, col, body);
+                let key = self.open_row.expect("open row").1;
+                self.pending
+                    .get_mut(&key)
+                    .expect("pending row")
+                    .body
+                    .extend_from_slice(&xml);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Build the ordered patch plan for one worksheet. `member` reads the
 /// current value of one generated member; `bind` resolves a requested
 /// XLDAPR binding to a one-based `cm`. The caller has already
-/// run [`preflight`] and the workbook-wide generated-cell budget.
+/// run [`preflight`] and the workbook-wide generated-cell budget. `edits`
+/// are the overlay's cells on this worksheet, in coordinate order; `index`
+/// holds at least the rows they are on.
 pub(super) fn plan(
     plan: &SheetPlan,
     index: &SourceIndex,
     anchors: &[AnchorEdit],
+    edits: &[EditCell<'_>],
     member: &mut MemberReader<'_>,
     bind: &mut BindingResolver<'_>,
     cancel: &Option<CancelToken>,
@@ -195,10 +365,15 @@ pub(super) fn plan(
     // Desired final state of every generated cell: `None` clears an old
     // child, `Some` writes a member. Bounded by the source children plus the
     // budget-checked extents.
-    let mut desired: BTreeMap<(u32, u32), Option<Cache>> = BTreeMap::new();
+    let mut desired: BTreeMap<(u32, u32), Want<'_>> = BTreeMap::new();
+    for edit in edits {
+        poll()?;
+        desired.insert((edit.row, edit.col), Want::Edit(edit, None));
+    }
     for &key in ownership.children.keys() {
         poll()?;
-        desired.insert(key, None);
+        // An old child is never editable; an edit there keeps its say.
+        desired.entry(key).or_insert(Want::Clear);
     }
     for anchor in anchors {
         checkpoint(cancel)?;
@@ -211,7 +386,10 @@ pub(super) fn plan(
                     continue;
                 }
                 poll()?;
-                if let Some(cell) = index.cell_at(row, col) {
+                // An edited cell's source content is being replaced: only
+                // what the edit left there can block the spill.
+                let edited = matches!(desired.get(&(row, col)), Some(Want::Edit(..)));
+                if !edited && let Some(cell) = index.cell_at(row, col) {
                     if cell.formula.is_some() {
                         return Err(unsupported(
                             "dynamic spill over a source formula",
@@ -228,36 +406,76 @@ pub(super) fn plan(
                     }
                 }
                 let cache = member(anchor, row, col)?;
-                if let Some(Some(_)) = desired.insert((row, col), Some(cache)) {
-                    return Err(unsupported(
-                        "overlapping dynamic spill extents",
-                        "worksheet",
-                    ));
+                match desired.get_mut(&(row, col)) {
+                    Some(Want::Member(_)) => {
+                        return Err(unsupported(
+                            "overlapping dynamic spill extents",
+                            "worksheet",
+                        ));
+                    }
+                    Some(Want::Edit(edit, taken)) => {
+                        if *edit.value != EditValue::Clear || taken.is_some() {
+                            return Err(unsupported(
+                                "dynamic spill over an edited cell",
+                                "worksheet",
+                            ));
+                        }
+                        *taken = Some(cache);
+                    }
+                    _ => {
+                        desired.insert((row, col), Want::Member(cache));
+                    }
                 }
             }
         }
     }
 
-    let prefix = element_prefix(data, index.sheet_data.start);
     let mut patches = Vec::new();
     let mut changed = 0usize;
-    let mut pending: BTreeMap<usize, Pending> = BTreeMap::new();
-    // Missing row currently open in `pending`, keyed by its offset.
-    let mut open_row: Option<(u32, usize)> = None;
-    // Existing rows (index into `index.rows`) gaining inserted cells.
-    let mut widened: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+    let mut insertions = Insertions {
+        index,
+        prefix: element_prefix(data, index.sheet_data.start),
+        pending: BTreeMap::new(),
+        open_row: None,
+        widened: BTreeMap::new(),
+    };
+    // The furthest cells the edits write, for the dimension.
+    let mut edited: Option<SourceRect> = None;
     let mut cell_patches = Vec::new();
     for ((row, col), want) in desired {
         poll()?;
-        if let Some((open, key)) = open_row
-            && open != row
-        {
-            close_row(&mut pending, key, &prefix);
-            open_row = None;
+        insertions.leave(Some(row));
+        if let Want::Edit(edit, taken) = &want {
+            let body = match taken {
+                Some(cache) => {
+                    changed += 1;
+                    CellBody::cache(cache)
+                }
+                None => CellBody::edit(edit.value),
+            };
+            if !matches!(body, CellBody::Empty) {
+                let cell = SourceRect {
+                    first_row: row,
+                    first_col: col,
+                    last_row: row,
+                    last_col: col,
+                };
+                edited = Some(edited.map_or(cell, |reach| union(reach, cell)));
+            }
+            match edit.existing {
+                Some(existing) => patches.push(Patch {
+                    span: existing.span.clone(),
+                    replacement: rewrite_cell(data, existing, &body),
+                }),
+                None if matches!(body, CellBody::Empty) => {}
+                None => insertions.insert(row, col, &body)?,
+            }
+            continue;
         }
         if let Some(cell) = index.cell_at(row, col) {
             match &want {
-                None => {
+                Want::Edit(..) => unreachable!("edits are written above"),
+                Want::Clear => {
                     mask_child(cell, &mut cell_patches);
                     // A resized spill cannot leave a follower outside its declaration.
                     if let Some(span) = &cell.array_follower_formula {
@@ -267,7 +485,7 @@ pub(super) fn plan(
                         });
                     }
                 }
-                Some(cache) => write_existing(data, cell, cache, &mut cell_patches),
+                Want::Member(cache) => write_existing(data, cell, cache, &mut cell_patches),
             }
             if !cell_patches.is_empty() {
                 changed += 1;
@@ -278,64 +496,19 @@ pub(super) fn plan(
         }
         // Old children are serialized by construction; an empty member
         // needs no cell.
-        let Some(cache) = want.filter(|c| !matches!(c, Cache::Empty)) else {
+        let Want::Member(cache) = want else {
             continue;
         };
-        changed += 1;
-        match index.rows.binary_search_by_key(&row, |r| r.row) {
-            Ok(r) => {
-                let entry = &index.rows[r];
-                // Namespace bindings are scoped: the row may rebind the
-                // default namespace or the `sheetData` prefix. Its own
-                // prefix is the one proven to resolve to main inside it.
-                let xml = new_cell(&qualified_prefix(&entry.qualified), row, col, &cache);
-                let cells = &index.cells[entry.cells.clone()];
-                let at = cells.partition_point(|c| c.col < col);
-                let slot = if let Some(next) = cells.get(at) {
-                    insertion(next.span.start)
-                } else if let Some(last) = cells.last() {
-                    insertion(last.span.end)
-                } else if !entry.empty {
-                    insertion(entry.open_end)
-                } else {
-                    expansion(entry.span.end, format!("</{}>", entry.qualified))
-                };
-                push(&mut pending, slot)?.body.extend_from_slice(&xml);
-                let w = widened.entry(r).or_insert((col, col));
-                w.0 = w.0.min(col);
-                w.1 = w.1.max(col);
-            }
-            Err(r) => {
-                if open_row.is_none() {
-                    let slot = if let Some(next) = index.rows.get(r) {
-                        insertion(next.span.start)
-                    } else if let Some(last) = index.rows.last() {
-                        insertion(last.span.end)
-                    } else if !index.sheet_data_empty {
-                        insertion(index.sheet_data_open_end)
-                    } else {
-                        expansion(index.sheet_data.end, format!("</{prefix}sheetData>"))
-                    };
-                    let key = slot.0;
-                    push(&mut pending, slot)?
-                        .body
-                        .extend_from_slice(format!("<{prefix}row r=\"{row}\">").as_bytes());
-                    open_row = Some((row, key));
-                }
-                // A new row is a `sheetData` child: its prefix applies.
-                let xml = new_cell(&prefix, row, col, &cache);
-                let key = open_row.expect("open row").1;
-                pending
-                    .get_mut(&key)
-                    .expect("pending row")
-                    .body
-                    .extend_from_slice(&xml);
-            }
+        if matches!(cache, Cache::Empty) {
+            continue;
         }
+        changed += 1;
+        insertions.insert(row, col, &CellBody::cache(&cache))?;
     }
-    if let Some((_, key)) = open_row {
-        close_row(&mut pending, key, &prefix);
-    }
+    insertions.leave(None);
+    let Insertions {
+        pending, widened, ..
+    } = insertions;
     for (start, p) in pending {
         let mut replacement = p.head;
         replacement.extend_from_slice(&p.body);
@@ -422,10 +595,11 @@ pub(super) fn plan(
         patches.append(&mut cell_patches);
     }
 
-    // Dimension: grow to cover every current extent; keep a valid old one.
+    // Dimension: grow to cover every current extent and edited cell; keep
+    // a valid old one.
     if let Some((dimension, span)) = &index.dimension {
         let mut grown = *dimension;
-        for extent in anchors.iter().filter_map(|a| a.spill) {
+        for extent in anchors.iter().filter_map(|a| a.spill).chain(edited) {
             grown = union(grown, extent);
         }
         if grown != *dimension {
@@ -532,15 +706,53 @@ fn kind_attribute(cache: &Cache) -> String {
         .map(|t| format!(" t=\"{t}\""))
         .unwrap_or_default()
 }
-/// A new member cell; `cache` is never `Empty` here.
-fn new_cell(prefix: &str, row: u32, col: u32, cache: &Cache) -> Vec<u8> {
+/// A new cell; `body` is never `Empty` here.
+fn new_cell(prefix: &str, row: u32, col: u32, body: &CellBody) -> Vec<u8> {
     format!(
-        "<{prefix}c r=\"{}\"{}><{prefix}v>{}</{prefix}v></{prefix}c>",
+        "<{prefix}c r=\"{}\"{}>{}</{prefix}c>",
         a1(row, col),
-        kind_attribute(cache),
-        cache.text()
+        body.kind_attribute(),
+        body.children(prefix)
     )
     .into_bytes()
+}
+
+/// An existing `<c>` with `body` as its whole content. The start tag is kept
+/// as written (its address or the lack of one, its style, anything else it
+/// carries) but for the attributes that described the old content; the old
+/// formula, cache and inline string go with the old children.
+fn rewrite_cell(data: &[u8], existing: &ExistingCell, body: &CellBody) -> Vec<u8> {
+    let name = cell_name(data, existing.span.start);
+    // Before `/>` of a self-closing element, or `>` of a start tag.
+    let tag_end = if existing.empty {
+        existing.span.end - 2
+    } else {
+        existing.open_end - 1
+    };
+    let mut dropped: Vec<_> = existing.tag.content.iter().flatten().collect();
+    dropped.sort_by_key(|span| span.start);
+    let mut out = Vec::with_capacity(existing.span.len());
+    let mut at = existing.span.start;
+    for span in dropped {
+        // The attribute goes with one white space before it.
+        let from = if span.start > at && data[span.start - 1].is_ascii_whitespace() {
+            span.start - 1
+        } else {
+            span.start
+        };
+        out.extend_from_slice(&data[at..from]);
+        at = span.end;
+    }
+    out.extend_from_slice(&data[at..tag_end]);
+    out.extend_from_slice(body.kind_attribute().as_bytes());
+    if matches!(body, CellBody::Empty) {
+        out.extend_from_slice(b"/>");
+    } else {
+        out.push(b'>');
+        out.extend_from_slice(body.children(&qualified_prefix(&name)).as_bytes());
+        out.extend_from_slice(format!("</{name}>").as_bytes());
+    }
+    out
 }
 
 /// Write a member cache into an existing non-formula cell: type attribute,

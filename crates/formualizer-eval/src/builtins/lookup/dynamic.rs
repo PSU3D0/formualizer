@@ -2220,12 +2220,26 @@ impl Function for GroupByFn {
             );
         }
 
+        // Every cell of both ranges is read into the groups: hold them to the
+        // budget a dense copy would have, before anything is allocated.
+        if let Some(error) = row_fields_view
+            .materialization_error()
+            .or_else(|| values_view.materialization_error())
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut key_text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
+
         // Build groups: key -> list of values for each value column
         // For multi-column row_fields, concatenate keys
         let mut groups: std::collections::HashMap<String, Vec<Vec<f64>>> = HashMap::new();
         let mut group_order: Vec<String> = Vec::new();
 
         for r in data_start_row..rf_rows {
+            poll.advance((rf_cols + val_cols) as u64)?;
             // Build composite key from all row_field columns
             let mut key_parts: Vec<String> = Vec::with_capacity(rf_cols);
             for c in 0..rf_cols {
@@ -2241,6 +2255,10 @@ impl Function for GroupByFn {
 
             // Add to groups
             if !groups.contains_key(&key) {
+                // A key is held twice: in the map and in the output order.
+                if let Err(error) = key_text.charge_bytes(key.len() as u64, 2) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
                 group_order.push(key.clone());
                 groups.insert(key.clone(), vec![Vec::new(); val_cols]);
             }
@@ -2256,6 +2274,15 @@ impl Function for GroupByFn {
         // Sort groups if requested
         if sort_order != 0 {
             group_order.sort_by(|a, b| if sort_order > 0 { a.cmp(b) } else { b.cmp(a) });
+        }
+
+        // One row per group, a header and a total.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            group_order.len().saturating_add(2),
+            rf_cols.saturating_add(val_cols),
+            _ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
 
         // Build output
@@ -2286,6 +2313,7 @@ impl Function for GroupByFn {
 
         // Add grouped data rows
         for key in &group_order {
+            poll.advance((rf_cols + val_cols) as u64)?;
             let mut row: Vec<LiteralValue> = Vec::new();
 
             // Add row field values (split composite key)
@@ -2320,6 +2348,7 @@ impl Function for GroupByFn {
 
             // Aggregate all values across all groups
             for c in 0..val_cols {
+                poll.advance(groups.len() as u64)?;
                 let mut all_vals: Vec<f64> = Vec::new();
                 for group_vals in groups.values() {
                     all_vals.extend(&group_vals[c]);
@@ -2897,10 +2926,27 @@ impl Function for PivotByFn {
         let mut row_key_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut col_key_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+        // The row fields are read whole; the column fields and the values by
+        // their first column.
+        if let Some(error) = row_fields_view.materialization_error().or_else(|| {
+            crate::engine::resource_ledger::materialized_cells_exceed(
+                rf_rows,
+                2,
+                _ctx.materialized_array_cells(),
+            )
+        }) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut key_text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
+
         // Build pivot data: (row_key, col_key) -> values
         let mut pivot_data: HashMap<(String, String), Vec<f64>> = HashMap::new();
 
         for r in data_start_row..rf_rows {
+            poll.advance(rf_cols as u64 + 2)?;
             // Build row key
             let mut row_key_parts: Vec<String> = Vec::with_capacity(rf_cols);
             for c in 0..rf_cols {
@@ -2925,7 +2971,12 @@ impl Function for PivotByFn {
                 col_keys.push(col_key.clone());
             }
 
-            // Add to pivot data
+            // Add to pivot data. Each row may add a pair of keys to the map.
+            if let Err(error) =
+                key_text.charge_bytes(row_key.len() as u64 + col_key.len() as u64, 1)
+            {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+            }
             let entry = pivot_data.entry((row_key, col_key)).or_default();
             if let Some(v) = val {
                 entry.push(v);
@@ -2950,6 +3001,17 @@ impl Function for PivotByFn {
                     b.cmp(a)
                 }
             });
+        }
+
+        // The grid is one row per row key by one column per column key (plus
+        // headers and totals), which can be far larger than the input: `n`
+        // rows with distinct keys on both axes make an `n x n` grid.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            row_keys.len().saturating_add(2),
+            rf_cols.saturating_add(col_keys.len()).saturating_add(1),
+            _ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
 
         // Build output grid
@@ -2989,6 +3051,7 @@ impl Function for PivotByFn {
             // Values for each column
             let mut row_total_vals: Vec<f64> = Vec::new();
             for col_key in &col_keys {
+                poll.tick()?;
                 let key = (row_key.clone(), col_key.clone());
                 let vals = pivot_data.get(&key).map(|v| v.as_slice()).unwrap_or(&[]);
                 let result = aggregation.apply(vals);
@@ -3032,6 +3095,7 @@ impl Function for PivotByFn {
             for col_key in &col_keys {
                 let mut col_vals: Vec<f64> = Vec::new();
                 for row_key in &row_keys {
+                    poll.tick()?;
                     let key = (row_key.clone(), col_key.clone());
                     if let Some(vals) = pivot_data.get(&key) {
                         col_vals.extend(vals);

@@ -2008,11 +2008,9 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             false,
         )
         .map_err(|_| ExcelError::new(ExcelErrorKind::Ref))?;
-        let interp = Interpreter::new_with_cell(
-            self.interp.context,
-            sheet,
-            CellRef::new(cell.sheet_id, shifted),
-        );
+        let interp = self
+            .interp
+            .inline_cell_interpreter(sheet, CellRef::new(cell.sheet_id, shifted));
         interp
             .evaluate_ast_with_offset(ast, row_offset as i64, 0)
             .map(CalcValue::into_literal)
@@ -2529,6 +2527,14 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS
     }
 
+    /// Most UTF-8 bytes of text one array may hold while an operator or a
+    /// function builds it
+    /// (`evaluation_budgets.scratch.materialized_array_text_bytes`); an array
+    /// with more evaluates to `#NUM!`. The default is 256 MiB.
+    fn materialized_array_text_bytes(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES
+    }
+
     /// Resolve a reference into a `RangeView` with clear bounds.
     /// Implementations should resolve un/partially bounded references using used-region.
     fn resolve_range_view<'c>(
@@ -2917,6 +2923,13 @@ pub trait FunctionContext<'ctx> {
         crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS
     }
 
+    /// Most UTF-8 bytes of text one array may hold while a function builds
+    /// it; an array with more evaluates to `#NUM!`. See
+    /// [`EvaluationContext::materialized_array_text_bytes`].
+    fn materialized_array_text_bytes(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES
+    }
+
     /// Current formula sheet name.
     fn current_sheet(&self) -> &str;
 
@@ -3136,6 +3149,9 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
     }
     fn materialized_array_cells(&self) -> u64 {
         self.base.materialized_array_cells()
+    }
+    fn materialized_array_text_bytes(&self) -> u64 {
+        self.base.materialized_array_text_bytes()
     }
 
     fn volatile_level(&self) -> VolatileLevel {

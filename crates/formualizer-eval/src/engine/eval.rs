@@ -645,6 +645,8 @@ fn buffer_layer_writes(layer: &crate::engine::scheduler::Layer) -> bool {
 /// slower).
 /// Candidate count from which schedule preparation sorts on the pool.
 const PARALLEL_SCHEDULE_MIN_CANDIDATES: usize = 16 * 1024;
+/// Staged formulas parsed between deadline checks while a graph is built.
+const STAGED_PREPARATION_CHECK_INTERVAL: usize = 1024;
 /// Plan reuse: a schedule of more candidates than this can become the
 /// base, and a request takes the base restricted to it when the base is at
 /// most `BASE_SCHEDULE_RATIO` times the request.
@@ -1188,6 +1190,10 @@ pub struct Engine<R> {
     /// When true, RangeView resolution materializes from graph/Arrow base per-cell.
     /// This preserves correctness if we stop mirroring formula/spill outputs into computed overlays.
     pub(crate) force_materialize_range_views: bool,
+    /// Whether a loader installed a What-If data table in this workbook. The
+    /// function its cells call is internal: until a loader asks for it, the
+    /// name is `#NAME?` like any other unknown function.
+    what_if_tables: bool,
     // Pass-scoped cache for Arrow used-row bounds per column
     row_bounds_cache: std::sync::RwLock<Option<RowBoundsCache>>,
     // Snapshot-scoped final used-axis bounds for open-ended references.
@@ -1491,6 +1497,13 @@ where
     #[inline]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Read access to the engine inside the action: its state includes the
+    /// edits this action has made so far.
+    #[inline]
+    pub fn engine(&self) -> &Engine<R> {
+        self.engine
     }
 
     #[inline]
@@ -3391,6 +3404,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -3585,6 +3599,7 @@ where
             computed_overlay_bytes_estimate: 0,
             computed_overlay_mirroring_disabled: false,
             force_materialize_range_views: false,
+            what_if_tables: false,
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
@@ -5793,6 +5808,15 @@ where
                 })
             })
             .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Lets this workbook's formulas evaluate What-If data-table cells. A
+    /// loader calls it when it installs a data table; the function those
+    /// cells call is otherwise `#NAME?`, so formula text from a user cannot
+    /// reach the what-if evaluator in a workbook that has no data table.
+    #[doc(hidden)]
+    pub fn enable_what_if_tables(&mut self) {
+        self.what_if_tables = true;
     }
 
     ///
@@ -11675,6 +11699,13 @@ where
             let mut formulas = Vec::with_capacity(n_entries);
             let staged_order_base = u64::MAX.saturating_sub(n_entries as u64);
             for (entry_index, (row, col, txt, source_proof)) in entries.enumerate() {
+                // Parsing is the first cost of a build and is linear in the
+                // staged formulas: stop on the request's deadline here, where
+                // an error restores every staged formula. No work is charged:
+                // `max_work_units` budgets execution.
+                if entry_index % STAGED_PREPARATION_CHECK_INTERVAL == 0 {
+                    self.resource_checkpoint(0)?;
+                }
                 let key = if txt.starts_with('=') {
                     txt
                 } else {
@@ -15569,7 +15600,46 @@ where
         ))
     }
 
+    /// [`Self::get_range_values`] for a rectangle the caller did not choose
+    /// (a host API argument, a manifest, a model's tool call).
+    ///
+    /// The result is dense, `height x width` values whatever the sheet
+    /// holds, so the rectangle is charged against the same budget as an array
+    /// a formula materialises
+    /// (`evaluation_budgets.scratch.materialized_array_cells`, 2^24 cells by
+    /// default). A larger rectangle is refused with `#NUM!` before anything
+    /// is allocated: the whole grid, `A1:XFD1048576`, is 17 billion cells.
+    pub fn try_get_range_values(
+        &self,
+        sheet: &str,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+    ) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
+        let height = er.saturating_sub(sr).saturating_add(1) as usize;
+        let width = ec.saturating_sub(sc).saturating_add(1) as usize;
+        let budget = self
+            .config
+            .evaluation_budgets
+            .scratch
+            .materialized_array_cells
+            .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS);
+        if let Some(error) =
+            crate::engine::resource_ledger::materialized_cells_exceed(height, width, budget)
+        {
+            return Err(error.with_message(format!(
+                "range read of {height} x {width} cells exceeds the materialized-cell budget of {budget}"
+            )));
+        }
+        Ok(self.get_range_values(sheet, sr, sc, er, ec))
+    }
+
     /// Read a rectangular range through the temporal egress boundary.
+    ///
+    /// Allocates `height x width` values without a limit. Use
+    /// [`Self::try_get_range_values`] when the rectangle is not the caller's
+    /// own.
     pub fn get_range_values(
         &self,
         sheet: &str,
@@ -17110,6 +17180,17 @@ where
         &mut self,
         cancel: Option<crate::engine::CancelToken>,
     ) -> Result<EvalResult, ExcelError> {
+        self.evaluate_snapshot_with(|engine| match cancel {
+            Some(cancel) => engine.evaluate_all_cancellable(cancel),
+            None => engine.evaluate_all(),
+        })
+    }
+
+    /// Run one full evaluation request in snapshot mode.
+    fn evaluate_snapshot_with<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut Self) -> Result<T, ExcelError>,
+    ) -> Result<T, ExcelError> {
         self.ensure_not_poisoned()?;
         // Refusal must precede the scope and its failure cleanup: redirtying
         // volatiles here would invalidate values installed by the active job.
@@ -17131,16 +17212,32 @@ where
         self.snapshot_evaluation_active = true;
         let result = {
             let scope = SnapshotScope(self);
-            match cancel {
-                Some(cancel) => scope.0.evaluate_all_cancellable(cancel),
-                None => scope.0.evaluate_all(),
-            }
+            evaluate(&mut *scope.0)
         };
         if result.is_err() {
             self.snapshot_volatile_redirty_pending = false;
             self.graph.redirty_volatiles();
         }
         result
+    }
+
+    /// [`Self::evaluate_all_for_snapshot`], also returning the cells whose
+    /// values changed as coalesced rectangles (see
+    /// [`Self::evaluate_all_with_target_delta`]). The snapshot contract is the
+    /// same: volatile vertices and their dependents stay Current at return.
+    pub fn evaluate_all_for_snapshot_with_target_delta(
+        &mut self,
+    ) -> Result<(EvalResult, crate::engine::TargetEvalDelta), ExcelError> {
+        self.evaluate_snapshot_with(Self::evaluate_all_with_target_delta)
+    }
+
+    /// [`Self::evaluate_all_for_snapshot`], also returning the changed cells
+    /// under `policy` (see [`Self::evaluate_all_with_delta_policy`]).
+    pub fn evaluate_all_for_snapshot_with_delta_policy(
+        &mut self,
+        policy: EvalDeltaCompatibilityPolicy,
+    ) -> Result<(EvalResult, EvalDelta), ExcelError> {
+        self.evaluate_snapshot_with(|engine| engine.evaluate_all_with_delta_policy(policy))
     }
 
     /// Evaluate until a soft boundary, preserving installed work for a later call.
@@ -18316,6 +18413,14 @@ where
                 .with_message(format!("unified_authority planner: {message}"))
         };
         self.cancellation_checkpoint("Evaluation cancelled before authority planning")?;
+        // A graph build's ingestion and authority build do not stop part-way.
+        // A request whose deadline passed during them ends here, before the
+        // planner (which does not stop part-way either) runs.
+        if let Some(ledger) = ledger.as_deref_mut() {
+            ledger
+                .checkpoint_deadline()
+                .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+        }
         let store = self
             .graph
             .authority_plan_store()
@@ -20518,6 +20623,14 @@ where
             .scratch
             .materialized_array_cells
             .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS)
+    }
+
+    fn materialized_array_text_bytes(&self) -> u64 {
+        self.config
+            .evaluation_budgets
+            .scratch
+            .materialized_array_text_bytes
+            .unwrap_or(crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES)
     }
 
     fn volatile_level(&self) -> crate::traits::VolatileLevel {

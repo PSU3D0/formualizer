@@ -153,12 +153,18 @@ pub(crate) fn generate_array<'b>(
         poll.advance(1)?;
         return value(0, 0).map(crate::traits::CalcValue::Scalar);
     }
+    // The cell budget does not bound text: one generated cell may hold 32,767
+    // characters (`MAKEARRAY(4096,4096,LAMBDA(r,c,REPT("x",32767)))`).
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
     let mut output = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
         for c in 0..cols {
             poll.advance(1)?;
-            row.push(value(r, c)?);
+            let element = value(r, c)?;
+            text.charge(&element)?;
+            row.push(element);
         }
         output.push(row);
     }
@@ -228,6 +234,58 @@ impl<'p> CancelPoll<'p> {
         }
         self.since_poll = self.since_poll.saturating_add(cells);
         Ok(())
+    }
+}
+
+/// The stop check for a builtin's own loop: a walk by `get_cell`, a day or
+/// period stepper, a grouping pass. It charges the request's work budget and
+/// polls the cancel token, the deadline included, on the first step and then
+/// every [`CANCEL_POLL_CELLS`] steps, so a loop whose length is set by the
+/// formula's inputs stops within one stride of any of the three.
+pub(crate) struct WorkPoll {
+    token: Option<crate::engine::CancelToken>,
+    pending: u64,
+    polled: bool,
+}
+
+impl WorkPoll {
+    pub(crate) fn new(token: Option<crate::engine::CancelToken>) -> Self {
+        Self {
+            token,
+            pending: 0,
+            polled: false,
+        }
+    }
+
+    /// Records one step (about one cell read).
+    #[inline]
+    pub(crate) fn tick(&mut self) -> Result<(), ExcelError> {
+        self.advance(1)
+    }
+
+    /// Records `steps` of work done since the last call.
+    #[inline]
+    pub(crate) fn advance(&mut self, steps: u64) -> Result<(), ExcelError> {
+        self.pending = self.pending.saturating_add(steps);
+        if self.polled && self.pending < CANCEL_POLL_CELLS as u64 {
+            return Ok(());
+        }
+        self.poll()
+    }
+
+    /// Records one step and polls now, whatever the stride: before a step of
+    /// unbounded cost, such as one call of a function per array element.
+    #[inline]
+    pub(crate) fn tick_and_poll(&mut self) -> Result<(), ExcelError> {
+        self.pending = self.pending.saturating_add(1);
+        self.poll()
+    }
+
+    #[inline]
+    fn poll(&mut self) -> Result<(), ExcelError> {
+        self.polled = true;
+        let units = std::mem::take(&mut self.pending);
+        crate::engine::cancel::checkpoint(self.token.as_ref(), units)
     }
 }
 
@@ -319,6 +377,7 @@ where
                     ctx.date_system(),
                     ctx.cancellation_token(),
                     ctx.materialized_array_cells(),
+                    ctx.materialized_array_text_bytes(),
                     |pos| {
                         let cell = match pos {
                             crate::engine::range_view::TailPos::Core(r, c) => view.get_cell(r, c),
@@ -474,6 +533,7 @@ where
                 ctx.date_system(),
                 ctx.cancellation_token(),
                 ctx.materialized_array_cells(),
+                ctx.materialized_array_text_bytes(),
                 |pos| match pos {
                     crate::engine::range_view::TailPos::Core(r, c) => {
                         eval_pair(op0.get_core(r, c), op1.get_core(r, c))

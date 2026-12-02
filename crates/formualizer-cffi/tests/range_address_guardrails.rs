@@ -19,6 +19,7 @@ fn payload(range: &RawRangeAddress, format: fz_encoding_format) -> Vec<u8> {
             ciborium::into_writer(range, &mut bytes).unwrap();
             bytes
         }
+        other => panic!("unknown encoding {other:?}"),
     }
 }
 
@@ -225,6 +226,7 @@ fn valid_last_cell_and_invalid_ranges_preserve_workbook_state() {
                 fz_encoding_format::FZ_ENCODING_CBOR => {
                     ciborium::from_reader(anchor_bytes).unwrap()
                 }
+                other => panic!("unknown encoding {other:?}"),
             };
             assert_eq!(
                 values,

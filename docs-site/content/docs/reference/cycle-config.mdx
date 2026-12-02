@@ -122,7 +122,7 @@ const wb = Workbook.fromJsonWithOptions(json, {
 | `<calcPr>` attribute | `CycleConfig` |
 |----------------------|---------------|
 | `iterate="1"` | `policy = Iterate`, `detection = Runtime` |
-| `iterateCount="N"` | `max_iterations = N` (defaults to 100 if absent) |
+| `iterateCount="N"` | `max_iterations = N` (defaults to 100 if absent; clamped to 32,767, Excel's maximum) |
 | `iterateDelta="D"` | `max_change = D` (defaults to 0.001 if absent) |
 | `iterate="0"` / absent `<calcPr>` | config left unchanged on load |
 

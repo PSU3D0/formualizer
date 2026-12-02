@@ -942,6 +942,9 @@ macro_rules! impl_read_context {
             fn materialized_array_cells(&self) -> u64 {
                 self.engine.materialized_array_cells()
             }
+            fn materialized_array_text_bytes(&self) -> u64 {
+                self.engine.materialized_array_text_bytes()
+            }
             fn locale(&self) -> crate::locale::Locale {
                 self.engine.locale()
             }

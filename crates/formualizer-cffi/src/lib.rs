@@ -108,12 +108,48 @@ pub extern "C" fn fz_workbook_abi_version() -> c_int {
     std::panic::catch_unwind(|| 1).unwrap_or(0)
 }
 
+/// A payload encoding, as the C `enum fz_encoding_format` passes it.
+///
+/// The C ABI takes the raw integer: a caller can pass any value where the
+/// header declares an enum, and a Rust `enum` holding an undeclared value is
+/// undefined behaviour before any check can run. Entry points convert with
+/// [`fz_encoding_format::checked`] and report an unknown value as an error
+/// status.
 #[allow(non_camel_case_types)]
-#[repr(C)]
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct fz_encoding_format(pub u32);
+
+impl fz_encoding_format {
+    pub const FZ_ENCODING_JSON: Self = Self(0);
+    pub const FZ_ENCODING_CBOR: Self = Self(1);
+
+    pub(crate) fn checked(self) -> Result<Encoding, String> {
+        match self.0 {
+            0 => Ok(Encoding::Json),
+            1 => Ok(Encoding::Cbor),
+            other => Err(format!(
+                "invalid fz_encoding_format {other}: expected 0 (JSON) or 1 (CBOR)"
+            )),
+        }
+    }
+}
+
+/// A validated [`fz_encoding_format`].
 #[derive(Copy, Clone)]
-pub enum fz_encoding_format {
-    FZ_ENCODING_JSON = 0,
-    FZ_ENCODING_CBOR = 1,
+pub(crate) enum Encoding {
+    Json,
+    Cbor,
+}
+
+/// A C `bool` argument or field, read as the byte it occupies: a Rust `bool`
+/// holding anything but 0 or 1 is undefined behaviour.
+pub(crate) fn checked_bool(value: u8, name: &str) -> Result<bool, String> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(format!("invalid bool {other} for {name}: expected 0 or 1")),
+    }
 }
 
 pub(crate) const EXCEL_MAX_ROWS: u32 = 1_048_576;
@@ -142,28 +178,40 @@ pub(crate) fn validate_cffi_range(addr: &formualizer_common::RangeAddress) -> Re
     Ok(())
 }
 
+/// Parse options, laid out as the C `struct fz_parse_options` (`bool`, then
+/// `enum fz_formula_dialect`). Both fields are raw and checked on use.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct fz_parse_options {
-    pub include_spans: bool,
+    /// A C `bool`: 0 or 1.
+    pub include_spans: u8,
     pub dialect: fz_formula_dialect,
 }
 
-#[allow(non_camel_case_types)]
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub enum fz_formula_dialect {
-    FZ_DIALECT_EXCEL = 0,
-    FZ_DIALECT_OPENFORMULA = 1,
+impl fz_parse_options {
+    fn include_spans(self) -> Result<bool, String> {
+        checked_bool(self.include_spans, "fz_parse_options.include_spans")
+    }
 }
 
-impl From<fz_formula_dialect> for formualizer_parse::FormulaDialect {
-    fn from(d: fz_formula_dialect) -> Self {
-        match d {
-            fz_formula_dialect::FZ_DIALECT_EXCEL => formualizer_parse::FormulaDialect::Excel,
-            fz_formula_dialect::FZ_DIALECT_OPENFORMULA => {
-                formualizer_parse::FormulaDialect::OpenFormula
-            }
+/// A formula dialect, as the C `enum fz_formula_dialect` passes it; see
+/// [`fz_encoding_format`] for why it is not a Rust `enum`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct fz_formula_dialect(pub u32);
+
+impl fz_formula_dialect {
+    pub const FZ_DIALECT_EXCEL: Self = Self(0);
+    pub const FZ_DIALECT_OPENFORMULA: Self = Self(1);
+
+    pub(crate) fn checked(self) -> Result<formualizer_parse::FormulaDialect, String> {
+        match self.0 {
+            0 => Ok(formualizer_parse::FormulaDialect::Excel),
+            1 => Ok(formualizer_parse::FormulaDialect::OpenFormula),
+            other => Err(format!(
+                "invalid fz_formula_dialect {other}: expected 0 (Excel) or 1 (OpenFormula)"
+            )),
         }
     }
 }
@@ -204,28 +252,27 @@ pub unsafe extern "C" fn fz_parse_tokenize(
     status: *mut fz_status,
 ) -> fz_buffer {
     use crate::parse::CffiToken;
-    use formualizer_parse::FormulaDialect;
     use formualizer_parse::tokenizer::Tokenizer;
     use std::ffi::CStr;
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if formula.is_null() {
             return Err("formula is null".to_string());
         }
         let input = unsafe { CStr::from_ptr(formula).to_string_lossy() };
-        let dialect = FormulaDialect::from(options.dialect);
+        let dialect = options.dialect.checked()?;
+        let include_spans = options.include_spans()?;
         let tokens = Tokenizer::new_with_dialect(&input, dialect)
             .map_err(|e| e.to_string())?
             .items;
         let cffi_tokens: Vec<CffiToken> = tokens
             .iter()
-            .map(|t| CffiToken::from_core(t, options.include_spans))
+            .map(|t| CffiToken::from_core(t, include_spans))
             .collect();
         let bytes = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::to_vec(&cffi_tokens).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
+            Encoding::Json => serde_json::to_vec(&cffi_tokens).map_err(|e| e.to_string())?,
+            Encoding::Cbor => {
                 let mut buf = Vec::new();
                 ciborium::into_writer(&cffi_tokens, &mut buf).map_err(|e| e.to_string())?;
                 buf
@@ -243,23 +290,22 @@ pub unsafe extern "C" fn fz_parse_ast(
     status: *mut fz_status,
 ) -> fz_buffer {
     use crate::parse::CffiASTNode;
-    use formualizer_parse::FormulaDialect;
     use formualizer_parse::parser::parse_with_dialect;
     use std::ffi::CStr;
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if formula.is_null() {
             return Err("formula is null".to_string());
         }
         let input = unsafe { CStr::from_ptr(formula).to_string_lossy() };
-        let dialect = FormulaDialect::from(options.dialect);
+        let dialect = options.dialect.checked()?;
+        let include_spans = options.include_spans()?;
         let ast = parse_with_dialect(&input, dialect).map_err(|e| e.to_string())?;
-        let cffi_ast = CffiASTNode::from_core(&ast, options.include_spans);
+        let cffi_ast = CffiASTNode::from_core(&ast, include_spans);
         let bytes = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::to_vec(&cffi_ast).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
+            Encoding::Json => serde_json::to_vec(&cffi_ast).map_err(|e| e.to_string())?,
+            Encoding::Cbor => {
                 let mut buf = Vec::new();
                 ciborium::into_writer(&cffi_ast, &mut buf).map_err(|e| e.to_string())?;
                 buf
@@ -275,7 +321,6 @@ pub unsafe extern "C" fn fz_parse_canonical_formula(
     dialect: fz_formula_dialect,
     status: *mut fz_status,
 ) -> fz_buffer {
-    use formualizer_parse::FormulaDialect;
     use std::ffi::CStr;
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
@@ -283,7 +328,7 @@ pub unsafe extern "C" fn fz_parse_canonical_formula(
             return Err("formula is null".to_string());
         }
         let input = unsafe { CStr::from_ptr(formula).to_string_lossy() };
-        let rendered = cffi_pretty_parse_render(&input, FormulaDialect::from(dialect))?;
+        let rendered = cffi_pretty_parse_render(&input, dialect.checked()?)?;
         Ok(fz_buffer::from_vec(rendered.into_bytes()))
     })
 }
@@ -298,6 +343,7 @@ pub unsafe extern "C" fn fz_common_parse_range_a1(
     use std::ffi::CStr;
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if range_a1.is_null() {
             return Err("range_a1 is null".to_string());
         }
@@ -318,10 +364,8 @@ pub unsafe extern "C" fn fz_common_parse_range_a1(
         let addr = RangeAddress::new(sheet, sr, sc, er, ec).map_err(|e| e.to_string())?;
         crate::validate_cffi_range(&addr)?;
         let bytes = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::to_vec(&addr).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
+            Encoding::Json => serde_json::to_vec(&addr).map_err(|e| e.to_string())?,
+            Encoding::Cbor => {
                 let mut buf = Vec::new();
                 ciborium::into_writer(&addr, &mut buf).map_err(|e| e.to_string())?;
                 buf
@@ -341,17 +385,14 @@ pub unsafe extern "C" fn fz_common_format_range_a1(
     use formualizer_common::{RangeAddress, coord};
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if range_payload.is_null() {
             return Err("range_payload is null".to_string());
         }
         let payload = unsafe { slice::from_raw_parts(range_payload, len) };
         let addr: RangeAddress = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::from_slice(payload).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
-                ciborium::from_reader(payload).map_err(|e| e.to_string())?
-            }
+            Encoding::Json => serde_json::from_slice(payload).map_err(|e| e.to_string())?,
+            Encoding::Cbor => ciborium::from_reader(payload).map_err(|e| e.to_string())?,
         };
         crate::validate_cffi_range(&addr)?;
         let start_col =
@@ -383,24 +424,19 @@ pub unsafe extern "C" fn fz_common_normalize_literal_value(
     use formualizer_common::LiteralValue;
 
     guard::catch_ffi(status, fz_buffer::empty(), || {
+        let format = format.checked()?;
         if value_payload.is_null() {
             return Err("value_payload is null".to_string());
         }
         let payload = unsafe { slice::from_raw_parts(value_payload, len) };
         let value: LiteralValue = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::from_slice(payload).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
-                ciborium::from_reader(payload).map_err(|e| e.to_string())?
-            }
+            Encoding::Json => serde_json::from_slice(payload).map_err(|e| e.to_string())?,
+            Encoding::Cbor => ciborium::from_reader(payload).map_err(|e| e.to_string())?,
         };
         // Normalization roundtrip validates schema.
         let bytes = match format {
-            fz_encoding_format::FZ_ENCODING_JSON => {
-                serde_json::to_vec(&value).map_err(|e| e.to_string())?
-            }
-            fz_encoding_format::FZ_ENCODING_CBOR => {
+            Encoding::Json => serde_json::to_vec(&value).map_err(|e| e.to_string())?,
+            Encoding::Cbor => {
                 let mut buf = Vec::new();
                 ciborium::into_writer(&value, &mut buf).map_err(|e| e.to_string())?;
                 buf

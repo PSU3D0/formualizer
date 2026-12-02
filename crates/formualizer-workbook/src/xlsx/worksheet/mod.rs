@@ -17,7 +17,9 @@ mod shared;
 
 pub(in crate::xlsx) mod marks;
 pub(crate) use marks::{CellKind, FormulaMark, SourceRect, ValueNode};
-pub(in crate::xlsx) use marks::{DynamicAttributes, IndexedCell, RowEntry, Scan, SourceIndex};
+pub(in crate::xlsx) use marks::{
+    CellStartTag, DynamicAttributes, IndexedCell, RowEntry, RowWindow, Scan, SourceIndex,
+};
 
 /// Retained proof that the pinned reader can decode this scalar payload.
 /// Literal inputs need the proof; non-authoritative formula caches may instead
@@ -299,6 +301,8 @@ thread_local! {
     /// Indexed scans on this thread (tests prove scalar workbooks build none).
     pub(in crate::xlsx) static INDEXED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::xlsx) static MACHINE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes handed to [`scan_window`]: what indexing rows for cell edits costs.
+    pub(in crate::xlsx) static WINDOW_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 pub(in crate::xlsx) fn scan(
     bytes: &[u8],
@@ -322,6 +326,19 @@ pub(in crate::xlsx) fn scan(
         );
     }
     scanner::scan_emitting(bytes, options, mode, observed, logical_cells, |_| Ok(()))
+}
+/// An index of an admitted worksheet for cell edits: every row, and the cells
+/// (with their start-tag facts) of the rows in `window` only. The bytes were
+/// admitted before, so no count is charged and the literal refusals a full
+/// index defers to ownership are not repeated.
+pub(in crate::xlsx) fn scan_window(
+    bytes: &[u8],
+    options: &XlsxRecalculateOptions,
+    window: &RowWindow,
+) -> Result<Scan, IoError> {
+    #[cfg(test)]
+    WINDOW_SCAN_BYTES.with(|n| n.set(n.get() + bytes.len()));
+    scanner::scan_window(bytes, options, window)
 }
 /// Native admission's same counter/shadow seam, with ephemeral value emission.
 pub(in crate::xlsx) fn scan_emitting(

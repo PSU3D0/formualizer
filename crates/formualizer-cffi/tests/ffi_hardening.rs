@@ -38,7 +38,7 @@ fn error_payload_is_valid_json() {
         let buffer = fz_parse_ast(
             formula.as_ptr(),
             fz_parse_options {
-                include_spans: false,
+                include_spans: 0,
                 dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
             },
             fz_encoding_format::FZ_ENCODING_JSON,

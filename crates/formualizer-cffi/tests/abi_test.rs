@@ -104,7 +104,7 @@ fn test_status_error_json_escaping() {
 #[test]
 fn test_exported_api_error_is_json() {
     let options = fz_parse_options {
-        include_spans: false,
+        include_spans: 0,
         dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
     };
     let mut status = fz_status::ok();
@@ -196,7 +196,7 @@ fn test_parse_tokenize() {
     let c_formula = CString::new(formula).unwrap();
     let mut status = fz_status::ok();
     let options = fz_parse_options {
-        include_spans: true,
+        include_spans: 1,
         dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
     };
 
@@ -226,7 +226,7 @@ fn test_parse_ast() {
     let c_formula = CString::new(formula).unwrap();
     let mut status = fz_status::ok();
     let options = fz_parse_options {
-        include_spans: false,
+        include_spans: 0,
         dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
     };
 

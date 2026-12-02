@@ -43,5 +43,9 @@ chrono = { workspace = true }
 chrono = { workspace = true }
 formualizer-testkit = { path = "../formualizer-testkit" }
 tempfile = { workspace = true }
-formualizer-workbook = { path = "../formualizer-workbook", version = "0.16.0", features = ["umya_integration"] }
+# `xlsx-recalc` gives the tests `Workbook::open_preserving`; `zip` and `quick-xml`
+# serve the literal-XML package builders shared with formualizer-workbook's tests.
+formualizer-workbook = { path = "../formualizer-workbook", version = "0.16.0", features = ["umya_integration", "xlsx-recalc"] }
 umya-spreadsheet = "=2.3.2"
+zip = { version = "9.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = { version = "0.41", features = ["encoding"] }

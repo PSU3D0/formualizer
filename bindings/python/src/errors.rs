@@ -169,6 +169,39 @@ pub(crate) fn recalculate_error_to_pyerr(error: formualizer::workbook::IoError) 
     }
 }
 
+/// Errors of a source-preserving workbook's own methods. A state error (no
+/// source attached, no completed full pass, a released source) is a
+/// `RuntimeError` carrying the reason alone. With `io_action` set (opening
+/// and saving) a refused package or a failed write is an `OSError`, as from
+/// the one-shot recalculation; without it (cell edits) a refusal is the
+/// `RuntimeError` `Workbook.set_value` raises for the same cell.
+pub(crate) fn preserving_error_to_pyerr(
+    io_action: Option<&str>,
+    error: formualizer::workbook::IoError,
+) -> PyErr {
+    use formualizer::workbook::IoError;
+    let (action, error) = match (io_action, error) {
+        (_, IoError::Backend { backend, message }) if backend == "xlsx-preserving" => {
+            return pyo3::exceptions::PyRuntimeError::new_err(message);
+        }
+        (Some(action), error) => (action, error),
+        (None, error) => return workbook_error_to_pyerr(error),
+    };
+    match error {
+        IoError::Engine(_)
+        | IoError::CalculationDeferred { .. }
+        | IoError::InvalidOptions { .. } => workbook_error_to_pyerr(error),
+        // The workbook lock and the re-entrancy guard report through
+        // `Backend` too; they stay the `RuntimeError` every method raises.
+        IoError::Backend { ref backend, .. } if matches!(backend.as_str(), "lock" | "workbook") => {
+            workbook_error_to_pyerr(error)
+        }
+        // The OS error keeps its errno and its Python subclass.
+        IoError::Io(error) => error.into(),
+        other => pyo3::exceptions::PyIOError::new_err(format!("{action} failed: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod source_error_transport_tests {
     use super::*;

@@ -70,8 +70,8 @@ fn rewrite(
     edits: &Edits,
     options: &XlsxRecalculateOptions,
 ) -> Result<Vec<u8>, crate::IoError> {
-    let mut archive = package::admit(bytes, options)?;
-    package::rewrite(bytes, &mut archive, edits, options)
+    let archive = package::admit(bytes, options)?;
+    package::rewrite(&archive, edits, options)
 }
 fn edits(replace: &[(&str, &[u8])], add: &[(&str, &[u8])]) -> Edits {
     let map = |v: &[(&str, &[u8])]| {
@@ -82,6 +82,7 @@ fn edits(replace: &[(&str, &[u8])], add: &[(&str, &[u8])]) -> Edits {
     Edits {
         replace: map(replace),
         add: map(add),
+        ..Default::default()
     }
 }
 

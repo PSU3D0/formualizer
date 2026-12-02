@@ -11,10 +11,15 @@ const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships
 const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 // Minimal source-XML package, adapted from workbook/tests/support/source_xlsx.rs.
 fn fixture(rows: &str, tail: &str) -> Vec<u8> {
+    fixture_named("Sheet1", rows, tail)
+}
+/// [`fixture`] with the sheet's `name` attribute value (XML-escaped by the
+/// caller).
+fn fixture_named(sheet: &str, rows: &str, tail: &str) -> Vec<u8> {
     let parts: BTreeMap<_, _> = [
         ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>".to_owned()),
         ("_rels/.rels", format!("<Relationships xmlns=\"{RELS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")),
-        ("xl/workbook.xml", format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")),
+        ("xl/workbook.xml", format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\"><sheets><sheet name=\"{sheet}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")),
         ("xl/_rels/workbook.xml.rels", format!("<Relationships xmlns=\"{RELS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")),
         ("xl/worksheets/sheet1.xml", format!("<worksheet xmlns=\"{MAIN}\"><dimension ref=\"A1:B5\"/><sheetData>{rows}</sheetData>{tail}</worksheet>")),
     ].into_iter().collect();
@@ -209,6 +214,45 @@ fn invalid_and_usage_errors() {
         }
     }
 }
+#[test]
+fn workbook_text_cannot_forge_human_output_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("named.xlsx");
+    // A line feed, a carriage return, a C1 control sequence introducer and a
+    // right-to-left override: all valid XML characters in a sheet name.
+    let name = "S&#10;book.xlsx: recalculated 9 formulas&#13;&#x9b;2K&#x202e;";
+    std::fs::write(
+        &path,
+        fixture_named(
+            name,
+            "<row r=\"1\"><c r=\"A1\"><f>1/0</f><v>0</v></c></row>",
+            "",
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = invoke(&["recalc", path.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 1, "{out:?}");
+    let line = out.strip_suffix('\n').unwrap();
+    assert!(
+        !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "{line:?}"
+    );
+    assert!(
+        line.contains(
+            "S\\u{a}book.xlsx: recalculated 9 formulas\\u{d}\\u{9b}2K\\u{202e}!A1 #DIV/0!"
+        ),
+        "{line:?}"
+    );
+    // The JSON report keeps the name itself, escaped by the serializer.
+    let (code, report) = json(&path, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        report["errors"][0]["sheet"],
+        "S\nbook.xlsx: recalculated 9 formulas\r\u{9b}2K\u{202e}"
+    );
+}
+
 #[test]
 fn errors_listed_and_globally_truncated() {
     let dir = tempfile::tempdir().unwrap();

@@ -71,6 +71,39 @@ println!("{payment:?}"); // Some(Number(1266.71...))
 
 `Port::input` and `Port::output` take an id, a location (a string is an A1 reference; `Selector::name` and `Selector::layout` select a defined name or the rows under a header) and a schema (a `ValueType` for a single cell, or `Schema::range`, `Schema::record` and `Schema::table`). The same manifest can be loaded from YAML with `Manifest::from_yaml_str` and written with `Manifest::to_yaml`.
 
+## Saving back into the source workbook
+
+A session over a workbook opened with `Workbook::open_preserving` (or `open_preserving_file`) can write its inputs and the recalculated values back into the `.xlsx` it came from. Styles, tables, names, charts and every other part the run did not touch stay byte for byte. This needs the `xlsx-recalc` feature of `formualizer-workbook`, which `formualizer` enables by default.
+
+<!-- example: crates/formualizer/examples/sheetport_preserving.rs#readme -->
+```rust
+use formualizer::sheetport::{EvalOptions, InputUpdate, SheetPortSession};
+use formualizer::{LiteralValue, Workbook, XlsxRecalculateOptions};
+
+// The workbook keeps the package it was opened from.
+let workbook = Workbook::open_preserving_file(&input, XlsxRecalculateOptions::workbook())?;
+let mut session = SheetPortSession::new(workbook, manifest)?;
+session.write_inputs(InputUpdate::from_iter([(
+    "net",
+    LiteralValue::Number(250.0),
+)]))?;
+// The output ports and the cells they read: enough for the outputs.
+let outputs = session.evaluate_once(EvalOptions::default())?;
+// A save needs every formula current: one full pass computes the rest.
+session.workbook_mut().evaluate_all()?;
+// The source package, with the written inputs and the recalculated values.
+session.workbook().save_preserving(&output)?;
+```
+
+- **Two evaluations.** `evaluate_once` computes the output ports and the cells they read. A save needs every formula current, so `save_preserving` (and `to_preserved_xlsx_bytes`) is refused until `evaluate_all()` has run; that pass computes only what is still out of date.
+- **Options.** `EvalOptions` overrides (`rng_seed`, `deterministic_mode`, `freeze_volatile`, `budgets`) apply to their call and keep the source attached. The pass behind the save runs under the workbook's own settings: call `set_workbook_seed` or `set_deterministic_mode` on the workbook when the saved file should be computed with them.
+- **Refused inputs.** A port bound to a cell the source cannot take as a value (a cell of an array formula, a shared formula's first cell, a table header) makes `write_inputs` fail without writing anything.
+- **Table ports.** A write with the table's row count keeps the source attached. A write that changes the row count works, but the table part cannot follow it: the source is released, `preservation_status().save_blocked_by` names the table, and formulas that read the table by structured reference go on reading the rows the file had.
+- **Cells that are not ports.** A value whose address comes from the results, such as a rounding difference, goes through the workbook: `session.workbook_mut().set_value(..)`, then the full pass.
+- **Batches.** A `BatchExecutor` run writes its baseline back, so it leaves no edits behind.
+
+`open_preserving` reads a file more strictly than `Workbook::from_reader` and evaluates its formulas as Excel stored them, so the two can refuse different files and compute different values for the same one. See [Editing between passes](https://github.com/psu3d0/formualizer/blob/main/docs/cache-only-xlsx.md#editing-between-passes) for what the workbook accepts, refuses and releases.
+
 ## How it works
 
 1. **Define a manifest**, in code or as YAML, that declares typed input and output ports with locations and schemas.
@@ -85,6 +118,7 @@ println!("{payment:?}"); // Some(Number(1266.71...))
 - **Schema enforcement** — type coercion, defaults, and constraint checking with detailed violation paths.
 - **Deterministic evaluation** — freeze volatile functions, inject timestamps, seed RNG.
 - **Batch execution** — `BatchExecutor` fans scenarios across a shared workbook with baseline reset between runs.
+- **Source-preserving save**: write inputs and recalculated values back into the original `.xlsx`, keeping everything else in the file.
 - **Selector resolution** — `a1` references, named ranges, and header-based table layouts.
 
 ## Documentation

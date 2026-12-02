@@ -555,7 +555,7 @@ fn tokenize_buffer_roundtrip_multiple_times() {
         let mut status = fz_status::ok();
         let formula = CString::new("=SUM(A1,2)").unwrap();
         let options = fz_parse_options {
-            include_spans: false,
+            include_spans: 0,
             dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
         };
 
@@ -577,7 +577,7 @@ fn parse_ast_null_formula_reports_error() {
     unsafe {
         let mut status = fz_status::ok();
         let options = fz_parse_options {
-            include_spans: false,
+            include_spans: 0,
             dialect: fz_formula_dialect::FZ_DIALECT_EXCEL,
         };
         let buffer = fz_parse_ast(

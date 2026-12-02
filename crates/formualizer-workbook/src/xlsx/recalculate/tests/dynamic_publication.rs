@@ -3,7 +3,7 @@
 //! cases run through the public API in
 //! `tests/xlsx_source_recalculate_spills.rs`.
 use super::super::{
-    PhaseClock, XlsxRecalculateOptions, admit_source, apply_patches, evaluate,
+    PhaseClock, XlsxRecalculateOptions, admit_source, apply_patches, clock_instant, evaluate,
     geometry::BindingRequest, ingest_source, plan_spill_publication, publish,
     recalculate_xlsx_bytes,
 };
@@ -118,7 +118,7 @@ fn scalar_chain_is_lazy_and_audited_parts_do_not_grow_buffers() {
 }
 
 /// The parent `new-vertical` shape: an ordinary formula that spills.
-fn new_vertical() -> Parts {
+pub(super) fn new_vertical() -> Parts {
     let rows = concat!(
         "<row r=\"1\" spans=\"1:3\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><v>3</v></c></row>",
         "<row r=\"2\" spans=\"1:3\"><c r=\"C2\" s=\"1\"><f>_xlfn.SEQUENCE($B$1)</f><v>99</v></c></row>",
@@ -148,7 +148,7 @@ fn new_ordinary_spill_plan_binds_the_anchor() {
     let options = XlsxRecalculateOptions::default();
     let admission = admit_source(&source, &options).unwrap();
     let mut ingested = ingest_source(admission, &options, &mut PhaseClock::from_env()).unwrap();
-    evaluate(&mut ingested.engine, &options).unwrap();
+    evaluate(&mut ingested.engine, &options, clock_instant(&options)).unwrap();
     let coerced: HashSet<_> = ingested
         .engine
         .formula_parse_diagnostics()
@@ -206,11 +206,10 @@ fn cancellation_after_evaluation_publishes_nothing() {
     let admission = admit_source(&source, &options).unwrap();
     let count = admission.formula_count;
     let mut ingested = ingest_source(admission, &options, &mut PhaseClock::from_env()).unwrap();
-    evaluate(&mut ingested.engine, &options).unwrap();
+    evaluate(&mut ingested.engine, &options, clock_instant(&options)).unwrap();
     token.cancel();
     match publish(
-        &source,
-        ingested,
+        &ingested,
         count,
         &options,
         &crate::xlsx::recalculate::availability::Coverage::default(),

@@ -140,6 +140,7 @@ pub struct SearchFn;
 /// # Remarks
 /// - Search is case-insensitive.
 /// - `*` matches any sequence and `?` matches a single character.
+/// - `~` before `*`, `?` or `~` matches that character literally.
 /// - `start_num` is 1-based and must be greater than `0`.
 /// - If no match is found, returns `#VALUE!`.
 ///
@@ -193,7 +194,7 @@ impl Function for SearchFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.len() < 2 || args.len() > 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -227,7 +228,8 @@ impl Function for SearchFn {
             Some(start)
         } else if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
             let pat: Vec<char> = needle.chars().collect();
-            char_wildcard_search(&pat, &hay_chars, start)
+            let token = ctx.cancellation_token();
+            char_wildcard_search(&pat, &hay_chars, start, token.as_ref())?
         } else {
             char_find(&hay, &needle, start)
         };
@@ -248,33 +250,176 @@ impl Function for SearchFn {
 fn char_find(hay: &str, needle: &str, start: usize) -> Option<usize> {
     let hay_chars: Vec<char> = hay.chars().collect();
     let needle_chars: Vec<char> = needle.chars().collect();
-    if needle_chars.is_empty() {
-        return (start <= hay_chars.len()).then_some(start);
-    }
-    if needle_chars.len() > hay_chars.len() || start > hay_chars.len() {
+    find_chars(&hay_chars, &needle_chars, start)
+}
+
+/// Needles shorter than this are found by comparing windows: at most
+/// `KMP_MIN_NEEDLE - 1` comparisons per position, and no table to build.
+const KMP_MIN_NEEDLE: usize = 16;
+
+/// First index `>= from` at which `needle` occurs in `hay`, in time linear in
+/// both (Knuth-Morris-Pratt): both operands may be 32,767 characters, and a
+/// window comparison per position is their product.
+fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if from > hay.len() || needle.len() > hay.len() - from {
         return None;
     }
-    let last = hay_chars.len() - needle_chars.len();
-    let mut i = start;
-    while i <= last {
-        if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
-            return Some(i);
+    if needle.is_empty() {
+        return Some(from);
+    }
+    if needle.len() < KMP_MIN_NEEDLE {
+        return hay[from..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|at| from + at);
+    }
+    // fallback[i]: length of the longest proper prefix of `needle[..=i]` that
+    // is also its suffix.
+    let mut fallback = vec![0usize; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched > 0 && needle[i] != needle[matched] {
+            matched = fallback[matched - 1];
         }
-        i += 1;
+        if needle[i] == needle[matched] {
+            matched += 1;
+        }
+        fallback[i] = matched;
+    }
+    let mut matched = 0;
+    for (i, &unit) in hay.iter().enumerate().skip(from) {
+        while matched > 0 && unit != needle[matched] {
+            matched = fallback[matched - 1];
+        }
+        if unit == needle[matched] {
+            matched += 1;
+        }
+        if matched == needle.len() {
+            return Some(i + 1 - matched);
+        }
     }
     None
 }
 
-/// Recherche joker (* / ?) en espace CARACTERES. `?` = exactement un caractere.
-fn char_wildcard_search(pat: &[char], hay: &[char], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i <= hay.len() {
-        if crate::builtins::utils::wildcard_match_units(pat, &hay[i..], true) {
-            return Some(i);
-        }
-        i += 1;
+/// A `*`-free piece of a SEARCH pattern: its characters, and which of them
+/// are `?` (any one character).
+#[derive(Default)]
+struct WildcardPiece {
+    chars: Vec<char>,
+    any: Vec<bool>,
+    /// Whether any character is `?`. A piece without one is plain text,
+    /// which the linear search handles.
+    has_any: bool,
+}
+
+impl WildcardPiece {
+    fn push(&mut self, unit: char, any: bool) {
+        self.chars.push(unit);
+        self.any.push(any);
+        self.has_any |= any;
     }
-    None
+}
+
+/// Split a SEARCH pattern at its unescaped `*`. `~` escapes only `*`, `?` and
+/// `~`; any other tilde, and a trailing one, is a literal (the rules of
+/// [`wildcard_match_units`](crate::builtins::utils::wildcard_match_units)).
+/// There is always at least one piece.
+fn split_wildcard_pattern(pat: &[char]) -> Vec<WildcardPiece> {
+    let mut pieces = vec![WildcardPiece::default()];
+    let mut units = pat.iter().copied().peekable();
+    while let Some(unit) = units.next() {
+        let piece = pieces.last_mut().expect("at least one piece");
+        match unit {
+            '~' => match units.next_if(|next| matches!(next, '*' | '?' | '~')) {
+                Some(escaped) => piece.push(escaped, false),
+                None => piece.push('~', false),
+            },
+            '*' => pieces.push(WildcardPiece::default()),
+            '?' => piece.push('?', true),
+            literal => piece.push(literal, false),
+        }
+    }
+    pieces
+}
+
+/// Character comparisons between cancellation polls in a `?` scan.
+const WILDCARD_POLL_STEPS: u64 = 1 << 16;
+/// Character comparisons charged as one unit of work (a unit is about one
+/// cell visit).
+const WILDCARD_STEPS_PER_WORK_UNIT: u64 = 64;
+
+/// First index `>= from` at which `piece` matches `hay`. A piece without `?`
+/// is a linear search. One with `?` compares a window per position, which is
+/// `O(piece * hay)` in the worst case, so that scan polls `token`: a deadline,
+/// a work budget or a cancellation stops it.
+fn find_piece(
+    hay: &[char],
+    piece: &WildcardPiece,
+    from: usize,
+    token: Option<&crate::engine::CancelToken>,
+    steps: &mut u64,
+) -> Result<Option<usize>, ExcelError> {
+    if !piece.has_any {
+        return Ok(find_chars(hay, &piece.chars, from));
+    }
+    let len = piece.chars.len();
+    if from > hay.len() || len > hay.len() - from {
+        return Ok(None);
+    }
+    for at in from..=hay.len() - len {
+        let mismatch = hay[at..at + len]
+            .iter()
+            .zip(piece.chars.iter().zip(&piece.any))
+            .position(|(unit, (expected, any))| !any && unit != expected);
+        *steps += mismatch.map_or(len, |index| index + 1) as u64;
+        if *steps >= WILDCARD_POLL_STEPS {
+            let units = *steps / WILDCARD_STEPS_PER_WORK_UNIT;
+            *steps = 0;
+            crate::engine::cancel::checkpoint(token, units)?;
+        }
+        if mismatch.is_none() {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Recherche joker (* / ?) en espace CARACTERES. `?` = exactement un caractere.
+///
+/// The 0-based position of the first match at or after `start`, where a match
+/// may end anywhere in `hay`.
+///
+/// The pattern is `head * piece * piece ...`. A match at `i` needs `head` at
+/// `i` and then every later piece in order, each anywhere after the previous
+/// one. Placing each piece at its first opportunity leaves the most text for
+/// the rest, so if the pieces cannot be placed after the *first* position
+/// where `head` matches, they cannot be placed after any later one either:
+/// the answer is that first position or nothing. Each piece is therefore
+/// searched for once, over text no earlier piece used, instead of matching
+/// the whole pattern again at every start position.
+fn char_wildcard_search(
+    pat: &[char],
+    hay: &[char],
+    start: usize,
+    token: Option<&crate::engine::CancelToken>,
+) -> Result<Option<usize>, ExcelError> {
+    let pieces = split_wildcard_pattern(pat);
+    let mut steps = 0u64;
+    let mut pieces = pieces.iter();
+    let Some(head) = pieces.next() else {
+        return Ok(None);
+    };
+    let Some(found) = find_piece(hay, head, start, token, &mut steps)? else {
+        return Ok(None);
+    };
+    let mut after = found + head.chars.len();
+    for piece in pieces {
+        match find_piece(hay, piece, after, token, &mut steps)? {
+            Some(at) => after = at + piece.chars.len(),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(found))
 }
 
 // EXACT(text1,text2)
@@ -416,6 +561,127 @@ mod tests {
             .into_literal(),
             LiteralValue::Int(7)
         );
+    }
+
+    /// The search SEARCH used before: the whole pattern matched again at
+    /// every start position. Quadratic at best, but obviously right.
+    fn reference_wildcard_search(pat: &[char], hay: &[char], start: usize) -> Option<usize> {
+        (start..=hay.len())
+            .find(|&i| crate::builtins::utils::wildcard_match_units(pat, &hay[i..], true))
+    }
+
+    /// Every string over `alphabet` up to `max_len` characters.
+    fn strings(alphabet: &[char], max_len: usize) -> Vec<Vec<char>> {
+        let mut all = vec![Vec::new()];
+        let mut last = vec![Vec::new()];
+        for _ in 0..max_len {
+            last = last
+                .iter()
+                .flat_map(|prefix: &Vec<char>| {
+                    alphabet.iter().map(move |&c| {
+                        let mut next = prefix.clone();
+                        next.push(c);
+                        next
+                    })
+                })
+                .collect();
+            all.extend(last.iter().cloned());
+        }
+        all
+    }
+
+    #[test]
+    fn wildcard_search_agrees_with_matching_at_every_position() {
+        // Exhaustive over short patterns and texts drawn from the characters
+        // with a meaning (`*`, `?`, `~`) and two ordinary ones.
+        let alphabet = ['a', 'b', '*', '?', '~'];
+        let patterns = strings(&alphabet, 4);
+        let texts = strings(&alphabet, 4);
+        let mut checked = 0u32;
+        for pat in &patterns {
+            for hay in &texts {
+                for start in 0..=hay.len() {
+                    assert_eq!(
+                        char_wildcard_search(pat, hay, start, None).unwrap(),
+                        reference_wildcard_search(pat, hay, start),
+                        "pattern {pat:?} in {hay:?} from {start}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1_000_000);
+    }
+
+    #[test]
+    fn wildcard_search_agrees_on_long_repetitive_text() {
+        // Long pieces take the KMP path; repetitive text is its hard case.
+        let mut seed = 0x9E37_79B9_u32;
+        let mut next = move |bound: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % bound
+        };
+        for _ in 0..300 {
+            let hay: Vec<char> = (0..200 + next(200))
+                .map(|_| if next(8) == 0 { 'b' } else { 'a' })
+                .collect();
+            let mut pat: Vec<char> = Vec::new();
+            for piece in 0..1 + next(3) {
+                if piece > 0 {
+                    pat.push('*');
+                }
+                // Mostly taken from the text, so that many searches succeed.
+                let len = (1 + next(40)) as usize;
+                let at = next((hay.len() - len) as u32) as usize;
+                pat.extend(&hay[at..at + len]);
+                if next(3) == 0 {
+                    let flip = pat.len() - 1 - next(len as u32) as usize;
+                    pat[flip] = if next(2) == 0 { '?' } else { 'b' };
+                }
+            }
+            let start = next(hay.len() as u32 + 1) as usize;
+            assert_eq!(
+                char_wildcard_search(&pat, &hay, start, None).unwrap(),
+                reference_wildcard_search(&pat, &hay, start),
+                "pattern {pat:?} from {start}"
+            );
+            let needle: Vec<char> = pat.iter().copied().filter(|c| *c != '*').collect();
+            let expected = (start..=hay.len().saturating_sub(needle.len()))
+                .find(|&i| hay.len() >= needle.len() && hay[i..i + needle.len()] == needle[..]);
+            assert_eq!(find_chars(&hay, &needle, start), expected, "{needle:?}");
+        }
+    }
+
+    #[test]
+    fn find_chars_handles_the_edges() {
+        let hay: Vec<char> = "abcabc".chars().collect();
+        let find = |needle: &str, from| find_chars(&hay, &needle.chars().collect::<Vec<_>>(), from);
+        assert_eq!(find("", 0), Some(0));
+        assert_eq!(find("", 6), Some(6));
+        assert_eq!(find("", 7), None);
+        assert_eq!(find("abc", 0), Some(0));
+        assert_eq!(find("abc", 1), Some(3));
+        assert_eq!(find("abc", 4), None);
+        assert_eq!(find("abcabc", 0), Some(0));
+        assert_eq!(find("abcabca", 0), None);
+        let long: Vec<char> = "ab".repeat(20).chars().chain("c".chars()).collect();
+        let text: Vec<char> = "ab".repeat(40).chars().chain("c".chars()).collect();
+        assert_eq!(find_chars(&text, &long, 0), Some(40));
+        assert_eq!(find_chars(&text, &long, 41), None);
+    }
+
+    #[test]
+    fn wildcard_scan_stops_when_the_request_is_cancelled() {
+        // 20,000 x 20,001 comparisons if nothing stops it.
+        let hay: Vec<char> = "a".repeat(40_000).chars().collect();
+        let pat: Vec<char> = "a".repeat(20_000).chars().chain("?b".chars()).collect();
+        let token = crate::engine::CancelToken::new();
+        token.cancel();
+        let error = char_wildcard_search(&pat, &hay, 0, Some(&token)).unwrap_err();
+        assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
+        // A piece without `?` is linear: it finishes without polling.
+        let pat: Vec<char> = "a".repeat(20_000).chars().chain("b".chars()).collect();
+        assert_eq!(char_wildcard_search(&pat, &hay, 0, Some(&token)), Ok(None));
     }
 
     /// Regression: FIND/SEARCH must index by CHARACTER (Excel), not by byte.

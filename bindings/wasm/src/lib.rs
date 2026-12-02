@@ -8,6 +8,8 @@ mod dialect;
 mod errors;
 mod inspect;
 mod parser;
+#[cfg(feature = "xlsx-recalc")]
+mod preserving;
 mod recalc;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod recalc_tests;
@@ -283,6 +285,97 @@ fn clock_to_js(
     Ok(clock.into())
 }
 
+/// Source-recalculation options from the `options` object of
+/// `recalculateXlsxBytes` and its optional per-token location cap. Shared
+/// with `Workbook.openPreserving`, which takes the same two.
+#[cfg(feature = "xlsx-recalc")]
+pub(crate) fn xlsx_recalc_options(
+    options: &JsValue,
+    error_location_limit: Option<u32>,
+) -> Result<formualizer::workbook::XlsxRecalculateOptions, JsValue> {
+    let request = source_calculation::prepare(options)?;
+    let mut recalc_options = request.initial_options()?;
+    if let Some(limit) = error_location_limit {
+        recalc_options.error_location_limit = limit as usize;
+    }
+    apply_reproducibility_options(&mut recalc_options.eval_config, &request.options)?;
+    apply_external_links_option(&mut recalc_options, &request.options)?;
+    source_calculation::apply(&mut recalc_options, &request)?;
+    Ok(recalc_options)
+}
+
+/// The result object of `recalculateXlsxBytes`. `config` supplies the seed
+/// and clock mode the run used when the result carries no resolved
+/// calculation of its own.
+#[cfg(feature = "xlsx-recalc")]
+pub(crate) fn xlsx_result_to_js(
+    result: formualizer::workbook::XlsxRecalculateResult,
+    mut config: formualizer::eval::engine::EvalConfig,
+) -> Result<JsValue, JsValue> {
+    let out = source_calculation::receipt(&result)?;
+    if let Some(calculation) = &result.calculation {
+        config.workbook_seed = calculation.workbook_seed;
+        config.deterministic_mode = match calculation.fixed_now_utc {
+            Some(timestamp_utc) => formualizer::eval::engine::DeterministicMode::Enabled {
+                timestamp_utc,
+                timezone: calculation.timezone.clone(),
+            },
+            None => formualizer::eval::engine::DeterministicMode::Disabled {
+                timezone: calculation.timezone.clone(),
+            },
+        };
+    }
+    let output = Uint8Array::from(result.bytes.as_slice());
+    set_result_field(&out, &JsValue::from_str("bytes"), &output)?;
+    set_result_field(
+        &out,
+        &JsValue::from_str("summary"),
+        &xlsx_summary_to_js(result.summary)?,
+    )?;
+    set_result_field(
+        &out,
+        &JsValue::from_str("formula_cells"),
+        &JsValue::from_f64(result.formula_cells as f64),
+    )?;
+    set_result_field(
+        &out,
+        &JsValue::from_str("cache_cells_changed"),
+        &JsValue::from_f64(result.cache_cells_changed as f64),
+    )?;
+    set_result_field(
+        &out,
+        &JsValue::from_str("worksheet_parts_changed"),
+        &JsValue::from_f64(result.worksheet_parts_changed as f64),
+    )?;
+    if result.external_links_used > 0 {
+        let links = Object::new();
+        set_result_field(
+            &links,
+            &JsValue::from_str("links_used"),
+            &JsValue::from_f64(result.external_links_used as f64),
+        )?;
+        set_result_field(&links, &JsValue::from_str("refreshed"), &JsValue::FALSE)?;
+        // `refuse` refuses instead of reading link values.
+        set_result_field(
+            &links,
+            &JsValue::from_str("policy"),
+            &JsValue::from_str("cached"),
+        )?;
+        set_result_field(&out, &JsValue::from_str("external_links"), &links)?;
+    }
+    set_result_field(
+        &out,
+        &JsValue::from_str("clock"),
+        &clock_to_js(&config, result.clock_now_utc)?,
+    )?;
+    set_result_field(
+        &out,
+        &JsValue::from_str("seed"),
+        &js_sys::BigInt::from(config.workbook_seed).into(),
+    )?;
+    Ok(out.into())
+}
+
 /// Recalculate formula caches while preserving all unrelated XLSX package members.
 ///
 /// The returned `bytes` property is a real `Uint8Array`; no base64 or integer-array
@@ -307,16 +400,8 @@ pub fn recalculate_xlsx_bytes(
     }
     #[cfg(feature = "xlsx-recalc")]
     {
-        let request = source_calculation::prepare(&options)?;
-        let mut recalc_options = request.initial_options()?;
-        if let Some(limit) = error_location_limit {
-            recalc_options.error_location_limit = limit as usize;
-        }
-        apply_reproducibility_options(&mut recalc_options.eval_config, &request.options)?;
-        apply_external_links_option(&mut recalc_options, &request.options)?;
-        source_calculation::apply(&mut recalc_options, &request)?;
-        let options = recalc_options;
-        let mut config = options.eval_config.clone();
+        let options = xlsx_recalc_options(&options, error_location_limit)?;
+        let config = options.eval_config.clone();
         // This admission check happens before copying the JS typed array into Rust memory.
         if bytes.length() as usize > options.limits.max_input_bytes {
             return Err(JsValue::from(js_sys::Error::new(
@@ -326,67 +411,6 @@ pub fn recalculate_xlsx_bytes(
         let input = bytes.to_vec();
         let result = formualizer::workbook::recalculate_xlsx_bytes(&input, options)
             .map_err(errors::workbook_error_to_js)?;
-        let out = source_calculation::receipt(&result)?;
-        if let Some(calculation) = &result.calculation {
-            config.workbook_seed = calculation.workbook_seed;
-            config.deterministic_mode = match calculation.fixed_now_utc {
-                Some(timestamp_utc) => formualizer::eval::engine::DeterministicMode::Enabled {
-                    timestamp_utc,
-                    timezone: calculation.timezone.clone(),
-                },
-                None => formualizer::eval::engine::DeterministicMode::Disabled {
-                    timezone: calculation.timezone.clone(),
-                },
-            };
-        }
-        let output = Uint8Array::from(result.bytes.as_slice());
-        set_result_field(&out, &JsValue::from_str("bytes"), &output)?;
-        set_result_field(
-            &out,
-            &JsValue::from_str("summary"),
-            &xlsx_summary_to_js(result.summary)?,
-        )?;
-        set_result_field(
-            &out,
-            &JsValue::from_str("formula_cells"),
-            &JsValue::from_f64(result.formula_cells as f64),
-        )?;
-        set_result_field(
-            &out,
-            &JsValue::from_str("cache_cells_changed"),
-            &JsValue::from_f64(result.cache_cells_changed as f64),
-        )?;
-        set_result_field(
-            &out,
-            &JsValue::from_str("worksheet_parts_changed"),
-            &JsValue::from_f64(result.worksheet_parts_changed as f64),
-        )?;
-        if result.external_links_used > 0 {
-            let links = Object::new();
-            set_result_field(
-                &links,
-                &JsValue::from_str("links_used"),
-                &JsValue::from_f64(result.external_links_used as f64),
-            )?;
-            set_result_field(&links, &JsValue::from_str("refreshed"), &JsValue::FALSE)?;
-            // `refuse` refuses instead of reading link values.
-            set_result_field(
-                &links,
-                &JsValue::from_str("policy"),
-                &JsValue::from_str("cached"),
-            )?;
-            set_result_field(&out, &JsValue::from_str("external_links"), &links)?;
-        }
-        set_result_field(
-            &out,
-            &JsValue::from_str("clock"),
-            &clock_to_js(&config, result.clock_now_utc)?,
-        )?;
-        set_result_field(
-            &out,
-            &JsValue::from_str("seed"),
-            &js_sys::BigInt::from(config.workbook_seed).into(),
-        )?;
-        Ok(out.into())
+        xlsx_result_to_js(result, config)
     }
 }

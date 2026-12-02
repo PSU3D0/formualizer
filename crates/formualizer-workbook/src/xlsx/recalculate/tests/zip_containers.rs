@@ -909,12 +909,13 @@ fn rewrite_relocates_untouched_members_verbatim_and_simplifies_replaced_ones() {
     let body = b"<worksheet/>".repeat(300);
     let added = "xl/metadata.xml";
     let options = XlsxRecalculateOptions::default();
-    let mut archive = package::admit(&input, &options).unwrap();
+    let archive = package::admit(&input, &options).unwrap();
     let edits = Edits {
         replace: [(sheet.to_owned(), body.clone())].into(),
         add: [(added.to_owned(), b"<metadata/>".to_vec())].into(),
+        ..Default::default()
     };
-    let output = package::rewrite(&input, &mut archive, &edits, &options).unwrap();
+    let output = package::rewrite(&archive, &edits, &options).unwrap();
     admit(&output).unwrap();
     let mut z = ZipArchive::new(Cursor::new(&output)).unwrap();
     for e in &entries {
