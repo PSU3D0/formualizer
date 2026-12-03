@@ -22307,7 +22307,7 @@
     "maxArgs": 4,
     "minArgs": 2,
     "name": "REGEXEXTRACT",
-    "noindex": false,
+    "noindex": true,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/regex_extract.rs",
     "shortSummary": "Extracts substrings matching a regular expression.",
     "signature": "=REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])",
