@@ -26,6 +26,7 @@ mod find_search_exact; // FIND, SEARCH, EXACT
 mod len_left_right; // LEN, LEFT, RIGHT
 mod mid_sub_replace; // MID, SUBSTITUTE, REPLACE
 mod number_format; // Number-format rendering for TEXT
+mod regex_extract; // REGEXEXTRACT
 mod trim_case_concat; // TRIM, UPPER, LOWER, PROPER, CONCAT, CONCATENATE, TEXTJOIN
 mod value_text; // VALUE, TEXT
 
@@ -49,5 +50,6 @@ pub fn register_builtins() {
     mid_sub_replace::register_builtins();
     trim_case_concat::register_builtins();
     find_search_exact::register_builtins();
+    regex_extract::register_builtins();
     value_text::register_builtins();
 }
