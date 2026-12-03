@@ -183,6 +183,8 @@ pub(crate) struct Freshness {
     stale_total: u64,
     /// Passes stopped at a barrier over the request.
     barrier_stops: u64,
+    /// Direct self-overlapping spill cycles stamped `#CIRC!` during the current pass.
+    direct_spill_cycles: usize,
     #[cfg(test)]
     resumable_fr5_examined: usize,
 }
@@ -206,6 +208,7 @@ impl<R: EvaluationContext> Engine<R> {
         f.group_dropped.clear();
         f.stale.get_mut().unwrap().clear();
         f.fresh_reads.get_mut().unwrap().clear();
+        f.direct_spill_cycles = 0;
         f.armed = true;
         f.pass_token = std::sync::Arc::new(());
         f.had_spills = self.graph.has_spill_anchors();
@@ -264,27 +267,63 @@ impl<R: EvaluationContext> Engine<R> {
             return;
         };
         let wanted: FxHashSet<VertexId> = candidates.iter().copied().collect();
+        let host = self.graph.authority_host();
+        let has_observed = host.has_observed();
+        let mut observed_buf: Vec<VertexId> = Vec::new();
         // Seed lazily, once per affected reader, preserving existing dependency
         // order and appending anchors in candidate order without linear probes.
         let mut seen: FxHashMap<VertexId, FxHashSet<VertexId>> = FxHashMap::default();
+        let mut record_edge = |reader: VertexId, anchor: VertexId| {
+            if wanted.contains(&reader) {
+                let deps = vdeps.entry(reader).or_default();
+                if seen
+                    .entry(reader)
+                    .or_insert_with(|| deps.iter().copied().collect())
+                    .insert(anchor)
+                {
+                    deps.push(anchor);
+                }
+            }
+        };
         for (anchor, sheet, rect) in anchors {
             let readers = store.direct_grid_dependents(sheet, &rect, TagFilter::All);
             for (s, row, col) in readers.cells() {
                 let Some(reader) = self.graph.authority_vertex_of_cell((s, row, col)) else {
                     continue;
                 };
-                if reader != anchor && wanted.contains(&reader) {
-                    let deps = vdeps.entry(reader).or_default();
-                    if seen
-                        .entry(reader)
-                        .or_insert_with(|| deps.iter().copied().collect())
-                        .insert(anchor)
-                    {
-                        deps.push(anchor);
-                    }
+                record_edge(reader, anchor);
+            }
+            if has_observed {
+                observed_buf.clear();
+                host.observed_readers(sheet, &rect, &mut observed_buf);
+                for reader in observed_buf.drain(..) {
+                    record_edge(reader, anchor);
                 }
             }
         }
+    }
+
+    pub(super) fn freshness_note_direct_spill_cycle(&mut self) {
+        self.freshness.direct_spill_cycles = self.freshness.direct_spill_cycles.saturating_add(1);
+    }
+
+    pub(super) fn freshness_take_direct_spill_cycles(&mut self) -> usize {
+        std::mem::take(&mut self.freshness.direct_spill_cycles)
+    }
+
+    pub(super) fn freshness_recorded_reads_intersect(
+        &self,
+        vertex: VertexId,
+        sheet: u16,
+        rect: &Rect,
+    ) -> bool {
+        let fresh = self.freshness.fresh_reads.lock().unwrap();
+        let Some(reads) = fresh.get(&vertex) else {
+            return false;
+        };
+        reads
+            .iter()
+            .any(|&(s, r0, c0, r1, c1)| s == sheet && rect.intersects(&Rect::new(r0, c0, r1, c1)))
     }
 
     /// `(stale readers dropped, barrier stops)` over the current request.

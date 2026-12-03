@@ -279,7 +279,7 @@ impl<R: EvaluationContext> Engine<R> {
             || mutated
             || (!initial
                 && (state.topology_epoch != self.topology_epoch
-                    || state.authority_revision != self.schedule_cache_authority_revision()));
+                    || state.authority_revision != self.authority_plan_revision()));
         if semantics_changed || mutated {
             let vertices: Vec<_> = state
                 .installed
@@ -401,7 +401,7 @@ impl<R: EvaluationContext> Engine<R> {
                         t.elapsed(),
                         &self.graph,
                     );
-                    let authority_revision = self.schedule_cache_authority_revision();
+                    let authority_revision = self.authority_plan_revision();
                     let aux_retained_bytes = (candidates.capacity()
                         * std::mem::size_of::<VertexId>()
                         + old_vdeps.capacity() * std::mem::size_of::<(VertexId, Vec<VertexId>)>()
@@ -630,6 +630,7 @@ impl<R: EvaluationContext> Engine<R> {
                         break;
                     }
                 }
+                cycle_errors += self.freshness_take_direct_spill_cycles();
                 let changed = self.changed_virtual_dep_vertices(&held.candidates, &held.old_vdeps);
                 self.resource_checkpoint(0)?;
                 let mut installed = std::mem::take(&mut self.resumable.as_mut().unwrap().installed);
@@ -668,7 +669,7 @@ impl<R: EvaluationContext> Engine<R> {
             }
         }
         self.resource_checkpoint(0)?;
-        let authority_revision = self.schedule_cache_authority_revision();
+        let authority_revision = self.authority_plan_revision();
         let mutation_revision = self.inspection_mutation_revision();
         let s = self.resumable.as_mut().unwrap();
         s.function_epoch = function_epoch;

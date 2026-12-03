@@ -333,31 +333,38 @@ fn cancelled_request_leaves_work_dirty_and_next_request_converges() {
 #[test]
 fn spill_feeding_back_into_its_anchor_terminates() {
     // B1's spill child B2 feeds C1, which feeds B1: a cycle through the
-    // spill that no static edge describes. Each request must terminate
-    // through the bounded replan loop, never hang.
+    // spill that no static edge describes. Pass 2's extent hints promote
+    // {B1, C1} into a cyclic SCC, where §7.9 stamps B1 `#CIRC!`, clears its
+    // spill region, and lets C1 and unrelated cells finish cleanly.
     for parallel in [false, true] {
         for entry in ENTRIES {
             let mut engine = Engine::new(TestWorkbook::new(), cfg(parallel));
             set_formula(&mut engine, "Sheet1", 1, 3, "=B2+1");
             set_formula(&mut engine, "Sheet1", 1, 2, "=SEQUENCE(2)+C1");
-            let res = match entry {
-                Entry::All => engine.evaluate_all().map(|_| ()),
-                Entry::AllCancellable => engine
-                    .evaluate_all_cancellable(CancelToken::new())
-                    .map(|_| ()),
-                Entry::AllWithDelta => engine.evaluate_all_with_delta().map(|_| ()),
-                Entry::AllLogged => {
-                    let mut log = crate::engine::ChangeLog::new();
-                    engine.evaluate_all_logged(&mut log).map(|_| ())
-                }
-            };
-            // The replan loop's existing bound ends the request with a
-            // resource error rather than iterating until stable.
-            let err = res.expect_err("spill cycle cannot converge");
+            set_formula(&mut engine, "Sheet1", 1, 26, "=10+20");
+            run(&mut engine, entry);
             assert!(
-                err.message()
-                    .is_some_and(|m| m.contains("did not converge")),
-                "parallel={parallel} {entry:?}: {err:?}"
+                matches!(
+                    engine.get_cell_value("Sheet1", 1, 2),
+                    Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Circ
+                ),
+                "parallel={parallel} {entry:?}: expected B1=#CIRC!, got {:?}",
+                engine.get_cell_value("Sheet1", 1, 2)
+            );
+            assert_eq!(
+                val(&engine, "Sheet1", 2, 2),
+                None,
+                "parallel={parallel} {entry:?}: spilled B2 must be cleared"
+            );
+            assert_eq!(
+                val(&engine, "Sheet1", 1, 3),
+                n(1.0),
+                "parallel={parallel} {entry:?}: C1 sees empty B2"
+            );
+            assert_eq!(
+                val(&engine, "Sheet1", 1, 26),
+                n(30.0),
+                "parallel={parallel} {entry:?}: unrelated Z1 evaluates cleanly"
             );
         }
     }

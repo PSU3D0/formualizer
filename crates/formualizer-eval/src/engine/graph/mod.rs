@@ -670,6 +670,10 @@ pub struct DependencyGraph {
     // `spill_cell_to_anchor` is keyed by `CellRef` and uses the tuned hasher
     // for the same reason as `cell_to_vertex`.
     spill_anchor_to_cells: FxHashMap<VertexId, Vec<CellRef>>,
+    /// Monotonic counter bumped whenever any anchor's registered spill extent
+    /// is created, resized, moved, or cleared (used to invalidate cached
+    /// static schedules so `freshness_extent_hints` re-runs on the next pass).
+    spill_extent_epoch: u64,
     /// Single-cell fixed arrays have no spill role or registry entry.
     pub(crate) fixed_single_arrays: FxHashSet<VertexId>,
     pub(crate) fixed_array_shapes: FxHashMap<VertexId, (u32, u32)>,
@@ -2024,6 +2028,7 @@ impl DependencyGraph {
             #[cfg(any(test, feature = "legacy_oracle"))]
             pk_order: None,
             spill_anchor_to_cells: FxHashMap::default(),
+            spill_extent_epoch: 0,
             fixed_single_arrays: FxHashSet::default(),
             fixed_array_shapes: FxHashMap::default(),
             spill_cell_to_anchor: std::collections::HashMap::with_hasher(CoordBuildHasher),
@@ -5390,8 +5395,17 @@ impl DependencyGraph {
         if owned_cells.is_some() {
             self.spill_intruded_anchors.insert(anchor);
         }
+        let extent_changed = prev_cells != target_cells;
         self.spill_anchor_to_cells.insert(anchor, target_cells);
+        if extent_changed {
+            self.spill_extent_epoch = self.spill_extent_epoch.wrapping_add(1);
+        }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn spill_extent_epoch(&self) -> u64 {
+        self.spill_extent_epoch
     }
 
     /// Only extents intersecting the shifted tail can have stale ownership.
@@ -5851,6 +5865,7 @@ impl DependencyGraph {
         let Some(cells) = self.spill_anchor_to_cells.remove(&anchor) else {
             return Vec::new();
         };
+        self.spill_extent_epoch = self.spill_extent_epoch.wrapping_add(1);
         if !self.spill_intruded_anchors.is_empty() {
             self.spill_intruded_anchors.remove(&anchor);
         }
