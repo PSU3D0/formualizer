@@ -2493,9 +2493,9 @@ fn schedule_probe_retained_bytes(schedule: &crate::engine::Schedule) -> usize {
 #[derive(Debug, Clone)]
 struct CachedScheduleEntry {
     topology_epoch: u64,
-    /// Authority `(store revision, rev.dyn)` the schedule was planned from
-    /// (design §8.4; always 0 without `unified_authority`).
-    authority_revision: (u64, u64),
+    /// Authority `(store revision, rev.dyn, spill_extent_epoch)` the schedule
+    /// was planned from (design §8.4; always 0 without `unified_authority`).
+    authority_revision: (u64, u64, u64),
     /// The request's vertex list as runs of consecutive ids (formula ids
     /// come in column runs, so a whole-workbook request is a few runs).
     candidate_vertices: VertexIdRuns,
@@ -16902,6 +16902,7 @@ where
                     break;
                 }
             }
+            cycle_errors = cycle_errors.saturating_add(self.freshness_take_direct_spill_cycles());
             let changed = self.changed_virtual_dep_vertices(&precedents_to_eval, &old_vdeps);
             self.resource_checkpoint(0)?;
             if !self.finish_target_pass_dirty(&precedents_to_eval, &changed) {
@@ -17112,6 +17113,7 @@ where
                         }
                     }
                 }
+                cycle_errors += self.freshness_take_direct_spill_cycles();
 
                 self.resource_checkpoint(0)?;
                 self.graph.clear_dirty_flags(&dirty_vertices);
@@ -17454,6 +17456,7 @@ where
                 break;
             }
         }
+        cycle_count += self.freshness_take_direct_spill_cycles();
         Ok((computed_vertices, cycle_count))
     }
 
@@ -17645,6 +17648,7 @@ where
                 }
             }
 
+            cycle_errors += self.freshness_take_direct_spill_cycles();
             let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
@@ -18696,13 +18700,19 @@ where
         }
     }
 
-    fn schedule_cache_authority_revision(&self) -> (u64, u64) {
-        {
-            // rev.topology is `topology_epoch`; a symbol revision rebuilds the
-            // store, so it is part of `revision`.
-            let host = self.graph.authority_host();
-            (host.revision(), host.rev_dyn())
-        }
+    pub(super) fn authority_plan_revision(&self) -> (u64, u64) {
+        // rev.topology is `topology_epoch`; a symbol revision rebuilds the
+        // store, so it is part of `revision`.
+        let host = self.graph.authority_host();
+        (host.revision(), host.rev_dyn())
+    }
+
+    fn schedule_cache_authority_revision(&self) -> (u64, u64, u64) {
+        let (revision, rev_dyn) = self.authority_plan_revision();
+        // `spill_extent_epoch` bumps whenever a spill extent is created,
+        // resized, or cleared so `freshness_extent_hints` always re-runs on
+        // the next pass instead of hitting a pre-spill cached schedule.
+        (revision, rev_dyn, self.graph.spill_extent_epoch())
     }
 
     fn start_virtual_dep_telemetry(&self) -> VirtualDepTelemetry {
@@ -19139,6 +19149,7 @@ where
                 }
             }
 
+            cycle_errors += self.freshness_take_direct_spill_cycles();
             let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
@@ -23036,7 +23047,7 @@ where
         ) {
             Ok(()) => {
                 // Validate spill region is available.
-                let mut yield_effects = PlannedEffects::new();
+                let mut yielding_anchors: Option<Vec<VertexId>> = None;
                 if let Err((e, blocker)) = self
                     .graph
                     .plan_spill_region_with_blocker(vertex_id, &targets)
@@ -23047,29 +23058,7 @@ where
                         None
                     };
                     if let Some(yielding) = yielding {
-                        // A colliding spill later in (sheet, column, row)
-                        // order yields: it is cleared and replans to
-                        // `#SPILL!` with its dependents.
-                        for &other in &yielding {
-                            let (rows, cols) = self
-                                .graph
-                                .spill_extent_for_anchor(other)
-                                .map(|(first, last)| {
-                                    (
-                                        last.coord.row() - first.coord.row() + 1,
-                                        last.coord.col() - first.coord.col() + 1,
-                                    )
-                                })
-                                .unwrap_or((0, 0));
-                            yield_effects.push(Effect::SpillClear {
-                                anchor_vertex: other,
-                            });
-                            yield_effects.push(Effect::WriteCell {
-                                vertex_id: other,
-                                value: Self::spill_error_value("Spill blocked", rows, cols),
-                            });
-                        }
-                        self.graph.mark_dirty_many(&yielding);
+                        yielding_anchors = Some(yielding);
                     } else {
                         // A formula or spill blocker can go away without this
                         // anchor recomputing: remember the attempted region so
@@ -23127,6 +23116,75 @@ where
                     }
                 }
 
+                // Direct self-precedent overlap (spec §7.9): a multi-cell spill
+                // whose target rectangle intersects the anchor's own static or
+                // observed precedents forms an immediate cycle. Check after all
+                // `#SPILL!` blocking checks so occupied target cells still
+                // report `#SPILL!` first.
+                if h > 0
+                    && w > 0
+                    && (h > 1 || w > 1)
+                    && self.spill_overlaps_own_precedents(
+                        vertex_id,
+                        sheet_id,
+                        anchor.coord.row(),
+                        anchor.coord.col(),
+                        end_row,
+                        end_col,
+                    )
+                {
+                    self.spill_mgr.release_owner(vertex_id);
+                    self.blocked_pending_spills
+                        .retain(|entry| entry.0 != vertex_id);
+                    self.spill_blocker_waiters.forget(vertex_id);
+                    self.freshness_note_direct_spill_cycle();
+                    let has_prev = self
+                        .graph
+                        .spill_cells_for_anchor(vertex_id)
+                        .is_some_and(|c| !c.is_empty());
+                    let mut effects = PlannedEffects::new();
+                    if has_prev {
+                        effects.push(Effect::SpillClear {
+                            anchor_vertex: vertex_id,
+                        });
+                    }
+                    effects.push(Effect::WriteCell {
+                        vertex_id,
+                        value: LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Circ)
+                                .with_message("Circular dependency detected".to_string()),
+                        ),
+                    });
+                    return Ok(effects);
+                }
+
+                let mut yield_effects = PlannedEffects::new();
+                if let Some(yielding) = yielding_anchors {
+                    // A colliding spill later in (sheet, column, row)
+                    // order yields: it is cleared and replans to
+                    // `#SPILL!` with its dependents.
+                    for &other in &yielding {
+                        let (rows, cols) = self
+                            .graph
+                            .spill_extent_for_anchor(other)
+                            .map(|(first, last)| {
+                                (
+                                    last.coord.row() - first.coord.row() + 1,
+                                    last.coord.col() - first.coord.col() + 1,
+                                )
+                            })
+                            .unwrap_or((0, 0));
+                        yield_effects.push(Effect::SpillClear {
+                            anchor_vertex: other,
+                        });
+                        yield_effects.push(Effect::WriteCell {
+                            vertex_id: other,
+                            value: Self::spill_error_value("Spill blocked", rows, cols),
+                        });
+                    }
+                    self.graph.mark_dirty_many(&yielding);
+                }
+
                 let top_left = rows
                     .first()
                     .and_then(|r| r.first())
@@ -23161,6 +23219,39 @@ where
                 self.plan_spill_error_effects(vertex_id, msg, h, w)
             }
         }
+    }
+
+    /// True when a spill anchor's own static precedents (including through
+    /// named ranges) or observed dynamic reads intersect its proposed spill
+    /// rectangle.
+    fn spill_overlaps_own_precedents(
+        &self,
+        vertex_id: VertexId,
+        sheet_id: u16,
+        start_row: u32,
+        start_col: u32,
+        end_row: u32,
+        end_col: u32,
+    ) -> bool {
+        use crate::engine::authority::geom::Rect;
+        use crate::engine::authority::store::TagFilter;
+        let rect = Rect::new(start_row, start_col, end_row, end_col);
+        if let Some(anchor_cell) = self.graph.authority_cell_of_vertex(vertex_id)
+            && let Ok(store) = self.graph.authority_plan_store()
+            && store
+                .direct_grid_dependents(sheet_id, &rect, TagFilter::All)
+                .contains(anchor_cell)
+        {
+            return true;
+        }
+        if let Some(reads) = self.graph.authority_host().observed(vertex_id)
+            && reads.iter().any(|&(s, r0, c0, r1, c1)| {
+                s == sheet_id && rect.intersects(&Rect::new(r0, c0, r1, c1))
+            })
+        {
+            return true;
+        }
+        self.freshness_recorded_reads_intersect(vertex_id, sheet_id, &rect)
     }
 
     /// The `#SPILL!` value a blocked anchor holds.
@@ -24252,6 +24343,7 @@ where
                     }
                 }
 
+                cycle_errors += self.freshness_take_direct_spill_cycles();
                 let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
                 if let Some(t) = telemetry.as_mut() {
                     t.changed_vdeps_total += changed_vertices.len();
