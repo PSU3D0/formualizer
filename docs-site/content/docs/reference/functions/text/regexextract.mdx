@@ -1,0 +1,84 @@
+---
+title: "REGEXEXTRACT"
+seoTitle: "REGEXEXTRACT function: formula syntax and examples"
+description: "Extracts substrings matching a regular expression. =REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])"
+---
+
+Extracts substrings matching a regular expression.
+
+The Formualizer engine in this repository at 0.16.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `text` | any | Required | — |
+| `pattern` | any | Required | — |
+| `return_mode` | any | Optional | — |
+| `case_sensitivity` | any | Optional | — |
+
+## Remarks
+ - `return_mode`: `0` returns the first match (default), `1` returns all matches
+   as a horizontal array, and `2` returns the capturing groups from the first match
+   as a horizontal array.
+ - `case_sensitivity`: `0` is case-sensitive (default) and `1` is case-insensitive.
+ - Non-participating capturing groups in `return_mode=2` return empty text.
+ - Patterns use Rust `regex` syntax; PCRE2-only features such as lookaround and
+   backreferences return `#VALUE!`.
+
+## Error cases
+
+ - Returns `#N/A` when no match is found and `#VALUE!` for an invalid pattern,
+   invalid flag, or `return_mode=2` with a pattern that has no capturing groups.
+
+## Examples
+
+<FunctionExample
+  title={"Extract the first matching run of digits."}
+  formula={"=REGEXEXTRACT(\"Order 42 of 100\",\"[0-9]+\")"}
+  grid={{}}
+  expected={"42"}
+/>
+
+<FunctionExample
+  title={"Return every matching run of digits across a row."}
+  formula={"=REGEXEXTRACT(\"Order 42 of 100\",\"[0-9]+\",1)"}
+  grid={{}}
+  expected={"{\"42\", \"100\"}"}
+/>
+
+<FunctionExample
+  title={"Extract a capturing group with case-insensitive matching."}
+  formula={"=REGEXEXTRACT(\"ID:abc\",\"id:([a-z]+)\",2,1)"}
+  grid={{}}
+  expected={"abc"}
+/>
+
+<FunctionExample
+  title={"No match returns #N/A."}
+  formula={"=REGEXEXTRACT(\"Order 42\",\"[A-Z]{5}\")"}
+  grid={{}}
+  expected={"#N/A"}
+/>
+
+## Related functions
+
+- [TEXTSPLIT](/docs/reference/functions/text/textsplit)
+- [SEARCH](/docs/reference/functions/text/search)
+- [MID](/docs/reference/functions/text/mid)
+
+## FAQ
+
+### What does REGEXEXTRACT return when the pattern does not match?
+It returns #N/A (except in return_mode 2 when the pattern has no capturing groups, which returns #VALUE!).
+
+### How does REGEXEXTRACT handle capturing groups?
+With return_mode set to 2, it returns each capturing group from the first match across a row, using empty text for groups that did not participate.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/text/regex_extract.rs)

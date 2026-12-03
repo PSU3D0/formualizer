@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])` (also via `_xlfn.REGEXEXTRACT`), supporting first match, all matches as a horizontal array, capturing groups, case-insensitive matching, and elementwise array lifting, subject to the regex size, cancellation, and materialized-array budgets.
+
 ### Correctness
 
 - **A formula that holds no reference into a linked workbook is no longer refused because a sheet-local name of the same spelling reads one.** With a workbook-level `CurrentCase` and a linked `CurrentCase` local to another sheet, `=SUM(OFFSET(A1,,,,CurrentCase))` on a sheet that sees only the workbook-level name now loads and recalculates (it was `#REF!` on load and refused by `formualizer recalc`). The same formula on the sheet whose own `CurrentCase` reads the link, or a formula that also reads a link, stays refused. (#697)
