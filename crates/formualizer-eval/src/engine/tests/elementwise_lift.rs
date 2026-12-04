@@ -331,7 +331,7 @@ fn whole_column_lifted_calls_preserve_uniform_tails_and_na_bounds() {
 }
 
 #[test]
-fn non_pure_elementwise_function_does_not_collapse_uniform_tail() {
+fn non_pure_and_volatile_elementwise_functions_do_not_collapse_uniform_tail() {
     use crate::args::ArgSchema;
     use crate::function::{FnCaps, Function};
     use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -341,13 +341,17 @@ fn non_pure_elementwise_function_does_not_collapse_uniform_tail() {
         atomic::{AtomicUsize, Ordering},
     };
 
-    struct VolatileCounter(Arc<AtomicUsize>);
-    impl Function for VolatileCounter {
+    struct CountingFn {
+        name: &'static str,
+        caps: FnCaps,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Function for CountingFn {
         fn name(&self) -> &'static str {
-            "_TEST_VOLATILE_COUNTER"
+            self.name
         }
         fn caps(&self) -> FnCaps {
-            FnCaps::ELEMENTWISE | FnCaps::VOLATILE
+            self.caps
         }
         fn min_args(&self) -> usize {
             1
@@ -360,29 +364,288 @@ fn non_pure_elementwise_function_does_not_collapse_uniform_tail() {
             _args: &'c [ArgumentHandle<'a, 'b>],
             _ctx: &dyn FunctionContext<'b>,
         ) -> Result<CalcValue<'b>, ExcelError> {
-            let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(CalcValue::Scalar(LiteralValue::Number(n as f64)))
         }
     }
 
+    // Test the PURE gate and VOLATILE gate independently.
+    for (name, caps) in [
+        ("_TEST_NON_PURE_COUNTER", FnCaps::ELEMENTWISE),
+        (
+            "_TEST_PURE_VOLATILE_COUNTER",
+            FnCaps::ELEMENTWISE | FnCaps::PURE | FnCaps::VOLATILE,
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::default().with_function(Arc::new(CountingFn {
+            name,
+            caps,
+            calls: calls.clone(),
+        }));
+        let mut engine = Engine::new(wb, EvalConfig::default());
+        engine.add_sheet("Sheet1").ok();
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(1.0))
+            .unwrap();
+        let formula = format!("=SUM({name}(A1:A200))");
+        engine
+            .set_cell_formula("Sheet1", 1, 3, parse(&formula).unwrap())
+            .unwrap();
+        let got = engine.evaluate_cell("Sheet1", 1, 3).unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            200,
+            "{name} must not collapse uniform tail"
+        );
+        assert_eq!(got, Some(LiteralValue::Number((200 * 201 / 2) as f64)));
+    }
+}
+
+#[test]
+fn pure_elementwise_tail_path_bounds_dispatches_across_tail_shapes() {
+    use crate::args::ArgSchema;
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+    use formualizer_common::ExcelError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct PureCounter(Arc<AtomicUsize>);
+    impl Function for PureCounter {
+        fn name(&self) -> &'static str {
+            "_TEST_PURE_TAIL_COUNTER"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::PURE | FnCaps::ELEMENTWISE
+        }
+        fn min_args(&self) -> usize {
+            1
+        }
+        fn arg_schema(&self) -> &'static [ArgSchema] {
+            &crate::builtins::utils::ARG_ANY_ONE[..]
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let n = match args[0].value()?.into_literal() {
+                LiteralValue::Number(v) => v,
+                LiteralValue::Int(i) => i as f64,
+                LiteralValue::Empty => 0.0,
+                LiteralValue::Error(e) => return Err(e),
+                _ => 0.0,
+            };
+            Ok(CalcValue::Scalar(LiteralValue::Number(n + 1.0)))
+        }
+    }
+
     let calls = Arc::new(AtomicUsize::new(0));
-    let wb = TestWorkbook::default().with_function(Arc::new(VolatileCounter(calls.clone())));
+    let wb = TestWorkbook::default().with_function(Arc::new(PureCounter(calls.clone())));
     let mut engine = Engine::new(wb, EvalConfig::default());
     engine.add_sheet("Sheet1").ok();
     engine
-        .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(1.0))
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(2.0))
         .unwrap();
-    // Bounded 200-row range whose bottom 199 rows are empty (has a uniform tail):
-    // a volatile elementwise function must still evaluate every row.
+    engine
+        .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(3.0))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 2, LiteralValue::Number(5.0))
+        .unwrap();
+
+    // Bottom tail (whole column A:A): 1,048,576 rows -> active rows + 1 bottom tail cell.
     engine
         .set_cell_formula(
             "Sheet1",
             1,
-            3,
-            parse("=SUM(_TEST_VOLATILE_COUNTER(A1:A200))").unwrap(),
+            4,
+            parse("=SUM(_TEST_PURE_TAIL_COUNTER(A:A))").unwrap(),
         )
         .unwrap();
-    let got = engine.evaluate_cell("Sheet1", 1, 3).unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 200);
-    assert_eq!(got, Some(LiteralValue::Number((200 * 201 / 2) as f64)));
+    let got_col = engine.evaluate_cell("Sheet1", 1, 4).unwrap();
+    assert_eq!(got_col, Some(LiteralValue::Number(2.0 + 3.0 + 1_048_576.0)));
+    assert!(
+        calls.load(Ordering::Relaxed) <= 10,
+        "bottom tail must not materialize A:A, saw {} calls",
+        calls.load(Ordering::Relaxed)
+    );
+
+    // Right tail (whole row 2:2): 16,384 cols -> active cols + 1 right tail cell.
+    calls.store(0, Ordering::Relaxed);
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            3,
+            4,
+            parse("=SUM(_TEST_PURE_TAIL_COUNTER(2:2))").unwrap(),
+        )
+        .unwrap();
+    let got_row2 = engine.evaluate_cell("Sheet1", 3, 4).unwrap();
+    assert_eq!(got_row2, Some(LiteralValue::Number(3.0 + 16_384.0)));
+    assert!(
+        calls.load(Ordering::Relaxed) <= 10,
+        "right tail must not materialize 2:2, saw {} calls",
+        calls.load(Ordering::Relaxed)
+    );
+
+    // Corner + bottom tail (A:B, 2 x 1,048,576).
+    calls.store(0, Ordering::Relaxed);
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            4,
+            4,
+            parse("=SUM(_TEST_PURE_TAIL_COUNTER(A:B))").unwrap(),
+        )
+        .unwrap();
+    let got_ab = engine.evaluate_cell("Sheet1", 4, 4).unwrap();
+    assert_eq!(
+        got_ab,
+        Some(LiteralValue::Number(2.0 + 3.0 + 5.0 + 2.0 * 1_048_576.0))
+    );
+    assert!(
+        calls.load(Ordering::Relaxed) <= 16,
+        "A:B tail must stay compact, saw {} calls",
+        calls.load(Ordering::Relaxed)
+    );
+
+    // Nested tailed input (`SIN(COS(A:A))`), intermediate operand (`ATAN2(A:A, B1:B10)`),
+    // and error in tail (`SQRT(A:A - 1)`).
+    engine
+        .set_cell_formula("Sheet1", 5, 4, parse("=SUM(SIN(COS(A:A)))").unwrap())
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            6,
+            4,
+            parse("=INDEX(ATAN2(A:A,B1:B10),11)").unwrap(),
+        )
+        .unwrap();
+    engine
+        .set_cell_formula("Sheet1", 7, 4, parse("=INDEX(SQRT(A:A-1),100)").unwrap())
+        .unwrap();
+
+    let nested = match engine.evaluate_cell("Sheet1", 5, 4).unwrap() {
+        Some(LiteralValue::Number(n)) => n,
+        other => panic!("nested SIN(COS(A:A)): got {other:?}"),
+    };
+    let expected_nested =
+        2.0_f64.cos().sin() + 3.0_f64.cos().sin() + 1_048_574.0 * 0.0_f64.cos().sin();
+    assert!(
+        (nested - expected_nested).abs() < 1e-6,
+        "nested SIN(COS(A:A)): got {nested}, expected {expected_nested}"
+    );
+    assert!(matches!(
+        engine.evaluate_cell("Sheet1", 6, 4).unwrap(),
+        Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Na
+    ));
+    assert!(matches!(
+        engine.evaluate_cell("Sheet1", 7, 4).unwrap(),
+        Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Num
+    ));
+}
+
+#[test]
+fn non_lifted_argument_preserves_reference_and_range_accessors() {
+    use crate::args::{ArgSchema, ShapeKind};
+    use crate::function::{FnCaps, Function, FunctionResolution};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+    use formualizer_common::{ArgKind, CoercionPolicy, ExcelError};
+    use std::sync::{Arc, LazyLock};
+
+    static MIXED_SCHEMA: LazyLock<[ArgSchema; 2]> = LazyLock::new(|| {
+        [
+            ArgSchema {
+                kinds: smallvec::smallvec![ArgKind::Any],
+                required: true,
+                by_ref: false,
+                shape: ShapeKind::Scalar,
+                coercion: CoercionPolicy::None,
+                max: None,
+                repeating: None,
+                default: None,
+            },
+            ArgSchema {
+                kinds: smallvec::smallvec![ArgKind::Any],
+                required: true,
+                by_ref: false,
+                shape: ShapeKind::Range,
+                coercion: CoercionPolicy::None,
+                max: None,
+                repeating: None,
+                default: None,
+            },
+        ]
+    });
+
+    struct MixedLiftFn;
+    impl Function for MixedLiftFn {
+        fn name(&self) -> &'static str {
+            "_TEST_MIXED_LIFT_REF"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::PURE | FnCaps::ELEMENTWISE
+        }
+        fn min_args(&self) -> usize {
+            2
+        }
+        fn arg_schema(&self) -> &'static [ArgSchema] {
+            &*MIXED_SCHEMA
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            let lifted_val = match args[0].value()?.into_literal() {
+                LiteralValue::Number(n) => n,
+                LiteralValue::Int(i) => i as f64,
+                _ => 0.0,
+            };
+            // Non-lifted range-shaped argument B1 must still resolve as a reference/range.
+            let view = args[1].range_view()?;
+            assert_eq!(view.dims(), (1, 1));
+            let _ = args[1].range()?;
+            assert!(matches!(
+                args[1].resolve_reference_or_value()?,
+                FunctionResolution::Reference(_)
+            ));
+            let base = match view.get_cell(0, 0) {
+                LiteralValue::Number(n) => n,
+                LiteralValue::Int(i) => i as f64,
+                _ => 0.0,
+            };
+            Ok(CalcValue::Scalar(LiteralValue::Number(lifted_val + base)))
+        }
+    }
+
+    let wb = TestWorkbook::default().with_function(Arc::new(MixedLiftFn));
+    let mut engine = Engine::new(wb, EvalConfig::default());
+    engine.add_sheet("Sheet1").ok();
+    for (r, v) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+        engine
+            .set_cell_value("Sheet1", r as u32 + 1, 1, LiteralValue::Number(v))
+            .unwrap();
+    }
+    engine
+        .set_cell_value("Sheet1", 1, 2, LiteralValue::Number(10.0))
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            4,
+            parse("=SUM(_TEST_MIXED_LIFT_REF(A1:A3,B1))").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        engine.evaluate_cell("Sheet1", 1, 4).unwrap(),
+        Some(LiteralValue::Number(36.0))
+    );
 }

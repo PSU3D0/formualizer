@@ -63,18 +63,6 @@ pub fn binary_numeric_args<'a, 'b>(
     Ok((a_num, b_num))
 }
 
-fn calc_from_literal<'b>(
-    v: LiteralValue,
-    date_system: crate::engine::DateSystem,
-) -> crate::traits::CalcValue<'b> {
-    match v {
-        LiteralValue::Array(rows) => crate::traits::CalcValue::Range(
-            crate::engine::range_view::RangeView::from_owned_rows(rows, date_system),
-        ),
-        other => crate::traits::CalcValue::Scalar(other),
-    }
-}
-
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
  * Builtins that materialize a whole array result as `Vec<Vec<LiteralValue>>`

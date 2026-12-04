@@ -481,8 +481,9 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// A handle for the same argument expression whose value is fixed to
     /// `value`: one element of an argument an elementwise call is lifted over.
     /// Value- and range-based accessors observe `value` rather than
-    /// re-evaluating the written expression; explicit reference accessors
-    /// (`as_reference`) still see the written expression.
+    /// re-evaluating the written expression; explicit expression/reference
+    /// accessors (`as_reference`, `value_with_env`, `implicit_intersection`,
+    /// `inline_array_literal`) still inspect the written expression.
     pub(crate) fn with_fixed_value(
         &self,
         value: Result<CalcValue<'b>, ExcelError>,
@@ -496,6 +497,25 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         let _ = handle
             .cached_value
             .set(MemoizedValue::from_fixed_result(value));
+        handle
+    }
+
+    /// A handle for the same argument expression with its scalar value
+    /// pre-memoized (not overridden): `value()` reuses `value` without
+    /// re-evaluating the expression, while reference- and range-based
+    /// accessors still resolve the written expression. Used for non-lifted
+    /// arguments inside elementwise lifting.
+    pub(crate) fn with_cached_value(
+        &self,
+        value: Result<CalcValue<'b>, ExcelError>,
+    ) -> ArgumentHandle<'a, 'b> {
+        let handle = ArgumentHandle {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        };
+        let _ = handle.cached_value.set(MemoizedValue::from_result(value));
         handle
     }
 

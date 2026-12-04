@@ -180,14 +180,27 @@ fn tailed_active_dims(
         return None;
     }
     let (rows, cols) = target;
+    // Every operand with `dim > 1` must be uniform past `active`:
+    // - `dim == target`: uniform past `op.active_dims()`
+    // - `1 < dim < target`: uniformly past-the-end (`#N/A`) past `dim`, so
+    //   raising `active` to `dim` preserves the tail path for mixed shapes
+    //   like `ATAN2(A:A, B1:B100)`.
     let active_rows = if rows <= 1 {
         rows
     } else {
         operands
             .iter()
             .flatten()
-            .filter(|op| op.dims().0 > 1)
-            .map(|op| op.active_dims().0)
+            .filter_map(|op| {
+                let (or, _) = op.dims();
+                if or <= 1 {
+                    None
+                } else if or < rows {
+                    Some(or)
+                } else {
+                    Some(op.active_dims().0)
+                }
+            })
             .max()
             .unwrap_or(1)
             .min(rows)
@@ -198,8 +211,16 @@ fn tailed_active_dims(
         operands
             .iter()
             .flatten()
-            .filter(|op| op.dims().1 > 1)
-            .map(|op| op.active_dims().1)
+            .filter_map(|op| {
+                let (_, oc) = op.dims();
+                if oc <= 1 {
+                    None
+                } else if oc < cols {
+                    Some(oc)
+                } else {
+                    Some(op.active_dims().1)
+                }
+            })
             .max()
             .unwrap_or(1)
             .min(cols)
@@ -207,17 +228,7 @@ fn tailed_active_dims(
     if active_rows >= rows && active_cols >= cols {
         return None;
     }
-    // Uniformity precondition: an operand with `dim > 1` must either span the
-    // full target axis (`dim == target`) or already be past its extent across
-    // the entire tail (`dim <= active`). Otherwise the tail would transition
-    // from an operand value to `#N/A` part-way through.
-    let uniform = operands.iter().flatten().all(|op| {
-        let (or, oc) = op.dims();
-        let row_ok = or <= 1 || or == rows || or <= active_rows;
-        let col_ok = oc <= 1 || oc == cols || oc <= active_cols;
-        row_ok && col_ok
-    });
-    uniform.then_some((active_rows, active_cols))
+    Some((active_rows, active_cols))
 }
 
 /// Evaluate `function` once per element when a scalar parameter holds more
@@ -302,19 +313,19 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
                 poll.tick_and_poll()?;
                 handles.clear();
                 for ((arg, op), value) in args.iter().zip(&operands).zip(&fixed) {
-                    let value = match (op, value) {
+                    let handle = match (op, value) {
                         (Some(op), _) => match op.at_tail_pos(pos, (rows, cols)) {
-                            Some(element) => Ok(CalcValue::Scalar(element)),
+                            Some(element) => arg.with_fixed_value(Ok(CalcValue::Scalar(element))),
                             None => {
                                 return Ok(LiteralValue::Error(ExcelError::new(
                                     ExcelErrorKind::Na,
                                 )));
                             }
                         },
-                        (None, Some(value)) => value.clone(),
+                        (None, Some(value)) => arg.with_cached_value(value.clone()),
                         (None, None) => unreachable!("every argument is lifted or fixed"),
                     };
-                    handles.push(arg.with_fixed_value(value));
+                    handles.push(handle);
                 }
                 match function.dispatch(&handles, ctx) {
                     Ok(value) => Ok(first_value(value)),
@@ -344,18 +355,18 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
             handles.clear();
             let mut missing = false;
             for ((arg, op), value) in args.iter().zip(&operands).zip(&fixed) {
-                let value = match (op, value) {
+                let handle = match (op, value) {
                     (Some(op), _) => match op.at(r, c) {
-                        Some(element) => Ok(CalcValue::Scalar(element)),
+                        Some(element) => arg.with_fixed_value(Ok(CalcValue::Scalar(element))),
                         None => {
                             missing = true;
                             break;
                         }
                     },
-                    (None, Some(value)) => value.clone(),
+                    (None, Some(value)) => arg.with_cached_value(value.clone()),
                     (None, None) => unreachable!("every argument is lifted or fixed"),
                 };
-                handles.push(arg.with_fixed_value(value));
+                handles.push(handle);
             }
             if missing {
                 row.push(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)));
