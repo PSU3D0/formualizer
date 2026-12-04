@@ -585,6 +585,13 @@ impl<'a> PreparedLookupMatcher<'a> {
             return is_numeric_exact_value(candidate)
                 && cmp_for_lookup(self.needle, candidate, self.date_system) == Some(0);
         }
+        // A logical value finds only a logical value: TRUE is not the number
+        // 1 or the text "1". The lookup index keys logical values on their
+        // own, so the lenient comparison below made a scan and an indexed
+        // lookup of the same column disagree.
+        if let LiteralValue::Boolean(needle) = self.needle {
+            return matches!(candidate, LiteralValue::Boolean(found) if found == needle);
+        }
         match (&self.text, candidate) {
             (
                 Some(PreparedTextMatcher::Exact { folded_needle }),

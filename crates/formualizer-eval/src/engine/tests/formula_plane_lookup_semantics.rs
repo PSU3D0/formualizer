@@ -1832,6 +1832,63 @@ fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
     }
 }
 
+/// A logical value finds only a logical value in an exact lookup, whether
+/// the column is scanned or read through its index: the scan used to take
+/// the number 1 (or the text "1") for TRUE, so the first lookups of a column
+/// and the later ones disagreed.
+#[test]
+fn exact_logical_lookups_do_not_change_when_the_lookup_index_warms() {
+    let run = |max_bytes: usize| {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            family_execution: false,
+            enable_parallel: false,
+            ..EvalConfig::default()
+        });
+        for row in 1..=70 {
+            number(&mut engine, "Sheet1", row, 1, f64::from(row % 2));
+            number(&mut engine, "Sheet1", row, 2, f64::from(row) * 10.0);
+        }
+        text(&mut engine, "Sheet1", 3, 1, "1");
+        text(&mut engine, "Sheet1", 4, 1, "0");
+        value(&mut engine, "Sheet1", 30, 1, LiteralValue::Boolean(true));
+        value(&mut engine, "Sheet1", 31, 1, LiteralValue::Boolean(false));
+        let formulas = [
+            "=MATCH(TRUE,$A$1:$A$70,0)",
+            "=MATCH(FALSE,$A$1:$A$70,0)",
+            "=VLOOKUP(TRUE,$A$1:$B$70,2,FALSE)",
+            "=XMATCH(FALSE,$A$1:$A$70,0,-1)",
+            "=MATCH(1,$A$1:$A$70,0)",
+            "=MATCH(\"1\",$A$1:$A$70,0)",
+            "=MATCH(TRUE,{1,\"1\",TRUE},0)",
+        ];
+        for row in 1..=8 {
+            for (col, text) in formulas.iter().enumerate() {
+                formula(&mut engine, "Sheet1", row, 4 + col as u32, text);
+            }
+        }
+        engine.evaluate_all().unwrap();
+        let values: Vec<Vec<_>> = (1..=8)
+            .map(|row| {
+                (0..formulas.len() as u32)
+                    .map(|col| engine.get_cell_value("Sheet1", row, 4 + col))
+                    .collect()
+            })
+            .collect();
+        (values, engine.last_lookup_index_cache_report())
+    };
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let expected = vec![n(30.0), n(31.0), n(300.0), n(31.0), n(1.0), n(3.0), n(3.0)];
+    let (uncached, report) = run(0);
+    assert_eq!(report.builds, 0, "{report:?}");
+    for (row, values) in uncached.iter().enumerate() {
+        assert_eq!(values, &expected, "uncached, row {}", row + 1);
+    }
+    let (warmed, report) = run(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert!(report.builds > 0 && report.hits > 0, "{report:?}");
+    assert_eq!(warmed, uncached, "warmed");
+}
+
 #[test]
 fn lookup_cache_cross_sheet_entries_are_isolated() {
     let mut engine = engine_with_config(EvalConfig::default());

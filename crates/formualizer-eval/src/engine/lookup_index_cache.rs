@@ -1438,6 +1438,8 @@ mod tests {
             LiteralValue::Number(0.0),
             LiteralValue::Int(1),
             LiteralValue::Empty,
+            LiteralValue::Boolean(true),
+            LiteralValue::Boolean(false),
         ]);
         for needle in &needles {
             let matcher = PreparedLookupMatcher::new(needle, false, DateSystem::Excel1900);
