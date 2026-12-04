@@ -269,11 +269,11 @@
   },
   "docs-site/content/docs/reference/functions/datetime/edate.mdx": {
     "date": "2026-12-04",
-    "sha256": "225652bdca4d270c7a49dd82471181b7582f9819d205ac901410da633caea518"
+    "sha256": "5676171c18c649c4a286f9cb5d39414a90646b707c166b4fca5fdf6c3be17980"
   },
   "docs-site/content/docs/reference/functions/datetime/eomonth.mdx": {
     "date": "2026-12-04",
-    "sha256": "d457714e9d03fd1204ccdbba1b2c001ae212e8050d9dcabcb8abca72e7963d78"
+    "sha256": "585c24385196bcbced303c507cdcf1239f9b577ac5a03063fb065aa0cfd61e7c"
   },
   "docs-site/content/docs/reference/functions/datetime/hour.mdx": {
     "date": "2026-12-04",
