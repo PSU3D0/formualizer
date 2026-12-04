@@ -380,30 +380,59 @@ pub struct ArgumentHandle<'a, 'b> {
     /// Handles are per-call/per-evaluation; value_with_env deliberately bypasses
     /// this memo because its local environment may change.
     /// Scalar results/errors are hot; AST/reference/resolution caches stay cold.
-    cached_value: std::cell::OnceCell<Result<MemoizedValue<'b>, ExcelError>>,
+    cached_value: std::cell::OnceCell<MemoizedValue<'b>>,
 }
 
 /// Keep the common scalar memo inline without paying for RangeView in every handle.
+/// Fixed variants mark handles created by [`ArgumentHandle::with_fixed_value`] so
+/// resolution/range accessors honor the fixed value without re-evaluating `expr`
+/// or allocating `ArgumentCaches` on the scalar hot path.
 enum MemoizedValue<'b> {
     Scalar(LiteralValue, Option<crate::format::FormatId>),
     Other(Box<CalcValue<'b>>),
+    Err(ExcelError),
+    FixedScalar(LiteralValue, Option<crate::format::FormatId>),
+    FixedOther(Box<CalcValue<'b>>),
+    FixedErr(ExcelError),
 }
 
 impl<'b> MemoizedValue<'b> {
-    fn new(value: CalcValue<'b>) -> Self {
-        match value {
-            CalcValue::Scalar(value) => Self::Scalar(value, None),
-            CalcValue::AnnotatedScalar(value, format) => Self::Scalar(value, Some(format)),
-            other => Self::Other(Box::new(other)),
+    fn from_result(result: Result<CalcValue<'b>, ExcelError>) -> Self {
+        match result {
+            Ok(CalcValue::Scalar(value)) => Self::Scalar(value, None),
+            Ok(CalcValue::AnnotatedScalar(value, format)) => Self::Scalar(value, Some(format)),
+            Ok(other) => Self::Other(Box::new(other)),
+            Err(error) => Self::Err(error),
         }
     }
 
-    fn value(&self) -> CalcValue<'b> {
-        match self {
-            Self::Scalar(value, None) => CalcValue::Scalar(value.clone()),
-            Self::Scalar(value, Some(format)) => CalcValue::AnnotatedScalar(value.clone(), *format),
-            Self::Other(value) => (**value).clone(),
+    fn from_fixed_result(result: Result<CalcValue<'b>, ExcelError>) -> Self {
+        match result {
+            Ok(CalcValue::Scalar(value)) => Self::FixedScalar(value, None),
+            Ok(CalcValue::AnnotatedScalar(value, format)) => Self::FixedScalar(value, Some(format)),
+            Ok(other) => Self::FixedOther(Box::new(other)),
+            Err(error) => Self::FixedErr(error),
         }
+    }
+
+    fn to_result(&self) -> Result<CalcValue<'b>, ExcelError> {
+        match self {
+            Self::Scalar(value, None) | Self::FixedScalar(value, None) => {
+                Ok(CalcValue::Scalar(value.clone()))
+            }
+            Self::Scalar(value, Some(format)) | Self::FixedScalar(value, Some(format)) => {
+                Ok(CalcValue::AnnotatedScalar(value.clone(), *format))
+            }
+            Self::Other(value) | Self::FixedOther(value) => Ok((**value).clone()),
+            Self::Err(error) | Self::FixedErr(error) => Err(error.clone()),
+        }
+    }
+
+    fn is_fixed(&self) -> bool {
+        matches!(
+            self,
+            Self::FixedScalar(_, _) | Self::FixedOther(_) | Self::FixedErr(_)
+        )
     }
 }
 
@@ -451,7 +480,10 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
 
     /// A handle for the same argument expression whose value is fixed to
     /// `value`: one element of an argument an elementwise call is lifted over.
-    /// Reference-aware accessors still see the written expression.
+    /// Value- and range-based accessors observe `value` rather than
+    /// re-evaluating the written expression; explicit expression/reference
+    /// accessors (`as_reference`, `value_with_env`, `implicit_intersection`,
+    /// `inline_array_literal`) still inspect the written expression.
     pub(crate) fn with_fixed_value(
         &self,
         value: Result<CalcValue<'b>, ExcelError>,
@@ -462,8 +494,34 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             caches: std::cell::OnceCell::new(),
             cached_value: std::cell::OnceCell::new(),
         };
-        let _ = handle.cached_value.set(value.map(MemoizedValue::new));
+        let _ = handle
+            .cached_value
+            .set(MemoizedValue::from_fixed_result(value));
         handle
+    }
+
+    /// A handle for the same argument expression with its scalar value
+    /// pre-memoized (not overridden): `value()` reuses `value` without
+    /// re-evaluating the expression, while reference- and range-based
+    /// accessors still resolve the written expression. Used for non-lifted
+    /// arguments inside elementwise lifting.
+    pub(crate) fn with_cached_value(
+        &self,
+        value: Result<CalcValue<'b>, ExcelError>,
+    ) -> ArgumentHandle<'a, 'b> {
+        let handle = ArgumentHandle {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        };
+        let _ = handle.cached_value.set(MemoizedValue::from_result(value));
+        handle
+    }
+
+    #[inline]
+    fn is_fixed_value(&self) -> bool {
+        self.cached_value.get().is_some_and(MemoizedValue::is_fixed)
     }
 
     pub(crate) fn duplicate(&self) -> Self {
@@ -902,10 +960,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub fn value(&self) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let result = self
             .cached_value
-            .get_or_init(|| self.compute_value().map(MemoizedValue::new))
-            .as_ref()
-            .map(MemoizedValue::value)
-            .map_err(Clone::clone);
+            .get_or_init(|| MemoizedValue::from_result(self.compute_value()))
+            .to_result();
         if let Some(collector) = self.interp.diagnostics {
             collector.input(&result);
         }
@@ -1464,13 +1520,18 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub(crate) fn resolve_reference_or_value(
         &self,
     ) -> Result<crate::function::FunctionResolution<'b>, ExcelError> {
+        if self.is_fixed_value() {
+            return self.value().map(crate::function::FunctionResolution::Value);
+        }
         let resolved = self
             .caches()
             .cached_reference_or_value
             .get_or_init(|| self.compute_reference_or_value())
             .clone();
         if let Ok(crate::function::FunctionResolution::Value(value)) = &resolved {
-            let _ = self.cached_value.set(Ok(MemoizedValue::new(value.clone())));
+            let _ = self
+                .cached_value
+                .set(MemoizedValue::from_result(Ok(value.clone())));
         }
         resolved
     }
@@ -1526,7 +1587,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     fn compute_resolved_argument(&self) -> Result<ResolvedArgument<'b>, ExcelError> {
-        if let ArgumentExpr::Arena { id, data_store, .. } = &self.expr
+        if !self.is_fixed_value()
+            && let ArgumentExpr::Arena { id, data_store, .. } = &self.expr
             && let Some(result) = self.interp.resolve_arena_argument_range(*id, data_store)
         {
             return match result {
@@ -1566,7 +1628,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             CalcValue::Range(view) => Ok(ResolvedArgument::Range(
                 self.with_context_cancel_token(view),
             )),
-            CalcValue::Scalar(LiteralValue::Array(rows)) => {
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
                 let view = RangeView::try_from_owned_rows(
                     rows,
                     self.interp.context.date_system(),
@@ -1594,6 +1657,20 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub fn range(&self) -> Result<Box<dyn Range>, ExcelError> {
         if let Some(collector) = self.interp.diagnostics {
             collector.ambiguous_input();
+        }
+        if self.is_fixed_value() {
+            let view = self.range_view()?;
+            let (rows, cols) = view.dims();
+            self.check_materialized_cells(rows, cols)?;
+            let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
+            view.for_each_row(&mut |row| {
+                let row_data: Vec<LiteralValue> = (0..cols)
+                    .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
+                    .collect();
+                out.push(row_data);
+                Ok(())
+            })?;
+            return Ok(Box::new(InMemoryRange::new(out)));
         }
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
@@ -1863,6 +1940,10 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     Ok(Box::new(std::iter::once(value.into_literal())))
                 }
             }
+        }
+
+        if self.is_fixed_value() {
+            return resolved_values(self);
         }
 
         match &self.expr {
