@@ -2,7 +2,7 @@
 
 use super::{
     super::utils::{ARG_ANY_ONE, coerce_num},
-    scalar_text_value,
+    delimiter_texts, delimiters_value, first_element, scalar_text_value, value_text,
 };
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
@@ -15,24 +15,14 @@ const MAX_FORMAT_DECIMALS: i32 = 127;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
+        CalcValue::Scalar(LiteralValue::Array(rows))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => first_element(rows),
         CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
         CalcValue::Range(rv) => rv.get_cell(0, 0),
         CalcValue::Callable(_) => LiteralValue::Error(
             ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
         ),
     })
-}
-
-/// Coerce a LiteralValue to text
-fn coerce_text(v: &LiteralValue) -> String {
-    match v {
-        LiteralValue::Text(s) => s.clone(),
-        LiteralValue::Empty => String::new(),
-        LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
-        other => other.to_string(),
-    }
 }
 
 // ============================================================================
@@ -101,7 +91,7 @@ impl Function for CleanFn {
         let v = scalar_text_value(&args[0])?;
         let text = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
+            other => value_text(&other),
         };
 
         // Remove non-printable characters (ASCII 0-31)
@@ -263,7 +253,7 @@ impl Function for UnicodeFn {
         let v = scalar_text_value(&args[0])?;
         let text = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
+            other => value_text(&other),
         };
 
         if text.is_empty() {
@@ -290,19 +280,63 @@ fn arg_text_delimiter() -> Vec<ArgSchema> {
         .collect()
 }
 
-fn eval_text_delimiter<'b>(
-    args: &[ArgumentHandle<'_, 'b>],
+/// TEXTBEFORE and TEXTAFTER parameters with the delimiter marked as taking
+/// an array: a lifted call is lifted over every other argument.
+static TEXT_DELIMITER_LIFT: std::sync::LazyLock<Vec<ArgSchema>> = std::sync::LazyLock::new(|| {
+    let mut schema = arg_text_delimiter();
+    schema[1].shape = ShapeKind::Range;
+    schema
+});
+
+/// The arguments whose several cells lift a call: the fallback is left out,
+/// so that a call that is not lifted evaluates it only when it is needed.
+static TEXT_DELIMITER_LIFT_TRIGGER: std::sync::LazyLock<Vec<ArgSchema>> =
+    std::sync::LazyLock::new(|| {
+        let mut schema = TEXT_DELIMITER_LIFT.clone();
+        schema[5].shape = ShapeKind::Range;
+        schema
+    });
+
+fn eval_text_delimiter<'a, 'b, F: Function + ?Sized>(
+    function: &F,
+    args: &[ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
     before: bool,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if !(2..=6).contains(&args.len()) {
         return Err(ExcelError::new_value());
     }
-    let text_arg = |index| match scalar_text_value(&args[index])? {
-        LiteralValue::Error(error) => Err(error),
-        value => Ok(coerce_text(&value)),
+    // A text, instance or mode argument of several cells evaluates once per
+    // element (with the fallback's element, when it has several cells too).
+    // The delimiters are read once for all of them.
+    if crate::lift::has_multi_cell_scalar_argument(args, &TEXT_DELIMITER_LIFT_TRIGGER)
+        && let Ok(delimiters) = delimiter_texts(&args[1])
+    {
+        let lifted: Vec<ArgumentHandle<'a, 'b>> = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| match index {
+                1 => arg.with_fixed_value(Ok(delimiters_value(&delimiters))),
+                5 => arg.duplicate(),
+                _ => arg.with_fixed_value(arg.value()),
+            })
+            .collect();
+        if let Some(result) = crate::lift::lift_scalar_arguments(
+            function,
+            function.caps(),
+            &lifted,
+            &TEXT_DELIMITER_LIFT,
+            ctx,
+        ) {
+            return result;
+        }
+    }
+
+    let text = match scalar_text_value(&args[0])? {
+        LiteralValue::Error(error) => return Err(error),
+        value => value_text(&value),
     };
-    let text = text_arg(0)?;
-    let delimiter = text_arg(1)?;
+    let delimiters = delimiter_texts(&args[1])?;
     let optional_number =
         |index: usize, default| match args.get(index).filter(|arg| !arg.is_omitted()) {
             Some(arg) => coerce_num(&scalar_like_value(arg)?),
@@ -324,21 +358,39 @@ fn eval_text_delimiter<'b>(
             (text.len(), text.len())
         }
     });
-    let position = if delimiter.is_empty() {
-        let start = if from_end { text.len() } else { 0 };
-        (nth == 0).then_some((start, start))
-    } else if match_mode == 0.0 {
-        let matches = text
-            .match_indices(&delimiter)
-            .map(|(start, matched)| (start, start + matched.len()));
-        nth_delimiter(matches, from_end, nth, edge)
-    } else {
-        let regex = regex::RegexBuilder::new(&regex::escape(&delimiter))
-            .case_insensitive(true)
-            .build()
-            .map_err(|_| ExcelError::new_value())?;
-        let matches = regex.find_iter(&text).map(|m| (m.start(), m.end()));
-        nth_delimiter(matches, from_end, nth, edge)
+    let position = match delimiters.as_slice() {
+        // No delimiter (or only empty ones) matches at the edge of the text.
+        [] => {
+            let start = if from_end { text.len() } else { 0 };
+            (nth == 0).then_some((start, start))
+        }
+        [delimiter] if match_mode == 0.0 => {
+            let matches = text
+                .match_indices(delimiter.as_str())
+                .map(|(start, matched)| (start, start + matched.len()));
+            nth_delimiter(matches, from_end, nth, edge)
+        }
+        delimiters if match_mode == 0.0 => nth_delimiter(
+            any_delimiter_matches(&text, delimiters),
+            from_end,
+            nth,
+            edge,
+        ),
+        delimiters => {
+            // The first delimiter that matches at the leftmost position wins,
+            // as in the case-sensitive scan.
+            let pattern = delimiters
+                .iter()
+                .map(|delimiter| regex::escape(delimiter))
+                .collect::<Vec<_>>()
+                .join("|");
+            let regex = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| ExcelError::new_value())?;
+            let matches = regex.find_iter(&text).map(|m| (m.start(), m.end()));
+            nth_delimiter(matches, from_end, nth, edge)
+        }
     };
 
     match position {
@@ -350,6 +402,31 @@ fn eval_text_delimiter<'b>(
             None => Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new_na()))),
         },
     }
+}
+
+/// Non-overlapping matches of any of `delimiters` (all non-empty), from the
+/// left: at each position the first delimiter in the list that matches.
+fn any_delimiter_matches<'t>(
+    text: &'t str,
+    delimiters: &'t [String],
+) -> impl Iterator<Item = (usize, usize)> + 't {
+    let bytes = text.as_bytes();
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        while position < bytes.len() {
+            let start = position;
+            // A UTF-8 delimiter can only match where a character starts.
+            if let Some(delimiter) = delimiters
+                .iter()
+                .find(|delimiter| bytes[start..].starts_with(delimiter.as_bytes()))
+            {
+                position = start + delimiter.len();
+                return Some((start, position));
+            }
+            position += 1;
+        }
+        None
+    })
 }
 
 fn nth_delimiter(
@@ -375,6 +452,8 @@ pub struct TextBeforeFn;
 /// - `instance_num` defaults to `1`; negative instances search from the end.
 /// - `instance_num=0` returns `#VALUE!`.
 /// - Set `match_end` to 1 to count the edge of the text as a delimiter.
+/// - The delimiter may be a range or array; any of its non-empty values matches.
+/// - A range or array of texts, instances or modes returns one result per element.
 /// - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 ///
 /// # Examples
@@ -426,9 +505,9 @@ impl Function for TextBeforeFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        eval_text_delimiter(args, true)
+        eval_text_delimiter(self, args, ctx, true)
     }
 }
 
@@ -445,6 +524,8 @@ pub struct TextAfterFn;
 /// - `instance_num` defaults to `1`; negative instances search from the end.
 /// - `instance_num=0` returns `#VALUE!`.
 /// - Set `match_end` to 1 to count the edge of the text as a delimiter.
+/// - The delimiter may be a range or array; any of its non-empty values matches.
+/// - A range or array of texts, instances or modes returns one result per element.
 /// - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 ///
 /// # Examples
@@ -496,9 +577,9 @@ impl Function for TextAfterFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        eval_text_delimiter(args, false)
+        eval_text_delimiter(self, args, ctx, false)
     }
 }
 
