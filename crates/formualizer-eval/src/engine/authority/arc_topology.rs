@@ -17,6 +17,20 @@ pub(crate) enum TopologyError {
     Graph(GraphError),
     /// A realized pair witness could not produce a displacement box.
     InvalidWitness,
+    /// The caller's checkpoint stopped planning (cancellation, deadline).
+    Runtime(ExcelError),
+}
+impl TopologyError {
+    /// The checkpoint error that stopped planning, from any stage.
+    pub fn runtime(&self) -> Option<&ExcelError> {
+        match self {
+            Self::Runtime(e)
+            | Self::Sweep(SweepError::Runtime(e))
+            | Self::Emit(EmitError::Runtime(e))
+            | Self::Graph(GraphError::Runtime(e)) => Some(e),
+            _ => None,
+        }
+    }
 }
 impl From<AuthorityError> for TopologyError {
     fn from(e: AuthorityError) -> Self {

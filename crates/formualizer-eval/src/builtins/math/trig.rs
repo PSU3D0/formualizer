@@ -1,6 +1,6 @@
 use super::super::utils::{
-    ARG_ANY_ONE, ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_TWO, EPSILON_NEAR_ZERO,
-    binary_numeric_elementwise, unary_numeric_arg, unary_numeric_elementwise,
+    ARG_ANY_ONE, ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_TWO, EPSILON_NEAR_ZERO, binary_numeric_args,
+    unary_numeric_arg,
 };
 use crate::args::ArgSchema;
 use crate::function::Function;
@@ -67,9 +67,12 @@ impl Function for SinFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        ctx: &dyn FunctionContext<'b>,
+        _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        unary_numeric_elementwise(args, ctx, |x| Ok(LiteralValue::Number(x.sin())))
+        let x = unary_numeric_arg(args)?;
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            x.sin(),
+        )))
     }
 }
 
@@ -202,9 +205,12 @@ impl Function for CosFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        ctx: &dyn FunctionContext<'b>,
+        _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        unary_numeric_elementwise(args, ctx, |x| Ok(LiteralValue::Number(x.cos())))
+        let x = unary_numeric_arg(args)?;
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            x.cos(),
+        )))
     }
 }
 
@@ -298,9 +304,12 @@ impl Function for TanFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        ctx: &dyn FunctionContext<'b>,
+        _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        unary_numeric_elementwise(args, ctx, |x| Ok(LiteralValue::Number(x.tan())))
+        let x = unary_numeric_arg(args)?;
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            x.tan(),
+        )))
     }
 }
 
@@ -732,20 +741,16 @@ impl Function for Atan2Fn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        ctx: &dyn FunctionContext<'b>,
+        _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Excel: ATAN2(x_num, y_num)
-        binary_numeric_elementwise(args, ctx, |x, y| {
-            if x == 0.0 && y == 0.0 {
-                Ok(LiteralValue::Error(ExcelError::from_error_string(
-                    "#DIV/0!",
-                )))
-            } else {
-                Ok(LiteralValue::Number(
-                    if y == 0.0 { 0.0_f64 } else { y }.atan2(x),
-                ))
-            }
-        })
+        let (x, y) = binary_numeric_args(args)?;
+        let out = if x == 0.0 && y == 0.0 {
+            LiteralValue::Error(ExcelError::from_error_string("#DIV/0!"))
+        } else {
+            LiteralValue::Number(if y == 0.0 { 0.0_f64 } else { y }.atan2(x))
+        };
+        Ok(crate::traits::CalcValue::Scalar(out))
     }
 }
 

@@ -498,6 +498,8 @@ pub struct Interpreter<'a> {
     depth_limited: bool,
     disable_ast_planner: bool,
     parameter_bindings: Option<InterpreterParameterBindings<'a>>,
+    /// The stop check of the callables this interpreter invokes.
+    call_checkpoint: crate::engine::cancel::CallCheckpoint,
 }
 
 /// Most operator and call levels a cell's evaluation may have open once it is
@@ -722,6 +724,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: false,
             disable_ast_planner: false,
             parameter_bindings: None,
+            call_checkpoint: Default::default(),
         }
     }
 
@@ -748,6 +751,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: false,
             disable_ast_planner: false,
             parameter_bindings: None,
+            call_checkpoint: Default::default(),
         }
     }
 
@@ -884,6 +888,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: self.depth_limited,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
+            call_checkpoint: Default::default(),
         }
     }
 
@@ -906,6 +911,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: true,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
+            call_checkpoint: Default::default(),
         }
     }
 
@@ -931,6 +937,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: self.depth_limited,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: Some(bindings),
+            call_checkpoint: Default::default(),
         }
     }
 
@@ -1782,6 +1789,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: self.depth_limited,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
+            call_checkpoint: Default::default(),
         };
         offset.evaluate_ast(node)
     }
@@ -1846,6 +1854,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: self.depth_limited,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
+            call_checkpoint: Default::default(),
         };
         offset.evaluate_arena_ast_root(node_id, data_store, sheet_registry)
     }
@@ -1876,6 +1885,7 @@ impl<'a> Interpreter<'a> {
             depth_limited: self.depth_limited,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
+            call_checkpoint: Default::default(),
         };
         offset.evaluate_arena_ast(node_id, data_store, sheet_registry)
     }
@@ -2111,10 +2121,21 @@ impl<'a> Interpreter<'a> {
 
         // An operand with no rows or columns (an open range whose used rows
         // end before it starts) has no value at any position: it pads to
-        // `#N/A`, as it does between two arrays that have no tail.
+        // `#N/A`, as it does between two arrays that have no tail. A single
+        // value (a cell, or a one-cell range) still broadcasts over it and
+        // reads it as a blank, as it does when written as a cell reference.
         let has_no_cells = |(rows, cols): (usize, usize)| rows == 0 || cols == 0;
+        let single = |op: &crate::engine::range_view::TailedOperand<'_>| {
+            matches!(op, crate::engine::range_view::TailedOperand::Scalar(_))
+        };
         let target = match broadcast_shape(&[left_op.dims(), right_op.dims()]) {
-            Ok(s) if !has_no_cells(left_op.dims()) && !has_no_cells(right_op.dims()) => s,
+            Ok(s)
+                if single(&left_op)
+                    || single(&right_op)
+                    || (!has_no_cells(left_op.dims()) && !has_no_cells(right_op.dims())) =>
+            {
+                s
+            }
             _ => return self.padded_binary(op, &left_op, &right_op, snap_to_zero),
         };
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
@@ -3397,7 +3418,8 @@ impl<'a> Interpreter<'a> {
     /// (`MAP`, `BYROW`, `REDUCE`, ...) and however a callable recurses.
     #[inline]
     fn callable_checkpoint(&self) -> Result<(), ExcelError> {
-        crate::engine::cancel::checkpoint(self.context.cancellation_token().as_ref(), 1)
+        self.call_checkpoint
+            .check(|| self.context.cancellation_token())
     }
 
     fn eval_function(&self, name: &str, args: &[ASTNode]) -> Result<LiteralValue, ExcelError> {

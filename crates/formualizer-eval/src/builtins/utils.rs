@@ -63,18 +63,6 @@ pub fn binary_numeric_args<'a, 'b>(
     Ok((a_num, b_num))
 }
 
-fn calc_from_literal<'b>(
-    v: LiteralValue,
-    date_system: crate::engine::DateSystem,
-) -> crate::traits::CalcValue<'b> {
-    match v {
-        LiteralValue::Array(rows) => crate::traits::CalcValue::Range(
-            crate::engine::range_view::RangeView::from_owned_rows(rows, date_system),
-        ),
-        other => crate::traits::CalcValue::Scalar(other),
-    }
-}
-
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
  * Builtins that materialize a whole array result as `Vec<Vec<LiteralValue>>`
@@ -246,6 +234,8 @@ pub(crate) struct WorkPoll {
     token: Option<crate::engine::CancelToken>,
     pending: u64,
     polled: bool,
+    /// Units [`Self::tick_and_poll`] has not charged yet.
+    deferred: u64,
 }
 
 impl WorkPoll {
@@ -254,6 +244,7 @@ impl WorkPoll {
             token,
             pending: 0,
             polled: false,
+            deferred: 0,
         }
     }
 
@@ -275,10 +266,12 @@ impl WorkPoll {
 
     /// Records one step and polls now, whatever the stride: before a step of
     /// unbounded cost, such as one call of a function per array element.
+    /// Cancellation and the deadline are checked on every step; without a
+    /// work budget the units are charged in batches (see
+    /// [`checkpoint_deferred`](crate::engine::cancel::checkpoint_deferred)).
     #[inline]
     pub(crate) fn tick_and_poll(&mut self) -> Result<(), ExcelError> {
-        self.pending = self.pending.saturating_add(1);
-        self.poll()
+        crate::engine::cancel::checkpoint_deferred(self.token.as_ref(), &mut self.deferred)
     }
 
     #[inline]
@@ -286,6 +279,12 @@ impl WorkPoll {
         self.polled = true;
         let units = std::mem::take(&mut self.pending);
         crate::engine::cancel::checkpoint(self.token.as_ref(), units)
+    }
+}
+
+impl Drop for WorkPoll {
+    fn drop(&mut self) {
+        crate::engine::cancel::flush_deferred_work(self.token.as_ref(), self.deferred);
     }
 }
 
@@ -317,281 +316,6 @@ impl<'b> Grid<'b> {
             Grid::Scalar(v) => v.clone(),
         }
     }
-}
-
-pub fn unary_numeric_elementwise<'a, 'b, F>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
-    ctx: &dyn crate::traits::FunctionContext<'b>,
-    mut f: F,
-) -> Result<crate::traits::CalcValue<'b>, ExcelError>
-where
-    F: FnMut(f64) -> Result<LiteralValue, ExcelError>,
-{
-    if args.len() != 1 {
-        return Err(ExcelError::new_value()
-            .with_message(format!("Expected 1 argument, got {}", args.len())));
-    }
-
-    let shape = if let Ok(rv) = args[0].range_view() {
-        rv.dims()
-    } else if let Ok(cv) = args[0].value() {
-        match cv.into_literal() {
-            LiteralValue::Array(arr) => (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0)),
-            _ => (1, 1),
-        }
-    } else {
-        (1, 1)
-    };
-
-    if shape != (1, 1) {
-        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
-            shape.0,
-            shape.1,
-            ctx.materialized_array_cells(),
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(shape.0);
-        if let Ok(view) = args[0].range_view() {
-            if view.has_uniform_tail() {
-                let locale = ctx.locale();
-                let mut eval_cell = |cell: LiteralValue| -> Result<LiteralValue, ExcelError> {
-                    let num_opt = match &cell {
-                        LiteralValue::Error(e) => return Err(e.clone()),
-                        other => {
-                            crate::coercion::to_number_lenient_with_locale(other, &locale).ok()
-                        }
-                    };
-                    match num_opt {
-                        Some(n) => f(n),
-                        None => Ok(LiteralValue::Error(
-                            ExcelError::new_value()
-                                .with_message("Element is not coercible to number"),
-                        )),
-                    }
-                };
-                let active = view.active_dims();
-                let out_view = crate::engine::range_view::build_tailed_range_view(
-                    shape,
-                    active,
-                    ctx.date_system(),
-                    ctx.cancellation_token(),
-                    ctx.materialized_array_cells(),
-                    ctx.materialized_array_text_bytes(),
-                    |pos| {
-                        let cell = match pos {
-                            crate::engine::range_view::TailPos::Core(r, c) => view.get_cell(r, c),
-                            crate::engine::range_view::TailPos::Right(r) => view.right_tail_cell(r),
-                            crate::engine::range_view::TailPos::Bottom(c) => {
-                                view.bottom_tail_cell(c)
-                            }
-                            crate::engine::range_view::TailPos::Corner => view.corner_tail_cell(),
-                        };
-                        eval_cell(cell)
-                    },
-                )?;
-                return Ok(crate::traits::CalcValue::Range(out_view));
-            }
-            view.for_each_row(&mut |row| {
-                let mut out_row: Vec<LiteralValue> = Vec::with_capacity(row.len());
-                for cell in row.iter() {
-                    let num_opt = match cell {
-                        LiteralValue::Error(e) => return Err(e.clone()),
-                        other => {
-                            crate::coercion::to_number_lenient_with_locale(other, &ctx.locale())
-                                .ok()
-                        }
-                    };
-                    match num_opt {
-                        Some(n) => out_row.push(f(n)?),
-                        None => out_row.push(LiteralValue::Error(
-                            ExcelError::new_value()
-                                .with_message("Element is not coercible to number"),
-                        )),
-                    }
-                }
-                out.push(out_row);
-                Ok(())
-            })?;
-        } else {
-            let v = args[0].value()?.into_literal();
-            let LiteralValue::Array(arr) = v else {
-                // Defensive: if shape says array but value isn't, treat as scalar.
-                let x = unary_numeric_arg(args)?;
-                return Ok(calc_from_literal(f(x)?, ctx.date_system()));
-            };
-
-            for row in arr {
-                let mut out_row: Vec<LiteralValue> = Vec::with_capacity(row.len());
-                for cell in row {
-                    let num_opt = match &cell {
-                        LiteralValue::Error(e) => return Err(e.clone()),
-                        other => {
-                            crate::coercion::to_number_lenient_with_locale(other, &ctx.locale())
-                                .ok()
-                        }
-                    };
-                    match num_opt {
-                        Some(n) => out_row.push(f(n)?),
-                        None => out_row.push(LiteralValue::Error(
-                            ExcelError::new_value()
-                                .with_message("Element is not coercible to number"),
-                        )),
-                    }
-                }
-                out.push(out_row);
-            }
-        }
-
-        return Ok(calc_from_literal(
-            LiteralValue::Array(out),
-            ctx.date_system(),
-        ));
-    }
-
-    let x = unary_numeric_arg(args)?;
-    Ok(calc_from_literal(f(x)?, ctx.date_system()))
-}
-
-pub fn binary_numeric_elementwise<'a, 'b, F>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
-    ctx: &dyn crate::traits::FunctionContext<'b>,
-    mut f: F,
-) -> Result<crate::traits::CalcValue<'b>, ExcelError>
-where
-    F: FnMut(f64, f64) -> Result<LiteralValue, ExcelError>,
-{
-    if args.len() != 2 {
-        return Err(ExcelError::new_value()
-            .with_message(format!("Expected 2 arguments, got {}", args.len())));
-    }
-
-    use crate::broadcast::{broadcast_shape, project_index};
-
-    fn to_grid<'a, 'b>(ah: &crate::traits::ArgumentHandle<'a, 'b>) -> Result<Grid<'b>, ExcelError> {
-        if let Ok(rv) = ah.range_view() {
-            return Ok(Grid::Range(rv));
-        }
-        let v = ah.value()?.into_literal();
-        Ok(match v {
-            LiteralValue::Array(arr) => Grid::Array(arr),
-            other => Grid::Scalar(other),
-        })
-    }
-
-    let g0 = to_grid(&args[0])?;
-    let g1 = to_grid(&args[1])?;
-    let s0 = g0.shape();
-    let s1 = g1.shape();
-    let target = broadcast_shape(&[s0, s1])?;
-
-    if target != (1, 1) {
-        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
-            target.0,
-            target.1,
-            ctx.materialized_array_cells(),
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-        }
-        let has_tail = matches!(&g0, Grid::Range(rv) if rv.has_uniform_tail())
-            || matches!(&g1, Grid::Range(rv) if rv.has_uniform_tail());
-        if has_tail {
-            let op0 = match g0 {
-                Grid::Range(rv) => crate::engine::range_view::TailedOperand::Range(rv),
-                Grid::Array(arr) => crate::engine::range_view::TailedOperand::Array(arr),
-                Grid::Scalar(v) => crate::engine::range_view::TailedOperand::Scalar(v),
-            };
-            let op1 = match g1 {
-                Grid::Range(rv) => crate::engine::range_view::TailedOperand::Range(rv),
-                Grid::Array(arr) => crate::engine::range_view::TailedOperand::Array(arr),
-                Grid::Scalar(v) => crate::engine::range_view::TailedOperand::Scalar(v),
-            };
-            let active = crate::engine::range_view::combined_active_dims(target, &[&op0, &op1]);
-            let locale = ctx.locale();
-            let mut eval_pair = |lv0: LiteralValue,
-                                 lv1: LiteralValue|
-             -> Result<LiteralValue, ExcelError> {
-                let n0 = match &lv0 {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    other => crate::coercion::to_number_lenient_with_locale(other, &locale).ok(),
-                };
-                let n1 = match &lv1 {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    other => crate::coercion::to_number_lenient_with_locale(other, &locale).ok(),
-                };
-                match (n0, n1) {
-                    (Some(a), Some(b)) => f(a, b),
-                    _ => Ok(LiteralValue::Error(
-                        ExcelError::new_value()
-                            .with_message("Elements are not coercible to numbers"),
-                    )),
-                }
-            };
-            let out_view = crate::engine::range_view::build_tailed_range_view(
-                target,
-                active,
-                ctx.date_system(),
-                ctx.cancellation_token(),
-                ctx.materialized_array_cells(),
-                ctx.materialized_array_text_bytes(),
-                |pos| match pos {
-                    crate::engine::range_view::TailPos::Core(r, c) => {
-                        eval_pair(op0.get_core(r, c), op1.get_core(r, c))
-                    }
-                    crate::engine::range_view::TailPos::Right(r) => {
-                        eval_pair(op0.get_right_tail(r), op1.get_right_tail(r))
-                    }
-                    crate::engine::range_view::TailPos::Bottom(c) => {
-                        eval_pair(op0.get_bottom_tail(c), op1.get_bottom_tail(c))
-                    }
-                    crate::engine::range_view::TailPos::Corner => {
-                        eval_pair(op0.get_corner_tail(), op1.get_corner_tail())
-                    }
-                },
-            )?;
-            return Ok(crate::traits::CalcValue::Range(out_view));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(target.0);
-        for r in 0..target.0 {
-            let mut out_row = Vec::with_capacity(target.1);
-            for c in 0..target.1 {
-                let (r0, c0) = project_index((r, c), s0);
-                let (r1, c1) = project_index((r, c), s1);
-                let lv0 = g0.get(r0, c0);
-                let lv1 = g1.get(r1, c1);
-
-                let n0 = match &lv0 {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    other => {
-                        crate::coercion::to_number_lenient_with_locale(other, &ctx.locale()).ok()
-                    }
-                };
-                let n1 = match &lv1 {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    other => {
-                        crate::coercion::to_number_lenient_with_locale(other, &ctx.locale()).ok()
-                    }
-                };
-
-                let out_cell = match (n0, n1) {
-                    (Some(a), Some(b)) => f(a, b)?,
-                    _ => LiteralValue::Error(
-                        ExcelError::new_value()
-                            .with_message("Elements are not coercible to numbers"),
-                    ),
-                };
-                out_row.push(out_cell);
-            }
-            out.push(out_row);
-        }
-        return Ok(calc_from_literal(
-            LiteralValue::Array(out),
-            ctx.date_system(),
-        ));
-    }
-
-    let (a, b) = binary_numeric_args(args)?;
-    Ok(calc_from_literal(f(a, b)?, ctx.date_system()))
 }
 
 /// Forward-looking: clamp numeric result to Excel-friendly finite values.

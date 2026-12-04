@@ -155,3 +155,32 @@ fn error_database_or_criteria_argument_propagates() {
         assert_eq!(error_kind(eval(&mut e, f)), Some(want), "{f}");
     }
 }
+
+#[test]
+fn criteria_labels_name_the_first_matching_database_column_ignoring_case() {
+    let mut e = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    build(&mut e);
+    // D1:D4: a second "Amt" column, 99 in every record.
+    set(&mut e, 1, 4, text("aMT"));
+    for row in 2..=4 {
+        set(&mut e, row, 4, LiteralValue::Number(99.0));
+    }
+    // F1:F2: AMT > 15 names column C, not D.
+    set(&mut e, 1, 6, text("AMT"));
+    set(&mut e, 2, 6, text(">15"));
+    // G1:H2: the same label twice, both conditions on column C.
+    set(&mut e, 1, 7, text("amt"));
+    set(&mut e, 1, 8, text("Amt"));
+    set(&mut e, 2, 7, text(">15"));
+    set(&mut e, 2, 8, text("<25"));
+    // I1:J2: an unknown label before a known one.
+    set(&mut e, 1, 9, text("Other"));
+    set(&mut e, 1, 10, text("flag"));
+    set(&mut e, 2, 10, text("No"));
+
+    let n = LiteralValue::Number;
+    assert_eq!(eval(&mut e, "=DSUM(A1:D4,3,F1:F2)"), n(50.0));
+    assert_eq!(eval(&mut e, "=DSUM(A1:D4,3,G1:H2)"), n(20.0));
+    assert_eq!(eval(&mut e, "=DSUM(A1:D4,3,I1:J2)"), n(40.0));
+    assert_eq!(eval(&mut e, "=DCOUNT(A1:D4,\"AMT\",F1:F2)"), n(2.0));
+}

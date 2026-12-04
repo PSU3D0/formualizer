@@ -204,6 +204,10 @@ impl<'t> Haystack<'t> {
     }
 }
 
+/// A delimiter match: `(start, end)` in the searched text and `(start, end)`
+/// in the original.
+type Match = ((usize, usize), (usize, usize));
+
 /// Split text using any of the delimiters, with optional case-insensitive
 /// matching. `delimiters` are already lowercased ([`fold_case`]) when it is.
 /// The earliest match wins, and of several at one position the first listed.
@@ -218,44 +222,41 @@ fn split_by_delimiters(
     }
 
     let haystack = Haystack::new(text, case_insensitive);
-    let searched = haystack.searched();
 
     let mut result = Vec::new();
     // Offsets in the searched text and in the original.
     let mut current = (0usize, 0usize);
     let mut ended_on_delimiter = false;
 
+    // Each delimiter's next whole-character match at or after the cursor, or
+    // `Some(None)` when there is none in the rest of the text. A delimiter is
+    // searched for again only once the cursor has passed its cached match, so
+    // each one scans the text about once whatever the order of the list.
+    let mut next: Vec<Option<Option<Match>>> = vec![None; delimiters.len()];
+
     while current.1 < text.len() {
         // (start, end) in the searched text; (start, end) in the original.
-        let mut earliest: Option<((usize, usize), (usize, usize))> = None;
+        let mut earliest: Option<Match> = None;
 
-        for delim in delimiters {
+        for (index, delim) in delimiters.iter().enumerate() {
+            poll.tick()?;
             if delim.is_empty() {
                 continue;
             }
-            // Only a match that starts before the best so far can replace it.
-            let limit = earliest.map_or(searched.len(), |((start, _), _)| {
-                searched.len().min(start + delim.len() - 1)
-            });
-            let mut from = current.0;
-            while from < limit {
-                poll.advance(((limit - from) / 16) as u64 + 1)?;
-                // `limit` may fall inside a character; search whole bytes.
-                let Some(found) = find_bytes(&searched.as_bytes()[from..limit], delim.as_bytes())
-                else {
-                    break;
-                };
-                let start = from + found;
-                let end = start + delim.len();
-                if let (Some(original_start), Some(original_end)) = (
-                    haystack.original_offset(start),
-                    haystack.original_offset(end),
-                ) {
-                    earliest = Some(((start, end), (original_start, original_end)));
-                    break;
+            let found = match next[index] {
+                Some(Some(found)) if found.0.0 >= current.0 => Some(found),
+                Some(None) => None,
+                _ => {
+                    let found = find_from(&haystack, current.0, delim, poll)?;
+                    next[index] = Some(found);
+                    found
                 }
-                // The match splits the lowercase form of one character.
-                from = start + 1;
+            };
+            // Of several matches at one position the first listed wins.
+            if let Some(found) = found
+                && earliest.is_none_or(|best| found.0.0 < best.0.0)
+            {
+                earliest = Some(found);
             }
         }
 
@@ -281,18 +282,35 @@ fn split_by_delimiters(
     Ok(result)
 }
 
-/// The first occurrence of `needle` (not empty) in `haystack`.
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let (&first, rest) = needle.split_first()?;
-    let mut from = 0;
-    while let Some(at) = haystack.get(from..)?.iter().position(|&byte| byte == first) {
+/// The first match of `delim` (not empty) at or after `from` in the searched
+/// text that starts and ends on a character of the original.
+fn find_from(
+    haystack: &Haystack<'_>,
+    mut from: usize,
+    delim: &str,
+    poll: &mut WorkPoll,
+) -> Result<Option<Match>, ExcelError> {
+    let searched = haystack.searched();
+    while from < searched.len() {
+        let found = searched[from..].find(delim);
+        let scanned = found.map_or(searched.len() - from, |at| at + delim.len());
+        poll.advance((scanned / 16) as u64 + 1)?;
+        let Some(at) = found else {
+            return Ok(None);
+        };
         let start = from + at;
-        if haystack.get(start + 1..start + needle.len())? == rest {
-            return Some(start);
+        let end = start + delim.len();
+        if let (Some(original_start), Some(original_end)) = (
+            haystack.original_offset(start),
+            haystack.original_offset(end),
+        ) {
+            return Ok(Some(((start, end), (original_start, original_end))));
         }
-        from = start + 1;
+        // The match splits the lowercase form of one character; resume at
+        // the next character of the searched text.
+        from = start + searched[start..].chars().next().map_or(1, char::len_utf8);
     }
-    None
+    Ok(None)
 }
 
 #[derive(Debug)]
@@ -878,6 +896,96 @@ mod tests {
 
     fn interp(wb: &TestWorkbook) -> crate::interpreter::Interpreter<'_> {
         wb.interpreter()
+    }
+
+    /// [`split_by_delimiters`] by brute force: at the first character of the
+    /// original from the cursor on where a delimiter matches whole characters
+    /// (case-folded in mode 1), the first delimiter listed that matches there.
+    fn split_by_brute_force(text: &str, delimiters: &[String], fold: bool) -> Vec<String> {
+        let folded = |s: &str| if fold { fold_case(s) } else { s.to_string() };
+        let bounds: Vec<usize> = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .collect();
+        let mut result = Vec::new();
+        let mut cursor = 0;
+        let mut ended_on_delimiter = false;
+        while cursor < text.len() {
+            let found = bounds.iter().filter(|&&s| s >= cursor).find_map(|&s| {
+                delimiters.iter().filter(|d| !d.is_empty()).find_map(|d| {
+                    bounds
+                        .iter()
+                        .find(|&&e| e > s && folded(&text[s..e]) == *d)
+                        .map(|&e| (s, e))
+                })
+            });
+            match found {
+                Some((start, end)) => {
+                    result.push(text[cursor..start].to_string());
+                    cursor = end;
+                    ended_on_delimiter = true;
+                }
+                None => {
+                    result.push(text[cursor..].to_string());
+                    ended_on_delimiter = false;
+                    break;
+                }
+            }
+        }
+        if ended_on_delimiter && cursor == text.len() {
+            result.push(String::new());
+        }
+        result
+    }
+
+    #[test]
+    fn split_by_delimiters_matches_brute_force() {
+        // Regression guard for the next-match cache (draft 40): passes before
+        // and after it. Every text of up to four characters, both modes.
+        let alphabet = [
+            "a", "A", "i", "\u{130}", "\u{212a}", "k", ",", "\u{df}", "\u{1e9e}", "\u{307}",
+        ];
+        let lists: &[&[&str]] = &[
+            &["a"],
+            &[","],
+            &["a", "aa"],
+            &["aa", "a"],
+            &["x", "a"],
+            &["xx", "aa", "x", "a"],
+            &["ka", ","],
+            &["ai", "ia", "i"],
+            &["i"],
+            &["i\u{307}"],
+            &["\u{307}", "i"],
+            &["\u{df}"],
+            &["k", "", ","],
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        for fold in [false, true] {
+            for list in lists {
+                let delimiters: Vec<String> = list
+                    .iter()
+                    .map(|d| if fold { fold_case(d) } else { d.to_string() })
+                    .collect();
+                for text in &texts {
+                    let mut poll = WorkPoll::new(None);
+                    assert_eq!(
+                        split_by_delimiters(text, &delimiters, fold, &mut poll).unwrap(),
+                        split_by_brute_force(text, &delimiters, fold),
+                        "{text:?} split on {list:?}, case-insensitive: {fold}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
