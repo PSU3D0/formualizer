@@ -2806,6 +2806,7 @@ pub(crate) mod tests {
             "GROWTH",
             "LOGEST",
             "MODE.MULT",
+            "REGEXEXTRACT",
             "TEXTSPLIT",
         ] {
             assert!(

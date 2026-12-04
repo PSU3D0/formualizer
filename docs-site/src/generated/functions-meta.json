@@ -22238,6 +22238,83 @@
     "uniqueShare": 0.3103448275862069,
     "variadic": false
   },
+  "text/regexextract": {
+    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; pattern{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; return_mode{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; case_sensitivity{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "text",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "pattern",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "return_mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "case_sensitivity",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE",
+      "ELEMENTWISE"
+    ],
+    "category": "text",
+    "implementationSource": "crates/formualizer-eval/src/builtins/text/regex_extract.rs",
+    "maxArgs": 4,
+    "minArgs": 2,
+    "name": "REGEXEXTRACT",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/text/regex_extract.rs",
+    "shortSummary": "Extracts substrings matching a regular expression.",
+    "signature": "=REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])",
+    "typeName": "RegexExtractFn",
+    "uniqueShare": 0.7829787234042553,
+    "variadic": false
+  },
   "text/replace": {
     "argSchema": "old_text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; start_num{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; num_chars{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; new_text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
