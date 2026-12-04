@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::types::FormulaDialect;
+use crate::types::{FormulaDialect, ParserErrorKind};
 
 const TOKEN_ENDERS: &str = ",;}) +-*/^&=><%@";
 
@@ -70,10 +70,15 @@ pub enum Associativity {
 }
 
 /// A custom error type for the tokenizer.
+///
+/// `#[non_exhaustive]`: build one with [`TokenizerError::new`], and match it
+/// with `..`, so a field added later is not a breaking change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct TokenizerError {
     pub message: String,
     pub pos: usize,
+    pub kind: ParserErrorKind,
 }
 
 /// Recovering action taken for a malformed span.
@@ -147,9 +152,28 @@ enum SpanTokenizerErrorKind {
 
 impl From<SpanTokenizerError> for TokenizerError {
     fn from(value: SpanTokenizerError) -> Self {
+        let kind = match value.kind {
+            SpanTokenizerErrorKind::NoMatchingOpener => ParserErrorKind::UnmatchedCloser,
+            SpanTokenizerErrorKind::UnmatchedOpening => ParserErrorKind::UnmatchedOpener,
+            SpanTokenizerErrorKind::UnterminatedString => ParserErrorKind::UnterminatedString,
+            SpanTokenizerErrorKind::UnmatchedBracket => ParserErrorKind::UnmatchedBracket,
+            SpanTokenizerErrorKind::MismatchedPair => ParserErrorKind::MismatchedPair,
+            SpanTokenizerErrorKind::InvalidErrorLiteral => ParserErrorKind::InvalidErrorLiteral,
+        };
         TokenizerError {
             message: value.message,
             pos: value.pos,
+            kind,
+        }
+    }
+}
+
+impl TokenizerError {
+    pub fn new(kind: ParserErrorKind, message: impl Into<String>, pos: usize) -> Self {
+        Self {
+            message: message.into(),
+            pos,
+            kind,
         }
     }
 }
@@ -331,6 +355,7 @@ impl Token {
             return Err(TokenizerError {
                 message: "Token is not an opener".to_string(),
                 pos: 0,
+                kind: ParserErrorKind::Other,
             });
         }
         let (value, token_type) = match self.token_type {
@@ -451,6 +476,7 @@ impl TokenStream {
             return Some(TokenizerError {
                 message: message.clone(),
                 pos: 0,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         if let Err(error) = limits.check_source(&self.source) {
@@ -460,6 +486,7 @@ impl TokenStream {
             return Some(TokenizerError {
                 message: format!("Formula token limit exceeded (max {})", limits.tokens()),
                 pos: 0,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         let mut previous_end = 0;
@@ -470,6 +497,7 @@ impl TokenStream {
                 return Some(TokenizerError {
                     message: "Invalid external token span sequence".into(),
                     pos: span.start,
+                    kind: ParserErrorKind::Other,
                 });
             }
             previous_end = span.end;
@@ -939,6 +967,7 @@ impl<'a> SpanTokenizer<'a> {
             return Err(TokenizerError {
                 message: format!("Formula token limit exceeded (max {})", self.token_limit),
                 pos: self.offset,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         result

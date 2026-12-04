@@ -461,9 +461,12 @@ pub fn formualizer_parse::parser::ParserBuilder::parse<T: core::convert::AsRef<s
 pub fn formualizer_parse::parser::ParserBuilder::with_volatility_classifier<F>(self, F) -> Self where F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 impl core::default::Default for formualizer_parse::parser::ParserBuilder
 pub fn formualizer_parse::parser::ParserBuilder::default() -> formualizer_parse::parser::ParserBuilder
-pub struct formualizer_parse::parser::ParserError
+#[non_exhaustive] pub struct formualizer_parse::parser::ParserError
+pub formualizer_parse::parser::ParserError::kind: formualizer_parse::types::ParserErrorKind
 pub formualizer_parse::parser::ParserError::message: alloc::string::String
 pub formualizer_parse::parser::ParserError::position: core::option::Option<usize>
+impl formualizer_parse::parser::ParserError
+pub fn formualizer_parse::parser::ParserError::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, core::option::Option<usize>) -> Self
 impl core::convert::From<formualizer_parse::tokenizer::TokenizerError> for formualizer_parse::parser::ParserError
 pub fn formualizer_parse::parser::ParserError::from(formualizer_parse::tokenizer::TokenizerError) -> Self
 impl core::error::Error for formualizer_parse::parser::ParserError
@@ -711,9 +714,12 @@ pub fn formualizer_parse::tokenizer::Tokenizer::try_from(&str) -> core::result::
 impl core::convert::TryFrom<alloc::string::String> for formualizer_parse::tokenizer::Tokenizer
 pub type formualizer_parse::tokenizer::Tokenizer::Error = formualizer_parse::tokenizer::TokenizerError
 pub fn formualizer_parse::tokenizer::Tokenizer::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
-pub struct formualizer_parse::tokenizer::TokenizerError
+#[non_exhaustive] pub struct formualizer_parse::tokenizer::TokenizerError
+pub formualizer_parse::tokenizer::TokenizerError::kind: formualizer_parse::types::ParserErrorKind
 pub formualizer_parse::tokenizer::TokenizerError::message: alloc::string::String
 pub formualizer_parse::tokenizer::TokenizerError::pos: usize
+impl formualizer_parse::tokenizer::TokenizerError
+pub fn formualizer_parse::tokenizer::TokenizerError::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, usize) -> Self
 impl core::convert::From<formualizer_parse::tokenizer::TokenizerError> for formualizer_parse::parser::ParserError
 pub fn formualizer_parse::parser::ParserError::from(formualizer_parse::tokenizer::TokenizerError) -> Self
 impl core::error::Error for formualizer_parse::tokenizer::TokenizerError
@@ -740,6 +746,38 @@ impl serde_core::ser::Serialize for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::types::ParserErrorKind::Empty
+pub formualizer_parse::types::ParserErrorKind::InvalidErrorLiteral
+pub formualizer_parse::types::ParserErrorKind::InvalidNumber
+pub formualizer_parse::types::ParserErrorKind::InvalidReference
+pub formualizer_parse::types::ParserErrorKind::LimitExceeded
+pub formualizer_parse::types::ParserErrorKind::MismatchedPair
+pub formualizer_parse::types::ParserErrorKind::Other
+pub formualizer_parse::types::ParserErrorKind::RaggedArray
+pub formualizer_parse::types::ParserErrorKind::UnexpectedEnd
+pub formualizer_parse::types::ParserErrorKind::UnexpectedToken
+pub formualizer_parse::types::ParserErrorKind::UnmatchedBracket
+pub formualizer_parse::types::ParserErrorKind::UnmatchedCloser
+pub formualizer_parse::types::ParserErrorKind::UnmatchedOpener
+pub formualizer_parse::types::ParserErrorKind::UnterminatedString
+impl formualizer_parse::types::ParserErrorKind
+pub const fn formualizer_parse::types::ParserErrorKind::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::clone(&self) -> formualizer_parse::types::ParserErrorKind
+impl core::cmp::Eq for formualizer_parse::types::ParserErrorKind
+impl core::cmp::PartialEq for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::eq(&self, &formualizer_parse::types::ParserErrorKind) -> bool
+impl core::fmt::Debug for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::types::ParserErrorKind
+impl core::marker::StructuralPartialEq for formualizer_parse::types::ParserErrorKind
+impl serde_core::ser::Serialize for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum formualizer_parse::types::ParsingError
 pub formualizer_parse::types::ParsingError::InvalidReference(alloc::string::String)
 impl core::clone::Clone for formualizer_parse::types::ParsingError
@@ -842,6 +880,38 @@ impl serde_core::ser::Serialize for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::ParserErrorKind
+pub formualizer_parse::ParserErrorKind::Empty
+pub formualizer_parse::ParserErrorKind::InvalidErrorLiteral
+pub formualizer_parse::ParserErrorKind::InvalidNumber
+pub formualizer_parse::ParserErrorKind::InvalidReference
+pub formualizer_parse::ParserErrorKind::LimitExceeded
+pub formualizer_parse::ParserErrorKind::MismatchedPair
+pub formualizer_parse::ParserErrorKind::Other
+pub formualizer_parse::ParserErrorKind::RaggedArray
+pub formualizer_parse::ParserErrorKind::UnexpectedEnd
+pub formualizer_parse::ParserErrorKind::UnexpectedToken
+pub formualizer_parse::ParserErrorKind::UnmatchedBracket
+pub formualizer_parse::ParserErrorKind::UnmatchedCloser
+pub formualizer_parse::ParserErrorKind::UnmatchedOpener
+pub formualizer_parse::ParserErrorKind::UnterminatedString
+impl formualizer_parse::types::ParserErrorKind
+pub const fn formualizer_parse::types::ParserErrorKind::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::clone(&self) -> formualizer_parse::types::ParserErrorKind
+impl core::cmp::Eq for formualizer_parse::types::ParserErrorKind
+impl core::cmp::PartialEq for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::eq(&self, &formualizer_parse::types::ParserErrorKind) -> bool
+impl core::fmt::Debug for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::types::ParserErrorKind
+impl core::marker::StructuralPartialEq for formualizer_parse::types::ParserErrorKind
+impl serde_core::ser::Serialize for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum formualizer_parse::ParsingError
 pub formualizer_parse::ParsingError::InvalidReference(alloc::string::String)
 impl core::clone::Clone for formualizer_parse::types::ParsingError
@@ -1170,9 +1240,12 @@ pub fn formualizer_parse::tokenizer::Tokenizer::try_from(&str) -> core::result::
 impl core::convert::TryFrom<alloc::string::String> for formualizer_parse::tokenizer::Tokenizer
 pub type formualizer_parse::tokenizer::Tokenizer::Error = formualizer_parse::tokenizer::TokenizerError
 pub fn formualizer_parse::tokenizer::Tokenizer::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
-pub struct formualizer_parse::TokenizerError
+#[non_exhaustive] pub struct formualizer_parse::TokenizerError
+pub formualizer_parse::TokenizerError::kind: formualizer_parse::types::ParserErrorKind
 pub formualizer_parse::TokenizerError::message: alloc::string::String
 pub formualizer_parse::TokenizerError::pos: usize
+impl formualizer_parse::tokenizer::TokenizerError
+pub fn formualizer_parse::tokenizer::TokenizerError::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, usize) -> Self
 impl core::convert::From<formualizer_parse::tokenizer::TokenizerError> for formualizer_parse::parser::ParserError
 pub fn formualizer_parse::parser::ParserError::from(formualizer_parse::tokenizer::TokenizerError) -> Self
 impl core::error::Error for formualizer_parse::tokenizer::TokenizerError
