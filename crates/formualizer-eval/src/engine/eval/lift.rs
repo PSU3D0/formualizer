@@ -87,7 +87,7 @@ pub(super) fn pure_listed_function(
         })
 }
 
-const INVARIANT_FUNCTIONS: &[&str] = &[
+pub(super) const INVARIANT_FUNCTIONS: &[&str] = &[
     "INDEX",
     "MATCH",
     "VLOOKUP",

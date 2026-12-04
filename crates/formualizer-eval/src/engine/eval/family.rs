@@ -468,17 +468,24 @@ where
                 .as_ref()
                 .map(|c| c.scope(crate::operation_diagnostics::Mode::Speculative));
             let key = match &memo_plan {
-                Some(plan) if memo.active() => plan
-                    .key_args
-                    .iter()
-                    .map(|&arg| {
-                        let cv = interpreter
-                            .evaluate_arena_ast_with_offset(arg, row_delta, col_delta, ds, reg)
-                            .ok()?;
-                        let format = cv.format_id();
-                        Some((super::memo::KeyValue::of(cv.into_literal())?, format))
-                    })
-                    .collect::<Option<super::memo::MemoKey>>(),
+                Some(plan) if memo.active() => {
+                    plan.key_args
+                        .iter()
+                        .map(|&arg| {
+                            let cv = interpreter
+                                .evaluate_arena_ast_with_offset(arg, row_delta, col_delta, ds, reg)
+                                .ok()?;
+                            let format = cv.format_id();
+                            Some((super::memo::KeyValue::of(cv.into_literal())?, format))
+                        })
+                        // A member with its own literals computes a different
+                        // formula: they are part of its key (#716). A member
+                        // with the template's has none, and a shorter key.
+                        .chain(bound.iter().filter(|_| bindings).map(|literal| {
+                            Some((super::memo::KeyValue::of(literal.clone())?, None))
+                        }))
+                        .collect::<Option<super::memo::MemoKey>>()
+                }
                 _ => None,
             };
             let key = if key_probe.as_ref().is_some_and(|p| p.encountered()) {

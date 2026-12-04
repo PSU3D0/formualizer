@@ -1235,3 +1235,160 @@ fn family_walk_binds_run_invariant_calls() {
         assert_eq!(bound.0, oracle.0, "parallel={parallel}");
     }
 }
+
+/// #716: a memo key holds only the values of the member's relative cells.
+/// Two members of one family can agree on those and still compute different
+/// formulas, because a family's members may differ in their literals. With
+/// `A1:A33 = "k"`, every key was `"k"`: the rows rounding to 0 digits reused
+/// the result of the rows rounding to 1 (15 of 33 cells wrong in a release
+/// build; a debug build asserts that a memo hit equals the walk).
+#[test]
+fn family_memo_keys_hold_a_members_own_literals() {
+    let k = || LiteralValue::Text("k".into());
+    let mut values = vec![
+        (("Sheet1", 1, 4), k()),
+        (("Sheet1", 1, 5), LiteralValue::Number(1.19)),
+    ];
+    let mut formulas = Vec::new();
+    for r in 1..=33u32 {
+        values.push((("Sheet1", r, 1), k()));
+        let fs = [
+            format!("=ROUNDUP(VLOOKUP(A{r},$D$1:$E$1,2,0),{})", r % 2),
+            format!(
+                "=VLOOKUP(A{r},$D$1:$E$1,2,0)*{}",
+                [0.1, 0.2, 0.25][r as usize % 3]
+            ),
+            format!(
+                "=VLOOKUP(A{r},$D$1:$E$1,2,0)&\"{}\"",
+                ["a", "b", "A"][r as usize % 3]
+            ),
+            format!("=IF(MATCH(A{r},$D$1:$D$1,0)>{},\"over\",\"under\")", r % 2),
+            format!("=INDEX($D$1:$E$1,1,MATCH(A{r},$D$1:$D$1,0)+{})", r % 2),
+            format!(
+                "=ROUND(SUMIF($D$1:$D$1,A{r},$E$1:$E$1)*{},{})",
+                r % 4 + 1,
+                r % 2
+            ),
+        ];
+        for (c, f) in fs.into_iter().enumerate() {
+            formulas.push((("Sheet1", r, 7 + c as u32), f));
+        }
+    }
+    let case = Case {
+        values,
+        formulas,
+        edits: vec![(("Sheet1", 1, 5), LiteralValue::Number(2.51))],
+    };
+    check(&case);
+
+    // The report's own numbers, and the memo is still used: rows with the
+    // same literals reuse each other's result.
+    let mut e = engine(true, false);
+    for &((s, r, c), ref v) in &case.values {
+        e.set_cell_value(s, r, c, v.clone()).unwrap();
+    }
+    for &((s, r, c), ref f) in &case.formulas {
+        e.set_cell_formula(s, r, c, parse(f).unwrap()).unwrap();
+    }
+    e.evaluate_all().unwrap();
+    for r in 1..=33u32 {
+        let want = if r % 2 == 1 { 1.2 } else { 2.0 };
+        assert_eq!(
+            e.get_cell_value("Sheet1", r, 7),
+            Some(LiteralValue::Number(want)),
+            "G{r}"
+        );
+    }
+    assert!(e.memo_hits_for_test() > 0, "no memo hit");
+}
+
+/// #716: where a call reads a reference rather than its value, equal values
+/// are not equal inputs. `SUMIF`'s `sum_range` extends from its first cell
+/// to the shape of the criteria range, so `INT(SUMIF($A$1:$A$2,1,D1))` and
+/// `INT(SUMIF($A$1:$A$2,1,D2))` sum different cells although `D1 = D2`
+/// (63 of 256 cells wrong in a release build). The same holds for an
+/// operand of `:`, and for a reference passed through `IF`, `CHOOSE` or
+/// `INDEX` into such a position.
+#[test]
+fn family_memo_does_not_key_a_reference_by_its_value_where_its_address_is_read() {
+    const ROWS: u32 = 128;
+    let d = |r: u32| [5.0, 5.0, 20.0, 40.0][(r as usize - 1) % 4];
+    let mut values = vec![
+        (("Sheet1", 1, 1), LiteralValue::Number(1.0)),
+        (("Sheet1", 2, 1), LiteralValue::Number(1.0)),
+    ];
+    for r in 1..=ROWS + 1 {
+        values.push((("Sheet1", r, 4), LiteralValue::Number(d(r))));
+        // E: a row of D to point at, the same for every fourth member.
+        values.push((
+            ("Sheet1", r, 5),
+            LiteralValue::Number(f64::from((r - 1) % 4 + 1)),
+        ));
+    }
+    let templates: &[&str] = &[
+        // The report's two columns.
+        "=SUMIF($A$1:$A$2,1,D{r})",
+        "=INT(SUMIF($A$1:$A$2,1,D{r}))",
+        // Siblings that read a range from a single cell.
+        "=INT(AVERAGEIF($A$1:$A$2,1,D{r}))",
+        "=AVERAGEIF($A$1:$A$2,1,D{r})",
+        "=ROUND(SUMIF($A$1:$A$2,\">0\",D{r})/2,1)",
+        "=IFERROR(INT(SUMIF($A$1:$A$2,1,D{r})),-1)",
+        "=INT(SUMIF($A$1:$A$2,1,D{r}))+VLOOKUP(D{r},$D$1:$D$129,1,0)",
+        // A reference handed on by a function that can return it.
+        "=INT(SUMIF($A$1:$A$2,1,IF(TRUE,D{r})))",
+        "=INT(SUMIF($A$1:$A$2,1,CHOOSE(1,D{r},$D$1)))",
+        "=INT(SUMIF($A$1:$A$2,1,IFERROR(D{r},$D$1)))",
+        "=SUMIF($A$1:$A$2,1,IF(TRUE,D{r}))",
+        // An address computed from keyed values is the same for equal keys.
+        "=INT(SUMIF($A$1:$A$2,1,INDEX($D$1:$D$129,E{r})))",
+        "=SUMIF($A$1:$A$2,1,INDEX($D$1:$D$129,E{r}))",
+        // Operands of the range operator.
+        "=SUM(D{r}:INDEX($D$1:$D$129,129))+MATCH(1,$A$1:$A$2,0)",
+        "=SUM(INDEX($D$1:$D$129,1):D{r})+MATCH(1,$A$1:$A$2,0)",
+        // Single cells in the other range positions.
+        "=INT(SUMIFS(D{r},$A$1:$A$1,1))",
+        "=INT(COUNTIF(D{r},5))+MATCH(1,$A$1:$A$2,0)",
+        "=INT(COUNTIFS(D{r},5,$A$1:$A$1,1))",
+        "=INT(MATCH(5,D{r},0))",
+        "=INT(INDEX(D{r},1))+MATCH(1,$A$1:$A$2,0)",
+        "=INT(SUMPRODUCT(D{r},E{r}))+MATCH(1,$A$1:$A$2,0)",
+        "=INT(XLOOKUP(99,$D$1:$D$129,$D$1:$D$129,D{r}))",
+        // Values, where the memo applies as before.
+        "=INT(VLOOKUP(D{r},$D$1:$E$129,2,0))+D{r}",
+        "=IF(D{r}>5,MATCH(D{r},$D$1:$D$129,0),D{r})",
+    ];
+    let mut formulas = Vec::new();
+    for r in 1..=ROWS {
+        for (c, template) in templates.iter().enumerate() {
+            formulas.push((
+                ("Sheet1", r, 7 + c as u32),
+                template.replace("{r}", &r.to_string()),
+            ));
+        }
+    }
+    let case = Case {
+        values,
+        formulas,
+        edits: vec![
+            (("Sheet1", 3, 4), LiteralValue::Number(5.0)),
+            (("Sheet1", 2, 1), LiteralValue::Number(0.0)),
+        ],
+    };
+    check(&case);
+
+    let mut e = engine(true, false);
+    for &((s, r, c), ref v) in &case.values {
+        e.set_cell_value(s, r, c, v.clone()).unwrap();
+    }
+    for &((s, r, c), ref f) in &case.formulas {
+        e.set_cell_formula(s, r, c, parse(f).unwrap()).unwrap();
+    }
+    e.evaluate_all().unwrap();
+    for r in 1..=ROWS {
+        let want = Some(LiteralValue::Number(d(r) + d(r + 1)));
+        assert_eq!(e.get_cell_value("Sheet1", r, 7), want, "F{r}");
+        assert_eq!(e.get_cell_value("Sheet1", r, 8), want, "G{r}");
+    }
+    assert!(e.memo_hits_for_test() > 0, "no memo hit");
+}

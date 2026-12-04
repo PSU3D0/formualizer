@@ -35,8 +35,10 @@ impl MemoPlan {
         ) {
             return Self::plan_general(functions, ds, template);
         }
+        let name = ds.resolve_ast_string(*name_id);
         let mut key_args = smallvec::SmallVec::new();
-        for &arg in ds.get_args(template)? {
+        for (index, &arg) in ds.get_args(template)?.iter().enumerate() {
+            let by_address = arg_use(name, index, ArgUse::Content) == ArgUse::Address;
             match ds.get_node(arg)? {
                 AstNodeData::Reference { ref_type, .. } => match ds.compact_ref(*ref_type) {
                     CompactRefType::Cell {
@@ -59,12 +61,22 @@ impl MemoPlan {
                         && (*start_col_abs || *start_col == 0)
                         && (*end_row_abs || *end_row == u32::MAX)
                         && (*end_col_abs || *end_col == u32::MAX) => {}
+                    // A relative single cell read as a range (SUMIF's
+                    // `sum_range` extends from it): the cells it names vary
+                    // with the member, whatever its own value (#716).
+                    CompactRefType::Cell { .. } if by_address => return None,
                     // A relative single cell is a value that varies.
                     CompactRefType::Cell { .. } => key_args.push(arg),
                     // A relative range, a name, a table, 3-D or external:
                     // the argument itself varies (or may): no memo.
                     _ => return None,
                 },
+                // The same for every member, or part of a member's own
+                // literal row, which is in its key.
+                AstNodeData::Literal(_) | AstNodeData::Omitted if by_address => {}
+                // An expression in a range position may return a reference
+                // (`INDEX`, `IF`): its value does not say which cells.
+                _ if by_address => return None,
                 _ => {
                     // Key expressions are evaluated before the full call,
                     // including on memo hits. Only pure, context-free calls
@@ -131,6 +143,7 @@ impl MemoPlan {
             ds: &DataStore,
             id: AstNodeId,
             as_arg: bool,
+            usage: ArgUse,
             keys: &mut smallvec::SmallVec<[AstNodeId; 8]>,
             worth: &mut bool,
         ) -> Option<()> {
@@ -145,7 +158,10 @@ impl MemoPlan {
                         row_abs: true, row, ..
                     } if *row > 0 => {}
                     CompactRefType::Cell { row, col, .. } if *row > 0 && *col > 0 => {
-                        if keys.len() >= 8 {
+                        // Where the reference itself is read, two members
+                        // with equal values still name different cells
+                        // (#716): `INT(SUMIF($A$1:$A$2,1,D1))`.
+                        if usage == ArgUse::Address || keys.len() >= 8 {
                             return None;
                         }
                         keys.push(id);
@@ -161,14 +177,29 @@ impl MemoPlan {
                         && (*end_row_abs || *end_row == u32::MAX) => {}
                     _ => return None,
                 },
-                AstNodeData::UnaryOp { expr_id, .. } => {
-                    visit(functions, ds, *expr_id, false, keys, worth)?
+                AstNodeData::UnaryOp { operator, expr_id } => {
+                    use formualizer_parse::parser::UnaryOperator as U;
+                    // Arithmetic reads its operand's value; `#` and `@`
+                    // read the reference.
+                    let usage = match operator {
+                        U::Plus | U::Minus | U::Percent => ArgUse::Content,
+                        _ => ArgUse::Address,
+                    };
+                    visit(functions, ds, *expr_id, false, usage, keys, worth)?
                 }
                 AstNodeData::BinaryOp {
-                    left_id, right_id, ..
+                    operator,
+                    left_id,
+                    right_id,
                 } => {
-                    visit(functions, ds, *left_id, false, keys, worth)?;
-                    visit(functions, ds, *right_id, false, keys, worth)?;
+                    use formualizer_parse::parser::BinaryOperator as B;
+                    // `D1:$D$9` is a different range for every member.
+                    let usage = match operator {
+                        B::Range | B::Union | B::Intersection => ArgUse::Address,
+                        _ => ArgUse::Content,
+                    };
+                    visit(functions, ds, *left_id, false, usage, keys, worth)?;
+                    visit(functions, ds, *right_id, false, usage, keys, worth)?;
                 }
                 AstNodeData::Function { name_id, .. } => {
                     let name = ds.resolve_ast_string(*name_id);
@@ -176,8 +207,9 @@ impl MemoPlan {
                         return None;
                     }
                     *worth |= MEMO_WORTH.iter().any(|f| f.eq_ignore_ascii_case(name));
-                    for &arg in ds.get_args(id)? {
-                        visit(functions, ds, arg, true, keys, worth)?;
+                    for (index, &arg) in ds.get_args(id)?.iter().enumerate() {
+                        let usage = arg_use(name, index, usage);
+                        visit(functions, ds, arg, true, usage, keys, worth)?;
                     }
                 }
                 _ => return None,
@@ -186,10 +218,149 @@ impl MemoPlan {
         }
         let mut key_args = smallvec::SmallVec::new();
         let mut worth = false;
-        visit(functions, ds, template, false, &mut key_args, &mut worth)?;
+        visit(
+            functions,
+            ds,
+            template,
+            false,
+            ArgUse::Content,
+            &mut key_args,
+            &mut worth,
+        )?;
         (worth && !key_args.is_empty()).then_some(Self { key_args })
     }
 }
+
+/// What a call reads of a single-cell reference in one argument position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArgUse {
+    /// The cell's value only: members whose cells hold equal values give
+    /// equal results, so the value is a memo key.
+    Content,
+    /// The reference: which cells are read depends on where it points (a
+    /// range position, an operand of `:`), so equal values are not equal
+    /// inputs and the memo is not planned.
+    Address,
+}
+
+/// How `function` (one of `lift::INVARIANT_FUNCTIONS`) uses its argument
+/// `index` when the call itself is used as `outer`. A function that can
+/// return one of its arguments as a reference (`IF`, `CHOOSE`) passes
+/// `outer` on to it. A name this table does not know reads addresses: a
+/// function added to the invariant list is not memoized by value until its
+/// positions are listed here.
+pub(super) fn arg_use(function: &str, index: usize, outer: ArgUse) -> ArgUse {
+    use ArgUse::{Address, Content};
+    let name = function.to_ascii_uppercase();
+    match name.as_str() {
+        "IF" | "CHOOSE" => {
+            if index == 0 {
+                Content
+            } else {
+                outer
+            }
+        }
+        "IFERROR" | "IFNA" => outer,
+        "INDEX" => {
+            if index == 0 {
+                Address
+            } else {
+                Content
+            }
+        }
+        "MATCH" | "XMATCH" | "VLOOKUP" | "HLOOKUP" => {
+            if index == 1 {
+                Address
+            } else {
+                Content
+            }
+        }
+        // lookup_array, return_array and if_not_found (returned as it is).
+        "XLOOKUP" => {
+            if (1..=3).contains(&index) {
+                Address
+            } else {
+                Content
+            }
+        }
+        // `sum_range` extends from its first cell to the criteria range's
+        // shape, so a single cell there names more than itself.
+        "SUMIF" | "AVERAGEIF" => {
+            if index == 1 {
+                Content
+            } else {
+                Address
+            }
+        }
+        "COUNTIF" => {
+            if index == 0 {
+                Address
+            } else {
+                Content
+            }
+        }
+        "SUMIFS" | "AVERAGEIFS" => {
+            if index == 0 || !index.is_multiple_of(2) {
+                Address
+            } else {
+                Content
+            }
+        }
+        "COUNTIFS" => {
+            if index.is_multiple_of(2) {
+                Address
+            } else {
+                Content
+            }
+        }
+        "SUMPRODUCT" => Address,
+        _ if CONTENT_ONLY.contains(&name.as_str()) => Content,
+        _ => Address,
+    }
+}
+
+/// Invariant-list functions that read only the value of a single cell they
+/// are given, in every position.
+const CONTENT_ONLY: &[&str] = &[
+    "SUM",
+    "COUNT",
+    "COUNTA",
+    "AVERAGE",
+    "MIN",
+    "MAX",
+    "ROUND",
+    "ROUNDUP",
+    "ROUNDDOWN",
+    "ABS",
+    "INT",
+    "MOD",
+    "AND",
+    "OR",
+    "NOT",
+    "ISNA",
+    "ISERR",
+    "ISERROR",
+    "ISNUMBER",
+    "ISBLANK",
+    "ISTEXT",
+    "ISLOGICAL",
+    "N",
+    "VALUE",
+    "DATE",
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "LEFT",
+    "RIGHT",
+    "MID",
+    "LEN",
+    "FIND",
+    "SEARCH",
+    "TRIM",
+    "UPPER",
+    "LOWER",
+    "CONCATENATE",
+];
 
 /// Functions whose calls make a general memo worth its keying.
 const MEMO_WORTH: &[&str] = &[
@@ -366,6 +537,50 @@ mod tests {
             }
         }
         (evaluated, hits, memo.active())
+    }
+
+    /// #716: every function a memoized template may call has its argument
+    /// positions listed, so none is keyed by value by default.
+    #[test]
+    fn every_invariant_function_has_its_argument_uses_listed() {
+        for name in super::super::lift::INVARIANT_FUNCTIONS {
+            let listed = *name == "SUMPRODUCT"
+                || (0..4).any(|index| arg_use(name, index, ArgUse::Content) == ArgUse::Content);
+            assert!(listed, "{name} is not in memo::arg_use");
+        }
+        assert_eq!(arg_use("_NOT_LISTED", 0, ArgUse::Content), ArgUse::Address);
+        // `sum_range` and every other range position read the reference.
+        for (name, index) in [
+            ("SUMIF", 0),
+            ("SUMIF", 2),
+            ("averageif", 2),
+            ("SUMIFS", 0),
+            ("SUMIFS", 1),
+            ("COUNTIFS", 2),
+            ("COUNTIF", 0),
+            ("VLOOKUP", 1),
+            ("INDEX", 0),
+        ] {
+            assert_eq!(
+                arg_use(name, index, ArgUse::Content),
+                ArgUse::Address,
+                "{name} {index}"
+            );
+        }
+        // A function that can return its argument passes the outer use on.
+        for (name, index) in [("IF", 1), ("IF", 2), ("IFERROR", 0), ("CHOOSE", 3)] {
+            assert_eq!(
+                arg_use(name, index, ArgUse::Address),
+                ArgUse::Address,
+                "{name} {index}"
+            );
+            assert_eq!(
+                arg_use(name, index, ArgUse::Content),
+                ArgUse::Content,
+                "{name} {index}"
+            );
+        }
+        assert_eq!(arg_use("IF", 0, ArgUse::Address), ArgUse::Content);
     }
 
     #[test]
