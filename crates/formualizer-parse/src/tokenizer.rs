@@ -1016,6 +1016,7 @@ impl<'a> SpanTokenizer<'a> {
                 }
                 b'{' | b'(' => self.parse_opener(curr_byte),
                 b')' | b'}' => self.parse_closer(curr_byte),
+                b']' => self.parse_stray_bracket_closer(),
                 b';' | b',' => self.parse_separator(curr_byte),
                 _ => {
                     if !self.has_token() {
@@ -1682,6 +1683,25 @@ impl<'a> SpanTokenizer<'a> {
         self.offset += 1;
         self.start_token();
         Ok(())
+    }
+
+    /// A `]` at `offset`. `parse_brackets` consumes every `]` that closes a
+    /// `[`, and strings consume their own, so this one has no opener. A name
+    /// cannot contain `]`: without this arm `=A1]` lexed as the name `A1]`.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "offset indexes the `]` byte, so offset + 1 <= formula.len()"
+    )]
+    fn parse_stray_bracket_closer(&mut self) -> Result<(), SpanTokenizerError> {
+        debug_assert_eq!(self.current_byte(), Some(b']'));
+        self.save_token();
+        Err(SpanTokenizerError {
+            kind: SpanTokenizerErrorKind::NoMatchingOpener,
+            pos: self.offset,
+            message: format!("No matching opener for closer at position {}", self.offset),
+            span_start: Some(self.offset),
+            span_end: Some(self.offset + 1),
+        })
     }
 
     /// `curr_byte` is the `,` or `;` at `offset`.

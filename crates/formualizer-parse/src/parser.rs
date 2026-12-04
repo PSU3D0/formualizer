@@ -922,6 +922,24 @@ impl ReferenceType {
         // Extract sheet specification (none / single / 3D range) if present.
         let (sheet_spec, ref_part) = Self::extract_sheet_spec(reference);
 
+        // A name cannot contain `!` or `'`, so a qualifier with nothing after
+        // it (`Sheet1!`, `'My Sheet'!`) and a quoted operand with no `!`
+        // (`'abc'`) are not references. Without this they fell through to
+        // `NamedRange` below.
+        match &sheet_spec {
+            SheetSpec::Single(_) if ref_part.is_empty() => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "missing reference after '!' in {reference}"
+                )));
+            }
+            SheetSpec::None if ref_part.starts_with('\'') => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "quoted name without '!' in {reference}"
+                )));
+            }
+            _ => {}
+        }
+
         let sheet = match sheet_spec {
             SheetSpec::None => None,
             SheetSpec::Single(name) => Some(name),
