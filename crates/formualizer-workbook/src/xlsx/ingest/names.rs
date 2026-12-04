@@ -350,18 +350,31 @@ impl CalculationNames {
                     ) = (&left.node_type, &right.node_type)
                     && left_sheet == right_sheet
                 {
+                    // Each bound keeps the `$` flag of the endpoint that supplied it.
+                    let ((start_row, start_row_abs), (end_row, end_row_abs)) =
+                        if left_row <= right_row {
+                            ((*left_row, *left_row_abs), (*right_row, *right_row_abs))
+                        } else {
+                            ((*right_row, *right_row_abs), (*left_row, *left_row_abs))
+                        };
+                    let ((start_col, start_col_abs), (end_col, end_col_abs)) =
+                        if left_col <= right_col {
+                            ((*left_col, *left_col_abs), (*right_col, *right_col_abs))
+                        } else {
+                            ((*right_col, *right_col_abs), (*left_col, *left_col_abs))
+                        };
                     ast.node_type = N::Reference {
                         original: format!("{left_original}:{right_original}"),
                         reference: ReferenceType::Range {
                             sheet: Some(left_sheet.clone()),
-                            start_row: Some((*left_row).min(*right_row)),
-                            start_col: Some((*left_col).min(*right_col)),
-                            end_row: Some((*left_row).max(*right_row)),
-                            end_col: Some((*left_col).max(*right_col)),
-                            start_row_abs: *left_row_abs,
-                            start_col_abs: *left_col_abs,
-                            end_row_abs: *right_row_abs,
-                            end_col_abs: *right_col_abs,
+                            start_row: Some(start_row),
+                            start_col: Some(start_col),
+                            end_row: Some(end_row),
+                            end_col: Some(end_col),
+                            start_row_abs,
+                            start_col_abs,
+                            end_row_abs,
+                            end_col_abs,
                         },
                     };
                 }

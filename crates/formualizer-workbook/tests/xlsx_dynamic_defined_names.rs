@@ -268,3 +268,34 @@ fn range_with_a_sheet_qualified_end_is_grounded() {
         Some(LiteralValue::Number(11.0))
     );
 }
+
+#[test]
+fn reversed_mixed_flag_range_ends_keep_their_own_anchors() {
+    // Data!A1:E5 holds distinct powers of two, so each sum identifies its cells.
+    let data = (0..25)
+        .map(|i| {
+            let cell = format!("{}{}", (b'A' + (i % 5) as u8) as char, i / 5 + 1);
+            num(&cell, f64::from(1u32 << i))
+        })
+        .collect();
+    let bytes = book(
+        &[
+            Ws::new("Summary", vec![formula("C2", "Pick")]),
+            Ws::new("Data", data),
+        ],
+        r#"<definedName name="Pick">SUM(Data!$A2:Data!A$1)</definedName>"#,
+    );
+    let mut wb = Workbook::from_reader(
+        NativeXlsxAdapter::open_bytes(bytes).unwrap(),
+        LoadStrategy::EagerAll,
+        WorkbookConfig::interactive(),
+    )
+    .unwrap();
+    wb.evaluate_all().unwrap();
+    // From Summary!C2 the ends rebase to `$A3` and `C$1`: the box Data!A1:C3.
+    assert_eq!(
+        wb.get_value("Summary", 2, 3),
+        Some(LiteralValue::Number(7399.0))
+    );
+    assert!(wb.name_import_diagnostics().is_empty());
+}
