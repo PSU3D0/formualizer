@@ -2182,7 +2182,9 @@ impl<'a> Interpreter<'a> {
 
     /// Operands of different sizes: Excel sizes the result to the larger
     /// extent on each axis, repeats a single row or column, and gives `#N/A`
-    /// where an operand has no value.
+    /// where an operand has no value, as `combine_arrays` does. An empty
+    /// operand has no value anywhere. The result keeps uniform tails, so a
+    /// short operand next to an open-ended range is not materialized.
     fn padded_binary(
         &self,
         op: BinaryOperator,
@@ -2190,8 +2192,8 @@ impl<'a> Interpreter<'a> {
         right: &crate::engine::range_view::TailedOperand<'_>,
         snap_to_zero: bool,
     ) -> Result<crate::traits::CalcValue<'static>, ExcelError> {
-        let (ls, rs) = (left.dims(), right.dims());
-        let target = crate::broadcast::padded_shape(&[ls, rs]);
+        use crate::engine::range_view::{TailPos, TailedOperand};
+        let target = crate::broadcast::padded_shape(&[left.dims(), right.dims()]);
         if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
             target.0,
             target.1,
@@ -2199,34 +2201,31 @@ impl<'a> Interpreter<'a> {
         ) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        let na = || LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na));
-        let mut text = self.array_text_meter();
-        let mut rows = Vec::with_capacity(target.0);
-        for r in 0..target.0 {
-            let mut row = Vec::with_capacity(target.1);
-            for c in 0..target.1 {
-                let value = match (
-                    crate::broadcast::padded_index((r, c), ls),
-                    crate::broadcast::padded_index((r, c), rs),
-                ) {
-                    (Some((lr, lc)), Some((rr, rc))) => self
-                        .eval_binary_scalar_with_snap(
-                            op,
-                            left.get_core(lr, lc),
-                            right.get_core(rr, rc),
-                            snap_to_zero,
-                        )
+        let active = crate::engine::range_view::padded_active_dims(target, &[left, right]);
+        // `None` is a position past an operand's extent.
+        let value_at = |operand: &TailedOperand<'_>, pos: TailPos| match pos {
+            TailPos::Core(r, c) => operand.get_padded_core(r, c),
+            TailPos::Right(r) => operand.get_padded_right_tail(r, active.1),
+            TailPos::Bottom(c) => operand.get_padded_bottom_tail(c, active.0),
+            TailPos::Corner => operand.get_padded_corner_tail(active),
+        };
+        let view = crate::engine::range_view::build_tailed_range_view(
+            target,
+            active,
+            self.context.date_system(),
+            self.context.cancellation_token(),
+            self.context.materialized_array_cells(),
+            self.context.materialized_array_text_bytes(),
+            |pos| {
+                Ok(match (value_at(left, pos), value_at(right, pos)) {
+                    (Some(lv), Some(rv)) => self
+                        .eval_binary_scalar_with_snap(op, lv, rv, snap_to_zero)
                         .unwrap_or_else(LiteralValue::Error),
-                    _ => na(),
-                };
-                if let Err(error) = text.charge(&value) {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
-                }
-                row.push(value);
-            }
-            rows.push(row);
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)))
+                    _ => LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+                })
+            },
+        )?;
+        Ok(crate::traits::CalcValue::Range(view))
     }
 
     fn eval_binary_scalar_with_snap(

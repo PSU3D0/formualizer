@@ -3534,6 +3534,126 @@ impl<'a> TailedOperand<'a> {
     }
 }
 
+impl TailedOperand<'_> {
+    /// The value this operand contributes at core position `(r, c)` of a
+    /// padded elementwise result, or `None` past its extent: a single row or
+    /// column repeats (see [`crate::broadcast::padded_index`]).
+    pub(crate) fn get_padded_core(&self, r: usize, c: usize) -> Option<LiteralValue> {
+        crate::broadcast::padded_index((r, c), self.dims()).map(|(pr, pc)| self.get_core(pr, pc))
+    }
+
+    /// The value at row `r` of every column from `active_cols` on, for a
+    /// padded result whose core is [`padded_active_dims`].
+    pub(crate) fn get_padded_right_tail(
+        &self,
+        r: usize,
+        active_cols: usize,
+    ) -> Option<LiteralValue> {
+        let (rows, cols) = self.dims();
+        let pr = padded_axis(r, rows)?;
+        if cols == 1 {
+            return Some(self.get_core(pr, 0));
+        }
+        // A shorter operand's columns all lie in the core, and past them it
+        // has no value. Otherwise the columns from `active_cols` on are its
+        // tail.
+        if active_cols >= cols {
+            return None;
+        }
+        Some(match self {
+            Self::Range(rv) if pr >= rv.active_dims().0 => rv.corner_tail_cell(),
+            Self::Range(rv) => rv.right_tail_cell(pr),
+            Self::Array(_) | Self::Scalar(_) => self.get_core(pr, active_cols),
+        })
+    }
+
+    /// The value at column `c` of every row from `active_rows` on, for a
+    /// padded result whose core is [`padded_active_dims`].
+    pub(crate) fn get_padded_bottom_tail(
+        &self,
+        c: usize,
+        active_rows: usize,
+    ) -> Option<LiteralValue> {
+        let (rows, cols) = self.dims();
+        let pc = padded_axis(c, cols)?;
+        if rows == 1 {
+            return Some(self.get_core(0, pc));
+        }
+        if active_rows >= rows {
+            return None;
+        }
+        Some(match self {
+            Self::Range(rv) if pc >= rv.active_dims().1 => rv.corner_tail_cell(),
+            Self::Range(rv) => rv.bottom_tail_cell(pc),
+            Self::Array(_) | Self::Scalar(_) => self.get_core(active_rows, pc),
+        })
+    }
+
+    /// The value past both the active rows and the active columns of a
+    /// padded result whose core is [`padded_active_dims`].
+    pub(crate) fn get_padded_corner_tail(&self, active: (usize, usize)) -> Option<LiteralValue> {
+        let (rows, cols) = self.dims();
+        match (rows == 1, cols == 1) {
+            (true, true) => Some(self.get_core(0, 0)),
+            (true, false) => self.get_padded_right_tail(0, active.1),
+            (false, true) => self.get_padded_bottom_tail(0, active.0),
+            (false, false) => {
+                if active.0 >= rows || active.1 >= cols {
+                    return None;
+                }
+                Some(match self {
+                    Self::Range(rv) => rv.corner_tail_cell(),
+                    Self::Array(_) | Self::Scalar(_) => self.get_core(active.0, active.1),
+                })
+            }
+        }
+    }
+}
+
+/// The operand index read for result index `i` on one axis of extent `len`:
+/// a single line repeats, and past the extent there is no value.
+#[inline]
+fn padded_axis(i: usize, len: usize) -> Option<usize> {
+    if len == 1 {
+        Some(0)
+    } else {
+        (i < len).then_some(i)
+    }
+}
+
+/// The active core `(active_rows, active_cols)` of a padded elementwise result
+/// of shape `target` (see [`crate::broadcast::padded_shape`]).
+///
+/// Outside the core every operand must be uniform along each axis. An
+/// operand as long as the result is uniform past its own active core. A
+/// shorter one is `#N/A` past its extent, so its whole extent is in the core.
+/// An operand with no rows or columns (an empty array) has no value anywhere.
+pub(crate) fn padded_active_dims(
+    target: (usize, usize),
+    operands: &[&TailedOperand<'_>],
+) -> (usize, usize) {
+    // `dims` gives an operand's extent and active extent on one axis.
+    let axis = |len: usize, dims: &dyn Fn(&TailedOperand<'_>) -> (usize, usize)| {
+        if len <= 1 {
+            return len;
+        }
+        operands
+            .iter()
+            .filter_map(|op| match dims(op) {
+                (1, _) => None,
+                (n, active) if n == len => Some(active),
+                (n, _) => Some(n),
+            })
+            .max()
+            .unwrap_or(1)
+            .min(len)
+    };
+    (
+        axis(target.0, &|op| (op.dims().0, op.active_dims().0)),
+        axis(target.1, &|op| (op.dims().1, op.active_dims().1)),
+    )
+}
+
 /// Computes the combined active core dimensions `(active_rows, active_cols)` for a
 /// broadcast output of logical shape `target` produced elementwise from `operands`.
 pub(crate) fn combined_active_dims(
