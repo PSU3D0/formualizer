@@ -319,7 +319,69 @@ impl CalculationNames {
             allow_relative: bool,
         }
         impl Grounding<'_> {
+            /// `Sheet!A1:Sheet!B2` parses as a range operator over two cells
+            /// of one sheet; it is the plain range `Sheet!A1:B2`.
+            fn merge_range_ends(ast: &mut ASTNode) {
+                if let N::BinaryOp { op, left, right } = &ast.node_type
+                    && op.as_str() == ":"
+                    && let (
+                        N::Reference {
+                            original: left_original,
+                            reference:
+                                ReferenceType::Cell {
+                                    sheet: Some(left_sheet),
+                                    row: left_row,
+                                    col: left_col,
+                                    row_abs: left_row_abs,
+                                    col_abs: left_col_abs,
+                                },
+                        },
+                        N::Reference {
+                            original: right_original,
+                            reference:
+                                ReferenceType::Cell {
+                                    sheet: Some(right_sheet),
+                                    row: right_row,
+                                    col: right_col,
+                                    row_abs: right_row_abs,
+                                    col_abs: right_col_abs,
+                                },
+                        },
+                    ) = (&left.node_type, &right.node_type)
+                    && left_sheet == right_sheet
+                {
+                    // Each bound keeps the `$` flag of the endpoint that supplied it.
+                    let ((start_row, start_row_abs), (end_row, end_row_abs)) =
+                        if left_row <= right_row {
+                            ((*left_row, *left_row_abs), (*right_row, *right_row_abs))
+                        } else {
+                            ((*right_row, *right_row_abs), (*left_row, *left_row_abs))
+                        };
+                    let ((start_col, start_col_abs), (end_col, end_col_abs)) =
+                        if left_col <= right_col {
+                            ((*left_col, *left_col_abs), (*right_col, *right_col_abs))
+                        } else {
+                            ((*right_col, *right_col_abs), (*left_col, *left_col_abs))
+                        };
+                    ast.node_type = N::Reference {
+                        original: format!("{left_original}:{right_original}"),
+                        reference: ReferenceType::Range {
+                            sheet: Some(left_sheet.clone()),
+                            start_row: Some(start_row),
+                            start_col: Some(start_col),
+                            end_row: Some(end_row),
+                            end_col: Some(end_col),
+                            start_row_abs,
+                            start_col_abs,
+                            end_row_abs,
+                            end_col_abs,
+                        },
+                    };
+                }
+            }
+
             fn ground(&self, ast: &mut ASTNode, parameters: &[String]) -> bool {
+                Self::merge_range_ends(ast);
                 match &mut ast.node_type {
                     N::Literal(LiteralValue::Number(n)) => n.is_finite(),
                     N::Literal(_) => true,
@@ -460,8 +522,11 @@ impl CalculationNames {
                                 | "OR"
                                 | "NOT"
                                 | "INDEX"
+                                | "COUNTIF"
+                                | "TRANSPOSE"
                         ) || (function == "OFFSET"
-                            && args.first().is_some_and(|arg| {
+                            && args.first_mut().is_some_and(|arg| {
+                                Self::merge_range_ends(arg);
                                 matches!(
                                     arg.node_type,
                                     N::Reference {
@@ -1154,12 +1219,39 @@ impl CalculationNames {
             let registration = if relative.contains(&index) {
                 engine.define_caller_relative_name(name, ast, scope)
             } else {
+                // A grounded bare range (`Data!$A$1:Data!$A$2`) is a range
+                // name, so legacy readers intersect it as they do `Data!$A$1:$A$2`.
+                let range = match &ast.node_type {
+                    formualizer_parse::parser::ASTNodeType::Reference {
+                        reference:
+                            ReferenceType::Range {
+                                sheet: Some(sheet),
+                                start_row: Some(sr),
+                                start_col: Some(sc),
+                                end_row: Some(er),
+                                end_col: Some(ec),
+                                ..
+                            },
+                        ..
+                    } => engine.sheet_id(sheet).and_then(|sheet_id| {
+                        let start = Coord::try_new(sr - 1, sc - 1, true, true).ok()?;
+                        let end = Coord::try_new(er - 1, ec - 1, true, true).ok()?;
+                        Some(formualizer_eval::reference::RangeRef::new(
+                            CellRef::new(sheet_id, start),
+                            CellRef::new(sheet_id, end),
+                        ))
+                    }),
+                    _ => None,
+                };
                 engine.define_name(
                     name,
-                    NamedDefinition::Formula {
-                        ast,
-                        dependencies: Vec::new(),
-                        range_deps: Vec::new(),
+                    match range {
+                        Some(range) => NamedDefinition::Range(range),
+                        None => NamedDefinition::Formula {
+                            ast,
+                            dependencies: Vec::new(),
+                            range_deps: Vec::new(),
+                        },
                     },
                     scope,
                 )
