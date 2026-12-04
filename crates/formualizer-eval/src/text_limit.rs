@@ -1,6 +1,6 @@
 //! Excel's limit on the text one cell can hold, applied where text is built.
 //!
-//! A cell holds at most 32,767 characters, and a formula whose text result
+//! A cell holds at most 32,767 characters, counted as UTF-16 code units, and a formula whose text result
 //! would be longer is `#VALUE!`. Every operator and function that can make a
 //! text longer than its inputs (`&`, `REPT`, `CONCAT`, `TEXTJOIN`,
 //! `CONCATENATE`, `SUBSTITUTE`, `REPLACE`, `ARRAYTOTEXT`, `VALUETOTEXT`)
@@ -8,11 +8,13 @@
 //! allocated: without the limit one `=A1&A1` per row doubles a string until
 //! the process runs out of memory.
 //!
-//! Characters are Unicode scalar values, as `LEN` counts them.
+//! Characters are UTF-16 code units, as `LEN` counts them and as Excel does:
+//! a character outside the Basic Multilingual Plane (most emoji) counts as
+//! two.
 
 use formualizer_common::ExcelError;
 
-/// Most characters a text result may have.
+/// Most UTF-16 code units a text result may have.
 pub(crate) const MAX_CELL_TEXT_CHARS: usize = 32_767;
 
 /// The error for a text result past [`MAX_CELL_TEXT_CHARS`].
@@ -22,12 +24,18 @@ pub(crate) fn text_too_long() -> ExcelError {
     ExcelError::new_value()
 }
 
-/// Whether `text` is longer than a cell can hold. A character is at least one
-/// byte, so text within the limit in bytes (nearly all of it) costs one
-/// comparison.
+/// The length of `text` in UTF-16 code units, as `LEN` counts it.
+#[inline]
+pub(crate) fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Whether `text` is longer than a cell can hold. A UTF-16 code unit takes at
+/// least one UTF-8 byte, so text within the limit in bytes (nearly all of it)
+/// costs one comparison.
 #[inline]
 pub(crate) fn exceeds_cell_text(text: &str) -> bool {
-    text.len() > MAX_CELL_TEXT_CHARS && text.chars().count() > MAX_CELL_TEXT_CHARS
+    text.len() > MAX_CELL_TEXT_CHARS && utf16_len(text) > MAX_CELL_TEXT_CHARS
 }
 
 /// `text` as a result, or `#VALUE!` when it is longer than a cell can hold.
@@ -46,7 +54,7 @@ pub(crate) fn checked_text(text: String) -> Result<String, ExcelError> {
 pub(crate) fn concat(left: &str, right: &str) -> Result<String, ExcelError> {
     let bytes = left.len().saturating_add(right.len());
     if bytes > MAX_CELL_TEXT_CHARS
-        && left.chars().count().saturating_add(right.chars().count()) > MAX_CELL_TEXT_CHARS
+        && utf16_len(left).saturating_add(utf16_len(right)) > MAX_CELL_TEXT_CHARS
     {
         return Err(text_too_long());
     }
@@ -62,7 +70,7 @@ pub(crate) fn concat(left: &str, right: &str) -> Result<String, ExcelError> {
 #[derive(Debug, Default)]
 pub(crate) struct LimitedText {
     text: String,
-    chars: usize,
+    units: usize,
 }
 
 impl LimitedText {
@@ -74,11 +82,11 @@ impl LimitedText {
     /// than a cell can hold.
     #[inline]
     pub(crate) fn push_str(&mut self, piece: &str) -> Result<(), ExcelError> {
-        let next = self.chars.saturating_add(piece.chars().count());
+        let next = self.units.saturating_add(utf16_len(piece));
         if next > MAX_CELL_TEXT_CHARS {
             return Err(text_too_long());
         }
-        self.chars = next;
+        self.units = next;
         self.text.push_str(piece);
         Ok(())
     }
@@ -93,7 +101,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_limit_counts_characters_not_bytes() {
+    fn the_limit_counts_utf16_units_not_bytes() {
         let at_limit = "é".repeat(MAX_CELL_TEXT_CHARS);
         assert_eq!(at_limit.len(), 2 * MAX_CELL_TEXT_CHARS);
         assert!(!exceeds_cell_text(&at_limit));
@@ -105,7 +113,7 @@ mod tests {
     #[test]
     fn concat_refuses_only_results_past_the_limit() {
         let half = "é".repeat(MAX_CELL_TEXT_CHARS - 1);
-        assert_eq!(concat(&half, "x").map(|t| t.chars().count()), Ok(32_767));
+        assert_eq!(concat(&half, "x").map(|t| utf16_len(&t)), Ok(32_767));
         assert_eq!(concat(&half, "xy"), Err(text_too_long()));
         assert_eq!(concat("", ""), Ok(String::new()));
         assert_eq!(concat("ab", "cd").as_deref(), Ok("abcd"));
@@ -120,11 +128,32 @@ mod tests {
         assert_eq!(text.push_str("x"), Err(text_too_long()));
         // A refused piece leaves the text as it was.
         assert_eq!(text.push_str(""), Ok(()));
-        assert_eq!(text.into_string().chars().count(), MAX_CELL_TEXT_CHARS);
+        assert_eq!(utf16_len(&text.into_string()), MAX_CELL_TEXT_CHARS);
 
         let mut text = LimitedText::new();
         text.push_str(&"a".repeat(MAX_CELL_TEXT_CHARS - 2)).unwrap();
         text.push_str("éé").unwrap();
         assert_eq!(text.push_str("é"), Err(text_too_long()));
+    }
+
+    #[test]
+    fn characters_outside_the_bmp_count_as_two_units() {
+        // U+1F600 is one scalar value, two UTF-16 units and four bytes.
+        assert_eq!(utf16_len("😀"), 2);
+        for text in ["", "a", "é", "€", "😀a€é😀", "\u{FFFF}\u{10000}\u{10FFFF}"] {
+            assert_eq!(utf16_len(text), text.encode_utf16().count(), "{text:?}");
+        }
+        let at_limit = format!("{}a", "😀".repeat(16_383));
+        assert_eq!(utf16_len(&at_limit), MAX_CELL_TEXT_CHARS);
+        assert!(!exceeds_cell_text(&at_limit));
+        assert!(exceeds_cell_text(&"😀".repeat(16_384)));
+        assert!(exceeds_cell_text(&format!("{at_limit}a")));
+        assert_eq!(concat(&"😀".repeat(16_383), "ab"), Err(text_too_long()));
+        assert!(concat(&"😀".repeat(16_383), "a").is_ok());
+        let mut text = LimitedText::new();
+        text.push_str(&"😀".repeat(16_383)).unwrap();
+        assert_eq!(text.push_str("😀"), Err(text_too_long()));
+        assert_eq!(text.push_str("a"), Ok(()));
+        assert_eq!(text.push_str("a"), Err(text_too_long()));
     }
 }
