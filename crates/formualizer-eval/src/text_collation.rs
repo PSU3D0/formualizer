@@ -33,11 +33,48 @@ impl TextSortKey {
 }
 
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() && !a.contains(['-', '\'']) && !b.contains(['-', '\'']) {
-        return a
-            .bytes()
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    if is_plain(a) && is_plain(b) {
+        return compare_plain(a, b);
     }
     TextSortKey::new(a).cmp(&TextSortKey::new(b))
+}
+
+/// Text that `compare` orders byte by byte, ignoring ASCII case.
+fn is_plain(text: &str) -> bool {
+    text.is_ascii() && !text.contains(['-', '\''])
+}
+
+fn compare_plain(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// `compare(text, operand)` for many texts against one operand, whose sort
+/// key is built once instead of for every comparison.
+#[derive(Debug, Clone)]
+pub(crate) struct CompareTo<'b> {
+    operand: &'b str,
+    plain: bool,
+    key: Option<TextSortKey>,
+}
+
+impl<'b> CompareTo<'b> {
+    pub(crate) fn new(operand: &'b str) -> Self {
+        let plain = is_plain(operand);
+        Self {
+            operand,
+            plain,
+            key: (!plain).then(|| TextSortKey::new(operand)),
+        }
+    }
+
+    /// The same ordering as `compare(text, operand)`.
+    pub(crate) fn compare(&self, text: &str) -> Ordering {
+        match &self.key {
+            None if is_plain(text) => compare_plain(text, self.operand),
+            None => TextSortKey::new(text).cmp(&TextSortKey::new(self.operand)),
+            Some(key) => TextSortKey::new(text).cmp(key),
+        }
+    }
 }
