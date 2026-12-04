@@ -805,6 +805,60 @@ fn an_operand_with_no_cells_next_to_a_tailed_range_pads_to_na() {
     );
 }
 
+/// The formula in `Sheet1!A1` with 1..5 in `Sheet1!B1:B5`, so `B6:B` and
+/// `B8:B` have no rows.
+fn eval_a1_over_b1_b5(formula: &str) -> LiteralValue {
+    let mut engine = engine_with(EvaluationBudgets::default(), formula);
+    for row in 1..=5 {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row)))
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    engine
+        .get_cell_value("Sheet1", 1, 1)
+        .unwrap_or(LiteralValue::Empty)
+}
+
+#[test]
+fn a_one_cell_range_broadcasts_over_an_operand_with_no_cells() {
+    // Follow-up to #676: a one-cell range is a single value, so next to an
+    // open range with no rows it gives what the same cell written as `D1`
+    // gives, not the `#N/A` padding of two arrays.
+    for (one_cell, cell) in [("D1:D1", "D1"), ("B7:B7", "B7"), ("A9:A9", "A9")] {
+        for op in ["*", "+", "-", "/", "^", "&", "=", "<"] {
+            for open in ["B6:B", "B8:B"] {
+                let range = format!("={open}{op}{one_cell}");
+                let scalar = format!("={open}{op}{cell}");
+                let got = eval_a1_over_b1_b5(&range);
+                assert!(
+                    !matches!(&got, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Na),
+                    "{range}: {got:?}"
+                );
+                assert_eq!(got, eval_a1_over_b1_b5(&scalar), "{range} vs {scalar}");
+            }
+        }
+    }
+    for formula in [
+        "=SUM(B6:B*D1:D1)",
+        "=SUM(B6:B+D1:D1)",
+        "=SUM(B8:B*B7:B7)",
+        "=SUM(D1:D1*B6:B)",
+    ] {
+        assert_eq!(
+            eval_a1_over_b1_b5(formula),
+            LiteralValue::Number(0.0),
+            "{formula}"
+        );
+    }
+    assert_eq!(eval_a1("=C1:C1+C2:C"), LiteralValue::Number(0.0));
+    // An operand with no cells next to more than one cell still pads to #N/A.
+    assert!(matches!(
+        eval_a1_over_b1_b5("=SUM(B8:B*B6:B7)"),
+        LiteralValue::Error(e) if e.kind == ExcelErrorKind::Na
+    ));
+}
+
 #[test]
 fn criteria_aggregates_with_an_unpaired_range_are_value_errors_not_panics() {
     // #683: the pair loop indexed a criterion that was not there.
