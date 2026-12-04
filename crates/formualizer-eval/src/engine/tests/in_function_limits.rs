@@ -1044,6 +1044,52 @@ fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
 }
 
 #[test]
+fn textsplit_searches_each_delimiter_about_once_whatever_their_order() {
+    // Draft 40: a delimiter that is not in the text was searched for to the
+    // end of the text again for every part when it came before the one that
+    // matches: 4,000 parts x 200 delimiters x the text. Searched once each,
+    // the split is about 4,000 x 200 steps of choosing between them.
+    for formula in [
+        "=ROWS(TEXTSPLIT(REPT(\"a;\",4000),\",\",VSTACK(\";\",SEQUENCE(200)&\"z\")))",
+        "=ROWS(TEXTSPLIT(REPT(\"a;\",4000),\",\",VSTACK(SEQUENCE(200)&\"z\",\";\")))",
+        "=ROWS(TEXTSPLIT(REPT(\"a;\",4000),\",\",VSTACK(SEQUENCE(200)&\"Z\",\";\"),,1))",
+        "=COLUMNS(TEXTSPLIT(REPT(\";a\",4000),HSTACK(SEQUENCE(1,200)&\"z\",\";\")))",
+    ] {
+        let mut engine = engine_with(work(2_000_000), formula);
+        engine
+            .evaluate_all()
+            .unwrap_or_else(|error| panic!("{formula}: {error:?}"));
+        let expected = if formula.starts_with("=COLUMNS") {
+            4001.0
+        } else {
+            4000.0
+        };
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Number(expected)),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn textsplit_finds_a_long_delimiter_in_time_linear_in_the_text() {
+    // Draft 40 (and draft 51): the byte search compared up to the whole
+    // delimiter at every position, text x delimiter length per delimiter:
+    // about 2,000 x 32,767 x 16,000 byte comparisons here.
+    let formula =
+        "=LEN(CONCAT(TEXTSPLIT(REPT(\"a\",32767),REPT(\"a\",16000)&\"b\"&SEQUENCE(2000))))";
+    let mut engine = engine_with(deadline(Duration::from_secs(3)), formula);
+    engine
+        .evaluate_all()
+        .unwrap_or_else(|error| panic!("{formula}: {error:?}"));
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(32767.0))
+    );
+}
+
+#[test]
 fn every_lambda_call_is_a_stop_check() {
     // #681: the helpers polled every 4,096 cells, so a small array of
     // expensive calls was never polled. One work unit is charged per call:
