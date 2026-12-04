@@ -503,6 +503,58 @@ pub mod formualizer_parse::pretty
 pub fn formualizer_parse::pretty::canonical_formula(&formualizer_parse::parser::ASTNode) -> alloc::string::String
 pub fn formualizer_parse::pretty::pretty_parse_render(&str) -> core::result::Result<alloc::string::String, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::pretty::pretty_print(&formualizer_parse::parser::ASTNode) -> alloc::string::String
+pub mod formualizer_parse::repair
+#[non_exhaustive] pub enum formualizer_parse::repair::FormulaRepair
+pub formualizer_parse::repair::FormulaRepair::NotFormula
+#[non_exhaustive] pub formualizer_parse::repair::FormulaRepair::Repaired
+pub formualizer_parse::repair::FormulaRepair::Repaired::appended: alloc::string::String
+pub formualizer_parse::repair::FormulaRepair::Repaired::formula: alloc::string::String
+#[non_exhaustive] pub formualizer_parse::repair::FormulaRepair::Unrepairable
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::message: alloc::string::String
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::reason: formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::span: core::option::Option<(usize, usize)>
+pub formualizer_parse::repair::FormulaRepair::Valid
+impl core::clone::Clone for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::clone(&self) -> formualizer_parse::repair::FormulaRepair
+impl core::cmp::Eq for formualizer_parse::repair::FormulaRepair
+impl core::cmp::PartialEq for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::eq(&self, &formualizer_parse::repair::FormulaRepair) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::FormulaRepair
+impl serde_core::ser::Serialize for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::repair::UnrepairableReason::Empty
+pub formualizer_parse::repair::UnrepairableReason::InvalidErrorLiteral
+pub formualizer_parse::repair::UnrepairableReason::InvalidReference
+pub formualizer_parse::repair::UnrepairableReason::LimitExceeded
+pub formualizer_parse::repair::UnrepairableReason::Syntax
+pub formualizer_parse::repair::UnrepairableReason::TrailingOperator
+pub formualizer_parse::repair::UnrepairableReason::UnmatchedBracket
+pub formualizer_parse::repair::UnrepairableReason::UnmatchedCloser
+pub formualizer_parse::repair::UnrepairableReason::UnterminatedQuotedName
+impl formualizer_parse::repair::UnrepairableReason
+pub const fn formualizer_parse::repair::UnrepairableReason::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::clone(&self) -> formualizer_parse::repair::UnrepairableReason
+impl core::cmp::Eq for formualizer_parse::repair::UnrepairableReason
+impl core::cmp::PartialEq for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::eq(&self, &formualizer_parse::repair::UnrepairableReason) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::repair::UnrepairableReason
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::UnrepairableReason
+impl serde_core::ser::Serialize for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub fn formualizer_parse::repair::repair_formula(&str) -> formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::repair_formula_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> formualizer_parse::repair::FormulaRepair
 pub mod formualizer_parse::tokenizer
 pub enum formualizer_parse::tokenizer::Associativity
 pub formualizer_parse::tokenizer::Associativity::Left
@@ -880,6 +932,28 @@ impl serde_core::ser::Serialize for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::FormulaRepair
+pub formualizer_parse::FormulaRepair::NotFormula
+#[non_exhaustive] pub formualizer_parse::FormulaRepair::Repaired
+pub formualizer_parse::FormulaRepair::Repaired::appended: alloc::string::String
+pub formualizer_parse::FormulaRepair::Repaired::formula: alloc::string::String
+#[non_exhaustive] pub formualizer_parse::FormulaRepair::Unrepairable
+pub formualizer_parse::FormulaRepair::Unrepairable::message: alloc::string::String
+pub formualizer_parse::FormulaRepair::Unrepairable::reason: formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::FormulaRepair::Unrepairable::span: core::option::Option<(usize, usize)>
+pub formualizer_parse::FormulaRepair::Valid
+impl core::clone::Clone for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::clone(&self) -> formualizer_parse::repair::FormulaRepair
+impl core::cmp::Eq for formualizer_parse::repair::FormulaRepair
+impl core::cmp::PartialEq for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::eq(&self, &formualizer_parse::repair::FormulaRepair) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::FormulaRepair
+impl serde_core::ser::Serialize for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum formualizer_parse::ParserErrorKind
 pub formualizer_parse::ParserErrorKind::Empty
 pub formualizer_parse::ParserErrorKind::InvalidErrorLiteral
@@ -1029,6 +1103,33 @@ impl serde_core::ser::Serialize for formualizer_parse::parser::UnaryOperator
 pub fn formualizer_parse::parser::UnaryOperator::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::parser::UnaryOperator
 pub fn formualizer_parse::parser::UnaryOperator::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+#[non_exhaustive] pub enum formualizer_parse::UnrepairableReason
+pub formualizer_parse::UnrepairableReason::Empty
+pub formualizer_parse::UnrepairableReason::InvalidErrorLiteral
+pub formualizer_parse::UnrepairableReason::InvalidReference
+pub formualizer_parse::UnrepairableReason::LimitExceeded
+pub formualizer_parse::UnrepairableReason::Syntax
+pub formualizer_parse::UnrepairableReason::TrailingOperator
+pub formualizer_parse::UnrepairableReason::UnmatchedBracket
+pub formualizer_parse::UnrepairableReason::UnmatchedCloser
+pub formualizer_parse::UnrepairableReason::UnterminatedQuotedName
+impl formualizer_parse::repair::UnrepairableReason
+pub const fn formualizer_parse::repair::UnrepairableReason::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::clone(&self) -> formualizer_parse::repair::UnrepairableReason
+impl core::cmp::Eq for formualizer_parse::repair::UnrepairableReason
+impl core::cmp::PartialEq for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::eq(&self, &formualizer_parse::repair::UnrepairableReason) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::repair::UnrepairableReason
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::UnrepairableReason
+impl serde_core::ser::Serialize for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct formualizer_parse::ASTNode
 pub formualizer_parse::ASTNode::contains_volatile: bool
 pub formualizer_parse::ASTNode::node_type: formualizer_parse::parser::ASTNodeType
@@ -1260,3 +1361,5 @@ pub fn formualizer_parse::parse_with_dialect_and_volatility_classifier<T, F>(T, 
 pub fn formualizer_parse::parse_with_volatility_classifier<T, F>(T, F) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError> where T: core::convert::AsRef<str>, F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 pub fn formualizer_parse::pretty_parse_render(&str) -> core::result::Result<alloc::string::String, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::pretty_print(&formualizer_parse::parser::ASTNode) -> alloc::string::String
+pub fn formualizer_parse::repair_formula(&str) -> formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair_formula_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> formualizer_parse::repair::FormulaRepair
