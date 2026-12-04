@@ -15,6 +15,62 @@ pub(in crate::engine) struct DataTableTrial<'a> {
 }
 
 impl<R: EvaluationContext> Engine<R> {
+    /// See [`rearm_xlsx_data_table_writeback`]: a data-table cell written
+    /// with its own displayed formula stays a data table.
+    ///
+    /// [`rearm_xlsx_data_table_writeback`]: crate::engine::arena::ast::rearm_xlsx_data_table_writeback
+    pub(in crate::engine) fn rearm_xlsx_data_table_writeback(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        ast: &mut ASTNode,
+    ) -> bool {
+        use crate::engine::arena::ast::{
+            is_xlsx_data_table_display_call, rearm_xlsx_data_table_writeback,
+        };
+        self.what_if_tables
+            && is_xlsx_data_table_display_call(ast)
+            && rearm_xlsx_data_table_writeback(
+                self.read_cell_formula_ast(sheet, row, col).as_ref(),
+                ast,
+            )
+    }
+
+    /// Staged text that restores a data-table cell's own formula. The cell
+    /// keeps its graph formula; any staged text over it is dropped.
+    pub(in crate::engine) fn staged_text_restores_xlsx_data_table(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        text: &str,
+    ) -> bool {
+        use crate::engine::arena::ast::XLSX_DATA_TABLE_DISPLAY_NAME;
+        let display = XLSX_DATA_TABLE_DISPLAY_NAME.as_bytes();
+        if !self.what_if_tables
+            || !text
+                .as_bytes()
+                .windows(display.len())
+                .any(|window| window.eq_ignore_ascii_case(display))
+        {
+            return false;
+        }
+        let with_eq = if text.starts_with('=') {
+            text.to_owned()
+        } else {
+            format!("={text}")
+        };
+        let Ok(mut ast) = formualizer_parse::parser::parse(&with_eq) else {
+            return false;
+        };
+        if !self.rearm_xlsx_data_table_writeback(sheet, row, col, &mut ast) {
+            return false;
+        }
+        self.clear_staged_formula_text(sheet, row, col);
+        true
+    }
+
     pub(in crate::engine) fn evaluate_what_if(
         &self,
         current_sheet: &str,

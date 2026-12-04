@@ -444,7 +444,8 @@ fn write_worksheet_xml(
 
                 #[cfg(feature = "xlsx-recalc")]
                 if let Some(formula_text) = formula.as_deref()
-                    && let Some(attributes) = table_formula_attributes(formula_text)
+                    && let Some(attributes) =
+                        table_formula_attributes(workbook, sheet_name, row, col, formula_text)
                 {
                     write_formula_cell(
                         &mut row_buf,
@@ -531,34 +532,195 @@ enum OutgoingFormula<'a> {
     DataTable(Vec<String>),
 }
 
+/// The `<f t="dataTable">` attributes for a data-table cell, or `None` for any
+/// other formula. A result cell other than the anchor gets an empty list and is
+/// written as its cached value.
+///
+/// The anchor keeps the attributes it was loaded with, adjusted for
+/// structural edits since: `ref` moves with the anchor, and `r1`/`r2` follow
+/// the input references the engine has kept up to date. When an edit has
+/// split or cut the table, so that the extent at the new position no longer
+/// holds exactly this table's result cells, the anchor is written as a value
+/// too: every result cell then keeps its current value and none claims a
+/// table that is not there.
 #[cfg(feature = "xlsx-recalc")]
-fn table_formula_attributes(formula: &str) -> Option<Vec<String>> {
+fn table_formula_attributes(
+    workbook: &Workbook,
+    sheet: &str,
+    row: u32,
+    col: u32,
+    formula: &str,
+) -> Option<Vec<String>> {
     use crate::xlsx::data_table::{ATTRIBUTES, FUNCTION};
-    use formualizer_parse::parser::{ASTNodeType, parse};
 
+    // Decided from the stored call, never from formula text: typed, staged or
+    // refused text that shows the same call is an ordinary formula. The text
+    // is a cheap filter, since every data-table call shows as `FUNCTION`.
     formula
         .trim_start_matches('=')
         .strip_prefix(FUNCTION)?
         .strip_prefix('(')?;
-    let ASTNodeType::Function { args, .. } = parse(format!("={}", formula.trim_start_matches('=')))
-        .ok()?
-        .node_type
-    else {
+    let args = table_call_args(workbook, sheet, row, col)?;
+    if matches!(args.len(), 3 | 5) {
+        return Some(Vec::new());
+    }
+    if !matches!(args.len(), 11 | 13) {
         return None;
-    };
-    match args.len() {
-        3 | 5 => Some(Vec::new()),
-        11 | 13 => args
-            .into_iter()
-            .rev()
-            .take(ATTRIBUTES.len())
-            .rev()
-            .map(|arg| match arg.node_type {
-                ASTNodeType::Literal(LiteralValue::Text(text)) => Some(text),
-                _ => None,
-            })
-            .collect(),
+    }
+    let (references, metadata) = args.split_at(args.len() - ATTRIBUTES.len());
+    let mut attributes = metadata
+        .iter()
+        .map(|arg| match &arg.node_type {
+            formualizer_parse::parser::ASTNodeType::Literal(LiteralValue::Text(text)) => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(
+        moved_table_attributes(workbook, sheet, row, col, references, &mut attributes)
+            .map_or_else(Vec::new, |()| attributes),
+    )
+}
+
+/// The arguments of the data-table call a loader stored at the cell.
+#[cfg(feature = "xlsx-recalc")]
+fn table_call_args(
+    workbook: &Workbook,
+    sheet: &str,
+    row: u32,
+    col: u32,
+) -> Option<Vec<formualizer_parse::ASTNode>> {
+    match workbook.stored_data_table_call(sheet, row, col)?.node_type {
+        formualizer_parse::parser::ASTNodeType::Function { args, .. } => Some(args),
         _ => None,
+    }
+}
+
+/// The cell above and left of a table: the minimum row and column of a
+/// result cell's header and trial references (see `DataTable::text`).
+#[cfg(feature = "xlsx-recalc")]
+fn table_corner(references: &[formualizer_parse::ASTNode]) -> Option<(u32, u32)> {
+    use formualizer_parse::parser::{ASTNodeType, ReferenceType};
+
+    let cell = |node: &formualizer_parse::ASTNode| match &node.node_type {
+        ASTNodeType::Reference {
+            reference:
+                ReferenceType::Cell {
+                    sheet: None,
+                    row,
+                    col,
+                    ..
+                },
+            ..
+        } => Some((*row, *col)),
+        _ => None,
+    };
+    // Header, first trial cell and, for a two-input table, second trial cell.
+    let mut corner = cell(references.first()?)?;
+    for node in references.iter().skip(1).step_by(2) {
+        let (row, col) = cell(node)?;
+        corner = (corner.0.min(row), corner.1.min(col));
+    }
+    Some(corner)
+}
+
+/// Adjust a loaded anchor's attributes to its current position. `None` when
+/// the table is no longer whole at that position.
+#[cfg(feature = "xlsx-recalc")]
+fn moved_table_attributes(
+    workbook: &Workbook,
+    sheet: &str,
+    row: u32,
+    col: u32,
+    references: &[formualizer_parse::ASTNode],
+    attributes: &mut [String],
+) -> Option<()> {
+    use crate::xlsx::worksheet::SourceRect;
+    use formualizer_parse::parser::{ASTNodeType, ReferenceType};
+
+    let loaded = SourceRect::parse(&attributes[0]).ok()?;
+    let Some(corner) = table_corner(references) else {
+        // A table loaded against row 1 or column A has `#REF!` header and
+        // trial arguments, so it has no corner to check. Keep it as loaded
+        // unless it has moved.
+        return ((loaded.first_row, loaded.first_col) == (row, col)).then_some(());
+    };
+    if (corner.0.checked_add(1)?, corner.1.checked_add(1)?) != (row, col) {
+        return None;
+    }
+    let last_row = row.checked_add(loaded.last_row.checked_sub(loaded.first_row)?)?;
+    let last_col = col.checked_add(loaded.last_col.checked_sub(loaded.first_col)?)?;
+    if last_row > 1_048_576 || last_col > 16_384 {
+        return None;
+    }
+    for r in row..=last_row {
+        for c in col..=last_col {
+            if (r, c) == (row, col) {
+                continue;
+            }
+            let member = table_call_args(workbook, sheet, r, c)
+                .filter(|args| matches!(args.len(), 3 | 5))?;
+            if table_corner(&member)? != corner {
+                return None;
+            }
+        }
+    }
+    if (last_row, last_col) != (loaded.last_row, loaded.last_col) {
+        attributes[0] = if (row, col) == (last_row, last_col) {
+            format!("{}{row}", col_to_a1(col))
+        } else {
+            format!("{}{row}:{}{last_row}", col_to_a1(col), col_to_a1(last_col))
+        };
+    }
+    // `r1`/`del1` and `r2`/`del2`. A loaded input that was a valid cell and
+    // is now `#REF!` was deleted; one that moved is written where it is now.
+    for (input, (name, deleted)) in references.iter().skip(2).step_by(2).zip([(3, 5), (4, 6)]) {
+        if matches!(attributes[deleted].as_str(), "1" | "true") {
+            continue;
+        }
+        let Ok(loaded @ ReferenceType::Cell { .. }) = ReferenceType::from_string(&attributes[name])
+        else {
+            continue;
+        };
+        match &input.node_type {
+            ASTNodeType::Reference {
+                reference: current @ ReferenceType::Cell { .. },
+                ..
+            } if !same_cell(current, &loaded) => attributes[name] = current.to_excel_string(),
+            ASTNodeType::Literal(LiteralValue::Error(error))
+                if error.kind == ExcelErrorKind::Ref =>
+            {
+                attributes[deleted] = "1".to_owned();
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+#[cfg(feature = "xlsx-recalc")]
+fn same_cell(
+    a: &formualizer_parse::parser::ReferenceType,
+    b: &formualizer_parse::parser::ReferenceType,
+) -> bool {
+    use formualizer_parse::parser::ReferenceType;
+    match (a, b) {
+        (
+            ReferenceType::Cell {
+                sheet: sa,
+                row: ra,
+                col: ca,
+                ..
+            },
+            ReferenceType::Cell {
+                sheet: sb,
+                row: rb,
+                col: cb,
+                ..
+            },
+        ) => (ra, ca) == (rb, cb) && sa == sb,
+        _ => false,
     }
 }
 

@@ -3920,6 +3920,30 @@ impl Workbook {
         &self.cached_external_link_indices
     }
 
+    /// The loader-built data-table call stored at the cell, if any. Staged or
+    /// refused text is never one, whatever it says: only the stored AST
+    /// carries the internal name.
+    #[cfg(feature = "xlsx-recalc")]
+    pub(crate) fn stored_data_table_call(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> Option<formualizer_parse::ASTNode> {
+        if self
+            .refused_external_formulas
+            .contains_key(&(sheet.to_string(), row, col))
+            || self
+                .engine
+                .get_staged_formula_text(sheet, row, col)
+                .is_some()
+        {
+            return None;
+        }
+        let ast = self.engine.get_cell(sheet, row, col)?.0?;
+        crate::xlsx::data_table::is_call(&ast).then_some(ast)
+    }
+
     pub fn get_formula(&self, sheet: &str, row: u32, col: u32) -> Option<String> {
         // A source-preserving workbook reports what the file says: the engine
         // holds the text it evaluates, which can differ.
@@ -3943,9 +3967,12 @@ impl Workbook {
         if let Some(s) = self.engine.get_staged_formula_text(sheet, row, col) {
             return Some(s);
         }
-        self.engine
-            .get_cell(sheet, row, col)
-            .and_then(|(ast, _)| ast.map(|a| formualizer_parse::pretty::canonical_formula(&a)))
+        let ast = self.engine.get_cell(sheet, row, col)?.0?;
+        // A loaded data-table cell shows its call under a name that parses;
+        // writing that text back to the same cell keeps the data table.
+        #[cfg(feature = "xlsx-recalc")]
+        let ast = crate::xlsx::data_table::display_ast(ast);
+        Some(formualizer_parse::pretty::canonical_formula(&ast))
     }
 
     // Ranges

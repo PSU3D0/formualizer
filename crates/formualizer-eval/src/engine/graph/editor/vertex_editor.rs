@@ -1897,7 +1897,7 @@ impl<'g> VertexEditor<'g> {
     fn set_cell_formula_with_old_state_and_plan(
         &mut self,
         cell_ref: CellRef,
-        formula: ASTNode,
+        mut formula: ASTNode,
         fallback_old_value: Option<LiteralValue>,
         fallback_old_formula: Option<ASTNode>,
         prepared: Option<(
@@ -1916,6 +1916,12 @@ impl<'g> VertexEditor<'g> {
         let old_formula = old_id
             .and_then(|id| self.get_formula_ast(id))
             .or(fallback_old_formula);
+        if prepared.is_none() {
+            crate::engine::arena::ast::rearm_xlsx_data_table_writeback(
+                old_formula.as_ref(),
+                &mut formula,
+            );
+        }
 
         // Snapshot old spill values before updating, but do not clear or log anything
         // until the fallible binding/admission path succeeds.
