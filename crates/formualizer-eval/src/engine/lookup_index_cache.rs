@@ -697,11 +697,31 @@ impl LookupIndex {
             .as_ref()
     }
 
+    /// Whether the cell at `idx`, found under `needle`'s key in the exact
+    /// table, is an exact match for it.
+    ///
+    /// Text is decided by the key alone. The table keys text by the fold
+    /// exact matching compares (`PreparedLookupMatcher`: the whole string
+    /// lowercased), so a cell under the needle's key equals it. Checking it
+    /// again with the ordering comparison is wrong, not just redundant: that
+    /// comparison folds one character at a time, as sorting needs, and the
+    /// two folds differ where lowercasing depends on position. `ΑΣ` is `ας`
+    /// as a whole string and `ασ` by character, so `MATCH("ας", ..)` found
+    /// the cell `ΑΣ` by a scan and lost it once the index was built (#715).
+    #[inline]
+    fn exact_candidate_matches(&self, needle: &LiteralValue, idx: usize) -> bool {
+        let candidate = &self.cell_values[idx];
+        match (needle, candidate) {
+            (LiteralValue::Text(_), LiteralValue::Text(_)) => true,
+            _ => cmp_for_lookup(needle, candidate, self.date_system) == Some(0),
+        }
+    }
+
     pub(crate) fn find_first_exact(&self, needle: &LiteralValue) -> Option<usize> {
         if let Some(table) = self.exact_table() {
             if let Some(indices) = table.get_indices(needle, self.date_system) {
                 for &idx in indices {
-                    if cmp_for_lookup(needle, &self.cell_values[idx], self.date_system) == Some(0) {
+                    if self.exact_candidate_matches(needle, idx) {
                         return Some(idx);
                     }
                 }
@@ -721,7 +741,7 @@ impl LookupIndex {
         if let Some(table) = self.exact_table() {
             if let Some(indices) = table.get_indices(needle, self.date_system) {
                 for &idx in indices.iter().rev() {
-                    if cmp_for_lookup(needle, &self.cell_values[idx], self.date_system) == Some(0) {
+                    if self.exact_candidate_matches(needle, idx) {
                         return Some(idx);
                     }
                 }
@@ -1295,6 +1315,151 @@ mod tests {
             "only {} initial buckets",
             buckets.len()
         );
+    }
+
+    /// #715: an exact lookup has one answer, whether the column is scanned
+    /// (no index yet), read through the index's exact table (warmed), or
+    /// scanned inside an index whose table did not fit the budget. The scan
+    /// is the reference: its matcher is what an uncached lookup uses.
+    #[test]
+    fn exact_lookup_is_the_same_scanned_indexed_and_over_budget() {
+        use crate::builtins::lookup::lookup_utils::PreparedLookupMatcher;
+        let texts = [
+            // Final sigma: lowercasing depends on the position in the word.
+            "æ",
+            "ΑΣ",
+            "ας",
+            "ασ",
+            "ΑΣΑ",
+            "ασα",
+            "Σ",
+            "σ",
+            "ς",
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσ",
+            "ΟΣ ΟΣ",
+            "ος ος",
+            // Lowercase forms of another length.
+            "İ",
+            "i\u{307}",
+            "I",
+            "ı",
+            "i",
+            "ß",
+            "ẞ",
+            "SS",
+            "ss",
+            "ﬁ",
+            "FI",
+            "fi",
+            "\u{212a}",
+            "k",
+            "K",
+            "\u{212b}",
+            "å",
+            "Å",
+            // Combining marks, apostrophes and hyphens, which ordering treats
+            // specially and equality does not.
+            "é",
+            "e\u{301}",
+            "É",
+            "it's",
+            "its",
+            "IT'S",
+            "co-op",
+            "coop",
+            "CO-OP",
+            // Text that reads as a number.
+            "NaN",
+            "nan",
+            "inf",
+            "INF",
+            "Infinity",
+            "1e3",
+            "1E3",
+            "1000",
+            "0",
+            "",
+            " ",
+            "TRUE",
+            "true",
+        ];
+        let mut cells: Vec<LiteralValue> = texts
+            .iter()
+            .map(|t| LiteralValue::Text((*t).to_string()))
+            .collect();
+        cells.extend([
+            LiteralValue::Number(1000.0),
+            LiteralValue::Boolean(true),
+            LiteralValue::Empty,
+            LiteralValue::Number(0.0),
+            LiteralValue::Boolean(false),
+            LiteralValue::Int(1),
+        ]);
+        // Every text again, so first and last differ.
+        cells.extend(
+            texts
+                .iter()
+                .rev()
+                .map(|t| LiteralValue::Text(t.to_uppercase())),
+        );
+        let view = RangeView::from_owned_rows(
+            cells.iter().map(|v| vec![v.clone()]).collect(),
+            DateSystem::Excel1900,
+        );
+        let build = || {
+            let BuildOutcome::Built(index) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            index
+        };
+        let indexed = build();
+        assert!(indexed.exact_table().is_some());
+        // Room for the cells, none for the exact table.
+        let base = build();
+        let cache = LookupIndexCache::new(base.bytes);
+        let over_budget = cache
+            .insert_if_room(key(0), base)
+            .expect("the base index fits");
+        assert!(over_budget.exact_table().is_none());
+
+        let mut needles: Vec<LiteralValue> = Vec::new();
+        for text in texts {
+            for needle in [text.to_string(), text.to_uppercase(), text.to_lowercase()] {
+                needles.push(LiteralValue::Text(needle));
+            }
+        }
+        needles.extend([
+            LiteralValue::Number(1000.0),
+            LiteralValue::Number(0.0),
+            LiteralValue::Int(1),
+            LiteralValue::Empty,
+        ]);
+        for needle in &needles {
+            let matcher = PreparedLookupMatcher::new(needle, false, DateSystem::Excel1900);
+            let first = cells.iter().position(|cell| matcher.matches(cell));
+            let last = cells.iter().rposition(|cell| matcher.matches(cell));
+            for (path, index) in [("indexed", &indexed), ("over budget", &*over_budget)] {
+                assert_eq!(
+                    index.find_first_exact(needle),
+                    first,
+                    "{path} first {needle:?}"
+                );
+                assert_eq!(
+                    index.find_last_exact(needle),
+                    last,
+                    "{path} last {needle:?}"
+                );
+            }
+        }
+        // The report's lookup: `ας` finds the cell `ΑΣ` (the second).
+        let needle = LiteralValue::Text("ας".into());
+        assert_eq!(indexed.find_first_exact(&needle), Some(1));
+        assert_eq!(over_budget.find_first_exact(&needle), Some(1));
     }
 
     #[test]

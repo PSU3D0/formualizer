@@ -1763,6 +1763,75 @@ fn lookup_cache_skips_volatile_tiny_capped_and_error_cases() {
     assert!(error_report.skipped_error > 0, "{error_report:?}");
 }
 
+/// #715: with `ΑΣ` in `A2`, eight copies of `=MATCH("ας",$A$1:$A$70,0)`
+/// evaluated one by one gave 2 for the first three and `#N/A` from the
+/// fourth on, where the lookup index is built. The answer does not depend
+/// on whether the column was scanned, indexed, or indexed without room for
+/// the exact table.
+#[test]
+fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
+    let run = |max_bytes: usize| {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            family_execution: false,
+            enable_parallel: false,
+            ..EvalConfig::default()
+        });
+        text(&mut engine, "Sheet1", 1, 1, "æ");
+        text(&mut engine, "Sheet1", 2, 1, "ΑΣ");
+        for row in 3..=70 {
+            text(&mut engine, "Sheet1", row, 1, &format!("x{row}"));
+        }
+        text(&mut engine, "Sheet1", 40, 1, "ΟΔΟΣ");
+        for row in 1..=70 {
+            number(&mut engine, "Sheet1", row, 2, f64::from(row) * 10.0);
+        }
+        let formulas = [
+            "=MATCH(\"ας\",$A$1:$A$70,0)",
+            "=VLOOKUP(\"ας\",$A$1:$B$70,2,FALSE)",
+            "=XMATCH(\"οδος\",$A$1:$A$70,0)",
+            "=XLOOKUP(\"ΑΣ\",$A$1:$A$70,$B$1:$B$70)",
+            "=IFERROR(MATCH(\"ασ\",$A$1:$A$70,0),\"none\")",
+        ];
+        for row in 1..=8 {
+            for (col, text) in formulas.iter().enumerate() {
+                formula(&mut engine, "Sheet1", row, 4 + col as u32, text);
+            }
+        }
+        engine.evaluate_all().unwrap();
+        let values: Vec<Vec<_>> = (1..=8)
+            .map(|row| {
+                (0..formulas.len() as u32)
+                    .map(|col| engine.get_cell_value("Sheet1", row, 4 + col))
+                    .collect()
+            })
+            .collect();
+        (values, engine.last_lookup_index_cache_report())
+    };
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let expected = vec![
+        n(2.0),
+        n(20.0),
+        n(40.0),
+        n(20.0),
+        Some(LiteralValue::Text("none".into())),
+    ];
+    let (uncached, report) = run(0);
+    assert_eq!(report.builds, 0, "{report:?}");
+    for (row, values) in uncached.iter().enumerate() {
+        assert_eq!(values, &expected, "uncached, row {}", row + 1);
+    }
+    let (warmed, report) = run(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert!(report.builds > 0 && report.hits > 0, "{report:?}");
+    assert_eq!(warmed, uncached, "warmed");
+    // Budgets around the size of this index: some admit it without its
+    // exact table, and those lookups scan the indexed cells.
+    for max_bytes in (1..=24).map(|k| k * 512) {
+        let (values, report) = run(max_bytes);
+        assert_eq!(values, uncached, "budget {max_bytes}: {report:?}");
+    }
+}
+
 #[test]
 fn lookup_cache_cross_sheet_entries_are_isolated() {
     let mut engine = engine_with_config(EvalConfig::default());
