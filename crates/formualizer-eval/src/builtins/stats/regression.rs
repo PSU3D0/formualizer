@@ -122,7 +122,7 @@ fn read_matrix(arg: &ArgumentHandle<'_, '_>) -> Result<Matrix, ExcelError> {
         });
     }
     if let Ok(view) = arg.range_view() {
-        if let Some(error) = view.materialization_error() {
+        if let Some(error) = view.cell_materialization_error() {
             return Err(error);
         }
         let (rows, cols) = view.dims();

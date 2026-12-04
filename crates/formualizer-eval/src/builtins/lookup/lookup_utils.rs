@@ -69,12 +69,16 @@ pub(crate) fn lift_lookup_values<'b>(
     // One lookup per element is `elements x table` work in a single call:
     // stop between elements on cancellation, the deadline or the work budget.
     let token = ctx.cancellation_token();
+    // The cell budget does not bound text: each element repeats whatever text
+    // its lookup returns (`XLOOKUP(SEQUENCE(n)^0,1,REPT("x",32767))`).
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
     let mut out = Vec::with_capacity(rows);
     for row in needles {
         let mut out_row = Vec::with_capacity(row.len());
         for needle in row {
             crate::engine::cancel::checkpoint(token.as_ref(), lookup_cost)?;
-            out_row.push(match one(needle) {
+            let element = match one(needle) {
                 Ok(value) => match value.into_literal() {
                     LiteralValue::Array(found) => found
                         .into_iter()
@@ -84,7 +88,11 @@ pub(crate) fn lift_lookup_values<'b>(
                     other => other,
                 },
                 Err(e) => LiteralValue::Error(e),
-            });
+            };
+            if let Err(error) = text.charge(&element) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+            out_row.push(element);
         }
         out.push(out_row);
     }
