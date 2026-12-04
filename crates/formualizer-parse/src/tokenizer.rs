@@ -434,10 +434,17 @@ impl TokenStream {
         })
     }
 
+    /// Tokenize in the Excel dialect without failing.
+    ///
+    /// For a formula the strict constructor accepts, this returns the same
+    /// tokens and no diagnostics, so it can replace the strict constructor.
+    /// For one it rejects, malformed spans become tokens and each recovery is
+    /// reported in `diagnostics()`.
     pub fn new_best_effort(formula: &str) -> Self {
         Self::new_best_effort_with_dialect(formula, FormulaDialect::Excel)
     }
 
+    /// Tokenize without failing. See [`Self::new_best_effort`].
     pub fn new_best_effort_with_dialect(formula: &str, dialect: FormulaDialect) -> Self {
         if let Err(error) = crate::ParserLimits::default().check_source(formula) {
             return TokenStream {
@@ -1798,6 +1805,8 @@ impl Tokenizer {
     /// Recover malformed syntax without returning a Result.
     /// Check [`Self::admission_error`] before using output: resource rejection
     /// produces empty output rather than a silently truncated formula.
+    ///
+    /// For a formula [`Self::new`] accepts, `items` are the same as its own.
     pub fn new_best_effort(formula: &str) -> Self {
         Self::new_best_effort_with_dialect(formula, FormulaDialect::Excel)
     }

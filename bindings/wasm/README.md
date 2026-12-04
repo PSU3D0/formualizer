@@ -335,6 +335,19 @@ const ast = await parse('=IF(A1>100, A1*0.9, A1)');
 console.log(ast);  // AST with node types, references, operators
 ```
 
+A cell editor can close what the user left open before committing a formula. `repairFormula` appends `)`, `}` or `"` only when the result parses, and says why otherwise; a paren inside a string is not counted:
+
+```typescript
+import init, { repairFormula } from 'formualizer';
+await init();
+
+repairFormula('=SUM(A1');      // { kind: 'repaired', formula: '=SUM(A1)', appended: ')' }
+repairFormula('=LEN("(")');    // { kind: 'valid' }
+repairFormula('=1+');          // { kind: 'unrepairable', reason: 'trailing_operator', span: [2, 3], message: '…' }
+```
+
+`Tokenizer.bestEffort(formula)` tokenizes text that does not parse and reports what it recovered from in `diagnostics()`. Offsets in both are UTF-8 bytes, like token `pos` and `end`.
+
 ### Bulk writes
 
 Use `setValues` for rows, `setColumns` for equal-length typed columns, and `setCells` for sparse edits. Coordinates start at 1. Workbook methods take the sheet name first. All three return a `WriteRangeReport` with inclusive bounds and `historyCleared`.
@@ -427,14 +440,17 @@ import init from 'formualizer';
 await init(); // must be called once before using any API
 ```
 
-`init`, `tokenize`, `parse` and `recalculateXlsxBytes` return promises. `Workbook`, `Sheet` and `SheetPortSession` methods are synchronous once the module is initialized.
+`init`, `tokenize`, `parse` and `recalculateXlsxBytes` return promises; `repairFormula` and `Tokenizer.bestEffort` are synchronous once the module is initialized. `Workbook`, `Sheet` and `SheetPortSession` methods are synchronous once the module is initialized.
 
 ### Formula parsing
 
 ```typescript
 tokenize(formula: string, dialect?: FormulaDialect): Promise<Tokenizer>
 parse(formula: string, dialect?: FormulaDialect): Promise<ASTNodeData>
+repairFormula(formula: string, dialect?: FormulaDialect): FormulaRepair
 ```
+
+`FormulaRepair` is `{ kind: 'not_formula' }`, `{ kind: 'valid' }`, `{ kind: 'repaired', formula, appended }` or `{ kind: 'unrepairable', reason, span: [start, end] | null, message }`. `reason` is one of `empty`, `unmatched_closer`, `trailing_operator`, `unmatched_bracket`, `unterminated_quoted_name`, `invalid_error_literal`, `invalid_reference`, `limit_exceeded` or `syntax`.
 
 ### Tokenizer
 
@@ -444,6 +460,8 @@ parse(formula: string, dialect?: FormulaDialect): Promise<ASTNodeData>
 | `render()` | Reconstruct original formula from tokens |
 | `length` | Number of tokens |
 | `getToken(index)` | Get a specific token by index |
+| `static bestEffort(formula, dialect?)` | Tokenize text that may not parse; never throws |
+| `diagnostics()` | `[{ start, end, message, recovery }]` for a best-effort tokenizer; empty for a strict one |
 
 ### Workbook
 
