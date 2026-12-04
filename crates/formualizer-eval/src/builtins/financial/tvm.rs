@@ -508,7 +508,17 @@ impl Function for NpvFn {
             let reference_argument = arg.has_reference_semantics();
             match arg.value()? {
                 CalcValue::Range(range) => {
-                    let (rows, cols) = range.dims();
+                    // NPV skips a blank cell in a reference without advancing
+                    // the period, and a reference's cells outside its used
+                    // region (a top-left block) are blank, so only that block,
+                    // read in the same row-major order, can change the result.
+                    // A computed array reads a blank as #VALUE!, so it is
+                    // walked in full, as is a view with a non-blank tail.
+                    let (rows, cols) = if reference_argument && range.tail().is_none() {
+                        range.active_dims()
+                    } else {
+                        range.dims()
+                    };
                     for row in 0..rows {
                         for col in 0..cols {
                             poll.tick()?;
