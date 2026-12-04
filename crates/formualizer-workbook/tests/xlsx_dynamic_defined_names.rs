@@ -299,3 +299,23 @@ fn reversed_mixed_flag_range_ends_keep_their_own_anchors() {
     );
     assert!(wb.name_import_diagnostics().is_empty());
 }
+
+#[test]
+fn doubly_qualified_ranges_match_the_plain_spelling() {
+    for (definition, expected) in [
+        // A bare range name intersects a legacy reader's row.
+        ("Data!$A$1:Data!$A$2", "20"),
+        ("Data!$A$1:$A$2", "20"),
+        ("SUM(OFFSET(Data!$A$1:Data!$A$2,0,1))", "2"),
+        ("SUM(OFFSET(Data!$A$1:$A$2,0,1))", "2"),
+    ] {
+        let bytes = data_reader_xlsx(&[("Pick", definition)], "Pick", true);
+        let out = recalculate_xlsx_bytes(&bytes, Default::default())
+            .unwrap_or_else(|e| panic!("{definition}: {e}"));
+        assert_eq!(
+            value_at(&out.bytes, 2, "C2").as_deref(),
+            Some(expected),
+            "{definition}"
+        );
+    }
+}

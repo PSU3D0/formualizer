@@ -319,9 +319,9 @@ impl CalculationNames {
             allow_relative: bool,
         }
         impl Grounding<'_> {
-            fn ground(&self, ast: &mut ASTNode, parameters: &[String]) -> bool {
-                // `Sheet!A1:Sheet!B2` parses as a range operator over two cells
-                // of one sheet; it is the plain range `Sheet!A1:B2`.
+            /// `Sheet!A1:Sheet!B2` parses as a range operator over two cells
+            /// of one sheet; it is the plain range `Sheet!A1:B2`.
+            fn merge_range_ends(ast: &mut ASTNode) {
                 if let N::BinaryOp { op, left, right } = &ast.node_type
                     && op.as_str() == ":"
                     && let (
@@ -378,6 +378,10 @@ impl CalculationNames {
                         },
                     };
                 }
+            }
+
+            fn ground(&self, ast: &mut ASTNode, parameters: &[String]) -> bool {
+                Self::merge_range_ends(ast);
                 match &mut ast.node_type {
                     N::Literal(LiteralValue::Number(n)) => n.is_finite(),
                     N::Literal(_) => true,
@@ -521,7 +525,8 @@ impl CalculationNames {
                                 | "COUNTIF"
                                 | "TRANSPOSE"
                         ) || (function == "OFFSET"
-                            && args.first().is_some_and(|arg| {
+                            && args.first_mut().is_some_and(|arg| {
+                                Self::merge_range_ends(arg);
                                 matches!(
                                     arg.node_type,
                                     N::Reference {
@@ -1214,12 +1219,39 @@ impl CalculationNames {
             let registration = if relative.contains(&index) {
                 engine.define_caller_relative_name(name, ast, scope)
             } else {
+                // A grounded bare range (`Data!$A$1:Data!$A$2`) is a range
+                // name, so legacy readers intersect it as they do `Data!$A$1:$A$2`.
+                let range = match &ast.node_type {
+                    formualizer_parse::parser::ASTNodeType::Reference {
+                        reference:
+                            ReferenceType::Range {
+                                sheet: Some(sheet),
+                                start_row: Some(sr),
+                                start_col: Some(sc),
+                                end_row: Some(er),
+                                end_col: Some(ec),
+                                ..
+                            },
+                        ..
+                    } => engine.sheet_id(sheet).and_then(|sheet_id| {
+                        let start = Coord::try_new(sr - 1, sc - 1, true, true).ok()?;
+                        let end = Coord::try_new(er - 1, ec - 1, true, true).ok()?;
+                        Some(formualizer_eval::reference::RangeRef::new(
+                            CellRef::new(sheet_id, start),
+                            CellRef::new(sheet_id, end),
+                        ))
+                    }),
+                    _ => None,
+                };
                 engine.define_name(
                     name,
-                    NamedDefinition::Formula {
-                        ast,
-                        dependencies: Vec::new(),
-                        range_deps: Vec::new(),
+                    match range {
+                        Some(range) => NamedDefinition::Range(range),
+                        None => NamedDefinition::Formula {
+                            ast,
+                            dependencies: Vec::new(),
+                            range_deps: Vec::new(),
+                        },
                     },
                     scope,
                 )
