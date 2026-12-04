@@ -104,6 +104,21 @@ impl CancelToken {
                 .as_ref()
                 .is_some_and(|limits| limits.charge(units))
     }
+
+    /// Whether the request has a work budget, so a charge can trip it.
+    #[inline]
+    fn limits_work(&self) -> bool {
+        self.limits
+            .as_ref()
+            .is_some_and(|limits| limits.work_limit.load(Ordering::Relaxed) != NO_LIMIT)
+    }
+
+    /// Adds `units` to the request's work count without a stop check.
+    fn add_work(&self, units: u64) {
+        if let Some(limits) = &self.limits {
+            limits.work_pending.fetch_add(units, Ordering::Relaxed);
+        }
+    }
 }
 
 impl From<Arc<AtomicBool>> for CancelToken {
@@ -124,6 +139,76 @@ pub(crate) fn checkpoint(token: Option<&CancelToken>, units: u64) -> Result<(), 
     match token {
         Some(token) if token.charge_work(units) => Err(ExcelError::new(ExcelErrorKind::Cancelled)),
         _ => Ok(()),
+    }
+}
+
+/// Work units [`checkpoint_deferred`] holds back before it charges them.
+const DEFERRED_WORK_BATCH: u64 = 64;
+
+/// [`checkpoint`] with one unit, for a step of unbounded cost that runs very
+/// often (one LAMBDA call, one call of a lifted function). Cancellation and the
+/// deadline are checked on every step. Without a work budget, the unit is
+/// added to `deferred` and charged in batches: the shared counter is written
+/// once per batch instead of once per step. With a work budget, every step is
+/// charged at once, so the budget trips on the same step as with
+/// [`checkpoint`]. The caller hands what is left to [`flush_deferred_work`].
+#[inline]
+pub(crate) fn checkpoint_deferred(
+    token: Option<&CancelToken>,
+    deferred: &mut u64,
+) -> Result<(), ExcelError> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    *deferred += 1;
+    if *deferred >= DEFERRED_WORK_BATCH || token.limits_work() {
+        return checkpoint(Some(token), std::mem::take(deferred));
+    }
+    if token.is_cancelled() {
+        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+    }
+    Ok(())
+}
+
+/// Charges the units [`checkpoint_deferred`] held back. They are only held
+/// back without a work budget, so this cannot trip one.
+pub(crate) fn flush_deferred_work(token: Option<&CancelToken>, deferred: u64) {
+    if let Some(token) = token.filter(|_| deferred > 0) {
+        token.add_work(deferred);
+    }
+}
+
+/// The stop check of the callables one interpreter invokes: the token is
+/// fetched on the first call and kept, and the work is charged through
+/// [`checkpoint_deferred`].
+#[derive(Debug, Default)]
+pub(crate) struct CallCheckpoint {
+    token: std::cell::OnceCell<Option<CancelToken>>,
+    deferred: std::cell::Cell<u64>,
+}
+
+impl CallCheckpoint {
+    /// Checks before one call; `token` is called at most once per
+    /// interpreter. The request's token cannot change while an interpreter
+    /// borrows the engine.
+    #[inline]
+    pub(crate) fn check(
+        &self,
+        token: impl FnOnce() -> Option<CancelToken>,
+    ) -> Result<(), ExcelError> {
+        let token = self.token.get_or_init(token).as_ref();
+        let mut deferred = self.deferred.get();
+        let result = checkpoint_deferred(token, &mut deferred);
+        self.deferred.set(deferred);
+        result
+    }
+}
+
+impl Drop for CallCheckpoint {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.get() {
+            flush_deferred_work(token.as_ref(), self.deferred.get());
+        }
     }
 }
 
