@@ -413,15 +413,16 @@ pub trait Function: Send + Sync + 'static {
         }
 
         // A scalar parameter handed several cells evaluates once per cell.
-        if crate::external_callbacks::dispatch_metadata(self, FnCaps::empty, || self.caps())
-            .contains(FnCaps::ELEMENTWISE)
-        {
+        let caps =
+            crate::external_callbacks::dispatch_metadata(self, FnCaps::empty, || self.caps());
+        if caps.contains(FnCaps::ELEMENTWISE) {
             let schema = crate::external_callbacks::dispatch_metadata(
                 self,
                 || &[] as &'static [ArgSchema],
                 || self.arg_schema(),
             );
-            if let Some(result) = crate::lift::lift_scalar_arguments(self, args, schema, ctx) {
+            if let Some(result) = crate::lift::lift_scalar_arguments(self, caps, args, schema, ctx)
+            {
                 return result;
             }
         }
