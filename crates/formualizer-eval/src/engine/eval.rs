@@ -390,7 +390,7 @@ struct StagedPreparationWitness {
 }
 
 /// The prepared (parsed and grouped) part of a deferred graph build that
-/// stopped at its deadline while preparing (#682). The
+/// stopped at its deadline or cancellation while preparing (#682). The
 /// graph is untouched and every formula is still staged; the next build of
 /// the same staged formulas resumes from here instead of parsing them all
 /// again, so a caller that retries with the same deadline makes progress.
@@ -724,7 +724,8 @@ fn buffer_layer_writes(layer: &crate::engine::scheduler::Layer) -> bool {
 /// slower).
 /// Candidate count from which schedule preparation sorts on the pool.
 const PARALLEL_SCHEDULE_MIN_CANDIDATES: usize = 16 * 1024;
-/// Staged formulas parsed between deadline checks while a graph is built.
+/// Staged formulas parsed between cancellation and deadline checks while a
+/// graph is built.
 const STAGED_PREPARATION_CHECK_INTERVAL: usize = 1024;
 /// Plan reuse: a schedule of more candidates than this can become the
 /// base, and a request takes the base restricted to it when the base is at
@@ -11758,8 +11759,8 @@ where
 
     /// Parse and group the staged formulas of `collected` into ingest
     /// batches, resuming from `resume`, a preparation an earlier build of
-    /// the same staged formulas kept. A stop at the request's deadline
-    /// leaves the graph untouched and puts what was prepared
+    /// the same staged formulas kept. A stop at the request's deadline or
+    /// cancellation leaves the graph untouched and puts what was prepared
     /// so far in `kept`, for the caller to keep with the restored staged
     /// formulas (#682).
     fn prepare_staged_formula_batches(
@@ -11910,12 +11911,15 @@ where
                     break;
                 }
                 // Parsing is the first cost of a build and is linear in the
-                // staged formulas: stop on the request's deadline here, where
-                // the graph is still untouched, and keep what was prepared
-                // for the next build of the same staged formulas. No work is
-                // charged: `max_work_units` budgets execution.
+                // staged formulas: stop on the request's cancellation or
+                // deadline here, where the graph is still untouched, and keep
+                // what was prepared for the next build of the same staged
+                // formulas. No work is charged: `max_work_units` budgets
+                // execution.
                 if consumed % STAGED_PREPARATION_CHECK_INTERVAL == 0
-                    && let Err(error) = self.resource_checkpoint(0)
+                    && let Err(error) = self
+                        .cancellation_checkpoint("Evaluation cancelled while building the graph")
+                        .and_then(|()| self.resource_checkpoint(0))
                 {
                     let diagnostics = self
                         .formula_parse_diagnostics
