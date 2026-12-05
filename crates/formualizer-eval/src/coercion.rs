@@ -181,7 +181,8 @@ pub fn to_logical(value: &LiteralValue) -> Result<bool, ExcelError> {
 }
 
 /// A number as Excel writes it into text: rounded to 15 significant digits,
-/// so `0.1+0.2` is `0.3`, not `0.30000000000000004`.
+/// so `0.1+0.2` is `0.3`, not `0.30000000000000004`. Magnitudes from `1E+20`
+/// up and from `1E-19` down are written in scientific notation.
 pub(crate) fn number_to_text(n: f64) -> String {
     if !n.is_finite() {
         return n.to_string();
@@ -200,15 +201,16 @@ pub(crate) fn number_to_text(n: f64) -> String {
     }
     let digits = coefficient.to_string();
     let scientific_exponent = digits.len() as i64 + exponent - 1;
-    // Excel preserves decimal notation through 20 integer digits.
-    if scientific_exponent >= 20 {
+    // Excel preserves decimal notation through 20 integer digits and down to
+    // 18 leading zeros after the point: 1E+19 and 1E-18 are written out,
+    // 1E+20 and 1E-19 are not.
+    if !(-18..20).contains(&scientific_exponent) {
         let (leading, trailing) = digits.split_at(1);
         let sign = if n < 0.0 { "-" } else { "" };
-        return if trailing.is_empty() {
-            format!("{sign}{leading}E+{scientific_exponent}")
-        } else {
-            format!("{sign}{leading}.{trailing}E+{scientific_exponent}")
-        };
+        let point = if trailing.is_empty() { "" } else { "." };
+        let exponent_sign = if scientific_exponent < 0 { '-' } else { '+' };
+        let magnitude = scientific_exponent.unsigned_abs();
+        return format!("{sign}{leading}{point}{trailing}E{exponent_sign}{magnitude}");
     }
     let mut out = String::with_capacity(digits.len() + exponent.unsigned_abs() as usize + 3);
     if n < 0.0 {
@@ -288,6 +290,27 @@ mod tests {
         assert_eq!(number_to_text(1e20), "1E+20");
         assert_eq!(number_to_text(f64::MAX), "1.79769313486232E+308");
         assert_eq!(number_to_text(f64::MIN), "-1.79769313486232E+308");
+    }
+
+    #[test]
+    fn number_to_text_writes_small_magnitudes_in_scientific_notation() {
+        // Excel writes 1E-18 in decimal and 1E-19 in scientific notation.
+        assert_eq!(number_to_text(1e-15), "0.000000000000001");
+        assert_eq!(number_to_text(-1e-15), "-0.000000000000001");
+        assert_eq!(number_to_text(1e-18), "0.000000000000000001");
+        assert_eq!(number_to_text(1e-19), "1E-19");
+        assert_eq!(number_to_text(-1e-19), "-1E-19");
+        assert_eq!(number_to_text(1e-20), "1E-20");
+        assert_eq!(number_to_text(1.23456789012345e-19), "1.23456789012345E-19");
+        assert_eq!(number_to_text(1.5e-19), "1.5E-19");
+        assert_eq!(number_to_text(1.0 / 3.0 * 1e-20), "3.33333333333333E-21");
+        assert_eq!(number_to_text(1e-300), "1E-300");
+        assert_eq!(number_to_text(f64::MIN_POSITIVE), "2.2250738585072E-308");
+        // The decision follows the 15-digit rounding.
+        assert_eq!(
+            number_to_text(9.999999999999999e-19),
+            "0.000000000000000001"
+        );
     }
 
     #[test]
