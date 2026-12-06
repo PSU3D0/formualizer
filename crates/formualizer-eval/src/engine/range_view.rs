@@ -20,6 +20,8 @@ pub(crate) mod range_work {
         pub segments: usize,
         pub segment_rows: usize,
         pub generic_columns: usize,
+        /// Lane arrays built from a view's uniform tail.
+        pub tail_arrays: usize,
         pub null_arrays: usize,
         pub null_slots: usize,
         pub provider_requests: [usize; 4],
@@ -124,6 +126,8 @@ fn tail_numbers_array(
     len: usize,
     date_system: DateSystem,
 ) -> Arc<arrow_array::Float64Array> {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(v) => match range_numeric_value(v, date_system) {
             Some(n) => Arc::new(arrow_array::Float64Array::from(vec![n; len])),
@@ -143,6 +147,8 @@ fn tail_numbers_array(
 }
 
 fn tail_booleans_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::BooleanArray> {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Boolean(b)) => {
             Arc::new(arrow_array::BooleanArray::from(vec![*b; len]))
@@ -162,6 +168,8 @@ fn tail_booleans_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::Boo
 }
 
 fn tail_text_array(vals: TailValues<'_>, len: usize) -> arrow_array::ArrayRef {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Text(t)) => {
             Arc::new(arrow_array::StringArray::from(vec![t.as_str(); len]))
@@ -181,6 +189,8 @@ fn tail_text_array(vals: TailValues<'_>, len: usize) -> arrow_array::ArrayRef {
 }
 
 fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::StringArray> {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Text(t)) => {
             let lowered = t.to_lowercase();
@@ -201,6 +211,8 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
 }
 
 fn tail_errors_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::UInt8Array> {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Error(e)) => {
             let code = arrow_store::map_error_code(e.kind);
@@ -237,6 +249,8 @@ fn tail_type_tag(v: &LiteralValue) -> u8 {
 }
 
 fn tail_type_tags_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::UInt8Array> {
+    #[cfg(test)]
+    range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(v) => {
             Arc::new(arrow_array::UInt8Array::from(vec![tail_type_tag(v); len]))
