@@ -668,7 +668,7 @@ impl Function for SumProductFn {
         for a in args.iter() {
             let op = match resolve_aggregate_argument(a, ctx)? {
                 AggregateArgument::Range(rv) => {
-                    if let Some(error) = rv.materialization_error() {
+                    if let Some(error) = rv.cell_materialization_error() {
                         return Err(error);
                     }
                     TailedOperand::Range(rv)

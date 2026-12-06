@@ -1256,7 +1256,7 @@ fn range_cash_flows(
     token: Option<&CancelToken>,
     values: &mut Vec<f64>,
 ) -> Result<(), ExcelError> {
-    if let Some(error) = range.materialization_error() {
+    if let Some(error) = range.cell_materialization_error() {
         return Err(error);
     }
     range.for_each_row(&mut |row| {
@@ -1509,7 +1509,7 @@ impl Function for MirrFn {
             },
             CalcValue::Range(range) => {
                 // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
+                if let Some(e) = range.cell_materialization_error() {
                     return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
                 }
                 let (rows, cols) = range.dims();
@@ -1899,7 +1899,7 @@ impl Function for XnpvFn {
             },
             CalcValue::Range(range) => {
                 // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
+                if let Some(e) = range.cell_materialization_error() {
                     return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
                 }
                 let (rows, cols) = range.dims();
@@ -1939,7 +1939,7 @@ impl Function for XnpvFn {
             },
             CalcValue::Range(range) => {
                 // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.materialization_error() {
+                if let Some(e) = range.cell_materialization_error() {
                     return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
                 }
                 let (rows, cols) = range.dims();

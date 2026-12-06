@@ -343,11 +343,20 @@ impl Function for ChooseColsFn {
             }
             indices.push(adj as usize);
         }
+        // The cell budget does not bound text, and a repeated index copies a
+        // column again (`CHOOSECOLS(x,1,1,1)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut new_row = Vec::with_capacity(indices.len());
             for &c in &indices {
-                new_row.push(view.get_cell(r, c));
+                let value = view.get_cell(r, c);
+                if let Err(error) = text.charge(&value) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
+                new_row.push(value);
             }
             out.push(new_row);
         }
@@ -499,11 +508,20 @@ impl Function for ChooseRowsFn {
             }
             indices.push(adj as usize);
         }
+        // The cell budget does not bound text, and a repeated index copies a
+        // row again (`CHOOSEROWS(x,1,1,1)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(indices.len());
         for &r in &indices {
             let mut row_vals = Vec::with_capacity(cols);
             for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
+                let value = view.get_cell(r, c);
+                if let Err(error) = text.charge(&value) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
+                row_vals.push(value);
             }
             out.push(row_vals);
         }

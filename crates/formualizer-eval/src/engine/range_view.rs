@@ -75,7 +75,19 @@ pub(crate) struct RangeTail {
     pub(crate) right_tail: Vec<LiteralValue>,
     pub(crate) bottom_tail: Vec<LiteralValue>,
     pub(crate) corner_tail: LiteralValue,
+    /// The array text budget
+    /// (`ScratchResourceBudget::materialized_array_text_bytes`) of the
+    /// builder that produced the view, [`NO_TAIL_TEXT_BUDGET`] when none. The
+    /// builder charges each tail value once, however many cells it stands
+    /// for; a dense copy of the view is refused when the tails, written into
+    /// every cell they stand for, are over it
+    /// ([`RangeView::tail_text_error`]).
+    pub(crate) text_budget: u64,
 }
+
+/// [`RangeTail::text_budget`] of a tail no builder budgeted: no copy can hold
+/// `u64::MAX` bytes of text, so it is no limit.
+pub(crate) const NO_TAIL_TEXT_BUDGET: u64 = u64::MAX;
 
 impl RangeTail {
     #[inline]
@@ -658,6 +670,7 @@ impl<'a> RangeView<'a> {
                 right_tail,
                 bottom_tail,
                 corner_tail,
+                text_budget: NO_TAIL_TEXT_BUDGET,
             }))
         };
         RangeView {
@@ -859,22 +872,81 @@ impl<'a> RangeView<'a> {
         self
     }
 
-    /// `#NUM!` when this view has more cells than its materialisation budget
-    /// allows. Call once before copying the view into a dense array.
+    /// `#NUM!` when a dense copy of this view is over its materialisation
+    /// budgets: more cells than the cell budget allows, or uniform tails whose
+    /// text, copied into every cell they stand for, is over the array text
+    /// budget they were built under (see [`Self::tail_text_error`]). Call
+    /// once before copying the view into a dense array.
     #[inline]
     pub(crate) fn materialization_error(&self) -> Option<ExcelError> {
+        self.cell_materialization_error()
+            .or_else(|| self.tail_text_error())
+    }
+
+    /// `#NUM!` when this view has more cells than its materialisation budget
+    /// allows: the check for a walk that reads every cell without keeping
+    /// them (an aggregate over a compact view, a numeric scan).
+    #[inline]
+    pub(crate) fn cell_materialization_error(&self) -> Option<ExcelError> {
         materialized_cells_exceed(self.rows, self.cols, self.cell_budget)
     }
 
-    /// `#NUM!` when a `rows x cols` array built from this view (its shape or a
-    /// derived one) exceeds the view's materialisation budget.
+    /// Records the array text budget its builder charged the tail against
+    /// (see [`RangeTail::text_budget`]). No effect on a view without a tail.
+    #[must_use]
+    pub(crate) fn with_tail_text_budget(mut self, bytes: u64) -> Self {
+        if let Some(tail) = self.tail.as_mut() {
+            Arc::make_mut(tail).text_budget = bytes;
+        }
+        self
+    }
+
+    /// The array text budget a dense copy of this view's tails is held to:
+    /// the budget of the builder that produced them, or
+    /// [`NO_TAIL_TEXT_BUDGET`] for a view without a tail, whose copy holds
+    /// only cells that already exist.
     #[inline]
-    pub(crate) fn shape_materialization_error(
+    pub(crate) fn tail_text_budget(&self) -> u64 {
+        self.tail
+            .as_ref()
+            .map_or(NO_TAIL_TEXT_BUDGET, |tail| tail.text_budget)
+    }
+
+    /// `#NUM!` when the text of this view's uniform tails, counted once per
+    /// cell they stand for, is over the tail's text budget: a dense copy of
+    /// the view would hold at least that much. Decided from the tails alone
+    /// (one entry per row or column of the core), before anything is
+    /// copied. The core's own text was charged when it was built, so a copy
+    /// holds at most the budget in expanded tails on top of it.
+    pub(crate) fn tail_text_error(&self) -> Option<ExcelError> {
+        let budget = self.tail_text_budget();
+        if budget == NO_TAIL_TEXT_BUDGET {
+            return None;
+        }
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(budget);
+        self.for_each_tail_entry(|value, cells| match value {
+            LiteralValue::Text(s) => text.charge_bytes(s.len() as u64, cells),
+            _ => Ok(()),
+        })
+        .err()
+    }
+
+    /// [`Self::materialization_error`] of the `rows x cols` window at
+    /// `(rs, cs)`: the check before copying that window into a dense array
+    /// (`TAKE`, `DROP`).
+    pub(crate) fn window_materialization_error(
         &self,
+        rs: usize,
+        cs: usize,
         rows: usize,
         cols: usize,
     ) -> Option<ExcelError> {
-        materialized_cells_exceed(rows, cols, self.cell_budget)
+        materialized_cells_exceed(rows, cols, self.cell_budget).or_else(|| {
+            self.tail
+                .is_some()
+                .then(|| self.sub_view(rs, cs, rows, cols).tail_text_error())
+                .flatten()
+        })
     }
 
     #[inline]
@@ -1053,6 +1125,7 @@ impl<'a> RangeView<'a> {
                         right_tail,
                         bottom_tail,
                         corner_tail,
+                        text_budget: self.tail_text_budget(),
                     }))
                 };
                 return RangeView {
@@ -1124,7 +1197,8 @@ impl<'a> RangeView<'a> {
                 LiteralValue::Empty,
                 self.cancel_token.clone(),
                 self.cell_budget,
-            );
+            )
+            .with_tail_text_budget(self.tail_text_budget());
         }
         let er = self.sr + rows.saturating_sub(1);
         let ec = self.sc + cols.saturating_sub(1);
@@ -1202,6 +1276,7 @@ impl<'a> RangeView<'a> {
                 right_tail,
                 bottom_tail,
                 corner_tail,
+                text_budget: t.text_budget,
             }))
         });
         RangeView {
@@ -3681,7 +3756,8 @@ pub(crate) fn build_tailed_range_view(
         corner_tail,
         cancel_token,
         cell_budget,
-    ))
+    )
+    .with_tail_text_budget(text_budget))
 }
 
 #[inline]

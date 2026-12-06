@@ -1316,6 +1316,217 @@ fn textsplit_matches_case_insensitively_where_lowercasing_changes_length() {
     }
 }
 
+// ---- Array text budget: tails, lifted lookups and stack copies (#679) ----
+
+fn text_budget(bytes: Option<u64>) -> EvaluationBudgets {
+    use crate::engine::ScratchResourceBudget;
+    EvaluationBudgets {
+        scratch: ScratchResourceBudget {
+            materialized_array_text_bytes: bytes,
+            ..ScratchResourceBudget::default()
+        },
+        ..EvaluationBudgets::default()
+    }
+}
+
+/// A1 after one evaluation, with column B (rows 1..=`b_rows`) holding numbers.
+/// `None` is the default array text budget (256 MiB).
+fn eval_with_text_budget(bytes: Option<u64>, b_rows: u32, formula: &str) -> LiteralValue {
+    let mut engine = engine_with(text_budget(bytes), formula);
+    for row in 1..=b_rows {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row)))
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    engine
+        .get_cell_value("Sheet1", 1, 1)
+        .unwrap_or(LiteralValue::Empty)
+}
+
+/// A whole-column result keeps one value per uniform tail, charged once when
+/// it is built. A consumer that copies the view into a dense array writes the
+/// tail into every cell it stands for: that copy is held to the same budget.
+/// Column B holds 10 numbers, so the text is in a tail of 1,048,566 cells
+/// (100 MB), not in the 10-cell core.
+#[test]
+fn an_expanded_tail_is_charged_to_the_array_text_budget() {
+    const BUDGET: u64 = 1 << 20;
+    for formula in [
+        // `CalcValue::into_literal`.
+        "=ROWS(B:B&REPT(\"x\",100))",
+        "=ROWS(IF(B:B=\"\",REPT(\"x\",100)))",
+        "=ROWS(CHOOSE(1,B:B&REPT(\"x\",100)))",
+        "=ROWS(INDEX(B:B&REPT(\"x\",100),0,1))",
+        // A FILTER result keeps the matched tail compact; copying it expands it.
+        "=ROWS(FILTER(B:B&REPT(\"x\",100),TRUE))",
+        // Functions that copy the whole view.
+        "=LET(x,B:B&REPT(\"x\",100),ROWS(x))",
+        "=ROWS(SORT(B:B&REPT(\"x\",100)))",
+        "=ROWS(UNIQUE(B:B&REPT(\"x\",100)))",
+        "=ROWS(TOCOL(B:B&REPT(\"x\",100)))",
+        // A window of it: 1,048,566 tail cells, then 19,990.
+        "=ROWS(DROP(B:B&REPT(\"x\",100),1))",
+        "=ROWS(TAKE(B:B&REPT(\"x\",100),20000))",
+    ] {
+        // `ROWS` of the `#NUM!` a refused copy returns is 1, as for the cell
+        // budget.
+        assert_eq!(
+            eval_with_text_budget(Some(BUDGET), 10, formula),
+            LiteralValue::Number(1.0),
+            "{formula}"
+        );
+    }
+    // Under the default budget the same copies fit (100 MB).
+    for (formula, rows) in [
+        ("=ROWS(B:B&REPT(\"x\",100))", 1_048_576.0),
+        ("=ROWS(SORT(B:B&REPT(\"x\",100)))", 1_048_576.0),
+        ("=ROWS(DROP(B:B&REPT(\"x\",100),1))", 1_048_575.0),
+    ] {
+        assert_eq!(
+            eval_with_text_budget(None, 10, formula),
+            LiteralValue::Number(rows),
+            "{formula} under the default budget"
+        );
+    }
+}
+
+/// Reading a compact view without copying it is not charged per cell, and a
+/// window that stays inside the budget is copied as before.
+#[test]
+fn a_tail_that_is_read_or_copied_within_the_budget_is_unchanged() {
+    const BUDGET: u64 = 1 << 20;
+    for budget in [None, Some(BUDGET)] {
+        for (formula, expected) in [
+            // 10 x (digits + 100) + 1,048,566 x 100 bytes.
+            ("=SUM(LEN(B:B&REPT(\"x\",100)))", 104_857_611.0),
+            ("=COUNTA(B:B&REPT(\"x\",100))", 1_048_576.0),
+            ("=SUM(B:B&REPT(\"x\",100))", 0.0),
+            ("=ROWS(TAKE(B:B&REPT(\"x\",100),5000))", 5_000.0),
+            ("=ROWS(TAKE(B:B&REPT(\"x\",100),10))", 10.0),
+            // 10 x (digits + 100) + 4,990 x 100 bytes.
+            ("=SUM(LEN(TAKE(B:B&REPT(\"x\",100),5000)))", 500_011.0),
+        ] {
+            assert_eq!(
+                eval_with_text_budget(budget, 10, formula),
+                LiteralValue::Number(expected),
+                "{formula} with text budget {budget:?}"
+            );
+        }
+    }
+    // GROUPBY reads each key and keeps one copy per distinct key, which is
+    // what it charges: the tail's text (10 MB here) is not counted per cell.
+    let formula = "=LEN(ARRAYTOTEXT(GROUPBY(B1:B100000&REPT(\"x\",100),B1:B100000,\"SUM\")))";
+    assert_eq!(
+        eval_with_text_budget(None, 10, formula),
+        LiteralValue::Number(1_059.0)
+    );
+    assert_eq!(
+        eval_with_text_budget(Some(BUDGET), 10, formula),
+        LiteralValue::Number(1_059.0)
+    );
+}
+
+/// A lookup lifted over an array of lookup values repeats the text each
+/// lookup returns: 1,000 x 2,000 bytes is over a 1 MiB budget.
+#[test]
+fn lifted_lookups_stop_at_the_array_text_budget() {
+    const BUDGET: u64 = 1 << 20;
+    for formula in [
+        "=SUM(LEN(XLOOKUP(SEQUENCE(1000)^0,1,REPT(\"x\",2000))))",
+        "=SUM(LEN(VLOOKUP(SEQUENCE(1000)^0,HSTACK(1,REPT(\"x\",2000)),2,FALSE)))",
+        "=SUM(LEN(HLOOKUP(SEQUENCE(1000)^0,VSTACK(1,REPT(\"x\",2000)),2,FALSE)))",
+        "=SUM(LEN(LOOKUP(SEQUENCE(1000)^0,1,REPT(\"x\",2000))))",
+    ] {
+        assert!(
+            is_error(
+                &eval_with_text_budget(Some(BUDGET), 0, formula),
+                ExcelErrorKind::Num
+            ),
+            "{formula}"
+        );
+        assert_eq!(
+            eval_with_text_budget(None, 0, formula),
+            LiteralValue::Number(2_000_000.0),
+            "{formula} under the default budget"
+        );
+    }
+    // XMATCH returns numbers: nothing to charge.
+    assert_eq!(
+        eval_with_text_budget(Some(0), 0, "=SUM(XMATCH(SEQUENCE(1000)^0,1))"),
+        LiteralValue::Number(1_000.0)
+    );
+    // The budget is inclusive: four lookups of "ab" are 8 bytes.
+    let formula = "=SUM(LEN(XLOOKUP(SEQUENCE(4)^0,1,\"ab\")))";
+    assert_eq!(
+        eval_with_text_budget(Some(8), 0, formula),
+        LiteralValue::Number(8.0)
+    );
+    assert!(is_error(
+        &eval_with_text_budget(Some(7), 0, formula),
+        ExcelErrorKind::Num
+    ));
+}
+
+/// Stacking or choosing an in-budget array several times copies its text
+/// each time: three copies of 500 kB are over a 1 MiB budget, two are not.
+#[test]
+fn stack_and_choose_copies_stop_at_the_array_text_budget() {
+    const BUDGET: u64 = 1 << 20;
+    let column = "IF(SEQUENCE(100),REPT(\"a\",5000))";
+    let row = "IF(SEQUENCE(1,100),REPT(\"a\",5000))";
+    for (over, within) in [
+        (
+            format!("=LET(x,{column},SUM(LEN(VSTACK(x,x,x))))"),
+            format!("=LET(x,{column},SUM(LEN(VSTACK(x,x))))"),
+        ),
+        (
+            format!("=LET(x,{column},SUM(LEN(HSTACK(x,x,x))))"),
+            format!("=LET(x,{column},SUM(LEN(HSTACK(x,x))))"),
+        ),
+        (
+            format!("=LET(x,{row},SUM(LEN(CHOOSEROWS(x,1,1,1))))"),
+            format!("=LET(x,{row},SUM(LEN(CHOOSEROWS(x,1,1))))"),
+        ),
+        (
+            format!("=LET(x,{column},SUM(LEN(CHOOSECOLS(x,1,1,1))))"),
+            format!("=LET(x,{column},SUM(LEN(CHOOSECOLS(x,1,1))))"),
+        ),
+        // A scalar argument is a copy too.
+        (
+            "=SUM(LEN(VSTACK(REPT(\"a\",30000),REPT(\"a\",30000))))".to_string(),
+            "=SUM(LEN(VSTACK(REPT(\"a\",30000),REPT(\"a\",3000))))".to_string(),
+        ),
+        (
+            "=SUM(LEN(HSTACK(REPT(\"a\",30000),REPT(\"a\",30000))))".to_string(),
+            "=SUM(LEN(HSTACK(REPT(\"a\",30000),REPT(\"a\",3000))))".to_string(),
+        ),
+    ] {
+        let budget = if over.contains("REPT(\"a\",30000),REPT") {
+            50_000
+        } else {
+            BUDGET
+        };
+        assert!(
+            is_error(
+                &eval_with_text_budget(Some(budget), 0, &over),
+                ExcelErrorKind::Num
+            ),
+            "{over}"
+        );
+        let expected = eval_with_text_budget(None, 0, &within);
+        assert!(
+            matches!(expected, LiteralValue::Number(n) if n > 0.0),
+            "{within}: {expected:?}"
+        );
+        assert_eq!(
+            eval_with_text_budget(Some(budget), 0, &within),
+            expected,
+            "{within}"
+        );
+    }
+}
+
 #[test]
 fn textsplit_searches_each_delimiter_about_once_whatever_their_order() {
     // Draft 40: a delimiter that is not in the text was searched for to the

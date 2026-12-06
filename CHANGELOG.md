@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Hardening
+
+- **`materialized_array_text_bytes` also bounds whole-column copies, lifted lookups and stacked copies.** A whole-column result keeps one value for its uniform tail, charged once; copying it into a dense array (`LET` bindings, `SORT`, `SORTBY`, `UNIQUE`, `TOCOL`, `TAKE`, `DROP`, ...) wrote that value into every cell unchecked, so with a 64 MiB budget `=ROWS(B:B&REPT("x",32767))` reached 4.5 GB and the deadline and `SORT` of it aborted at an 8 GB cap. The copy is now `#NUM!` when the tail, counted for every cell it stands for, is over the budget; reading the compact view without copying it (`SUM`, `LEN`, `COUNTA`, ...) is not charged per cell. `XLOOKUP`, `XMATCH`, `VLOOKUP`, `HLOOKUP` and `LOOKUP` over an array of lookup values, and `VSTACK`, `HSTACK`, `CHOOSEROWS` and `CHOOSECOLS`, are charged per element: `=SUM(LEN(XLOOKUP(SEQUENCE(10000)*0+1,1,REPT("x",32767))))` returned 327,670,000 at 638 MB. **Behaviour change:** under the default 256 MiB, a dense copy of a whole-column text result with more than about 256 bytes per cell is `#NUM!` (`=ROWS(B:B&REPT("x",300))` was 1,048,576 and is 1), and so is a lifted lookup over 256 MiB of text. (#679)
+
 ## [0.17.0] - 2026-12-04
 
 Formualizer 0.17.0 is a correctness release. Formulas agree with Excel in many more places, an XLSX can be edited and recalculated in place, and evaluation is hardened against small inputs that could abort or stall the process.

@@ -219,7 +219,9 @@ impl<'a> CalcValue<'a> {
     ///
     /// The conversion is infallible by signature, so a copy that cannot
     /// complete yields an error *value* rather than a partial array:
-    /// `#NUM!` when the range exceeds the materialisation budget, and
+    /// `#NUM!` when the range exceeds the materialisation budget (its cells,
+    /// or the text of a computed view whose uniform tails expand past the
+    /// array text budget they were built under), and
     /// `#CANCELLED` when the range's cancellation token fires during the
     /// copy (polled before the first row and between rows, every 4,096 cells
     /// or more; a single cell is a read and has no checkpoint). Neither is
