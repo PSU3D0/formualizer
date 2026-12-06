@@ -153,7 +153,9 @@ select_crates() {
       usage
       exit 2
     fi
-    for selected in "${SELECTED_CRATES[@]}"; do
+    # Bash < 4.4 treats "${array[@]}" on an empty array as unbound under
+    # `set -u`; the `+` form expands to nothing instead.
+    for selected in "${SELECTED_CRATES[@]+"${SELECTED_CRATES[@]}"}"; do
       if [[ "$crate" == "$selected" ]]; then
         echo "error: duplicate public API crate: ${crate}" >&2
         usage
