@@ -2869,7 +2869,9 @@ fn parse_complex(s: &str) -> Result<(f64, f64, Option<char>), ExcelError> {
 
 fn complex_component_text(value: f64) -> String {
     let plain = crate::coercion::number_to_text(value);
-    if !(0.0 < value && value < 1e-4 || value >= 1e15 && value.is_finite()) {
+    // `number_to_text` already writes 1E+20 and up, and 1E-19 and down, in
+    // scientific notation.
+    if plain.contains('E') || !(0.0 < value && value < 1e-4 || value >= 1e15 && value.is_finite()) {
         return plain;
     }
 
