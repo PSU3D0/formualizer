@@ -439,8 +439,15 @@ fn write_worksheet_xml(
             row_buf.clear();
             for (col_idx, col_a1) in col_letters.iter().enumerate() {
                 let col = (col_idx as u32) + 1;
-                let formula = workbook.get_formula(sheet_name, row, col);
-                let value = workbook.get_value(sheet_name, row, col);
+                let mut formula = workbook.get_formula(sheet_name, row, col);
+                let mut value = workbook.get_value(sheet_name, row, col);
+                if let Some(text) = formula.as_deref()
+                    && let Some(unparsed) =
+                        unparsed_formula_value(workbook, sheet_name, row, col, text)
+                {
+                    formula = None;
+                    value = value.or(unparsed);
+                }
 
                 #[cfg(feature = "xlsx-recalc")]
                 if let Some(formula_text) = formula.as_deref()
@@ -522,6 +529,49 @@ fn is_classic_ooxml_error(kind: ExcelErrorKind) -> bool {
 /// Excel `t="e"` tokens and serialize as string payloads instead.
 fn is_excel_formula_cache_error(kind: ExcelErrorKind) -> bool {
     is_classic_ooxml_error(kind) || matches!(kind, ExcelErrorKind::Spill | ExcelErrorKind::Calc)
+}
+
+/// `Some` when `text` is not a formula Excel can read, so the cell must be
+/// written as a value. The inner value stands in for a cell that has not
+/// been evaluated yet: the one the engine will give it.
+///
+/// Only two kinds of text can fail to parse, and only they are parsed here:
+/// text staged with deferred graph building (by `set_formula` or a loader),
+/// which the engine parses only when it builds the graph, and the `#ERROR!`
+/// literal that `FormulaParsePolicy::CoerceToError` stores for such text,
+/// which prints as `=#ERROR!: Malformed formula: ...`. Every other formula
+/// prints from a parsed AST, so an evaluated workbook parses nothing extra.
+fn unparsed_formula_value(
+    workbook: &Workbook,
+    sheet: &str,
+    row: u32,
+    col: u32,
+    text: &str,
+) -> Option<Option<LiteralValue>> {
+    use formualizer_eval::engine::FormulaParsePolicy;
+
+    let engine = workbook.engine();
+    let suspect = text.starts_with("=#ERROR!")
+        || (engine.has_staged_formulas()
+            && engine.get_staged_formula_text(sheet, row, col).is_some());
+    if !suspect {
+        return None;
+    }
+    let with_eq = if text.starts_with('=') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("={text}"))
+    };
+    if formualizer_parse::parser::parse(with_eq.as_ref()).is_ok() {
+        return None;
+    }
+    Some(match engine.config.formula_parse_policy {
+        FormulaParsePolicy::CoerceToError => Some(LiteralValue::Error(
+            formualizer_common::ExcelError::new(ExcelErrorKind::Error),
+        )),
+        FormulaParsePolicy::AsText => Some(LiteralValue::Text(text.to_owned())),
+        FormulaParsePolicy::KeepCachedValue | FormulaParsePolicy::Strict => None,
+    })
 }
 
 enum OutgoingFormula<'a> {
