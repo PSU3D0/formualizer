@@ -896,6 +896,13 @@ fn deadline_stops_loops_that_walk_a_range_cell_by_cell() {
         "=DCOUNTA(A1:XFD1048576,1,A1:XFD1048576)",
     ] {
         let mut engine = engine_with(deadline(Duration::from_millis(150)), formula);
+        // Values in the far corner, so the used region is the whole grid and
+        // the walks cannot stop at it.
+        for row in [100_000, 1_048_576] {
+            engine
+                .set_cell_value("Sheet1", row, 16_384, LiteralValue::Number(1.0))
+                .unwrap();
+        }
         let started = Instant::now();
         let error = engine
             .evaluate_all()
@@ -909,6 +916,122 @@ fn deadline_stops_loops_that_walk_a_range_cell_by_cell() {
         assert!(
             elapsed < PROMPT,
             "{formula} ran {elapsed:?} past a 150 ms deadline"
+        );
+    }
+}
+
+/// An engine with `formula` in `Sheet1!A1` and `cells` on a `Data` sheet.
+fn engine_with_data(
+    budgets: EvaluationBudgets,
+    formula: &str,
+    cells: &[(u32, u32, LiteralValue)],
+) -> Engine<TestWorkbook> {
+    let mut engine = engine_with(budgets, formula);
+    engine.add_sheet("Data").unwrap();
+    for (row, col, value) in cells {
+        engine
+            .set_cell_value("Data", *row, *col, value.clone())
+            .unwrap();
+    }
+    engine
+}
+
+#[test]
+fn npv_and_maxifs_walk_only_the_used_region_of_a_reference() {
+    // The walks charged one work unit per cell of the reference, used or
+    // not: 1.6 to 17 billion here, for three values in the top-left corner.
+    let cells = [
+        (1, 1, LiteralValue::Number(100.0)),
+        (1, 3, LiteralValue::Number(200.0)),
+        (2, 2, LiteralValue::Number(-50.0)),
+    ];
+    let npv = 100.0 / 2.0 + 200.0 / 4.0 + -50.0 / 8.0;
+    for (formula, expected) in [
+        ("=NPV(1,Data!A1:XFD1048576)", npv),
+        ("=NPV(1,Data!A1:XFD100000)", npv),
+        ("=MAXIFS(Data!A1:XFD100000,Data!A1:XFD100000,\">0\")", 200.0),
+        (
+            "=MINIFS(Data!A1:XFD100000,Data!A1:XFD100000,\"<>7\")",
+            -50.0,
+        ),
+    ] {
+        let mut engine = engine_with_data(work(1_000_000), formula, &cells);
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Number(expected)),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn trimmed_walks_match_a_walk_over_the_exact_block() {
+    // Regression guard (passes before and after the trim). Cells right of
+    // column 64 and a formula cell, so the used region comes from the
+    // sheet's column count rather than its chunk ends. NPV must take them in
+    // row-major order: (3,70) before (40,90) before (50,100).
+    let mut engine = engine_with_data(
+        EvaluationBudgets::default(),
+        "=NPV(1,Data!A1:CV100000)",
+        &[
+            (3, 70, LiteralValue::Number(8.0)),
+            (50, 100, LiteralValue::Number(32.0)),
+            (60, 2, LiteralValue::Text("ignored".into())),
+        ],
+    );
+    engine
+        .set_cell_formula("Data", 40, 90, parse("=2*8").unwrap())
+        .unwrap();
+    engine
+        .set_cell_formula("Sheet1", 2, 1, parse("=NPV(1,Data!A1:CV60)").unwrap())
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    let npv = 8.0 / 2.0 + 16.0 / 4.0 + 32.0 / 8.0;
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(npv))
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 2, 1),
+        Some(LiteralValue::Number(npv))
+    );
+
+    // MAXIFS/MINIFS whose criteria match blanks, with criteria ranges whose
+    // used region reaches past the target's (an error and text there must
+    // not matter: the target is blank on those rows), and a target that
+    // starts below row 1.
+    let n = LiteralValue::Number;
+    let cells = [
+        (2, 1, n(4.0)),
+        (3, 1, n(-3.0)),
+        (5, 1, n(9.0)),
+        (3, 2, LiteralValue::Text("x".into())),
+        (
+            900,
+            2,
+            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+        ),
+        (1_000, 3, LiteralValue::Text("y".into())),
+    ];
+    for (formula, expected) in [
+        ("=MAXIFS(Data!A1:A100000,Data!B1:B100000,\"\")", 9.0),
+        ("=MINIFS(Data!A1:A100000,Data!B1:B100000,\"\")", 4.0),
+        ("=MINIFS(Data!A1:A100000,Data!B1:B100000,\"<>x\")", 4.0),
+        (
+            "=MAXIFS(Data!A1:A100000,Data!B1:B100000,\"\",Data!C1:C100000,\"\")",
+            9.0,
+        ),
+        ("=MINIFS(Data!A3:A100000,Data!B3:B100000,\"x\")", -3.0),
+        ("=MAXIFS(Data!A6:A100000,Data!B6:B100000,\"\")", 0.0),
+        ("=MAXIFS(Data!D1:D100000,Data!B1:B100000,\"\")", 0.0),
+    ] {
+        let mut engine = engine_with_data(EvaluationBudgets::default(), formula, &cells);
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(n(expected)),
+            "{formula}"
         );
     }
 }
