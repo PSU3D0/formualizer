@@ -1709,9 +1709,11 @@ where
         sheet: &str,
         row: u32,
         col: u32,
-        ast: ASTNode,
+        mut ast: ASTNode,
     ) -> Result<(), crate::engine::EditorError> {
         self.engine.ensure_not_poisoned()?;
+        self.engine
+            .rearm_xlsx_data_table_writeback(sheet, row, col, &mut ast);
         if self.capture.is_some() {
             let addr = self.try_addr_for(sheet, row, col)?;
             let old_value = self.engine.read_cell_value(sheet, row, col);
@@ -7259,6 +7261,9 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn stage_formula_text(&mut self, sheet: &str, row: u32, col: u32, text: String) {
         self.assert_not_poisoned();
+        if self.staged_text_restores_xlsx_data_table(sheet, row, col, &text) {
+            return;
+        }
         self.staged_formulas
             .sheets_mut()
             .entry(sheet.to_string())
@@ -15551,10 +15556,11 @@ where
         sheet: &str,
         row: u32,
         col: u32,
-        ast: ASTNode,
+        mut ast: ASTNode,
     ) -> Result<(), ExcelError> {
         self.ensure_not_poisoned()?;
         let coord = Self::try_excel_coord(sheet, row, col)?;
+        self.rearm_xlsx_data_table_writeback(sheet, row, col, &mut ast);
         self.observe_function_semantic_epoch()?;
         let sheet_id = self.graph.sheet_id_mut(sheet);
         let placement = CellRef::new(sheet_id, coord);
@@ -15595,9 +15601,10 @@ where
         I: IntoIterator<Item = (u32, u32, ASTNode)>,
     {
         self.ensure_not_poisoned()?;
-        let collected: Vec<(u32, u32, ASTNode)> = items.into_iter().collect();
-        for &(row, col, _) in &collected {
-            Self::try_excel_coord(sheet, row, col)?;
+        let mut collected: Vec<(u32, u32, ASTNode)> = items.into_iter().collect();
+        for (row, col, ast) in &mut collected {
+            Self::try_excel_coord(sheet, *row, *col)?;
+            self.rearm_xlsx_data_table_writeback(sheet, *row, *col, ast);
         }
         let edited_cells: Vec<(u32, u32)> = collected.iter().map(|(r, c, _)| (*r, *c)).collect();
         let sheet_id = self.graph.sheet_id_mut(sheet);
@@ -21259,6 +21266,7 @@ where
         // Source text is unavailable for an AST-backed formula. Reconstruct it
         // in worksheet form, preserving whitespace in literals and intersections.
         use formualizer_parse::tokenizer::{TokenStream, TokenSubType, TokenType};
+        let ast = crate::engine::arena::ast::xlsx_data_table_display(&ast).unwrap_or(ast);
         let text = formualizer_parse::pretty::canonical_formula(&ast);
         let Ok(tokens) = TokenStream::new(&text) else {
             return Ok(Some(text));

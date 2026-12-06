@@ -10,7 +10,7 @@ use formualizer_parse::{BinaryOperator, UnaryOperator};
 use rustc_hash::FxHashMap;
 use std::{borrow::Cow, cell::Cell, sync::Arc};
 
-use crate::engine::arena::ast::{CALL_NODE_NAME, SheetKey};
+use crate::engine::arena::ast::{CALL_NODE_NAME, SheetKey, XLSX_DATA_TABLE_NODE_NAME};
 use crate::engine::arena::{AstNodeData, AstNodeId, CompactRefType, DataStore};
 use crate::engine::sheet_registry::SheetRegistry;
 use crate::engine::template::canonical::LiteralSlotId;
@@ -2684,7 +2684,7 @@ impl<'a> Interpreter<'a> {
                     ExcelError::new(ExcelErrorKind::Value).with_message("Missing function args")
                 })?;
                 let name = data_store.resolve_ast_string(*name_id);
-                if name == "_FZ_XLSX_DATA_TABLE" {
+                if name == XLSX_DATA_TABLE_NODE_NAME {
                     return self.eval_what_if_table(args, |arg| {
                         self.evaluate_arena_ast_as_reference(*arg, data_store, sheet_registry)
                     });
@@ -3301,7 +3301,7 @@ impl<'a> Interpreter<'a> {
         name: &str,
         args: &[ASTNode],
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        if name == "_FZ_XLSX_DATA_TABLE" {
+        if name == XLSX_DATA_TABLE_NODE_NAME {
             return self.eval_what_if_table(args, |arg| self.evaluate_ast_as_reference(arg));
         }
         if let Some(fun) = self.ast_function(name) {
