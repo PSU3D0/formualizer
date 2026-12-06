@@ -6,6 +6,7 @@ use crate::traits::{ArgumentHandle, FunctionContext};
 use chrono::{Datelike, NaiveDate};
 use formualizer_common::{
     DateSystem, ExcelError, LiteralValue, date_to_serial_for, try_serial_to_date_for,
+    validate_excel_serial,
 };
 use formualizer_macros::func_caps;
 
@@ -41,6 +42,7 @@ fn coerce_to_int(arg: &ArgumentHandle) -> Result<i32, ExcelError> {
 /// - `months` is truncated to an integer before calculation.
 /// - If the target month has fewer days, the day is clamped to that month's last valid day.
 /// - Serials are interpreted and emitted with the workbook's date system (Excel 1900 or Excel 1904).
+/// - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -126,8 +128,10 @@ impl Function for EdateFn {
         let target_date = NaiveDate::from_ymd_opt(target_year, target_month, target_day)
             .ok_or_else(ExcelError::new_num)?;
 
+        let serial = date_to_serial_for(system, &target_date);
+        validate_excel_serial(system, serial)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            date_to_serial_for(system, &target_date),
+            serial,
         )))
     }
 }
@@ -140,6 +144,7 @@ impl Function for EdateFn {
 /// - `months` is truncated to an integer before offset calculation.
 /// - The returned date is always the month-end date for the target month.
 /// - Serials are interpreted and returned using the workbook's date system (Excel 1900 or Excel 1904).
+/// - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -222,8 +227,10 @@ impl Function for EomonthFn {
         let target_date = NaiveDate::from_ymd_opt(target_year, target_month, last_day)
             .ok_or_else(ExcelError::new_num)?;
 
+        let serial = date_to_serial_for(system, &target_date);
+        validate_excel_serial(system, serial)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            date_to_serial_for(system, &target_date),
+            serial,
         )))
     }
 }

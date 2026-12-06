@@ -26,6 +26,10 @@ The Formualizer engine in this repository at 0.17.0 plus unreleased changes comp
  - The returned date is always the month-end date for the target month.
  - Serials are interpreted and returned using the workbook's date system (Excel 1900 or Excel 1904).
 
+## Error cases
+
+ - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
+
 ## Examples
 
 <FunctionExample

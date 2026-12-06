@@ -1120,7 +1120,7 @@
     "shortSummary": "Returns the serial date offset by a whole number of months from a start date.",
     "signature": "=EDATE(start_date, months)",
     "typeName": "EdateFn",
-    "uniqueShare": 0.47342995169082125,
+    "uniqueShare": 0.45161290322580644,
     "variadic": false
   },
   "datetime/eomonth": {
@@ -1168,7 +1168,7 @@
     "shortSummary": "Returns the serial for the last day of the month at a month offset from a start date.",
     "signature": "=EOMONTH(start_date, months)",
     "typeName": "EomonthFn",
-    "uniqueShare": 0.4577114427860697,
+    "uniqueShare": 0.43601895734597157,
     "variadic": false
   },
   "datetime/hour": {

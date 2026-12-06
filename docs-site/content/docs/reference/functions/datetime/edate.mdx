@@ -26,6 +26,10 @@ The Formualizer engine in this repository at 0.17.0 plus unreleased changes comp
  - If the target month has fewer days, the day is clamped to that month's last valid day.
  - Serials are interpreted and emitted with the workbook's date system (Excel 1900 or Excel 1904).
 
+## Error cases
+
+ - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
+
 ## Examples
 
 <FunctionExample
