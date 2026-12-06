@@ -79,7 +79,7 @@ fn append_with_limit(
     text: &str,
 ) -> Result<(), ExcelError> {
     let next_chars = current_chars
-        .checked_add(text.chars().count())
+        .checked_add(crate::text_limit::utf16_len(text))
         .ok_or_else(ExcelError::new_value)?;
     if next_chars > MAX_CONCAT_RESULT_CHARS {
         return Err(ExcelError::new_value());

@@ -410,7 +410,7 @@ impl Function for ReptFn {
             return Ok(CalcValue::Scalar(LiteralValue::Text(String::new())));
         }
         let count = count.trunc().min(MAX_RESULT_CHARS as f64 + 1.0) as usize;
-        if text.chars().count().saturating_mul(count) > MAX_RESULT_CHARS {
+        if crate::text_limit::utf16_len(&text).saturating_mul(count) > MAX_RESULT_CHARS {
             return Ok(CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));

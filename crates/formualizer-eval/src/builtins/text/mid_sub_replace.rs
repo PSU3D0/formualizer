@@ -235,16 +235,17 @@ fn substituted_too_long(
     occurrences: usize,
 ) -> Option<ExcelError> {
     let limit = crate::text_limit::MAX_CELL_TEXT_CHARS;
-    // Bytes bound characters from above: a result within the limit in bytes
-    // needs no character count.
+    // Bytes bound UTF-16 units from above: a result within the limit in bytes
+    // needs no count.
     let bytes = (text.len() - occurrences * old.len())
         .saturating_add(occurrences.saturating_mul(new.len()));
     if bytes <= limit {
         return None;
     }
-    let chars = (text.chars().count() - occurrences * old.chars().count())
-        .saturating_add(occurrences.saturating_mul(new.chars().count()));
-    (chars > limit).then(crate::text_limit::text_too_long)
+    let units = (crate::text_limit::utf16_len(text)
+        - occurrences * crate::text_limit::utf16_len(old))
+    .saturating_add(occurrences.saturating_mul(crate::text_limit::utf16_len(new)));
+    (units > limit).then(crate::text_limit::text_too_long)
 }
 
 // REPLACE(old_text, start_num, num_chars, new_text)
@@ -334,14 +335,22 @@ impl Function for ReplaceFn {
         let end_idx = start_idx
             .saturating_add(usize::try_from(num).unwrap_or(usize::MAX))
             .min(len);
-        // Excel limits the result to 32,767 characters.
-        let kept = len - (end_idx - start_idx);
-        if kept.saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS
-            && kept.saturating_add(new.chars().count()) > crate::text_limit::MAX_CELL_TEXT_CHARS
-        {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                crate::text_limit::text_too_long(),
-            )));
+        // Excel limits the result to 32,767 UTF-16 units. The text and the
+        // replacement in bytes bound their units from above, so only a result
+        // that might pass the limit is counted.
+        if text.len().saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS {
+            let kept: usize = chars[..start_idx]
+                .iter()
+                .chain(&chars[end_idx..])
+                .map(|c| c.len_utf16())
+                .sum();
+            if kept.saturating_add(crate::text_limit::utf16_len(&new))
+                > crate::text_limit::MAX_CELL_TEXT_CHARS
+            {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    crate::text_limit::text_too_long(),
+                )));
+            }
         }
         chars.splice(start_idx..end_idx, new.chars());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
