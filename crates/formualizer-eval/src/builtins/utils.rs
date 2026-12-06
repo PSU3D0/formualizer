@@ -704,11 +704,31 @@ fn fold_char(ch: char) -> char {
     if ch.is_ascii() {
         return ch.to_ascii_uppercase();
     }
+    #[cfg(test)]
+    fold_test_hooks::inc();
     let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
     // The regex folds a literal with this same call.
     match class.try_case_fold_simple() {
         Ok(()) => class.ranges().first().map_or(ch, |range| range.start()),
         Err(_) => ch,
+    }
+}
+
+/// Counts the non-ASCII characters `fold_char` folds on this thread.
+#[cfg(test)]
+pub(crate) mod fold_test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FOLDS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn inc() {
+        FOLDS.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn reset() {
+        FOLDS.with(|c| c.set(0));
+    }
+    pub(crate) fn folds() -> usize {
+        FOLDS.with(Cell::get)
     }
 }
 
@@ -724,48 +744,210 @@ fn text_equal(a: &str, b: &str) -> bool {
 /// Case is ignored as the mask's `ilike` ignores it (see `text_equal`), and
 /// `?` is one character, as the mask's `_` is.
 fn text_like_match(pattern: &str, case_insensitive: bool, v: &LiteralValue) -> bool {
-    let s = match v {
-        LiteralValue::Text(t) => t.as_str(),
-        _ => return false,
-    };
-    let (pat, text) = if !case_insensitive {
-        (pattern.to_string(), s.to_string())
-    } else if pattern.is_ascii() && s.is_ascii() {
-        (pattern.to_ascii_lowercase(), s.to_ascii_lowercase())
-    } else {
-        // Keys map character to character, and `*`, `?` and `~` to themselves.
-        (simple_case_key(pattern), simple_case_key(s))
-    };
+    match v {
+        LiteralValue::Text(t) => LikeMatcher::new(pattern, case_insensitive).matches(t),
+        _ => false,
+    }
+}
 
-    // Fast-path for anchored patterns without '?' or escape sequences
-    if !pat.contains('?') && !pat.contains('~') {
-        // Pattern like "text*" - starts with
-        if pat.ends_with('*') && !pat[..pat.len() - 1].contains('*') {
-            return text.starts_with(&pat[..pat.len() - 1]);
-        }
-        // Pattern like "*text" - ends with
-        if pat.starts_with('*') && !pat[1..].contains('*') {
-            return text.ends_with(&pat[1..]);
-        }
-        // Pattern like "*text*" - contains
-        if pat.starts_with('*') && pat.ends_with('*') && !pat[1..pat.len() - 1].contains('*') {
-            return text.contains(&pat[1..pat.len() - 1]);
-        }
-        // Pattern with no wildcards - exact match
-        if !pat.contains('*') {
-            return text == pat;
+/// A wildcard criterion folded and classified once, for matching many texts.
+/// `matches` gives what `text_like_match` gives for a text cell.
+struct LikeMatcher {
+    case_insensitive: bool,
+    /// Whether the pattern is ASCII.
+    ascii: bool,
+    /// Matched against unchanged text when case is respected, and against
+    /// ASCII-lowercased ASCII text when it is ignored and the pattern is ASCII.
+    plain: WildcardPattern,
+    /// Matched against `simple_case_key` of the text when case is ignored and
+    /// either side is not ASCII. Keys map character to character, and `*`,
+    /// `?` and `~` to themselves. An ASCII pattern's key (its uppercase) is
+    /// built on first use.
+    keyed: std::cell::OnceCell<WildcardPattern>,
+}
+
+impl LikeMatcher {
+    fn new(pattern: &str, case_insensitive: bool) -> Self {
+        let keyed = std::cell::OnceCell::new();
+        let plain = if !case_insensitive {
+            pattern.to_string()
+        } else if pattern.is_ascii() {
+            pattern.to_ascii_lowercase()
+        } else {
+            // Only the key is used: this pattern is never matched as ASCII.
+            let _ = keyed.set(WildcardPattern::new(simple_case_key(pattern)));
+            String::new()
+        };
+        Self {
+            case_insensitive,
+            ascii: pattern.is_ascii(),
+            plain: WildcardPattern::new(plain),
+            keyed,
         }
     }
 
-    // Fall back to general wildcard matching for complex patterns. ASCII bytes
-    // are characters; anything else is matched by character.
-    if pat.is_ascii() && text.is_ascii() {
-        wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
-    } else {
-        let pat: Vec<char> = pat.chars().collect();
-        let text: Vec<char> = text.chars().collect();
-        wildcard_match_units(&pat, &text, false)
+    fn matches(&self, s: &str) -> bool {
+        if !self.case_insensitive {
+            self.plain.matches(s)
+        } else if self.ascii && s.is_ascii() {
+            self.plain.matches(&s.to_ascii_lowercase())
+        } else {
+            // `simple_case_key` of an ASCII pattern is its uppercase.
+            self.keyed
+                .get_or_init(|| WildcardPattern::new(self.plain.text.to_ascii_uppercase()))
+                .matches(&simple_case_key(s))
+        }
     }
+}
+
+/// How `WildcardPattern::matches` compares: a prefix, suffix, substring or
+/// whole-text test for patterns without `?` or `~` and at most one run of
+/// stars at an end, else the general matcher.
+#[derive(Clone, Copy)]
+enum WildcardShape {
+    /// `text*`: the text starts with `pattern[..end]`.
+    Prefix(usize),
+    /// `*text`: the text ends with `pattern[start..]`.
+    Suffix(usize),
+    /// `*text*`: the text contains `pattern[1..end]`.
+    Contains(usize),
+    /// No wildcard: the text equals the pattern.
+    Exact,
+    General,
+}
+
+struct WildcardPattern {
+    text: String,
+    shape: WildcardShape,
+    /// The pattern's characters, for the general matcher on non-ASCII text.
+    chars: std::cell::OnceCell<Vec<char>>,
+}
+
+impl WildcardPattern {
+    fn new(text: String) -> Self {
+        let pat = text.as_str();
+        let shape = if pat.contains('?') || pat.contains('~') {
+            WildcardShape::General
+        } else if pat.ends_with('*') && !pat[..pat.len() - 1].contains('*') {
+            WildcardShape::Prefix(pat.len() - 1)
+        } else if pat.starts_with('*') && !pat[1..].contains('*') {
+            WildcardShape::Suffix(1)
+        } else if pat.starts_with('*') && pat.ends_with('*') && !pat[1..pat.len() - 1].contains('*')
+        {
+            WildcardShape::Contains(pat.len() - 1)
+        } else if !pat.contains('*') {
+            WildcardShape::Exact
+        } else {
+            WildcardShape::General
+        };
+        Self {
+            text,
+            shape,
+            chars: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether `text`, already folded as this pattern is, matches it.
+    fn matches(&self, text: &str) -> bool {
+        let pat = self.text.as_str();
+        match self.shape {
+            WildcardShape::Prefix(end) => text.starts_with(&pat[..end]),
+            WildcardShape::Suffix(start) => text.ends_with(&pat[start..]),
+            WildcardShape::Contains(end) => text.contains(&pat[1..end]),
+            WildcardShape::Exact => text == pat,
+            // ASCII bytes are characters; anything else is matched by character.
+            WildcardShape::General if pat.is_ascii() && text.is_ascii() => {
+                wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
+            }
+            WildcardShape::General => {
+                let pat = self.chars.get_or_init(|| pat.chars().collect());
+                let text: Vec<char> = text.chars().collect();
+                wildcard_match_units(pat, &text, false)
+            }
+        }
+    }
+}
+
+/// A criterion prepared for matching many cells: the text operand of a
+/// wildcard, equality or ordering criterion is case-folded (or given its sort
+/// key) once, instead of once per cell. `matches` gives what
+/// [`criteria_match_for`] gives for every cell.
+pub(crate) struct CriteriaMatcher<'p> {
+    pred: &'p crate::args::CriteriaPredicate,
+    system: DateSystem,
+    operand: PreparedOperand<'p>,
+}
+
+enum PreparedOperand<'p> {
+    None,
+    Like(LikeMatcher),
+    /// An equality operand, with its `text_equality_key`.
+    Equal {
+        text: &'p str,
+        key: String,
+    },
+    Order(crate::text_collation::CompareTo<'p>),
+}
+
+impl<'p> CriteriaMatcher<'p> {
+    pub(crate) fn new(pred: &'p crate::args::CriteriaPredicate, system: DateSystem) -> Self {
+        use crate::args::CriteriaPredicate as P;
+        let operand = match pred {
+            P::TextLike {
+                pattern,
+                case_insensitive,
+            }
+            | P::NotTextLike {
+                pattern,
+                case_insensitive,
+            } => PreparedOperand::Like(LikeMatcher::new(pattern, *case_insensitive)),
+            P::Eq(LiteralValue::Text(t)) | P::Ne(LiteralValue::Text(t)) => PreparedOperand::Equal {
+                text: t,
+                key: text_equality_key(t),
+            },
+            P::TextGt(t) | P::TextGe(t) | P::TextLt(t) | P::TextLe(t) => {
+                PreparedOperand::Order(crate::text_collation::CompareTo::new(t))
+            }
+            _ => PreparedOperand::None,
+        };
+        Self {
+            pred,
+            system,
+            operand,
+        }
+    }
+
+    pub(crate) fn matches(&self, v: &LiteralValue) -> bool {
+        use crate::args::CriteriaPredicate as P;
+        // Text cells are not dates, so `criteria_match_for` sees them as they are.
+        let LiteralValue::Text(cell) = v else {
+            return criteria_match_for(self.pred, v, self.system);
+        };
+        match (&self.operand, self.pred) {
+            (PreparedOperand::Like(like), P::TextLike { .. }) => like.matches(cell),
+            (PreparedOperand::Like(like), P::NotTextLike { .. }) => !like.matches(cell),
+            (PreparedOperand::Equal { text, key }, P::Eq(target)) => {
+                prepared_text_equal(text, key, cell)
+                    || number_equals_date_text(target, v, self.system)
+            }
+            (PreparedOperand::Equal { text, key }, P::Ne(_)) => {
+                !prepared_text_equal(text, key, cell)
+            }
+            (PreparedOperand::Order(order), P::TextGt(_)) => order.compare(cell).is_gt(),
+            (PreparedOperand::Order(order), P::TextGe(_)) => order.compare(cell).is_ge(),
+            (PreparedOperand::Order(order), P::TextLt(_)) => order.compare(cell).is_lt(),
+            (PreparedOperand::Order(order), P::TextLe(_)) => order.compare(cell).is_le(),
+            _ => criteria_match_for(self.pred, v, self.system),
+        }
+    }
+}
+
+/// `text_equal(operand, cell)` with the operand's key already built.
+fn prepared_text_equal(operand: &str, operand_key: &str, cell: &str) -> bool {
+    if operand.is_ascii() && cell.is_ascii() {
+        return operand.eq_ignore_ascii_case(cell);
+    }
+    text_equality_key(cell) == operand_key
 }
 
 /// Match spreadsheet wildcards without recursive branching or token allocation.

@@ -3107,15 +3107,22 @@ fn compute_criteria_mask(
             })
         };
         if mixed || (numeric_text_equality && date_text()) {
+            // Stopping here gives no mask; the caller's cell walk then stops too.
+            let matcher =
+                crate::builtins::utils::CriteriaMatcher::new(pred, view.sheet().date_system);
+            let is_cancelled = || view.criteria_cache_cancelled();
+            let mut poll = crate::builtins::utils::CancelPoll::new(&is_cancelled);
             let mut mask = BooleanBuilder::new();
             for chunk in view.iter_row_chunks() {
                 let chunk = chunk.ok()?;
                 for row in chunk.row_start..chunk.row_start + chunk.row_len {
-                    mask.append_value(crate::builtins::utils::criteria_match_for(
-                        pred,
-                        &view.get_cell(row, col_in_view),
-                        view.sheet().date_system,
-                    ));
+                    let cell = view.get_cell(row, col_in_view);
+                    let weight = match &cell {
+                        formualizer_common::LiteralValue::Text(text) => 1 + text.len() / 64,
+                        _ => 1,
+                    };
+                    poll.advance(weight).ok()?;
+                    mask.append_value(matcher.matches(&cell));
                 }
             }
             return Some(std::sync::Arc::new(mask.finish()));

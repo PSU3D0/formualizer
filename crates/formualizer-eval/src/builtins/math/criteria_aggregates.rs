@@ -1,4 +1,6 @@
-use super::super::utils::{ARG_ANY_ONE, EqualityCounts, coerce_num, criteria_match_for};
+use super::super::utils::{
+    ARG_ANY_ONE, CriteriaMatcher, EqualityCounts, WorkPoll, coerce_num, criteria_match_for,
+};
 use super::{AggregateArgument, resolve_aggregate_argument};
 use crate::args::ArgSchema;
 use crate::compute_prelude::boolean;
@@ -411,6 +413,42 @@ fn eval_if_family<'a, 'b>(
     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(out)))
 }
 
+/// One column of a row chunk of a criteria range matched cell by cell, for a
+/// criterion without a criteria mask. Rows `decided` holds (a number lane's
+/// verdicts) are kept; its null rows, or every row without it, are matched.
+///
+/// A mask that stops at the deadline or on cancellation is reported as no
+/// mask, so the walk is a stop check of its own (`poll`, shared by every
+/// column of the call), a long text counting as several steps: matching a
+/// text costs time in its length.
+fn match_cells(
+    view: &crate::engine::range_view::RangeView<'_>,
+    col: usize,
+    row_start: usize,
+    row_len: usize,
+    matcher: &CriteriaMatcher<'_>,
+    decided: Option<&BooleanArray>,
+    poll: &mut WorkPoll,
+) -> Result<BooleanArray, ExcelError> {
+    let mut mask = arrow_array::builder::BooleanBuilder::with_capacity(row_len);
+    for i in 0..row_len {
+        if let Some(decided) = decided
+            && decided.is_valid(i)
+        {
+            mask.append_value(decided.value(i));
+            continue;
+        }
+        let cell = view.get_cell(row_start + i, col);
+        let weight = match &cell {
+            LiteralValue::Text(text) => 1 + text.len() / 64,
+            _ => 1,
+        };
+        poll.advance(weight as u64)?;
+        mask.append_value(matcher.matches(&cell));
+    }
+    Ok(mask.finish())
+}
+
 /// One aggregate for one predicate per criteria pair (`preds`, in argument
 /// order; a criterion's parse error is reported where the walk reaches it).
 fn eval_if_core<'a, 'b>(
@@ -564,6 +602,13 @@ fn eval_if_core<'a, 'b>(
 
     if let Some(driver) = driver {
         let mut criteria_masks = CriteriaMaskMemo::default();
+        // Criteria without a mask are matched cell by cell, with their text
+        // operands folded once, when the first such column is reached.
+        let matchers: Vec<std::cell::OnceCell<CriteriaMatcher<'_>>> = crit_specs
+            .iter()
+            .map(|_| std::cell::OnceCell::new())
+            .collect();
+        let mut poll = WorkPoll::new(ctx.cancellation_token());
         let mut visited_rows = 0usize;
         for res in driver.iter_row_chunks() {
             let cs = res?;
@@ -690,177 +735,50 @@ fn eval_if_core<'a, 'b>(
                         .as_ref()
                         .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
 
-                    let m = match (pred, num_col) {
+                    // Ordering criteria over a number lane are vectorized: its
+                    // null rows (text, blanks, booleans) never match. `=n` and
+                    // `<>n` match those rows cell by cell, so numeric text
+                    // equals its number. Everything else is matched cell by
+                    // cell (`match_cells`). Scalar criteria were handled above.
+                    let view = crit_specs[j].0.as_ref().unwrap();
+                    let (numeric, fill_nulls) = match (pred, num_col) {
                         (
-                            crate::args::CriteriaPredicate::Gt(_)
-                            | crate::args::CriteriaPredicate::Ge(_)
-                            | crate::args::CriteriaPredicate::Lt(_)
-                            | crate::args::CriteriaPredicate::Le(_),
+                            CriteriaPredicate::Gt(_)
+                            | CriteriaPredicate::Ge(_)
+                            | CriteriaPredicate::Lt(_)
+                            | CriteriaPredicate::Le(_),
                             Some(nc),
-                        ) => crate::numeric_cmp::eval_numeric_criteria_array(nc.as_ref(), pred)
-                            .unwrap(),
-                        (crate::args::CriteriaPredicate::Eq(v), nc) => {
-                            match v {
-                                LiteralValue::Number(_) | LiteralValue::Int(_) => {
-                                    if let Some(nc) = nc {
-                                        let m0 = crate::numeric_cmp::eval_numeric_criteria_array(
-                                            nc.as_ref(),
-                                            pred,
-                                        )
-                                        .unwrap();
-                                        if m0.null_count() == 0 {
-                                            m0
-                                        } else {
-                                            // Fill nulls using per-cell matching so numeric text can still match
-                                            // numeric criteria ("5" == 5); blanks never equal a number.
-                                            let view = crit_specs[j].0.as_ref().unwrap();
-                                            let mut bb =
-                                                arrow_array::builder::BooleanBuilder::with_capacity(
-                                                    row_len,
-                                                );
-                                            for i in 0..row_len {
-                                                if m0.is_valid(i) {
-                                                    bb.append_value(m0.value(i));
-                                                } else {
-                                                    bb.append_value(criteria_match_for(
-                                                        pred,
-                                                        &view.get_cell(row_start + i, c),
-                                                        date_system,
-                                                    ));
-                                                }
-                                            }
-                                            bb.finish()
-                                        }
-                                    } else {
-                                        // If the criteria range has no numeric fast-path column (e.g. text column
-                                        // or mixed types), fall back to per-cell matching so numeric criteria can
-                                        // still match numeric text values (Excel semantics).
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        for i in 0..row_len {
-                                            bb.append_value(criteria_match_for(
-                                                pred,
-                                                &view.get_cell(row_start + i, c),
-                                                date_system,
-                                            ));
-                                        }
-                                        bb.finish()
-                                    }
-                                }
-                                _ => {
-                                    // Use fallback for text and other types to ensure Excel parity (e.g. blank matching)
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match_for(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                            date_system,
-                                        ));
-                                    }
-                                    bb.finish()
-                                }
-                            }
-                        }
-                        (crate::args::CriteriaPredicate::Ne(v), nc) => match v {
-                            LiteralValue::Number(_) | LiteralValue::Int(_) => {
-                                if let Some(nc) = nc {
-                                    let m0 = crate::numeric_cmp::eval_numeric_criteria_array(
-                                        nc.as_ref(),
-                                        pred,
-                                    )
-                                    .unwrap();
-                                    if m0.null_count() == 0 {
-                                        m0
-                                    } else {
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        for i in 0..row_len {
-                                            if m0.is_valid(i) {
-                                                bb.append_value(m0.value(i));
-                                            } else {
-                                                bb.append_value(criteria_match_for(
-                                                    pred,
-                                                    &view.get_cell(row_start + i, c),
-                                                    date_system,
-                                                ));
-                                            }
-                                        }
-                                        bb.finish()
-                                    }
-                                } else {
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match_for(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                            date_system,
-                                        ));
-                                    }
-                                    bb.finish()
-                                }
-                            }
-                            _ => {
-                                let mut bb =
-                                    arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                                let view = crit_specs[j].0.as_ref().unwrap();
-                                for i in 0..row_len {
-                                    bb.append_value(criteria_match_for(
-                                        pred,
-                                        &view.get_cell(row_start + i, c),
-                                        date_system,
-                                    ));
-                                }
-                                bb.finish()
-                            }
-                        },
-                        (crate::args::CriteriaPredicate::TextLike { .. }, _) => {
-                            let mut bb =
-                                arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                            let view = crit_specs[j].0.as_ref().unwrap();
-                            for i in 0..row_len {
-                                bb.append_value(criteria_match_for(
-                                    pred,
-                                    &view.get_cell(row_start + i, c),
-                                    date_system,
-                                ));
-                            }
-                            bb.finish()
-                        }
-                        _ => {
-                            // Fallback for any other case
-                            let mut bb =
-                                arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                            if let Some(ref view) = crit_specs[j].0 {
-                                for i in 0..row_len {
-                                    bb.append_value(criteria_match_for(
-                                        pred,
-                                        &view.get_cell(row_start + i, c),
-                                        date_system,
-                                    ));
-                                }
-                            } else {
-                                let val = scalar_val.as_ref().unwrap_or(&LiteralValue::Empty);
-                                let matches = criteria_match_for(pred, val, date_system);
-                                for _ in 0..row_len {
-                                    bb.append_value(matches);
-                                }
-                            }
-                            bb.finish()
-                        }
+                        ) => (
+                            Some(
+                                crate::numeric_cmp::eval_numeric_criteria_array(nc.as_ref(), pred)
+                                    .unwrap(),
+                            ),
+                            false,
+                        ),
+                        (
+                            CriteriaPredicate::Eq(LiteralValue::Number(_) | LiteralValue::Int(_))
+                            | CriteriaPredicate::Ne(LiteralValue::Number(_) | LiteralValue::Int(_)),
+                            Some(nc),
+                        ) => (
+                            Some(
+                                crate::numeric_cmp::eval_numeric_criteria_array(nc.as_ref(), pred)
+                                    .unwrap(),
+                            ),
+                            true,
+                        ),
+                        _ => (None, false),
+                    };
+                    let m = match numeric {
+                        Some(m0) if !fill_nulls || m0.null_count() == 0 => m0,
+                        decided => match_cells(
+                            view,
+                            c,
+                            row_start,
+                            row_len,
+                            matchers[j].get_or_init(|| CriteriaMatcher::new(pred, date_system)),
+                            decided.as_ref(),
+                            &mut poll,
+                        )?,
                     };
 
                     mask_opt = Some(match mask_opt {
@@ -2542,5 +2460,286 @@ mod tests {
             f.dispatch(&args, &ctx.function_context(None)).unwrap(),
             LiteralValue::Number(1500.0)
         );
+    }
+
+    /// `COUNTIF` over `cells` (one row) with `criterion`, through `ctx`.
+    fn countif_row<'w>(
+        ctx: &crate::interpreter::Interpreter<'w>,
+        fctx: &dyn FunctionContext<'w>,
+        cells: Vec<LiteralValue>,
+        criterion: &str,
+    ) -> Result<LiteralValue, ExcelError> {
+        let rng = lit(LiteralValue::Array(vec![cells]));
+        let crit = lit(LiteralValue::Text(criterion.into()));
+        let args = vec![
+            ArgumentHandle::new(&rng, ctx),
+            ArgumentHandle::new(&crit, ctx),
+        ];
+        eval_if_family(&args, fctx, AggregationType::Count, false).map(|v| v.into_literal())
+    }
+
+    #[test]
+    fn criteria_cell_walk_folds_a_non_ascii_criterion_once() {
+        // The test resolver builds no criteria mask, so every cell is matched
+        // by the walk. The criterion's 50 characters are folded once, not once
+        // per cell (2,000 cells, all ASCII, so they need no folding).
+        let wb = TestWorkbook::new();
+        let ctx = interp(&wb);
+        let fctx = ctx.function_context(None);
+        let cells = vec![LiteralValue::Text("x".into()); 2_000];
+        let criterion = format!("{}*", "é".repeat(50));
+        crate::builtins::utils::fold_test_hooks::reset();
+        assert_eq!(
+            countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap(),
+            LiteralValue::Number(0.0)
+        );
+        let folds = crate::builtins::utils::fold_test_hooks::folds();
+        assert!(folds <= 100, "folded {folds} characters for 2,000 cells");
+        // Equality criteria fold their operand once too.
+        for criterion in ["é".repeat(50), format!("<>{}", "é".repeat(50))] {
+            crate::builtins::utils::fold_test_hooks::reset();
+            countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap();
+            let folds = crate::builtins::utils::fold_test_hooks::folds();
+            assert!(folds <= 100, "{criterion}: folded {folds} characters");
+        }
+    }
+
+    #[test]
+    fn criteria_cell_walk_stops_when_the_mask_build_was_stopped() {
+        use crate::engine::CancelToken;
+        use crate::traits::{FunctionContext, VolatileLevel};
+        use formualizer_common::ExcelErrorKind;
+
+        /// A context whose criteria mask builder runs into the request's
+        /// stop, as the engine's does at the deadline: it reports no mask.
+        struct StopsInMaskBuild<'c, 'w> {
+            inner: &'c dyn FunctionContext<'w>,
+            token: CancelToken,
+        }
+        impl<'w> FunctionContext<'w> for StopsInMaskBuild<'_, 'w> {
+            fn locale(&self) -> crate::locale::Locale {
+                self.inner.locale()
+            }
+            fn timezone(&self) -> &crate::timezone::TimeZoneSpec {
+                self.inner.timezone()
+            }
+            fn clock(&self) -> &dyn crate::timezone::ClockProvider {
+                self.inner.clock()
+            }
+            fn thread_pool(&self) -> Option<&std::sync::Arc<rayon::ThreadPool>> {
+                self.inner.thread_pool()
+            }
+            fn cancellation_token(&self) -> Option<CancelToken> {
+                Some(self.token.clone())
+            }
+            fn chunk_hint(&self) -> Option<usize> {
+                self.inner.chunk_hint()
+            }
+            fn current_sheet(&self) -> &str {
+                self.inner.current_sheet()
+            }
+            fn volatile_level(&self) -> VolatileLevel {
+                self.inner.volatile_level()
+            }
+            fn workbook_seed(&self) -> u64 {
+                self.inner.workbook_seed()
+            }
+            fn recalc_epoch(&self) -> u64 {
+                self.inner.recalc_epoch()
+            }
+            fn current_cell(&self) -> Option<crate::CellRef> {
+                self.inner.current_cell()
+            }
+            fn resolve_range_view(
+                &self,
+                reference: &formualizer_parse::parser::ReferenceType,
+                current_sheet: &str,
+            ) -> Result<crate::engine::range_view::RangeView<'w>, ExcelError> {
+                self.inner.resolve_range_view(reference, current_sheet)
+            }
+            fn get_criteria_mask(
+                &self,
+                _view: &crate::engine::range_view::RangeView<'_>,
+                _col_in_view: usize,
+                _pred: &crate::args::CriteriaPredicate,
+            ) -> Option<std::sync::Arc<BooleanArray>> {
+                self.token.cancel();
+                None
+            }
+        }
+
+        let wb = TestWorkbook::new();
+        let ctx = interp(&wb);
+        let base = ctx.function_context(None);
+        let cells = vec![LiteralValue::Text("4".into()); 64];
+        for criterion in ["é*4", "x", "<>x", ">x", "4"] {
+            let fctx = StopsInMaskBuild {
+                inner: &base,
+                token: CancelToken::new(),
+            };
+            let result = countif_row(&ctx, &fctx, cells.clone(), criterion);
+            assert!(
+                matches!(&result, Err(e) if e.kind == ExcelErrorKind::Cancelled),
+                "{criterion}: the cell walk must stop, got {result:?}"
+            );
+        }
+        // Without a stop, the same walk answers.
+        assert_eq!(
+            countif_row(&ctx, &base, cells, "*4").unwrap(),
+            LiteralValue::Number(64.0)
+        );
+    }
+
+    /// `text_like_match` as it was before `CriteriaMatcher`, as the oracle
+    /// for the prepared wildcard matcher.
+    fn legacy_text_like_match(pattern: &str, case_insensitive: bool, v: &LiteralValue) -> bool {
+        use crate::builtins::utils::wildcard_match_units;
+        let s = match v {
+            LiteralValue::Text(t) => t.as_str(),
+            _ => return false,
+        };
+        // `simple_case_key`: ASCII uppercase, else lowercase and fold.
+        let key = |text: &str| -> String {
+            if text.is_ascii() {
+                return text.to_ascii_uppercase();
+            }
+            text.to_lowercase()
+                .chars()
+                .map(|ch| {
+                    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+                    if ch.is_ascii() {
+                        return ch.to_ascii_uppercase();
+                    }
+                    let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
+                    match class.try_case_fold_simple() {
+                        Ok(()) => class.ranges().first().map_or(ch, |range| range.start()),
+                        Err(_) => ch,
+                    }
+                })
+                .collect()
+        };
+        let (pat, text) = if !case_insensitive {
+            (pattern.to_string(), s.to_string())
+        } else if pattern.is_ascii() && s.is_ascii() {
+            (pattern.to_ascii_lowercase(), s.to_ascii_lowercase())
+        } else {
+            (key(pattern), key(s))
+        };
+        if !pat.contains('?') && !pat.contains('~') {
+            if pat.ends_with('*') && !pat[..pat.len() - 1].contains('*') {
+                return text.starts_with(&pat[..pat.len() - 1]);
+            }
+            if pat.starts_with('*') && !pat[1..].contains('*') {
+                return text.ends_with(&pat[1..]);
+            }
+            if pat.starts_with('*') && pat.ends_with('*') && !pat[1..pat.len() - 1].contains('*') {
+                return text.contains(&pat[1..pat.len() - 1]);
+            }
+            if !pat.contains('*') {
+                return text == pat;
+            }
+        }
+        if pat.is_ascii() && text.is_ascii() {
+            wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
+        } else {
+            let pat: Vec<char> = pat.chars().collect();
+            let text: Vec<char> = text.chars().collect();
+            wildcard_match_units(&pat, &text, false)
+        }
+    }
+
+    #[test]
+    fn prepared_criteria_match_like_the_per_cell_matcher() {
+        use crate::args::CriteriaPredicate as P;
+        use crate::builtins::utils::{CriteriaMatcher, criteria_match_for};
+        use crate::engine::DateSystem;
+        // Comma-separated; the first operand is empty.
+        let operands = concat!(
+            ",*,**,?,~,~*,é,É,é*,*É,*é*,?é,é?,é~*,~?é,é**4,ééé*4,e*,E,ß,ß*,*ẞ,SS,",
+            "ss,straße,STRASSE,İ,İ*,i*,I?,ı,ı*,*ı,Iı,Σ*,*ς,σς,\u{212A},k*,ﬃ,FFI,",
+            "a-b,a'b,ab,é-a,4,36459,x,ǅ,ǆ*,\u{0301},e\u{0301}*,*\u{FFFD}*,Ä?,ä*,Ω,",
+            "ω*",
+        )
+        .split(',');
+        let cells: Vec<LiteralValue> = concat!(
+            ",é,É,éé4,ééé4,ÉÉÉ4,e,E,ß,ẞ,ss,SS,straße,STRASSE,Strasse,İ,i,I,ı,",
+            "İstanbul,istanbul,ISTANBUL,ıi,Iİ,i\u{0307},σς,ΣΣ,ΣΑΣ,\u{212A},k,K,ﬃ,",
+            "ffi,FFI,a-b,ab,a'b,é-a,ea,4,36459,10/26/1999,é*,é~*,?é,*,~,x,ǅ,ǆ,Ǆ,",
+            "e\u{0301},\u{FFFD}\u{FFFD},Äb,äb,Ω,\u{2126}",
+        )
+        .split(',')
+        .map(|t| LiteralValue::Text(t.into()))
+        .chain([
+            LiteralValue::Empty,
+            LiteralValue::Number(4.0),
+            LiteralValue::Number(36459.0),
+            LiteralValue::Int(4),
+            LiteralValue::Boolean(true),
+            LiteralValue::Error(ExcelError::new_na()),
+        ])
+        .collect();
+        let mut preds = Vec::new();
+        for operand in operands {
+            for case_insensitive in [true, false] {
+                preds.push(P::TextLike {
+                    pattern: operand.to_string(),
+                    case_insensitive,
+                });
+                preds.push(P::NotTextLike {
+                    pattern: operand.to_string(),
+                    case_insensitive,
+                });
+            }
+            for op in ["", "=", "<>", ">", ">=", "<", "<="] {
+                let criterion = LiteralValue::Text(format!("{op}{operand}"));
+                for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+                    if let Ok(pred) = crate::args::parse_criteria_for(&criterion, system) {
+                        preds.push(pred);
+                    }
+                }
+            }
+            preds.push(P::Eq(LiteralValue::Text(operand.to_string())));
+            preds.push(P::Ne(LiteralValue::Text(operand.to_string())));
+            preds.push(P::TextGt(operand.to_string()));
+            preds.push(P::TextGe(operand.to_string()));
+            preds.push(P::TextLt(operand.to_string()));
+            preds.push(P::TextLe(operand.to_string()));
+        }
+        let mut checked = 0;
+        for pred in &preds {
+            for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+                let matcher = CriteriaMatcher::new(pred, system);
+                // Match every cell with one matcher, as the walk does.
+                for cell in &cells {
+                    let expected = criteria_match_for(pred, cell, system);
+                    assert_eq!(
+                        matcher.matches(cell),
+                        expected,
+                        "{pred:?} against {cell:?} ({system:?})"
+                    );
+                    match pred {
+                        P::TextLike {
+                            pattern,
+                            case_insensitive,
+                        } => assert_eq!(
+                            expected,
+                            legacy_text_like_match(pattern, *case_insensitive, cell),
+                            "{pred:?} against {cell:?}"
+                        ),
+                        P::NotTextLike {
+                            pattern,
+                            case_insensitive,
+                        } => assert_eq!(
+                            expected,
+                            !legacy_text_like_match(pattern, *case_insensitive, cell),
+                            "{pred:?} against {cell:?}"
+                        ),
+                        _ => {}
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50_000, "checked {checked}");
     }
 }
