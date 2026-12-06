@@ -6,7 +6,28 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Hardening
 
-- **`materialized_array_text_bytes` also bounds whole-column copies, lifted lookups and stacked copies.** A whole-column result keeps one value for its uniform tail, charged once; copying it into a dense array (`LET` bindings, `SORT`, `SORTBY`, `UNIQUE`, `TOCOL`, `TAKE`, `DROP`, ...) wrote that value into every cell unchecked, so with a 64 MiB budget `=ROWS(B:B&REPT("x",32767))` reached 4.5 GB and the deadline and `SORT` of it aborted at an 8 GB cap. The copy is now `#NUM!` when the tail, counted for every cell it stands for, is over the budget; reading the compact view without copying it (`SUM`, `LEN`, `COUNTA`, ...) is not charged per cell. `XLOOKUP`, `XMATCH`, `VLOOKUP`, `HLOOKUP` and `LOOKUP` over an array of lookup values, and `VSTACK`, `HSTACK`, `CHOOSEROWS` and `CHOOSECOLS`, are charged per element: `=SUM(LEN(XLOOKUP(SEQUENCE(10000)*0+1,1,REPT("x",32767))))` returned 327,670,000 at 638 MB. **Behaviour change:** under the default 256 MiB, a dense copy of a whole-column text result with more than about 256 bytes per cell is `#NUM!` (`=ROWS(B:B&REPT("x",300))` was 1,048,576 and is 1), and so is a lifted lookup over 256 MiB of text. (#679)
+- **`materialized_array_text_bytes` also bounds whole-column copies, lifted lookups and stacked copies.** A whole-column result keeps one value for its uniform tail, charged once; copying it into a dense array (`LET` bindings, `SORT`, `SORTBY`, `UNIQUE`, `TOCOL`, `TAKE`, `DROP`, ...) wrote that value into every cell unchecked, so with a 64 MiB budget `=ROWS(B:B&REPT("x",32767))` reached 4.5 GB and the deadline and `SORT` of it aborted at an 8 GB cap. The copy is now `#NUM!` when the tail, counted for every cell it stands for, is over the budget; reading the compact view without copying it (`SUM`, `LEN`, `COUNTA`, ...) is not charged per cell. `XLOOKUP`, `XMATCH`, `VLOOKUP`, `HLOOKUP` and `LOOKUP` over an array of lookup values, and `VSTACK`, `HSTACK`, `CHOOSEROWS` and `CHOOSECOLS`, are charged per element: `=SUM(LEN(XLOOKUP(SEQUENCE(10000)*0+1,1,REPT("x",32767))))` returned 327,670,000 at 638 MB. **Behaviour change:** under the default 256 MiB, a dense copy of a whole-column text result with more than about 256 bytes per cell is `#NUM!` (`=ROWS(B:B&REPT("x",300))` was 1,048,576 and is 1), and so is a lifted lookup over 256 MiB of text. (#679, #750)
+- **What-If data-table evaluation is restricted to loaded tables only, and exported table coordinates track structural edits.** Loaded tables now use an unparseable internal function name so typed `_FZ_XLSX_DATA_TABLE(...)` text is always `#NAME?` (even in workbooks with loaded tables) and exports as plain `<f>` text instead of a live `<f t="dataTable"/>`; loaded tables whose cells moved or split export accurate `ref`/`r1`/`r2` coordinates or plain values. (#733, #736, #737, #751)
+- **Criteria cell walks observe deadlines and fold each criterion once.** `COUNTIF`, `SUMIF` and the other criteria aggregates now poll `WorkPoll` during the cell-by-cell fallback walk and prepare wildcard/equality/ordering keys once per call rather than re-folding non-ASCII criteria on every cell. (#727, #743)
+- **Date-time text parsing runs in time linear in the input length.** `parse_excel_datetime_text` bounds split positions to whitespace runs and the first `T`, eliminating quadratic scans over long space-filled text. (#728, #740)
+- **The 32,767-character cell text limit now counts UTF-16 code units, matching `LEN` and Excel.** Characters outside the Basic Multilingual Plane (such as emoji) count as two units across `&`, `REPT`, `CONCAT`, `CONCATENATE`, `TEXTJOIN`, `SUBSTITUTE`, `REPLACE`, `ARRAYTOTEXT`, and `VALUETOTEXT`. (#735, #757)
+
+### Correctness
+
+- **Imported XLSX defined names support `COUNTIF`, `TRANSPOSE`, and doubly sheet-qualified ranges.** Grounded names now allow `COUNTIF` and `TRANSPOSE` and normalize `Sheet!A1:Sheet!B2` into a plain range (preserving each endpoint's `$` anchors and bare-range implicit intersection). (#692, #694)
+- **`EDATE` and `EOMONTH` return `#NUM!` when the target date falls outside Excel's date range** (before serial `0` or after `9999-12-31`), matching `DATE` and `WORKDAY`. (#731, #741)
+- **Numbers with magnitude `1E-19` and below format in scientific notation when coerced to text**, matching Excel (`1E-18` stays decimal, `1E-19` writes `1E-19`), and `COMPLEX` preserves already-formatted scientific components. (#732, #744)
+- **XLSX export writes unparseable staged/coerced formula text as its cell value instead of invalid `<f>` XML.** (#734, #742)
+
+### Performance
+
+- **Tailed criteria views narrow to the mask's column**, eliminating quadratic tail-array work on wide mostly-blank criteria ranges (`COUNTIF(8&A2:DMJ3,"x*")`). (#729, #739)
+- **Operators padding mismatched operand shapes preserve uniform tails** instead of materializing a dense array. (#756, #748)
+- **`NPV`, `MAXIFS` and `MINIFS` walk only the used region of a plain reference**, skipping trailing blank cells outside `active_dims()`. (#755, #749)
+
+### Tooling
+
+- **`scripts/public-api.sh` accepts explicit crate arguments on Bash older than 4.4.** (#726, #745)
 
 ## [0.17.0] - 2026-12-04
 
