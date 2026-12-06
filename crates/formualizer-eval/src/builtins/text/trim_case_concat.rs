@@ -637,17 +637,22 @@ impl Function for TextJoinFn {
         // Get delimiter
         let delimiter = to_text(&args[0])?;
 
-        // Get ignore_empty flag
-        let ignore_empty = match scalar_like_value(&args[1])? {
-            LiteralValue::Boolean(b) => b,
-            LiteralValue::Int(i) => i != 0,
-            LiteralValue::Number(f) => f != 0.0,
-            LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
-            LiteralValue::Empty => false,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        // Get ignore_empty flag (Excel defaults an omitted 2nd argument `,,` to TRUE,
+        // whereas an explicit reference to a blank cell evaluates to Empty -> FALSE).
+        let ignore_empty = if args[1].is_omitted() {
+            true
+        } else {
+            match scalar_like_value(&args[1])? {
+                LiteralValue::Boolean(b) => b,
+                LiteralValue::Int(i) => i != 0,
+                LiteralValue::Number(f) => f != 0.0,
+                LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
+                LiteralValue::Empty => false,
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                _ => false,
             }
-            _ => false,
         };
 
         let mut out = String::new();
@@ -1134,5 +1139,48 @@ mod tests {
         assert_eq!(TextJoinFn.arg_schema()[1].shape, ShapeKind::Scalar);
         assert_eq!(TextJoinFn.arg_schema()[2].shape, ShapeKind::Range);
         assert_eq!(TextJoinFn.arg_schema()[2].repeating, Some(1));
+    }
+
+    #[test]
+    fn textjoin_omitted_ignore_empty_defaults_to_true() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // B1 is intentionally left blank to contrast an explicit blank reference against omitted `,,`.
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                1,
+                parse(r#"=TEXTJOIN("|",,"a","","b")"#).unwrap(),
+            )
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 1, parse(r#"=TEXTJOIN("|",,"","")"#).unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                3,
+                1,
+                parse(r#"=TEXTJOIN("|",B1,"a","","b")"#).unwrap(),
+            )
+            .unwrap();
+
+        engine.evaluate_all().unwrap();
+
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text("a|b".into()))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 2, 1),
+            Some(LiteralValue::Text(String::new()))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 3, 1),
+            Some(LiteralValue::Text("a||b".into()))
+        );
     }
 }
