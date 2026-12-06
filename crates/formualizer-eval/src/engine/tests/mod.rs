@@ -291,4 +291,5 @@ mod in_function_limits;
 mod review_fn_table;
 mod structural_dirty_scaling;
 mod tailed_array_ranges;
+mod tailed_operand_shapes;
 mod whole_row_families;
