@@ -681,21 +681,26 @@ impl EqualityCounts {
     }
 }
 
-/// Text equality criteria fold sharp S to SS as well as ignoring case.
+/// Text equality criteria use Excel's wide comparison, as the `=` operator does (ignorable code points dropped,
+/// NFKC, case folding, `ß` = `ss`).
 pub(crate) fn text_equality_key(text: &str) -> String {
-    let folded = simple_case_key(text);
-    if folded.contains(['ß', 'ẞ']) {
-        folded.replace(['ß', 'ẞ'], "SS")
-    } else {
-        folded
-    }
+    crate::text_collation::wide_key(text)
 }
 
 fn simple_case_key(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_uppercase();
     }
-    text.to_lowercase().chars().map(fold_char).collect()
+    // one char in, one char out (`İ` lowercases to two code points and is left alone), so `?` counts it once
+    text.chars()
+        .map(|c| {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) => fold_char(l),
+                _ => fold_char(c),
+            }
+        })
+        .collect()
 }
 
 /// A lowered character's key: the least member of its simple folding class.
@@ -733,10 +738,7 @@ pub(crate) mod fold_test_hooks {
 }
 
 pub(crate) fn text_equal(a: &str, b: &str) -> bool {
-    if a.is_ascii() && b.is_ascii() {
-        return a.eq_ignore_ascii_case(b);
-    }
-    text_equality_key(a) == text_equality_key(b)
+    crate::text_collation::equal(a, b)
 }
 
 /// Wildcard criteria match text cells only: Excel never matches a number,
@@ -775,7 +777,9 @@ impl LikeMatcher {
             pattern.to_ascii_lowercase()
         } else {
             // Only the key is used: this pattern is never matched as ASCII.
-            let _ = keyed.set(WildcardPattern::new(simple_case_key(pattern)));
+            let _ = keyed.set(WildcardPattern::new(crate::text_collation::narrow_key(
+                pattern,
+            )));
             String::new()
         };
         Self {
@@ -792,10 +796,11 @@ impl LikeMatcher {
         } else if self.ascii && s.is_ascii() {
             self.plain.matches(&s.to_ascii_lowercase())
         } else {
-            // `simple_case_key` of an ASCII pattern is its uppercase.
             self.keyed
-                .get_or_init(|| WildcardPattern::new(self.plain.text.to_ascii_uppercase()))
-                .matches(&simple_case_key(s))
+                .get_or_init(|| {
+                    WildcardPattern::new(crate::text_collation::narrow_key(&self.plain.text))
+                })
+                .matches(&crate::text_collation::narrow_key(s))
         }
     }
 }
@@ -820,7 +825,7 @@ struct WildcardPattern {
     text: String,
     shape: WildcardShape,
     /// The pattern's characters, for the general matcher on non-ASCII text.
-    chars: std::cell::OnceCell<Vec<char>>,
+    chars: std::cell::OnceCell<Vec<u16>>,
 }
 
 impl WildcardPattern {
@@ -860,8 +865,9 @@ impl WildcardPattern {
                 wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
             }
             WildcardShape::General => {
-                let pat = self.chars.get_or_init(|| pat.chars().collect());
-                let text: Vec<char> = text.chars().collect();
+                // Excel's `?` is one UTF-16 code unit.
+                let pat = self.chars.get_or_init(|| pat.encode_utf16().collect());
+                let text: Vec<u16> = text.encode_utf16().collect();
                 wildcard_match_units(pat, &text, false)
             }
         }

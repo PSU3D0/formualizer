@@ -3092,20 +3092,23 @@ fn compute_criteria_mask(
         }
     }
 
-    // The Arrow ilike kernel uses simple Unicode case folding. Equality
-    // with sharp S also equates it with SS, so use the shared matcher for
-    // those criteria and columns. Wildcards keep character-based matching.
-    if let crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Text(target))
-    | crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Text(target)) = pred
-        && (target.contains(['ß', 'ẞ'])
-            || (crate::builtins::utils::text_equality_key(target).contains("SS")
-                && view.lowered_text_slices().any(|slice| {
-                    slice.is_ok_and(|(_, _, cols)| {
-                        cols.get(col_in_view).is_some_and(|text| {
-                            text.iter().flatten().any(|text| text.contains('ß'))
-                        })
-                    })
-                })))
+    // Text equality is compared per value with the shared wide matcher (`text_equal`), not by the Arrow
+    // ilike kernel, which only knows simple case folding. A wildcard `?` is one UTF-16 unit in Excel but
+    // one code point in ilike, so those criteria over astral text use the shared scalar matcher.
+    if let crate::args::CriteriaPredicate::TextLike {
+        pattern,
+        case_insensitive: true,
+    } = pred
+        && pattern.contains('?')
+        && view.lowered_text_slices().any(|slice| {
+            slice.is_ok_and(|(_, _, cols)| {
+                cols.get(col_in_view).is_some_and(|text| {
+                    text.iter()
+                        .flatten()
+                        .any(|text| text.chars().any(|c| c.len_utf16() == 2))
+                })
+            })
+        })
     {
         return None;
     }
@@ -3221,7 +3224,7 @@ fn compute_criteria_mask(
             case_insensitive,
         } => {
             let p = if *case_insensitive {
-                pattern.to_lowercase()
+                crate::text_collation::narrow_key(pattern)
             } else {
                 pattern.clone()
             };
@@ -3298,17 +3301,12 @@ fn compute_criteria_mask(
             // soon as one string is non-ASCII, even for literal equality.
             // Compare literal criteria directly and retain Arrow's null mask.
             crate::args::CriteriaPredicate::Eq(LiteralValue::Text(t))
-            | crate::args::CriteriaPredicate::Ne(LiteralValue::Text(t))
-                if t.is_ascii() =>
-            {
-                {
-                    // The criterion's key is built once per segment, not per cell.
-                    let key = crate::builtins::utils::text_equality_key(t);
-                    BooleanArray::from_unary(seg_sa, |value| {
-                        crate::builtins::utils::prepared_text_equal(t, &key, value)
-                            != (text_kind == 1)
-                    })
-                }
+            | crate::args::CriteriaPredicate::Ne(LiteralValue::Text(t)) => {
+                // The criterion's key is built once per segment, not per cell.
+                let key = crate::text_collation::wide_key(t);
+                BooleanArray::from_unary(seg_sa, |value| {
+                    crate::text_collation::equal_to_key(t, &key, value) != (text_kind == 1)
+                })
             }
             _ => match text_kind {
                 0 => ilike(seg_sa, &pat).ok()?,

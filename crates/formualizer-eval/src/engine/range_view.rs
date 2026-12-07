@@ -205,7 +205,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
     range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Text(t)) => {
-            let lowered = t.to_lowercase();
+            let lowered = crate::text_collation::narrow_key(t);
             Arc::new(arrow_array::StringArray::from(vec![lowered.as_str(); len]))
         }
         TailValues::Constant(_) => Arc::new(arrow_array::StringArray::new_null(len)),
@@ -213,7 +213,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
             let mut b = arrow_array::builder::StringBuilder::with_capacity(len, len * 4);
             for i in 0..len {
                 match s.get(i).unwrap_or(&LiteralValue::Empty) {
-                    LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                    LiteralValue::Text(t) => b.append_value(crate::text_collation::narrow_key(t)),
                     _ => b.append_null(),
                 }
             }
@@ -3305,7 +3305,9 @@ impl<'a> RangeView<'a> {
                 );
                 for r in 0..self.rows {
                     match self.get_cell(r, c) {
-                        LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                        LiteralValue::Text(t) => {
+                            b.append_value(crate::text_collation::narrow_key(&t))
+                        }
                         _ => b.append_null(),
                     }
                 }
@@ -3558,7 +3560,7 @@ impl<'a> RangeView<'a> {
                 for offset in 0..len {
                     match self.get_cell(rel_start + offset, c) {
                         LiteralValue::Text(t) => {
-                            b.append_value(t.to_lowercase());
+                            b.append_value(crate::text_collation::narrow_key(&t));
                             has_any = true;
                         }
                         _ => b.append_null(),

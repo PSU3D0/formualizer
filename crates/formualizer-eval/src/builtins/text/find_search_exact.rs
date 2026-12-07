@@ -201,9 +201,14 @@ impl Function for SearchFn {
                 ExcelError::new_value(),
             )));
         }
-        let needle = to_text(&args[0])?.to_ascii_lowercase();
-        let hay_raw = to_text(&args[1])?;
-        let hay = hay_raw.to_ascii_lowercase();
+        // SEARCH compares with Excel's narrow fold (case, single-code-point compatibility forms) and counts
+        // UTF-16 code units, so `?` is one unit and an astral character needs `??`.
+        let needle: Vec<u16> = crate::text_collation::narrow_key(&to_text(&args[0])?)
+            .encode_utf16()
+            .collect();
+        let hay: Vec<u16> = crate::text_collation::narrow_key(&to_text(&args[1])?)
+            .encode_utf16()
+            .collect();
         let start = if args.len() == 3 {
             let n = number_like(&args[2])?;
             if n < 1 {
@@ -215,23 +220,20 @@ impl Function for SearchFn {
         } else {
             0
         };
-        // SEARCH renvoie une position en CARACTERES et accepte les jokers * et ?.
-        // On indexe par char (pas par octet) -> pas de panique "char boundary" sur
-        // l'accentue, et ? compte bien pour UN caractere (sémantique Excel).
-        let hay_chars: Vec<char> = hay.chars().collect();
-        if start > hay_chars.len() {
+        // start_num must point inside the text, even for an empty find_text
+        if start >= hay.len() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
+        let wildcard = |u: &u16| matches!(*u, 0x2A | 0x3F);
         let found = if needle.is_empty() {
             Some(start)
-        } else if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
-            let pat: Vec<char> = needle.chars().collect();
+        } else if needle.iter().any(wildcard) || needle.windows(2).any(|w| w == [0x7E, 0x7E]) {
             let token = ctx.cancellation_token();
-            char_wildcard_search(&pat, &hay_chars, start, token.as_ref())?
+            char_wildcard_search(&needle, &hay, start, token.as_ref())?
         } else {
-            char_find(&hay, &needle, start)
+            unit_find(&hay, &needle, start)
         };
         match found {
             Some(idx) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -260,7 +262,7 @@ const KMP_MIN_NEEDLE: usize = 16;
 /// First index `>= from` at which `needle` occurs in `hay`, in time linear in
 /// both (Knuth-Morris-Pratt): both operands may be 32,767 characters, and a
 /// window comparison per position is their product.
-fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+fn find_chars<T: Copy + Eq>(hay: &[T], needle: &[T], from: usize) -> Option<usize> {
     if from > hay.len() || needle.len() > hay.len() - from {
         return None;
     }
@@ -303,17 +305,26 @@ fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 
 /// A `*`-free piece of a SEARCH pattern: its characters, and which of them
 /// are `?` (any one character).
-#[derive(Default)]
-struct WildcardPiece {
-    chars: Vec<char>,
+struct WildcardPiece<T> {
+    chars: Vec<T>,
     any: Vec<bool>,
     /// Whether any character is `?`. A piece without one is plain text,
     /// which the linear search handles.
     has_any: bool,
 }
 
-impl WildcardPiece {
-    fn push(&mut self, unit: char, any: bool) {
+impl<T> Default for WildcardPiece<T> {
+    fn default() -> Self {
+        Self {
+            chars: Vec::new(),
+            any: Vec::new(),
+            has_any: false,
+        }
+    }
+}
+
+impl<T> WildcardPiece<T> {
+    fn push(&mut self, unit: T, any: bool) {
         self.chars.push(unit);
         self.any.push(any);
         self.has_any |= any;
@@ -324,19 +335,23 @@ impl WildcardPiece {
 /// `~`; any other tilde, and a trailing one, is a literal (the rules of
 /// [`wildcard_match_units`](crate::builtins::utils::wildcard_match_units)).
 /// There is always at least one piece.
-fn split_wildcard_pattern(pat: &[char]) -> Vec<WildcardPiece> {
+fn split_wildcard_pattern<T: Copy + Eq + From<u8>>(pat: &[T]) -> Vec<WildcardPiece<T>> {
+    let (star, question, tilde) = (T::from(b'*'), T::from(b'?'), T::from(b'~'));
     let mut pieces = vec![WildcardPiece::default()];
     let mut units = pat.iter().copied().peekable();
     while let Some(unit) = units.next() {
         let piece = pieces.last_mut().expect("at least one piece");
-        match unit {
-            '~' => match units.next_if(|next| matches!(next, '*' | '?' | '~')) {
+        if unit == tilde {
+            match units.next_if(|&next| next == star || next == question || next == tilde) {
                 Some(escaped) => piece.push(escaped, false),
-                None => piece.push('~', false),
-            },
-            '*' => pieces.push(WildcardPiece::default()),
-            '?' => piece.push('?', true),
-            literal => piece.push(literal, false),
+                None => piece.push(tilde, false),
+            }
+        } else if unit == star {
+            pieces.push(WildcardPiece::default());
+        } else if unit == question {
+            piece.push(unit, true);
+        } else {
+            piece.push(unit, false);
         }
     }
     pieces
@@ -352,9 +367,9 @@ const WILDCARD_STEPS_PER_WORK_UNIT: u64 = 64;
 /// is a linear search. One with `?` compares a window per position, which is
 /// `O(piece * hay)` in the worst case, so that scan polls `token`: a deadline,
 /// a work budget or a cancellation stops it.
-fn find_piece(
-    hay: &[char],
-    piece: &WildcardPiece,
+fn find_piece<T: Copy + Eq>(
+    hay: &[T],
+    piece: &WildcardPiece<T>,
     from: usize,
     token: Option<&crate::engine::CancelToken>,
     steps: &mut u64,
@@ -397,9 +412,9 @@ fn find_piece(
 /// the answer is that first position or nothing. Each piece is therefore
 /// searched for once, over text no earlier piece used, instead of matching
 /// the whole pattern again at every start position.
-fn char_wildcard_search(
-    pat: &[char],
-    hay: &[char],
+fn char_wildcard_search<T: Copy + Eq + From<u8>>(
+    pat: &[T],
+    hay: &[T],
     start: usize,
     token: Option<&crate::engine::CancelToken>,
 ) -> Result<Option<usize>, ExcelError> {
@@ -420,6 +435,14 @@ fn char_wildcard_search(
         }
     }
     Ok(Some(found))
+}
+
+/// Plain substring search over UTF-16 code units, 0-based from `start`.
+fn unit_find(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
+    if needle.len() > hay.len() || start > hay.len() - needle.len() {
+        return None;
+    }
+    (start..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
 }
 
 // EXACT(text1,text2)

@@ -209,7 +209,7 @@ impl Classes<String> {
         self.keys.get_or_init(|| {
             self.values
                 .iter()
-                .map(|value| crate::builtins::utils::text_equality_key(value))
+                .map(|value| crate::text_collation::wide_key(value))
                 .collect()
         })
     }
@@ -907,18 +907,13 @@ fn number_verdicts(classes: &Classes<f64>, pred: &P, n: f64) -> Option<(Vec<bool
 /// require a LIKE pattern or a compiled Unicode regular expression.
 fn text_verdicts(classes: &Classes<String>, ne: bool, text: &str) -> (Vec<bool>, bool, bool) {
     // Each distinct value's key is built once per column, the criterion's once here.
-    let key = crate::builtins::utils::text_equality_key(text);
+    let key = crate::text_collation::wide_key(text);
     let verdicts = classes
         .values
         .iter()
         .zip(classes.folded_keys())
         .map(|(value, value_key)| {
-            let equal = if value.is_ascii() && text.is_ascii() {
-                value.eq_ignore_ascii_case(text)
-            } else {
-                *value_key == key
-            };
-            equal != ne
+            crate::text_collation::equal_keyed(text, &key, value, value_key) != ne
         })
         .collect();
     (verdicts, ne, true)

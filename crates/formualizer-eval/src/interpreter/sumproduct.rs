@@ -133,7 +133,7 @@ impl<'a> Interpreter<'a> {
             let LiteralValue::Text(text) = value else {
                 return None;
             };
-            candidates.push(text.to_lowercase());
+            candidates.push(crate::text_collation::narrow_key(&text));
         }
         Some((self.product_view(ds, *needles)?, Factor::Member(candidates)))
     }
