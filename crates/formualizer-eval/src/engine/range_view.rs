@@ -1020,19 +1020,78 @@ impl<'a> RangeView<'a> {
         // chunk per column, so a fixed chunk made a 1 x N array cost ~16 KB
         // per column whatever its height (#621).
         let chunk_rows = nrows.clamp(1, 32 * 1024);
-        let mut ib = IngestBuilder::new("__tmp", ncols, chunk_rows, date_system);
-
-        for mut r in rows {
+        // Horizontal numeric array expressions often feed reductions. Share
+        // one values buffer across their one-cell columns, avoiding the
+        // builders and null buffers for the four unused lanes in each column.
+        let numeric_row = if let [row] = rows.as_slice()
+            && row.len() >= 16
+        {
+            row.iter()
+                .map(|v| match v {
+                    LiteralValue::Number(n) => Some(*n),
+                    LiteralValue::Int(i) => Some(*i as f64),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let sheet = if let Some(numbers) = numeric_row {
             if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
                 return Err(ExcelError::new(
                     formualizer_common::ExcelErrorKind::Cancelled,
                 ));
             }
-            r.resize(ncols, LiteralValue::Empty);
-            ib.append_row(&r).expect("append_row for RangeView");
-        }
-
-        let sheet = Arc::new(ib.finish());
+            let numbers = arrow_array::Float64Array::from(numbers);
+            let tag = Arc::new(arrow_array::UInt8Array::from(vec![
+                arrow_store::TypeTag::Number as u8,
+            ]));
+            let columns = (0..ncols)
+                .map(|index| {
+                    let chunk = arrow_store::ArrowSheet::build_chunk(
+                        Arc::clone(&tag),
+                        Some(Arc::new(numbers.slice(index, 1))),
+                        None,
+                        None,
+                        None,
+                        None,
+                        arrow_store::ColumnChunkMeta {
+                            len: 1,
+                            non_null_num: 1,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                        Default::default(),
+                    );
+                    arrow_store::ArrowColumn {
+                        index: index as u32,
+                        chunks: vec![chunk],
+                        sparse_chunks: Default::default(),
+                    }
+                })
+                .collect();
+            arrow_store::ArrowSheet {
+                name: "__tmp".into(),
+                date_system,
+                columns,
+                nrows: 1,
+                chunk_starts: vec![0],
+                chunk_rows: 1,
+            }
+        } else {
+            let mut ib = IngestBuilder::new("__tmp", ncols, chunk_rows, date_system);
+            for mut r in rows {
+                if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    return Err(ExcelError::new(
+                        formualizer_common::ExcelErrorKind::Cancelled,
+                    ));
+                }
+                r.resize(ncols, LiteralValue::Empty);
+                ib.append_row(&r).expect("append_row for RangeView");
+            }
+            ib.finish()
+        };
+        let sheet = Arc::new(sheet);
 
         if nrows == 0 || ncols == 0 {
             return Ok(RangeView {
@@ -1507,6 +1566,14 @@ impl<'a> RangeView<'a> {
         }
     }
 
+    /// Iterate relative row offsets and lengths without slicing any column arrays.
+    pub(crate) fn iter_row_chunk_bounds(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize), ExcelError>> + '_ {
+        self.iter_row_segments()
+            .map(|segment| segment.map(|segment| (segment.row_start, segment.row_len)))
+    }
+
     fn iter_row_segments(&self) -> RowSegmentIterator<'_> {
         #[cfg(test)]
         range_work::record(|w| w.iterators += 1);
@@ -1559,6 +1626,63 @@ impl<'a> RangeView<'a> {
             },
             arrow_store::TypeTag::Pending => LiteralValue::Pending,
         }
+    }
+
+    /// Stream a backing row or column's numeric and error lanes without building
+    /// two Arrow slices for each column. Overlay values replace both base lanes.
+    pub(crate) fn visit_sum_axis(
+        &self,
+        mut visit: impl FnMut(Option<f64>),
+    ) -> Result<Option<ExcelError>, ExcelError> {
+        debug_assert!((self.rows == 1 || self.cols == 1) && self.tail.is_none());
+        for segment in self.iter_row_segments() {
+            let segment = segment?;
+            let SegmentKind::Backing {
+                chunk_idx,
+                chunk_offset,
+            } = segment.kind
+            else {
+                unreachable!("a backing-only axis has no tail");
+            };
+            for col in 0..self.cols {
+                self.poll_axis_cancelled(col)?;
+                let Some(chunk) = self
+                    .sheet()
+                    .columns
+                    .get(self.sc + col)
+                    .and_then(|column| column.chunk(chunk_idx))
+                else {
+                    for _ in 0..segment.row_len {
+                        visit(None);
+                    }
+                    continue;
+                };
+                let cascade =
+                    arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+                for offset in chunk_offset..chunk_offset + segment.row_len {
+                    let (number, error) = if let Some(value) = cascade.get_scalar(offset) {
+                        (value.numeric_lane_value(), value.error_lane_value())
+                    } else {
+                        let number = chunk
+                            .numbers
+                            .as_ref()
+                            .filter(|a| a.is_valid(offset))
+                            .map(|a| a.value(offset));
+                        let error = chunk
+                            .errors
+                            .as_ref()
+                            .filter(|a| a.is_valid(offset))
+                            .map(|a| a.value(offset));
+                        (number, error)
+                    };
+                    if let Some(code) = error {
+                        return Ok(Some(ExcelError::new(arrow_store::unmap_error_code(code))));
+                    }
+                    visit(number);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Visit every cell along a 1D lookup axis chunk-by-chunk, avoiding per-cell
@@ -1838,6 +1962,64 @@ impl<'a> RangeView<'a> {
                 Ok(false)
             }
         }
+    }
+
+    /// Scan the numeric lane of a single backing row without allocating a
+    /// one-element Arrow array for every column. Overlay blanks and errors
+    /// mask the base lane, just as they do in `numbers_slices`.
+    pub(crate) fn find_exact_number_in_row(
+        &self,
+        needle: f64,
+    ) -> Result<Option<usize>, ExcelError> {
+        debug_assert_eq!(self.rows, 1);
+        if self.tail.is_some() {
+            for segment in self.numbers_slices() {
+                let (_, _, columns) = segment?;
+                if let Some(position) = columns
+                    .iter()
+                    .position(|lane| lane.is_valid(0) && lane.value(0) == needle)
+                {
+                    return Ok(Some(position));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(segment) = self.iter_row_segments().next().transpose()? else {
+            return Ok(None);
+        };
+        let SegmentKind::Backing {
+            chunk_idx,
+            chunk_offset,
+        } = segment.kind
+        else {
+            return Ok(None);
+        };
+        let sheet = self.sheet();
+        for (index, column) in sheet
+            .columns
+            .iter()
+            .skip(self.sc)
+            .take(self.cols)
+            .enumerate()
+        {
+            self.poll_axis_cancelled(index)?;
+            let Some(chunk) = column.chunk(chunk_idx) else {
+                continue;
+            };
+            let overlays =
+                arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+            let value = match overlays.get_scalar(chunk_offset) {
+                Some(overlay) => overlay.numeric_lane_value(),
+                None => chunk.numbers.as_ref().and_then(|base| {
+                    base.is_valid(chunk_offset)
+                        .then(|| base.value(chunk_offset))
+                }),
+            };
+            if value == Some(needle) {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 
     /// Stream approximate-searchable numeric values (as `f64`, excluding blanks and
@@ -4415,6 +4597,45 @@ mod bounded_projection_tests {
             numeric.next().unwrap().err().unwrap().kind,
             ExcelErrorKind::Cancelled
         );
+    }
+
+    #[test]
+    fn sum_row_respects_overlay_lane_replacement_and_error_order() {
+        let mut ingest = IngestBuilder::new("S", 4, 4, DateSystem::Excel1900);
+        ingest
+            .append_row(&[
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+                LiteralValue::Number(3.0),
+                LiteralValue::Number(4.0),
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref)),
+            ])
+            .unwrap();
+        let mut sheet = ingest.finish();
+        sheet
+            .ensure_column_chunk_mut(0, 0)
+            .unwrap()
+            .computed_overlay
+            .set(0, OverlayValue::DateTime(45000.123456789));
+        sheet
+            .ensure_column_chunk_mut(1, 0)
+            .unwrap()
+            .overlay
+            .set(0, OverlayValue::Boolean(true));
+        sheet
+            .ensure_column_chunk_mut(2, 0)
+            .unwrap()
+            .computed_overlay
+            .set(
+                0,
+                OverlayValue::Error(arrow_store::map_error_code(ExcelErrorKind::Div)),
+            );
+        let mut numbers = Vec::new();
+        let first = sheet
+            .range_view(0, 0, 0, 3)
+            .visit_sum_axis(|n| numbers.push(n))
+            .unwrap();
+        assert_eq!(numbers, [Some(45000.123456789), None]);
+        assert_eq!(first.unwrap().kind, ExcelErrorKind::Div);
     }
 
     #[test]

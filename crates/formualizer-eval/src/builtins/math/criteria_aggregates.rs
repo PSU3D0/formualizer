@@ -449,6 +449,38 @@ fn match_cells(
     Ok(mask.finish())
 }
 
+/// A horizontal SUMIF can compare and sum directly in reading order.
+/// Building one Arrow mask per column would allocate arrays for single cells.
+fn sum_if_row(
+    criteria: &crate::engine::range_view::RangeView<'_>,
+    target: &crate::engine::range_view::RangeView<'_>,
+    matches: impl Fn(&LiteralValue) -> bool,
+    date_system: crate::engine::DateSystem,
+) -> Result<LiteralValue, ExcelError> {
+    use crate::engine::{lookup_index_cache::LookupAxis, range_view::range_numeric_value};
+    use std::ops::ControlFlow;
+
+    let mut total = 0.0;
+    let mut matched_error = None;
+    criteria.visit_axis_values(LookupAxis::RowInView(0), &mut |col, value| {
+        if matches(&value) {
+            let cell = target.get_cell(0, col);
+            if let LiteralValue::Error(error) = cell {
+                matched_error = Some(error);
+                return ControlFlow::Break(());
+            }
+            if let Some(number) = range_numeric_value(&cell, date_system) {
+                total += number;
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(matched_error.map_or_else(
+        || super::super::utils::aggregate_result(total),
+        LiteralValue::Error,
+    ))
+}
+
 /// One aggregate for one predicate per criteria pair (`preds`, in argument
 /// order; a criterion's parse error is reported where the walk reaches it).
 fn eval_if_core<'a, 'b>(
@@ -543,6 +575,34 @@ fn eval_if_core<'a, 'b>(
         }
     }
 
+    if agg_type == AggregationType::Sum
+        && let Some((Some(criteria), _, _)) = crit_specs.first()
+        && let Some(target) = sum_view.as_ref()
+        && criteria.dims() == target.dims()
+        && criteria.dims().0 == 1
+        && criteria.dims().1 > 1
+        && target.tail().is_none()
+        && crit_specs.iter().all(|(view, predicate, _)| {
+            view.as_ref().is_some_and(|view| {
+                view.tail().is_none()
+                    && std::ptr::eq(criteria.sheet(), view.sheet())
+                    && criteria.start_row() == view.start_row()
+                    && criteria.start_col() == view.start_col()
+                    && criteria.dims() == view.dims()
+            }) && crate::numeric_cmp::NumericCmpOp::from_predicate(predicate).is_some()
+        })
+    {
+        // Date-window SUMIFS often compares one row against both bounds.
+        // Read each criterion cell once and apply the bounds in argument order.
+        let matches = |value: &LiteralValue| {
+            crit_specs
+                .iter()
+                .all(|(_, predicate, _)| criteria_match_for(predicate, value, date_system))
+        };
+        return sum_if_row(criteria, target, matches, date_system)
+            .map(crate::traits::CalcValue::Scalar);
+    }
+
     // Determine union dimensions
     let mut dims = (1usize, 1usize);
     if let Some(ref sv) = sum_view {
@@ -610,10 +670,8 @@ fn eval_if_core<'a, 'b>(
             .collect();
         let mut poll = WorkPoll::new(ctx.cancellation_token());
         let mut visited_rows = 0usize;
-        for res in driver.iter_row_chunks() {
-            let cs = res?;
-            let row_start = cs.row_start;
-            let row_len = cs.row_len;
+        for bounds in driver.iter_row_chunk_bounds() {
+            let (row_start, row_len) = bounds?;
             visited_rows = visited_rows.max(row_start + row_len);
             if row_len == 0 {
                 continue;
@@ -635,6 +693,7 @@ fn eval_if_core<'a, 'b>(
                 let empty = std::sync::Arc::new(Float64Array::new_null(row_len));
                 vec![empty; dims.1]
             };
+            let mut first_error: Option<(usize, ExcelError)> = None;
             for c in 0..dims.1 {
                 let mut mask_opt: Option<BooleanArray> = None;
                 let mut impossible = false;
@@ -791,22 +850,53 @@ fn eval_if_core<'a, 'b>(
                     continue;
                 }
 
+                // The numeric lane represents both text and errors as null.
+                // Inspect only selected non-numeric cells, preserving reading
+                // order across columns when more than one contains an error.
+                let target_col = sum_slices
+                    .as_ref()
+                    .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
+                let selected = |i| {
+                    mask_opt
+                        .as_ref()
+                        .is_none_or(|m| m.is_valid(i) && m.value(i))
+                };
+                if let Some(target) = &sum_view {
+                    if target_col.is_none_or(|lane| lane.null_count() > 0) {
+                        let limit = first_error.as_ref().map_or(row_len, |(row, _)| *row);
+                        for i in 0..limit {
+                            if selected(i)
+                                && target_col.is_none_or(|lane| i >= lane.len() || lane.is_null(i))
+                                && let LiteralValue::Error(e) = target.get_cell(row_start + i, c)
+                            {
+                                first_error = Some((i, e));
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(LiteralValue::Error(error)) = &sum_scalar
+                    && (0..row_len).any(selected)
+                {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        error.clone(),
+                    )));
+                }
+
                 match mask_opt {
                     Some(mask) => {
                         if agg_type == AggregationType::Count {
-                            total_count += (0..mask.len())
-                                .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                .count() as i64;
+                            total_count += mask.true_count() as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
                             if let Some(tc) = target_col {
-                                let selected = Float64Array::from_iter(tc.iter().enumerate().map(
-                                    |(i, value)| {
-                                        value.filter(|_| mask.is_valid(i) && mask.value(i))
-                                    },
-                                ));
+                                // Filtering only changes validity. Keep the target's
+                                // numeric buffer, including its original row positions.
+                                let matches = arrow_buffer::NullBuffer::new(mask.values().clone());
+                                let valid = arrow_buffer::NullBuffer::union_many([
+                                    Some(&matches),
+                                    mask.nulls(),
+                                    tc.nulls(),
+                                ]);
+                                let selected = Float64Array::new(tc.values().clone(), valid);
                                 total_count += (selected.len() - selected.null_count()) as i64;
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = std::sync::Arc::new(selected);
@@ -814,9 +904,7 @@ fn eval_if_core<'a, 'b>(
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
-                                let count = (0..mask.len())
-                                    .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                    .count() as i64;
+                                let count = mask.true_count() as i64;
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = std::sync::Arc::new(Float64Array::from_iter(
                                         (0..row_len).map(|i| {
@@ -833,9 +921,6 @@ fn eval_if_core<'a, 'b>(
                         if agg_type == AggregationType::Count {
                             total_count += row_len as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
                             if let Some(tc) = target_col {
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = tc.clone();
@@ -853,6 +938,9 @@ fn eval_if_core<'a, 'b>(
                         }
                     }
                 }
+            }
+            if let Some((_, error)) = first_error {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             }
             super::aggregate::add_number_columns(&mut total_sum, &contributions);
         }
@@ -879,6 +967,8 @@ fn eval_if_core<'a, 'b>(
         if all_match {
             if agg_type == AggregationType::Count {
                 total_count = (dims.0 * dims.1) as i64;
+            } else if let Some(LiteralValue::Error(error)) = sum_scalar {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             } else if let Some(ref s) = sum_scalar
                 && let Ok(n) = coerce_num(s)
             {
