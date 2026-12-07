@@ -37,9 +37,14 @@ class Sheet:
     def value(self, r, c, v):
         self.cells[(r, c)] = {"v": v}
 
-    def formula(self, r, c, text, cached, array=None):
-        """Ordinary (or single-cell array) formula with its cached value."""
-        self.cells[(r, c)] = {"f": text.lstrip("="), "v": cached, "array": array}
+    def formula(self, r, c, text, cached, array=None, dynamic=False):
+        """Ordinary (or single-cell array) formula with its cached value.
+
+        `dynamic=True` marks an array formula as a dynamic-array (spilling) anchor, the way
+        Excel 365 saves it: `cm="1"` pointing at the XLDAPR cell metadata. Its spilled
+        children are written by the caller as plain cached values.
+        """
+        self.cells[(r, c)] = {"f": text.lstrip("="), "v": cached, "array": array, "dynamic": dynamic}
 
     def shared(self, r0, c0, r1, c1, master_text, cached):
         """Shared formula over the rectangle; `cached(r, c)` gives each value.
@@ -93,11 +98,27 @@ def _cell_xml(r, c, cell, sst):
     head = ("" if cell.get("implicit") else f' r="{a}"') + ("" if cell.get("s") is None else f' s="{cell["s"]}"')
     if not (f or vx) and "s" in cell:
         return f"<c{head}/>"
-    return f"<c{head}{t}>{f}{vx}</c>"
+    cm = ' cm="1"' if cell.get("dynamic") else ""
+    return f"<c{head}{cm}{t}>{f}{vx}</c>"
+
+
+# Cell metadata block 1 = dynamic array (what Excel 365 writes to xl/metadata.xml).
+DYNAMIC_METADATA = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    ' xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">'
+    '<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1"'
+    ' pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1"'
+    ' clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>'
+    '<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}">'
+    '<xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>'
+    '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>'
+)
 
 
 def write(path, sheets, defined_names=()):
     sst = {}
+    dynamic = any(cell.get("dynamic") for sh in sheets for cell in sh.cells.values())
     sheet_xml = []
     for sh in sheets:
         rows = {}
@@ -153,7 +174,12 @@ def write(path, sheets, defined_names=()):
             )
             + f'<Relationship Id="rId{len(sheets) + 1}" Type="{rns}/sharedStrings" Target="sharedStrings.xml"/>'
             f'<Relationship Id="rId{len(sheets) + 2}" Type="{rns}/styles" Target="styles.xml"/>'
-            "</Relationships>"
+            + (
+                f'<Relationship Id="rId{len(sheets) + 3}" Type="{rns}/sheetMetadata" Target="metadata.xml"/>'
+                if dynamic
+                else ""
+            )
+            + "</Relationships>"
         ),
         "xl/styles.xml": (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -173,6 +199,8 @@ def write(path, sheets, defined_names=()):
         + "".join(f'<si><t xml:space="preserve">{escape(s)}</t></si>' for s in strings)
         + "</sst>"
     )
+    if dynamic:
+        parts["xl/metadata.xml"] = DYNAMIC_METADATA
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for name, body in parts.items():
             zi = zipfile.ZipInfo(name, EPOCH)  # fixed timestamp: reproducible bytes

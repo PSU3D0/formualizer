@@ -10,4 +10,5 @@ Excel behaviour, taken from values observed in Excel), never by this engine.
 - `python3 generate.py --only NAME --rows 20000 --out /tmp/bench` writes a scaled-up copy
   for timing. Only the small default size is committed.
 - `xlsxmini.py` is a stdlib-only writer that, unlike openpyxl, emits shared formulas
-  (`t="shared"`), array formulas and cached values the way Excel does.
+  (`t="shared"`), array formulas, dynamic-array anchors (`cm="1"` + `xl/metadata.xml`) and
+  cached values the way Excel does.

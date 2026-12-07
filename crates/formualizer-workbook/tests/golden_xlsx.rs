@@ -19,7 +19,8 @@
 //!
 //! `set` edits constants (number, string or bool). `eval` is optional: without it the whole
 //! workbook is recalculated (a warm `evaluate_all`); with it only those cells are demanded.
-//! `expect` values are numbers, strings, bools or error codes such as `"#N/A"`.
+//! `expect` values are numbers (dates as serial numbers), strings, bools, `null` for an empty
+//! cell, or error codes such as `"#N/A"`.
 #[path = "support/cached_reader.rs"]
 mod cached_reader;
 use cached_reader::{CellErrorType, Data, Xlsx};
@@ -101,6 +102,10 @@ fn same(expected: &Data, got: &LiteralValue) -> bool {
     match (expected, got) {
         (Data::Float(e), LiteralValue::Number(g)) => close(*e, *g),
         (Data::Float(e), LiteralValue::Int(g)) => close(*e, *g as f64),
+        // A date-formatted result is compared as its serial number.
+        (Data::Float(e), LiteralValue::Date(_) | LiteralValue::DateTime(_)) => {
+            close(*e, got.as_serial_number().unwrap())
+        }
         (Data::Bool(e), LiteralValue::Boolean(g)) => e == g,
         (Data::String(e), LiteralValue::Text(g)) => e == g,
         (Data::Empty, LiteralValue::Empty) => true,
@@ -198,6 +203,9 @@ fn step_matches(expected: &serde_json::Value, got: &LiteralValue) -> bool {
         (serde_json::Value::Number(e), LiteralValue::Number(g)) => close(e.as_f64().unwrap(), *g),
         (serde_json::Value::Number(e), LiteralValue::Int(g)) => {
             close(e.as_f64().unwrap(), *g as f64)
+        }
+        (serde_json::Value::Number(e), LiteralValue::Date(_) | LiteralValue::DateTime(_)) => {
+            close(e.as_f64().unwrap(), got.as_serial_number().unwrap())
         }
         (serde_json::Value::Bool(e), LiteralValue::Boolean(g)) => e == g,
         (serde_json::Value::String(e), LiteralValue::Error(g)) if e.starts_with('#') => {
