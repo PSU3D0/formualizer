@@ -46,7 +46,7 @@ def main():
         # `build` returns the sheets, or (sheets, steps) when the workbook also ships edits
         # to apply and check (see tests/golden_xlsx.rs).
         sheets, steps = built if isinstance(built, tuple) else (built, None)
-        x.write(args.out / f"{name}.xlsx", sheets)
+        x.write(args.out / f"{name}.xlsx", sheets, getattr(module, "NAMES", ()))
         print("wrote", args.out / f"{name}.xlsx")
         steps_path = args.out / f"{name}.steps.json"
         if steps:

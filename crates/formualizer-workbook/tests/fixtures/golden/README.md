@@ -1,6 +1,6 @@
 # Golden workbooks
 
-`tests/golden_xlsx.rs` loads every `*.xlsx` here, **removes the stored formula results**,
+`tests/golden_xlsx.rs` loads every `*.xlsx` here, **replaces the stored formula results with a stale `-999`**,
 recalculates, and compares each cell with the value that was stored. The stored values are
 written by `generate.py` and computed there in plain Python (or, where a workbook documents
 Excel behaviour, taken from values observed in Excel), never by this engine.

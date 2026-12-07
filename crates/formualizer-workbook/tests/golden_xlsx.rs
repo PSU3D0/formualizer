@@ -2,8 +2,10 @@
 //! Golden XLSX workbooks: every `tests/fixtures/golden/*.xlsx` is loaded, fully recalculated
 //! and compared, formula cell by formula cell, with the value stored in the file.
 //!
-//! The stored values are not trusted as results: they are removed from the bytes the engine
-//! loads, so each formula is computed from scratch. They come from `generate.py`, which
+//! The stored values are not trusted as results: in the bytes the engine loads, every
+//! formula result is replaced by a stale `-999`, so each formula is computed from scratch.
+//! (Array-formula output cells other than the anchor keep their values.) The stored values
+//! come from `generate.py`, which
 //! derives them independently of the engine (and, where a fixture documents Excel behaviour,
 //! from values observed in Excel).
 //!
@@ -54,14 +56,21 @@ fn without_cached_results(bytes: &[u8]) -> Vec<u8> {
     out.finish().unwrap().into_inner()
 }
 
-/// Drops `<v>…</v>` after a formula element, and the then-meaningless `t` attribute.
+/// Replaces `<v>…</v>` after a formula element with a stale number, and drops the
+/// then-meaningless `t` attribute. A stale value (rather than none) keeps the cell
+/// spelled the way spreadsheet tools write it, so the reader's fast paths still apply.
 fn strip_cached(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(at) = rest.find("<c ") {
         let (head, tail) = rest.split_at(at);
         out.push_str(head);
-        let end = tail.find("</c>").map_or(tail.len(), |e| e + 4);
+        let open_end = tail.find('>').map_or(tail.len(), |e| e + 1);
+        let end = if tail[..open_end].ends_with("/>") {
+            open_end
+        } else {
+            tail.find("</c>").map_or(tail.len(), |e| e + 4)
+        };
         let cell = &tail[..end];
         rest = &tail[end..];
         if cell.contains("<f") {
@@ -76,6 +85,9 @@ fn strip_cached(xml: &str) -> String {
             let v_end = body.find("</v>").map_or(v, |e| e + 4);
             out.push_str(&open);
             out.push_str(&body[..v]);
+            if v_end > v {
+                out.push_str("<v>-999</v>");
+            }
             out.push_str(&body[v_end..]);
         } else {
             out.push_str(cell);

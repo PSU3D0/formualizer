@@ -88,7 +88,12 @@ def _cell_xml(r, c, cell, sst):
         else:
             f = f"<f>{escape(cell['f'])}</f>"
     vx = "" if vv is None else f"<v>{vv}</v>"
-    return f'<c r="{a}"{t}>{f}{vx}</c>'
+    # Optional: `s` (style index, written right after `r` as Excel does) and
+    # `implicit` (no `r`: the cell follows the previous one in its row).
+    head = ("" if cell.get("implicit") else f' r="{a}"') + ("" if cell.get("s") is None else f' s="{cell["s"]}"')
+    if not (f or vx) and "s" in cell:
+        return f"<c{head}/>"
+    return f"<c{head}{t}>{f}{vx}</c>"
 
 
 def write(path, sheets, defined_names=()):
