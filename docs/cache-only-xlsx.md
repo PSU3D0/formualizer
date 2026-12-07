@@ -154,7 +154,7 @@ When openpyxl re-saves a published dynamic spill, it can discard XLDAPR metadata
 
 Array-condition `IF`, including `SUM(IF(A1:A3>0,A1:A3))`, selects branches elementwise in both ordinary and CSE formulas. Singleton axes broadcast; incompatible shapes return `#VALUE!` rather than padding with `#N/A`. Each needed branch evaluates once; unused branches are not evaluated. Scalar conditions retain reference selection and short-circuit behavior.
 
-For CSE-containing source recalculation, family execution is disabled for the whole engine run to avoid declaration-insensitive family memoization. Other workbooks retain the caller's configuration. The Rust declaration API requires `family_execution = false`.
+Family execution follows the caller’s configuration. Runs containing fixed array anchors evaluate their members individually so each result is fitted to its declared extent.
 
 ## Legacy implicit intersection
 

@@ -1413,40 +1413,41 @@ impl DependencyGraph {
     /// Family members (compression on) become virtual runs with their
     /// formula already set; other targets are mapped as empty vertices and
     /// get their formula when their chunk is planned.
-    /// Returns the number of vertices created.
+    /// Returns the number created and their ids in input order. An invalid
+    /// coordinate leaves id resolution to the ordinary chunk planner.
     pub(crate) fn preallocate_load_targets(
         &mut self,
         sheet: SheetId,
-        mut targets: Vec<(u32, u32, Option<FormulaRef>)>,
-    ) -> usize {
-        if targets.is_empty() {
-            return 0;
-        }
-        // (col, row); the last staging of a cell wins.
-        targets.sort_by_key(|&(r, c, _)| (c, r));
-        let mut dedup: Vec<(u32, u32, Option<FormulaRef>)> = Vec::with_capacity(targets.len());
-        for t in targets {
-            match dedup.last_mut() {
-                Some(last) if (last.0, last.1) == (t.0, t.1) => *last = t,
-                _ => dedup.push(t),
-            }
-        }
+        targets: Vec<(u32, u32, Option<FormulaRef>)>,
+    ) -> (usize, Option<Vec<VertexId>>) {
+        let mut order: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &(row, col, _))| (col, row, i))
+            .collect();
+        order.sort_unstable();
         let compress = self.config.formula_compression;
-        let mut packed = Vec::with_capacity(dedup.len());
-        let mut unmapped = Vec::with_capacity(dedup.len());
-        for &(r, c, f) in &dedup {
-            let Some(p) = PackedSheetCell::try_from_excel_1based(sheet, r, c) else {
-                // Out of range: leave the cell to the chunk (it errors there).
+        let mut packed = Vec::with_capacity(targets.len());
+        let mut unmapped = Vec::with_capacity(targets.len());
+        let mut formulas = Vec::with_capacity(targets.len());
+        let mut positions = Some(vec![0; targets.len()]);
+        for same_cell in order.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            // The final staging of a cell wins regardless of caller order.
+            let &(col, row, last) = same_cell.last().expect("nonempty target group");
+            let formula = targets[last].2;
+            let Some(cell) = PackedSheetCell::try_from_excel_1based(sheet, row, col) else {
+                positions = None;
                 continue;
             };
-            packed.push(p);
-            unmapped.push(compress && matches!(f, Some(FormulaRef::Member { .. })));
+            if let Some(positions) = &mut positions {
+                for &(_, _, i) in same_cell {
+                    positions[i] = packed.len();
+                }
+            }
+            packed.push(cell);
+            formulas.push(formula);
+            unmapped.push(compress && matches!(formula, Some(FormulaRef::Member { .. })));
         }
-        let formulas: Vec<Option<FormulaRef>> = dedup
-            .iter()
-            .filter(|&&(r, c, _)| PackedSheetCell::try_from_excel_1based(sheet, r, c).is_some())
-            .map(|&(_, _, f)| f)
-            .collect();
         let (vids, created) =
             self.ensure_vertices_batch_packed_ordered_unmapped(&packed, &mut unmapped);
         let mut members = Vec::new();
@@ -1458,7 +1459,10 @@ impl DependencyGraph {
             }
         }
         self.install_preallocated_members(members);
-        created.len()
+        (
+            created.len(),
+            positions.map(|positions| positions.into_iter().map(|i| vids[i]).collect()),
+        )
     }
 
     /// [`Self::install_load_members`] for pre-allocated targets: runs get

@@ -797,3 +797,32 @@ fn issue_597_cse_sparse_sheet_over_cap_preservation_and_reader_cache() {
         assert!(wb.engine().formula_parse_diagnostics().is_empty());
     }
 }
+
+#[test]
+fn native_cse_selector_cache_orders_offset_without_publishing_cached_values() {
+    for (saved, expected_replans) in [(3, 0), (4, 1), (0, 1)] {
+        let rows = format!(
+            r#"
+            <row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>OFFSET(A1,D1,0)</f><v>99</v></c>
+            <c r="D1"><f t="array" ref="D1">3</f><v>{saved}</v></c></row>
+            <row r="2"><c r="A2"><f>SUM(A1,1)</f></c></row>
+            <row r="3"><c r="A3"><f>A2+1</f></c></row>
+            <row r="4"><c r="A4"><f>1+A3</f></c></row>"#
+        );
+        let mut config = WorkbookConfig::ephemeral();
+        config.eval.enable_virtual_dep_telemetry = true;
+        let mut workbook = load_config(package(&rows, false), 0, config);
+        assert_eq!(workbook.get_value("Probe", 1, 4), None);
+        workbook.evaluate_all().unwrap();
+        assert_eq!(workbook.get_value("Probe", 1, 4), Some(number(3.0)));
+        assert_eq!(workbook.get_value("Probe", 1, 2), Some(number(4.0)));
+        assert_eq!(
+            workbook
+                .engine()
+                .last_virtual_dep_telemetry()
+                .replan_iterations,
+            expected_replans,
+            "saved selector {saved}"
+        );
+    }
+}

@@ -110,6 +110,26 @@ impl<'a> SourceRegistryView<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PlanningFunction {
+    dynamic: bool,
+    bindings: crate::engine::refs::LocalBindingStyle,
+}
+
+#[derive(Default)]
+struct PlanningFunctionCache {
+    validity: Option<MemoValidity>,
+    functions: rustc_hash::FxHashMap<String, Vec<(usize, PlanningFunction)>>,
+    entries: usize,
+}
+
+pub(crate) struct HorizontalProjection {
+    pub(crate) cells: Vec<CellRef>,
+    pub(crate) counts: Vec<usize>,
+    pub(crate) volatile: bool,
+    pub(crate) dynamic: bool,
+}
+
 pub(crate) struct IngestPipeline<'a> {
     data_store: &'a mut DataStore,
     sheet_registry: &'a mut SheetRegistry,
@@ -119,6 +139,7 @@ pub(crate) struct IngestPipeline<'a> {
     function_provider: &'a dyn FunctionProvider,
     policy: CollectPolicy,
     function_semantics_enabled: bool,
+    functions: std::cell::RefCell<PlanningFunctionCache>,
     /// Shape memo for this pipeline's lifetime, allocated at the second
     /// arena formula (a one-formula pipeline cannot hit).
     shape_memo: Option<Box<ShapeMemo>>,
@@ -148,6 +169,7 @@ impl<'a> IngestPipeline<'a> {
             function_provider,
             policy,
             function_semantics_enabled: true,
+            functions: Default::default(),
             shape_memo: None,
             memo_enabled: true,
             arena_formulas_seen: false,
@@ -277,8 +299,8 @@ impl<'a> IngestPipeline<'a> {
     /// A load-time family member: the memo path keyed by the template at
     /// its anchor (the same relative shape), with the member's references
     /// relocated on a hit; otherwise the per-cell path over the member's
-    /// instantiated tree. A dynamic member gets its own interned AST
-    /// (dynamic formulas are evaluated per cell from their own AST).
+    /// instantiated tree. Dynamic discovery and per-cell evaluation both use
+    /// the member's formula view, which applies its offset to the template.
     fn ingest_member(
         &mut self,
         template: AstNodeId,
@@ -308,15 +330,6 @@ impl<'a> IngestPipeline<'a> {
             }
         };
         formula.member_anchor = Some(anchor);
-        if formula.dep_plan.dynamic {
-            let FormulaAstInput::MemberTree { tree, .. } =
-                self.member_tree_input(template, offset)?
-            else {
-                unreachable!("member tree input");
-            };
-            formula.ast_id = self.data_store.store_ast(&tree, self.sheet_registry);
-            formula.member_anchor = None;
-        }
         Ok(formula)
     }
 
@@ -370,35 +383,46 @@ impl<'a> IngestPipeline<'a> {
         if !memo.should_probe() {
             return None;
         }
-        #[cfg(test)]
-        {
-            memo.key_walks += 1;
-        }
-        let eligible = shape_memo::shape_tokens(
-            self.data_store,
-            id,
-            key_placement,
-            &mut memo.tokens,
-            &mut memo.refs,
-        );
-        if !eligible {
-            return None;
-        }
         memo.revalidate(validity);
-        let shape = match memo.lookup_shape() {
-            ShapeLookup::Shape(shape, inserted) => {
-                if inserted {
-                    memo.counts.shape_misses += 1;
-                } else {
-                    memo.counts.shape_hits += 1;
-                }
-                shape
+        // Interleaved shared-formula members can reuse the immutable reference
+        // slots from their exact template and anchor.
+        let cached = offset.and_then(|_| memo.template(id, key_placement));
+        let shape = if let Some((shape, _)) = &cached {
+            memo.counts.shape_hits += 1;
+            *shape
+        } else {
+            #[cfg(test)]
+            {
+                memo.key_walks += 1;
             }
-            ShapeLookup::FirstSighting => {
-                memo.counts.first_sightings += 1;
+            let eligible = shape_memo::shape_tokens(
+                self.data_store,
+                id,
+                key_placement,
+                &mut memo.tokens,
+                &mut memo.refs,
+            );
+            if !eligible {
                 return None;
             }
-            ShapeLookup::Full => return None,
+            match memo.lookup_shape() {
+                ShapeLookup::Shape(shape, inserted) => {
+                    if inserted {
+                        memo.counts.shape_misses += 1;
+                    } else {
+                        memo.counts.shape_hits += 1;
+                    }
+                    if offset.is_some() {
+                        memo.remember_template(id, key_placement, shape);
+                    }
+                    shape
+                }
+                ShapeLookup::FirstSighting => {
+                    memo.counts.first_sightings += 1;
+                    return None;
+                }
+                ShapeLookup::Full => return None,
+            }
         };
         if matches!(
             memo.specialization(shape, placement.sheet_id),
@@ -411,7 +435,7 @@ impl<'a> IngestPipeline<'a> {
                 let formula = self
                     .instantiate_specialization(
                         specialization,
-                        &memo.refs,
+                        cached.as_ref().map_or(&memo.refs[..], |(_, refs)| refs),
                         id,
                         placement,
                         offset,
@@ -446,12 +470,24 @@ impl<'a> IngestPipeline<'a> {
                     input,
                     placement,
                     formula_text.clone(),
-                    Some(memo.refs.len()),
+                    Some(
+                        cached
+                            .as_ref()
+                            .map_or(memo.refs.len(), |(_, refs)| refs.len()),
+                    ),
                 );
                 Some(result.map(|(formula, traced)| {
                     let specialization = traced.and_then(|mut trace| {
                         if !trace.valid {
                             return None;
+                        }
+                        // Dependency rows canonicalize duplicate references. Identical
+                        // reference tokens (including sheet and absolute-axis flags)
+                        // remain identical under every relocation of this shape.
+                        let refs = cached.as_ref().map_or(&memo.refs[..], |(_, refs)| refs);
+                        if trace.visit.len() > 1 {
+                            let mut seen = rustc_hash::FxHashSet::default();
+                            trace.visit.retain(|&slot| seen.insert(refs[slot as usize]));
                         }
                         Some(Specialization {
                             volatile: formula.dep_plan.volatile,
@@ -464,6 +500,107 @@ impl<'a> IngestPipeline<'a> {
                 }))
             }
         }
+    }
+
+    /// Project an already proven shared formula across one contiguous row.
+    /// Production ingest needs the union of referenced coordinates and each
+    /// reader's edge count; an oracle CSR still requires per-reader identities.
+    pub(crate) fn project_horizontal_members(
+        &mut self,
+        template: AstNodeId,
+        anchor: (u32, u32),
+        first: CellRef,
+        len: usize,
+    ) -> Option<HorizontalProjection> {
+        let validity = MemoValidity::current(self.function_provider);
+        validity.provider_revision?;
+        let memo = self.shape_memo.as_mut()?;
+        memo.revalidate(validity);
+        let key = CellRef::new(first.sheet_id, Coord::new(anchor.0, anchor.1, true, true));
+        let (shape, refs) = memo.template(template, key)?;
+        let specialization = memo.specialization(shape, first.sheet_id)?.as_ref()?;
+        // Bound work on large UDF expressions and formula batches. The scalar
+        // path covers ranges, symbolic references and unbound sheet keys.
+        if !(8..=16_384).contains(&len) || specialization.visit.len() > 128 {
+            return None;
+        }
+        let offset_row = i64::from(first.coord.row()) - i64::from(anchor.0);
+        let offset_col = i64::from(first.coord.col()) - i64::from(anchor.1);
+        let mut fixed = Vec::new();
+        let mut moving = Vec::new();
+        for &slot in specialization.visit.iter() {
+            let reference = crate::engine::graph::authority_host::relocate_compact_ref(
+                &refs[slot as usize],
+                offset_row,
+                offset_col,
+            )?;
+            let CompactRefType::Cell {
+                sheet,
+                row,
+                col,
+                col_abs,
+                ..
+            } = reference
+            else {
+                return None;
+            };
+            let sheet = match sheet {
+                None => first.sheet_id,
+                Some(SheetKey::Id(id)) if !self.sheet_registry.name(id).is_empty() => id,
+                _ => return None,
+            };
+            let row = row.checked_sub(1)?;
+            let col = col.checked_sub(1)?;
+            if row >= 1_048_576 || col >= 16_384 {
+                return None;
+            }
+            if col_abs {
+                fixed.push((sheet, row, col));
+            } else {
+                if col.checked_add(len as u32)? > 16_384 {
+                    return None;
+                }
+                moving.push((sheet, row, col));
+            }
+        }
+        fixed.sort_unstable();
+        fixed.dedup();
+        moving.sort_unstable();
+        moving.dedup();
+        let mut counts = vec![fixed.len() + moving.len(); len];
+        let mut cells = Vec::new();
+        for &(sheet, row, col) in &fixed {
+            cells.push(CellRef::new(sheet, Coord::new(row, col, true, true)));
+        }
+        let mut prior_end = None;
+        for &(sheet, row, start) in &moving {
+            let end = start + len as u32;
+            // Fixed and translated references coincide at exactly one offset.
+            let i = fixed.partition_point(|cell| *cell < (sheet, row, start));
+            for &(s, r, c) in &fixed[i..] {
+                if (s, r) != (sheet, row) || c >= end {
+                    break;
+                }
+                counts[(c - start) as usize] -= 1;
+            }
+            // Neighboring moving columns may cover part of the same interval.
+            let from = match prior_end {
+                Some((s, r, e)) if (s, r) == (sheet, row) => start.max(e),
+                _ => start,
+            };
+            cells.extend(
+                (from..end).map(|col| CellRef::new(sheet, Coord::new(row, col, true, true))),
+            );
+            prior_end = Some((sheet, row, end));
+        }
+        (MemoValidity::current(self.function_provider) == validity).then_some(
+            HorizontalProjection {
+                cells,
+                counts,
+                volatile: specialization.volatile,
+                dynamic: specialization.dynamic,
+            },
+        )
     }
 
     /// Product 3: per-placement work on a specialization hit.
@@ -493,12 +630,45 @@ impl<'a> IngestPipeline<'a> {
                 }
                 _ => None,
             };
-            let reference = self.data_store.reconstruct_reference_type_for_eval(
-                relocated.as_ref().unwrap_or(compact),
-                self.sheet_registry,
-            );
+            let mut compact = relocated.unwrap_or(*compact);
+            // These arena sheet ids were already bound during lowering. Avoid a
+            // round-trip through an allocated sheet name on direct cell reads.
+            if let CompactRefType::Cell {
+                sheet, row, col, ..
+            } = &compact
+            {
+                let resolved = match sheet {
+                    None => Some(placement.sheet_id),
+                    Some(crate::engine::arena::SheetKey::Id(sid))
+                        if !self.sheet_registry.name(*sid).is_empty() =>
+                    {
+                        Some(*sid)
+                    }
+                    _ => None,
+                };
+                if let Some(sid) = resolved {
+                    dep_plan
+                        .direct_cell_deps
+                        .push(CellRef::new(sid, Coord::from_excel(*row, *col, true, true)));
+                    continue;
+                }
+            }
+            // Decode bound ranges against their target sheet directly. The
+            // common range collector still handles open axes, reversed bounds
+            // and expansion, without allocating or looking up the sheet name.
+            let mut context_sheet = placement.sheet_id;
+            if let CompactRefType::Range { sheet, .. } = &mut compact
+                && let Some(SheetKey::Id(id)) = *sheet
+                && !self.sheet_registry.name(id).is_empty()
+            {
+                context_sheet = id;
+                *sheet = None;
+            }
+            let reference = self
+                .data_store
+                .reconstruct_reference_type_for_eval(&compact, self.sheet_registry);
             let semantic = crate::engine::refs::classify(&reference);
-            self.collect_reference(semantic, placement.sheet_id, &mut dep_plan)?;
+            self.collect_reference(semantic, context_sheet, &mut dep_plan)?;
         }
         dep_plan.volatile = specialization.volatile;
         dep_plan.dynamic = specialization.dynamic;
@@ -631,16 +801,66 @@ impl<'a> IngestPipeline<'a> {
         Ok(out)
     }
 
+    /// Dynamic and lexical dependency walks consume two fields of the same
+    /// revisioned function contract. Retain only those fields between calls.
+    fn planning_function(&self, name: &str, arity: usize) -> PlanningFunction {
+        use crate::engine::refs::LocalBindingStyle;
+        use crate::function_contract::{
+            FunctionArgumentDependencyContract as Args, FunctionDependencySemantics,
+            FunctionEnvironmentSemantics,
+        };
+
+        let validity = MemoValidity::current(self.function_provider);
+        let cacheable = validity.provider_revision.is_some() && name.len() <= 256;
+        if cacheable {
+            let mut cache = self.functions.borrow_mut();
+            if cache.validity != Some(validity) {
+                cache.functions.clear();
+                cache.entries = 0;
+                cache.validity = Some(validity);
+            }
+            if let Some(entry) = cache
+                .functions
+                .get(name)
+                .and_then(|arities| arities.iter().find(|(n, _)| *n == arity))
+            {
+                return entry.1;
+            }
+        }
+        let mut facts = PlanningFunction::default();
+        if let Some(id) = self
+            .function_provider
+            .function_semantic_identity("", name, arity)
+        {
+            facts.dynamic = id.caps.contains(FnCaps::DYNAMIC_DEPENDENCY)
+                || id.contract.dependency == FunctionDependencySemantics::Dynamic;
+            if id.contract.environment == FunctionEnvironmentSemantics::LocalBindings {
+                facts.bindings = match id.contract.precision.map(|p| p.arguments) {
+                    Some(Args::LocalBindingPairs) => LocalBindingStyle::LocalBindingPairs,
+                    Some(Args::LambdaParameters) => LocalBindingStyle::LambdaParameters,
+                    _ => LocalBindingStyle::None,
+                };
+            }
+        }
+        if cacheable && MemoValidity::current(self.function_provider) == validity {
+            let mut cache = self.functions.borrow_mut();
+            if cache.entries < 512 {
+                cache
+                    .functions
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((arity, facts));
+                cache.entries += 1;
+            }
+        }
+        facts
+    }
+
     fn ast_is_dynamic(&self, ast: &ASTNode) -> bool {
         match &ast.node_type {
             ASTNodeType::Function { name, args } => {
                 let dynamic = self.function_semantics_enabled
-                    && self.function_provider.function_semantic_identity("", name, args.len())
-                        .is_some_and(|identity| {
-                            identity.caps.contains(FnCaps::DYNAMIC_DEPENDENCY)
-                                || identity.contract.dependency
-                                    == crate::function_contract::FunctionDependencySemantics::Dynamic
-                        });
+                    && self.planning_function(name, args.len()).dynamic;
                 dynamic || args.iter().any(|arg| self.ast_is_dynamic(arg))
             }
             ASTNodeType::UnaryOp { expr, .. } => self.ast_is_dynamic(expr),
@@ -699,25 +919,7 @@ impl<'a> IngestPipeline<'a> {
             name: &str,
             arity: usize,
         ) -> crate::engine::refs::LocalBindingStyle {
-            use crate::engine::refs::LocalBindingStyle;
-            use crate::function_contract::FunctionArgumentDependencyContract as Arguments;
-
-            context
-                .pipeline
-                .function_provider
-                .function_semantic_identity("", name, arity)
-                .filter(|identity| {
-                    identity.contract.environment
-                        == crate::function_contract::FunctionEnvironmentSemantics::LocalBindings
-                })
-                .and_then(|identity| identity.contract.precision)
-                .map_or(LocalBindingStyle::None, |precision| {
-                    match precision.arguments {
-                        Arguments::LocalBindingPairs => LocalBindingStyle::LocalBindingPairs,
-                        Arguments::LambdaParameters => LocalBindingStyle::LambdaParameters,
-                        _ => LocalBindingStyle::None,
-                    }
-                })
+            context.pipeline.planning_function(name, arity).bindings
         }
 
         fn consume(
@@ -1225,20 +1427,25 @@ pub(crate) struct DependencyPlanRow {
 
 impl DependencyPlanRow {
     fn dedup_and_sort(&mut self) {
-        self.direct_cell_deps.sort();
+        self.direct_cell_deps.sort_unstable();
         self.direct_cell_deps.dedup();
         dedup_strings(&mut self.named_refs);
         dedup_strings(&mut self.table_refs);
         dedup_strings(&mut self.source_refs);
         dedup_strings(&mut self.external_refs);
         dedup_strings(&mut self.resolved_named_refs);
-        let mut ranges = Vec::new();
-        for range in self.range_deps.drain(..) {
-            if !ranges.contains(&range) {
-                ranges.push(range);
+        if self.range_deps.len() < 2 {
+            return;
+        }
+        // Retain the first occurrence of each range in encounter order.
+        let mut unique = 1;
+        for i in 1..self.range_deps.len() {
+            if !self.range_deps[..unique].contains(&self.range_deps[i]) {
+                self.range_deps.swap(unique, i);
+                unique += 1;
             }
         }
-        self.range_deps = ranges;
+        self.range_deps.truncate(unique);
     }
 }
 

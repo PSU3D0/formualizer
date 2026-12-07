@@ -849,6 +849,23 @@ impl WBResolver {
         }
     }
 
+    fn local_function(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Option<Arc<dyn formualizer_eval::function::Function>> {
+        if !ns.is_empty() {
+            return None;
+        }
+        let registry = self.custom_functions.read();
+        if registry.is_empty() {
+            return None;
+        }
+        registry
+            .get(&name.to_ascii_uppercase())
+            .map(|local| local.function.clone())
+    }
+
     /// This resolver, also serving cached external link values.
     #[cfg(feature = "xlsx-recalc")]
     pub(crate) fn with_external_values(
@@ -964,13 +981,8 @@ impl formualizer_eval::traits::FunctionProvider for WBResolver {
         ns: &str,
         name: &str,
     ) -> Option<std::sync::Arc<dyn formualizer_eval::function::Function>> {
-        if ns.is_empty() {
-            let key = name.to_ascii_uppercase();
-            if let Some(local) = self.custom_functions.read().get(&key) {
-                return Some(local.function.clone());
-            }
-        }
-        formualizer_eval::function_registry::get(ns, name)
+        self.local_function(ns, name)
+            .or_else(|| formualizer_eval::function_registry::get(ns, name))
     }
 
     fn get_function_for_planning(
@@ -978,13 +990,8 @@ impl formualizer_eval::traits::FunctionProvider for WBResolver {
         ns: &str,
         name: &str,
     ) -> Option<std::sync::Arc<dyn formualizer_eval::function::Function>> {
-        if ns.is_empty() {
-            let key = name.to_ascii_uppercase();
-            if let Some(local) = self.custom_functions.read().get(&key) {
-                return Some(local.function.clone());
-            }
-        }
-        formualizer_eval::function_registry::get_for_planning(ns, name)
+        self.local_function(ns, name)
+            .or_else(|| formualizer_eval::function_registry::get_for_planning(ns, name))
     }
 }
 impl formualizer_eval::traits::Resolver for WBResolver {}

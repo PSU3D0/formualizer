@@ -47,8 +47,9 @@ impl<'a, 'o> CellXml<'a, 'o> {
     }
     #[inline]
     pub(in crate::xlsx) fn read_event(&mut self) -> Result<Event<'a>> {
+        let cancellable = self.options.cancel.is_some();
         if self.events_until_poll == 0
-            || (self.options.cancel.is_some()
+            || (cancellable
                 && self
                     .reader
                     .buffer_position()
@@ -68,11 +69,14 @@ impl<'a, 'o> CellXml<'a, 'o> {
             self.events_until_poll = 128;
             self.last_poll_position = self.reader.buffer_position();
         }
-        self.events_until_poll -= 1;
+        // Without a token, the initial byte-limit check is the only poll.
+        if cancellable {
+            self.events_until_poll -= 1;
+        }
         let event = self.reader.read_event().map_err(xml_error)?;
         match &event {
             Event::Start(e) => {
-                if e.local_name().as_ref() == b"row" {
+                if cancellable && e.local_name().as_ref() == b"row" {
                     super::super::options::checkpoint(&self.options.cancel)?;
                     self.events_until_poll = 128;
                     self.last_poll_position = self.reader.buffer_position();
@@ -288,6 +292,79 @@ pub(super) fn header(xml: &mut CellXml<'_, '_>) -> Result<(usize, usize)> {
     }
 }
 
+/// Recognize a complete, unprefixed style-only cell without creating separate
+/// start/end XML events. Every other spelling stays with the XML reader.
+fn style_only_cell(input: &[u8]) -> Option<(&[u8], usize)> {
+    let attributes = input.strip_prefix(b"<c r=\"")?;
+    let end = attributes.iter().take(12).position(|&b| b == b'"')?;
+    let coord = &attributes[..end];
+    if !coord.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let style = attributes[end..].strip_prefix(b"\" s=\"")?;
+    let digits = style
+        .iter()
+        .take(11)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 || !style[digits..].starts_with(b"\"/>") {
+        return None;
+    }
+    Some((coord, input.len() - style.len() + digits + 3))
+}
+
+/// A complete shared follower whose children have no entities, namespaces or
+/// optional metadata. Unrecognized syntax goes through the general cell loop.
+struct SharedFollower<'a> {
+    coord: &'a [u8],
+    style: &'a [u8],
+    shared_index: usize,
+    value: Value<'static>,
+    consumed: usize,
+}
+
+fn shared_follower(input: &[u8]) -> Option<SharedFollower<'_>> {
+    let attributes = input.strip_prefix(b"<c r=\"")?;
+    let end = attributes.iter().take(12).position(|&b| b == b'"')?;
+    let coord = &attributes[..end];
+    if !coord.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let rest = attributes[end..].strip_prefix(b"\" s=\"")?;
+    let end = rest.iter().take(11).position(|&b| b == b'"')?;
+    let style = &rest[..end];
+    if style.is_empty() || !style.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let rest = &rest[end + 1..];
+    let (rest, string) = match rest.strip_prefix(b" t=\"str\"") {
+        Some(rest) => (rest, true),
+        None => (rest, false),
+    };
+    let rest = rest.strip_prefix(b"><f t=\"shared\" si=\"")?;
+    let end = rest.iter().take(20).position(|&b| b == b'"')?;
+    let shared_index = atoi_simd::parse::<usize, true, false>(&rest[..end]).ok()?;
+    let cached = rest[end..].strip_prefix(b"\"/><v>")?;
+    let end = cached.iter().take(32).position(|&b| b == b'<')?;
+    let tail = cached[end..].strip_prefix(b"</v></c>")?;
+    let value = match (string, &cached[..end]) {
+        (true, b"") => Value::Text(Cow::Owned(String::new())),
+        (false, b"") => Value::Empty,
+        (false, raw) => {
+            let number = fast_float2::parse::<f64, _>(raw).ok()?;
+            Value::Number(if number == 0.0 { 0.0 } else { number })
+        }
+        _ => return None,
+    };
+    Some(SharedFollower {
+        coord,
+        style,
+        shared_index,
+        value,
+        consumed: input.len() - tail.len(),
+    })
+}
+
 pub(super) fn scan(
     xml: &mut CellXml<'_, '_>,
     options: &ReadOptions,
@@ -296,6 +373,24 @@ pub(super) fn scan(
     let mut row_index = 0;
     let mut col_index = 0;
     let mut cell_count = 0usize;
+    let mut count_cell = |(row, col): (u32, u32)| -> Result<()> {
+        cell_count += 1;
+        if cell_count > options.limits.max_cells {
+            return Err(super::super::options::resource(
+                options,
+                "cell count limit",
+                "worksheet XML",
+            ));
+        }
+        if row >= 1_048_576 || col >= options.limits.max_columns {
+            return Err(super::super::options::resource(
+                options,
+                "cell coordinate limit",
+                "worksheet XML",
+            ));
+        }
+        Ok(())
+    };
     loop {
         match xml.read_event()? {
             Event::Start(e) if e.local_name().as_ref() == b"row" => {
@@ -330,21 +425,7 @@ pub(super) fn scan(
                 } else {
                     (row_index, col_index)
                 };
-                cell_count += 1;
-                if cell_count > options.limits.max_cells {
-                    return Err(super::super::options::resource(
-                        options,
-                        "cell count limit",
-                        "worksheet XML",
-                    ));
-                }
-                if pos.0 >= 1_048_576 || pos.1 >= options.limits.max_columns {
-                    return Err(super::super::options::resource(
-                        options,
-                        "cell coordinate limit",
-                        "worksheet XML",
-                    ));
-                }
+                count_cell(pos)?;
                 let mut value = Value::Empty;
                 let mut formula = None;
                 let mut data_table = None;
@@ -566,10 +647,65 @@ pub(super) fn scan(
                     sink.data_table_children.observe(table.rect);
                     sink.data_tables.push(table);
                 }
+                // Probe for consecutive blank cells or shared formulas only when
+                // this cell could start such a run. Literal grids need no lookahead.
+                let probe_run = matches!(value, Value::Empty) || formula.is_some();
                 if !table_member {
                     sink.emit_cell(pos.0 + 1, pos.1 + 1, value, format, formula)?;
                 }
                 col_index += 1;
+                // We're exactly after </c> (including synthetic empty closes),
+                // so the XML reader is in text state with balanced element
+                // names. Formatting-only rows often contain hundreds of these.
+                if probe_run && options.cancel.is_none() && xml.depth < options.limits.max_xml_depth
+                {
+                    use std::io::BufRead;
+                    loop {
+                        let input = *xml.reader.get_ref();
+                        let Some((coord, consumed)) = style_only_cell(input) else {
+                            if options.limits.max_xml_depth - xml.depth < 2 {
+                                break;
+                            }
+                            let Some(follower) = shared_follower(input) else {
+                                break;
+                            };
+                            let (row, col) = coordinate(follower.coord)?;
+                            count_cell((row, col))?;
+                            if sink.reader_values.is_none()
+                                && sink.data_table_children.contains(row + 1, col + 1)
+                            {
+                                return Err(super::super::options::unsupported(
+                                    "formula inside data-table owned outputs",
+                                    "worksheet",
+                                ));
+                            }
+                            let format = match follower.value {
+                                Value::Number(n) => {
+                                    sink.styles.format_index(Some(index(follower.style)), n)
+                                }
+                                _ => None,
+                            };
+                            let record = OwnedSpoolFormulaRecord::SharedDescendant {
+                                sequence: sink.record_count as u64,
+                                coord0: SourceCoord { row, col },
+                                shared_index: follower.shared_index,
+                            };
+                            xml.reader.stream().consume(follower.consumed);
+                            sink.emit_cell(row + 1, col + 1, follower.value, format, Some(record))?;
+                            col_index = col + 1;
+                            continue;
+                        };
+                        let (row, col) = coordinate(coord)?;
+                        count_cell((row, col))?;
+                        xml.reader.stream().consume(consumed);
+                        if sink.reader_values.is_some()
+                            || !sink.data_table_children.contains(row + 1, col + 1)
+                        {
+                            sink.emit_cell(row + 1, col + 1, Value::Empty, None, None)?;
+                        }
+                        col_index = col + 1;
+                    }
+                }
             }
             Event::End(e) if e.local_name().as_ref() == b"sheetData" => {
                 // Consume the remainder for balance, DTD/depth and cancellation
@@ -886,6 +1022,29 @@ fn dimension(raw: &[u8]) -> Result<SourceRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_shared_followers_keep_cache_kinds_and_stop_at_the_cell_boundary() {
+        let cell = br#"<c r="B2" s="19"><f t="shared" si="7"/><v>-2.25</v></c>"#;
+        let mut input = cell.to_vec();
+        input.extend_from_slice(b"<c/>");
+        let follower = shared_follower(&input).unwrap();
+        assert_eq!(follower.coord, b"B2");
+        assert_eq!(follower.style, b"19");
+        assert_eq!(follower.shared_index, 7);
+        assert!(matches!(follower.value, Value::Number(n) if n == -2.25));
+        assert_eq!(follower.consumed, cell.len());
+
+        let string = br#"<c r="C2" s="1" t="str"><f t="shared" si="7"/><v></v></c>"#;
+        assert!(matches!(shared_follower(string).unwrap().value, Value::Text(s) if s.is_empty()));
+        for other in [
+            br#"<c r="C2" s="1" cm="2"><f t="shared" si="7"/><v>0</v></c>"#.as_slice(),
+            br#"<c r="C2" s="1"><f t="shared" si="7"/><v>2&amp;3</v></c>"#,
+            br#"<c r="C2" s="1"><f t="shared" si="7"/><v>2</v></x>"#,
+        ] {
+            assert!(shared_follower(other).is_none());
+        }
+    }
+
     #[test]
     fn bulk_cancellation_is_amortized_but_bounded_inside_one_row() {
         let token = formualizer_eval::engine::CancelToken::new();

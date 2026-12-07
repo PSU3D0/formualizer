@@ -608,6 +608,45 @@ fn dynamic_reader_chain_with_per_period_dynamic_readers_converges() {
 }
 
 #[test]
+fn loaded_dynamic_family_retains_template_and_reads_member_relative_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    let mut e = engine();
+    for row in 1..=3 {
+        set(&mut e, row, 2, 2.0);
+        formula(&mut e, row, 3, &format!("={row}*10"));
+        formula(&mut e, row, 4, &format!("={row}*100"));
+    }
+    let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,B1)").unwrap());
+    let formulas = vec![
+        FormulaIngestRecord::new(1, 5, template, None),
+        FormulaIngestRecord::member(2, 5, template, (0, 4)),
+        FormulaIngestRecord::member(3, 5, template, (0, 4)),
+    ];
+    e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+    let member = e
+        .graph
+        .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", 2, 5))
+        .unwrap();
+    let view = e.graph.formula_view(member).unwrap();
+    assert_eq!(
+        (view.template, view.row_delta, view.col_delta),
+        (template, 1, 0)
+    );
+    assert!(e.graph.is_dynamic(member));
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 5), Some(10.0));
+    assert_eq!(num(&e, 2, 5), Some(20.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+
+    set(&mut e, 2, 2, 3.0);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 2, 5), Some(200.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+}
+
+#[test]
 fn shared_dynamic_run_publishes_routing_for_nonstatic_targets() {
     use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
 
