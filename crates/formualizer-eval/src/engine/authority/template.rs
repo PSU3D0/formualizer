@@ -6,9 +6,9 @@
 //! offsets, absolute axes as indexes, open bounds as a marker). Two cells
 //! join one family node only if their streams are equal on one sheet, i.e.
 //! they are the same relative template up to literal slots. The literals,
-//! in the same pre-order, are the cell's slot row. Templates with table,
-//! 3-D or external references are not relocatable (the FormulaPlane
-//! validator's rule) and stay ungrouped singletons.
+//! in the same pre-order, are the cell's slot row. A named table reference
+//! keeps its name and specifier and resolves at the member cell. Unnamed
+//! table references, 3-D and external references stay ungrouped singletons.
 
 use crate::engine::arena::{AstNodeData, AstNodeId, CompactRefType, DataStore, SheetKey, ValueRef};
 use smallvec::SmallVec;
@@ -63,6 +63,7 @@ pub struct TemplateFacts {
     pub tokens: Vec<u64>,
     pub literals: SmallVec<[ValueRef; 4]>,
     pub relocatable: bool,
+    pub(crate) has_table: bool,
 }
 
 /// Walk `ast` placed at 0-based `(row, col)`.
@@ -71,6 +72,7 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
         tokens: Vec::with_capacity(16),
         literals: SmallVec::new(),
         relocatable: true,
+        has_table: false,
     };
     let mut stack: Vec<AstNodeId> = vec![ast];
     while let Some(id) = stack.pop() {
@@ -119,9 +121,19 @@ pub fn template_facts(ds: &DataStore, ast: AstNodeId, row: u32, col: u32) -> Tem
                 CompactRefType::NamedRange(sid) => {
                     f.tokens.extend([T_NAME, u64::from(sid.as_u32())]);
                 }
-                CompactRefType::Table { name_id, .. } => {
-                    f.tokens.extend([T_TABLE, u64::from(name_id.as_u32())]);
-                    f.relocatable = false;
+                CompactRefType::Table {
+                    name_id,
+                    specifier_id,
+                } => {
+                    f.has_table = true;
+                    f.tokens.extend([
+                        T_TABLE,
+                        u64::from(name_id.as_u32()),
+                        specifier_id.map_or(0, |id| 1 + u64::from(id.as_u32())),
+                    ]);
+                    if ds.resolve_ast_string(name_id).is_empty() {
+                        f.relocatable = false;
+                    }
                 }
                 CompactRefType::External { raw_id, .. } => {
                     f.tokens.extend([T_EXTERNAL, u64::from(raw_id.as_u32())]);

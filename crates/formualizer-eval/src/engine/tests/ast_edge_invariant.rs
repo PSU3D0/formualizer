@@ -215,6 +215,24 @@ fn collect_ast_reference(
         SemanticReference::Table(table) => {
             if let Some(entry) = context.graph.resolve_table_entry(&table.name) {
                 context.shape.symbols.insert(entry.vertex);
+                if let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
+                    sr0,
+                    sc0,
+                    er0,
+                    ec0,
+                    ..
+                }) = entry
+                    .resolve_specifier_range(table.specifier.as_ref(), Some(context.formula_cell))
+                {
+                    context.behavioral_cells.extend(
+                        [
+                            CellRef::new_absolute(entry.sheet_id(), sr0, sc0),
+                            CellRef::new_absolute(entry.sheet_id(), er0, ec0),
+                        ]
+                        .into_iter()
+                        .filter(|cell| *cell != context.formula_cell),
+                    );
+                }
             }
         }
         SemanticReference::ExternalSource(_)

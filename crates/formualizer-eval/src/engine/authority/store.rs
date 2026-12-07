@@ -96,7 +96,7 @@ pub const F_DYNAMIC: u16 = 2;
 pub const F_OPAQUE: u16 = 4;
 
 /// Everything the authority stores about one formula cell.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormulaFacts {
     pub edges: Vec<EdgeSpec>,
     /// The L token stream; `None` for non-relocatable templates.

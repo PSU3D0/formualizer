@@ -26,6 +26,7 @@ pub struct Naive {
 struct Ctx<'a> {
     g: &'a DependencyGraph,
     sheet: u16,
+    current_cell: Option<crate::reference::CellRef>,
     in_name: bool,
     depth: u32,
     out: Vec<Read>,
@@ -120,8 +121,12 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
                     )),
                     NamedDefinition::Literal(_) => {}
                     NamedDefinition::Formula { ast, .. } if ctx.depth < 32 => {
+                        let relative = ctx.g.is_caller_relative_name(e.vertex);
                         let scope_sheet = match e.scope {
                             crate::engine::named_range::NameScope::Sheet(s) => s,
+                            crate::engine::named_range::NameScope::Workbook if relative => {
+                                ctx.sheet
+                            }
                             crate::engine::named_range::NameScope::Workbook => {
                                 ctx.g.default_sheet_id()
                             }
@@ -130,6 +135,11 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
                         let mut inner = Ctx {
                             g: ctx.g,
                             sheet: scope_sheet,
+                            current_cell: if relative {
+                                ctx.current_cell
+                            } else {
+                                Some(crate::reference::CellRef::new_absolute(scope_sheet, 0, 0))
+                            },
                             in_name: true,
                             depth: ctx.depth + 1,
                             out: Vec::new(),
@@ -150,16 +160,16 @@ fn visit(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError> 
             }
         }
         SemanticReference::Table(t) => {
-            if let Some(e) = ctx.g.resolve_table_entry(&t.name) {
-                let rr = &e.range;
-                ctx.out.push((
-                    false,
-                    rr.start.sheet_id,
-                    rr.start.coord.row(),
-                    rr.start.coord.col(),
-                    rr.end.coord.row(),
-                    rr.end.coord.col(),
-                ));
+            if let Some(e) = ctx.g.resolve_table_entry(&t.name)
+                && let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
+                    sr0,
+                    sc0,
+                    er0,
+                    ec0,
+                    ..
+                }) = e.resolve_specifier_range(t.specifier.as_ref(), ctx.current_cell)
+            {
+                ctx.out.push((false, e.sheet_id(), sr0, sc0, er0, ec0));
             }
         }
         _ => {}
@@ -185,6 +195,7 @@ impl Naive {
             let mut ctx = Ctx {
                 g,
                 sheet: cr.sheet_id,
+                current_cell: Some(cr),
                 in_name: false,
                 depth: 0,
                 out: Vec::new(),

@@ -21,6 +21,7 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Performance
 
+- **Structured table references project dependencies onto their selected cells instead of the entire table, and demand discovery deduplicates on push.** Named `[#This Row]` calculated columns (`Data[[#This Row],[Key]]*k+1`) no longer create whole-table false dependencies or expand unrelated cells during deferred XLSX preparation, cutting peak WASM memory on a 5,000 × 50 table from 1,202 MiB to 105 MiB in `evaluateAll` and eliminating the quadratic `capacity overflow` panic in `evaluateCell` (now 63 ms / 45 MiB, evaluating only the requested cell and its precedents). (#719)
 - **Tailed criteria views narrow to the mask's column**, eliminating quadratic tail-array work on wide mostly-blank criteria ranges (`COUNTIF(8&A2:DMJ3,"x*")`). (#729, #739)
 - **Operators padding mismatched operand shapes preserve uniform tails** instead of materializing a dense array. (#756, #748)
 - **`NPV`, `MAXIFS` and `MINIFS` walk only the used region of a plain reference**, skipping trailing blank cells outside `active_dims()`. (#755, #749)

@@ -1529,6 +1529,51 @@ impl DependencyGraph {
             && self.vertex_formulas.contains_key(&v)
     }
 
+    /// The legacy stripe index subscribes a table symbol to its whole extent.
+    /// For a grid edit, expand that subscription through only the readers whose
+    /// parsed specifier selects the edited cell. Symbol edits still reach all readers.
+    #[cfg(any(test, feature = "legacy_oracle"))]
+    fn oracle_range_readers_at(&self, cell: Cell) -> Vec<VertexId> {
+        use crate::engine::graph::tables::ResolvedTableRange;
+        use formualizer_parse::parser::RefView;
+        let mut readers = Vec::new();
+        for v in self.collect_range_dependents_for_rect(cell.0, cell.1, cell.2, cell.1, cell.2) {
+            let Some(table) = self.table_by_vertex(v) else {
+                readers.push(v);
+                continue;
+            };
+            for reader in self.get_dependents(v) {
+                let formula = self.get_formula(reader);
+                let ast = formula.as_ref().or_else(|| {
+                    self.named_range_by_vertex(reader)
+                        .and_then(|n| match &n.definition {
+                            NamedDefinition::Formula { ast, .. } => Some(ast),
+                            _ => None,
+                        })
+                });
+                let placement = self.get_cell_ref(reader).unwrap_or_else(|| {
+                    CellRef::new_absolute(self.get_vertex_sheet_id(reader), 0, 0)
+                });
+                if ast.is_some_and(|ast| {
+                    ast.refs().any(|reference| {
+                        let RefView::Table { name, specifier } = reference else {
+                            return false;
+                        };
+                        if self.resolve_table_entry(name).is_none_or(|e| e.vertex != v) {
+                            return false;
+                        }
+                        matches!(table.resolve_specifier_range(specifier, Some(placement)),
+                            Ok(ResolvedTableRange::Rect { sr0, sc0, er0, ec0, .. })
+                            if (sr0..=er0).contains(&cell.1) && (sc0..=ec0).contains(&cell.2))
+                    })
+                }) {
+                    readers.push(reader);
+                }
+            }
+        }
+        readers
+    }
+
     #[cfg(any(test, feature = "legacy_oracle"))]
     /// Legacy's direct dependents of one cell: CSR in-edges, name links and
     /// precise range subscriptions, expanding symbol vertices (names,
@@ -1561,7 +1606,7 @@ impl DependencyGraph {
                 take(self, d, &mut symbols);
             }
         }
-        for d in self.collect_range_dependents_for_rect(cell.0, cell.1, cell.2, cell.1, cell.2) {
+        for d in self.oracle_range_readers_at(cell) {
             take(self, d, &mut symbols);
         }
         while let Some(s) = symbols.pop() {
@@ -1594,14 +1639,16 @@ impl DependencyGraph {
             } else {
                 to_visit.extend(self.oracle_vertexless_readers_of(c));
             }
-            to_visit.extend(self.collect_range_dependents_for_rect(c.0, c.1, c.2, c.1, c.2));
+            to_visit.extend(self.oracle_range_readers_at(c));
         }
         while let Some(id) = to_visit.pop() {
             if !visited.insert(id) {
                 continue;
             }
             to_visit.extend(self.get_dependents(id));
-            to_visit.extend(self.collect_range_dependents_for_vertex(id));
+            if let Some(cell) = self.get_cell_ref(id) {
+                to_visit.extend(self.oracle_range_readers_at(cell_of(&cell)));
+            }
         }
         let mut v: Vec<Cell> = visited
             .into_iter()
@@ -1735,12 +1782,34 @@ impl DependencyGraph {
     /// Every formula cell's build input, with its vertex as its id.
     fn authority_formula_inputs(&self) -> Vec<(Cell, IdentifiedFacts)> {
         let vids: Vec<VertexId> = self.vertex_formulas.keys().collect();
+        use crate::engine::authority::{extract::LK_TABLE, store::OriginSpec};
+
         // Family members share their template's facts (one allocation per
         // family instead of one per cell).
         let mut shared = FxHashMap::default();
+        // Excel stores calculated-column formulas independently. Adjacent rows
+        // frequently produce identical facts, but table boundaries, other
+        // references and flags can make them differ. Compare the complete facts
+        // before sharing; keep at most one candidate per physical column.
+        let mut by_column = FxHashMap::<_, std::sync::Arc<FormulaFacts>>::default();
         vids.into_iter()
             .filter_map(|v| {
-                let (cell, facts) = self.authority_formula_input_shared(v, Some(&mut shared))?;
+                let (cell, mut facts) =
+                    self.authority_formula_input_shared(v, Some(&mut shared))?;
+                if !self.tables.is_empty() && facts.template_anchor.is_none()
+                    && facts.edges.iter().any(|edge| {
+                        matches!(&edge.origin, OriginSpec::Symbol(key) if key.kind == LK_TABLE)
+                    })
+                {
+                    let previous = by_column
+                        .entry((cell.0, cell.2))
+                        .or_insert_with(|| facts.clone());
+                    if **previous == *facts {
+                        facts = previous.clone();
+                    } else {
+                        *previous = facts.clone();
+                    }
+                }
                 Some((cell, IdentifiedFacts { id: v.0, facts }))
             })
             .collect()
@@ -3158,13 +3227,19 @@ impl DependencyGraph {
         if !rendered(anchor_vertex, template) {
             return out;
         }
-        let tmpl_literals = crate::engine::authority::template::template_facts(
+        let facts = crate::engine::authority::template::template_facts(
             &self.data_store,
             template,
             anchor.0,
             anchor.1,
-        )
-        .literals;
+        );
+        // A table's #This Row may be valid at one member and out of bounds
+        // at another (also after a resize). Keep each placement's own AST:
+        // compressed FormulaRefs reuse binding facts computed at the anchor.
+        if facts.has_table {
+            return out;
+        }
+        let tmpl_literals = facts.literals;
         for col in dom.c0..=dom.c1 {
             // Members of a column are mostly one identity run (consecutive
             // ids, which are their vertices). Checked by cell, with the cell

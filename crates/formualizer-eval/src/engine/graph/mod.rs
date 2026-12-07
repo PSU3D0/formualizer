@@ -2177,8 +2177,7 @@ impl DependencyGraph {
         policy: formualizer_parse::parser::CollectPolicy,
     ) -> crate::engine::ingest_pipeline::IngestPipeline<'a> {
         use crate::engine::ingest_pipeline::{
-            NameRegistryView, NamedEntryRef, SourceEntryRef, SourceRegistryView,
-            TableEntrySnapshot, TableRegistryView,
+            NameRegistryView, NamedEntryRef, SourceEntryRef, SourceRegistryView, TableRegistryView,
         };
 
         let DependencyGraph {
@@ -2223,23 +2222,15 @@ impl DependencyGraph {
         let case_sensitive_tables = config.case_sensitive_tables;
         let tables_ref = &*tables;
         let tables_lookup_ref = &*tables_lookup;
-        let snapshot_table = |entry: &tables::TableEntry| TableEntrySnapshot {
-            name: entry.name.clone(),
-            range: entry.range,
-            header_row: entry.header_row,
-            headers: entry.headers.clone(),
-            vertex: entry.vertex,
-        };
         let tables_view = TableRegistryView::new(
             move |name| {
                 if case_sensitive_tables {
-                    tables_ref.get(name).map(snapshot_table)
+                    tables_ref.get(name)
                 } else {
                     let key = name.to_lowercase();
                     tables_lookup_ref
                         .get(&key)
                         .and_then(|canon| tables_ref.get(canon))
-                        .map(snapshot_table)
                 }
             },
             move |cell| {
@@ -2268,7 +2259,7 @@ impl DependencyGraph {
                         best_name = name;
                     }
                 }
-                best.map(snapshot_table)
+                best
             },
         );
 
@@ -5903,21 +5894,6 @@ impl DependencyGraph {
         }
 
         cells
-    }
-
-    #[cfg(any(test, feature = "legacy_oracle"))]
-    fn collect_range_dependents_for_vertex(&self, vertex_id: VertexId) -> Vec<VertexId> {
-        // Only a vertex with a position can sit inside a range. A symbol has none.
-        let Some(position) = self.store.grid_addr(vertex_id) else {
-            return Vec::new();
-        };
-        self.collect_range_dependents_for_rect(
-            self.store.sheet_id(vertex_id),
-            position.row(),
-            position.col(),
-            position.row(),
-            position.col(),
-        )
     }
 
     #[cfg(any(test, feature = "legacy_oracle"))]

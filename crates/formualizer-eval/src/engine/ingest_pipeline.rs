@@ -11,6 +11,7 @@ use crate::engine::arena::{
     StringId, ValueRef,
 };
 use crate::engine::graph::DependencyGraph;
+use crate::engine::graph::TableEntry;
 use crate::engine::plan::{DependencyPlan, F_HAS_NAMES, F_HAS_RANGES, F_HAS_TABLES, F_VOLATILE};
 use crate::engine::shape_memo::{
     self, MemoValidity, ShapeLookup, ShapeMemo, Specialization, VisitTrace,
@@ -18,7 +19,7 @@ use crate::engine::shape_memo::{
 use crate::engine::sheet_registry::SheetRegistry;
 use crate::engine::vertex::VertexId;
 use crate::function::FnCaps;
-use crate::reference::{CellRef, Coord, RangeRef, SharedRangeRef, SharedRef, SharedSheetLocator};
+use crate::reference::{CellRef, Coord, SharedRangeRef, SharedRef, SharedSheetLocator};
 use crate::traits::FunctionProvider;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::{
@@ -33,36 +34,14 @@ pub(crate) struct NamedEntryRef {
     pub(crate) vertex: VertexId,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct TableEntrySnapshot {
-    pub(crate) name: String,
-    pub(crate) range: RangeRef,
-    pub(crate) header_row: bool,
-    pub(crate) headers: Vec<String>,
-    pub(crate) vertex: VertexId,
-}
-
-impl TableEntrySnapshot {
-    fn sheet_id(&self) -> SheetId {
-        self.range.start.sheet_id
-    }
-
-    fn col_index(&self, header: &str) -> Option<usize> {
-        let header_key = header.to_lowercase();
-        self.headers
-            .iter()
-            .position(|h| h.to_lowercase() == header_key)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SourceEntryRef {
     pub(crate) vertex: VertexId,
 }
 
 type NameResolveFn<'a> = dyn Fn(&str, SheetId) -> Option<NamedEntryRef> + 'a;
-type TableResolveFn<'a> = dyn Fn(&str) -> Option<TableEntrySnapshot> + 'a;
-type TableContainingCellFn<'a> = dyn Fn(CellRef) -> Option<TableEntrySnapshot> + 'a;
+type TableResolveFn<'a> = dyn Fn(&str) -> Option<&'a TableEntry> + 'a;
+type TableContainingCellFn<'a> = dyn Fn(CellRef) -> Option<&'a TableEntry> + 'a;
 type SourceResolveFn<'a> = dyn Fn(&str) -> Option<SourceEntryRef> + 'a;
 
 pub(crate) struct NameRegistryView<'a> {
@@ -88,8 +67,8 @@ pub(crate) struct TableRegistryView<'a> {
 
 impl<'a> TableRegistryView<'a> {
     pub(crate) fn new(
-        resolve: impl Fn(&str) -> Option<TableEntrySnapshot> + 'a,
-        containing_cell: impl Fn(CellRef) -> Option<TableEntrySnapshot> + 'a,
+        resolve: impl Fn(&str) -> Option<&'a TableEntry> + 'a,
+        containing_cell: impl Fn(CellRef) -> Option<&'a TableEntry> + 'a,
     ) -> Self {
         Self {
             resolve: Box::new(resolve),
@@ -97,11 +76,11 @@ impl<'a> TableRegistryView<'a> {
         }
     }
 
-    pub(crate) fn resolve(&self, name: &str) -> Option<TableEntrySnapshot> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<&'a TableEntry> {
         (self.resolve)(name)
     }
 
-    pub(crate) fn find_containing_cell(&self, cell: CellRef) -> Option<TableEntrySnapshot> {
+    pub(crate) fn find_containing_cell(&self, cell: CellRef) -> Option<&'a TableEntry> {
         (self.containing_cell)(cell)
     }
 }

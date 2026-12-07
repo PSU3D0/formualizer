@@ -4083,6 +4083,9 @@ fn relocate_reference_for_offset(
         // Defined names are placement-invariant: a relocated copy of the
         // formula references the same name, resolved at evaluation time.
         ReferenceType::NamedRange(name) => Ok(ReferenceType::NamedRange(name.clone())),
+        // The table/column identity is fixed. #This Row is resolved by
+        // resolve_range_view_at using the member's actual cell.
+        ReferenceType::Table(t) if !t.name.is_empty() => Ok(reference.clone()),
         ReferenceType::Table(_)
         | ReferenceType::Cell3D { .. }
         | ReferenceType::Range3D { .. }

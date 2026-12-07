@@ -303,6 +303,7 @@ fn package_fallback_table_reference_discovers_the_same_staged_closure_as_ordinar
             )
             .unwrap();
         engine.stage_formula_text("Inputs", 11, 2, "=40+2".into());
+        engine.stage_formula_text("Inputs", 11, 1, "=1+2".into());
         engine
             .source_formula_ingress()
             .stage_deferred(fallback_package(
@@ -318,6 +319,7 @@ fn package_fallback_table_reference_discovers_the_same_staged_closure_as_ordinar
         .prepare_graph_for_targets(&[cell("Outputs", 1, 1)], Default::default())
         .unwrap();
     assert_eq!(report.selected_staged_cells, 2);
+    assert_eq!(report.retained_staged_cells, 1);
     assert_eq!(report.widened_scope, PrepareScope::Exact);
     oracle.build_graph_all().unwrap();
     target.config.defer_graph_building = false;

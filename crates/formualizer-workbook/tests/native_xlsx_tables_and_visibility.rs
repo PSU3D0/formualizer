@@ -58,6 +58,60 @@ fn assert_recalc_num_close(bytes: &[u8], sheet_num: usize, cell: &str, expected:
 }
 
 #[test]
+fn calculated_column_demand_and_formula_text_survive_xlsx_roundtrip() {
+    const FORMULA: &str = "Data[[#This Row],[Key]]*2+1";
+    let bytes = book(
+        &[Ws::new(
+            "Sheet1",
+            vec![
+                text("A1", "Key"),
+                text("B1", "Calc"),
+                text("C1", "Sibling"),
+                formula("A2", "2+1"),
+                formula("B2", FORMULA),
+                formula("C2", FORMULA),
+                num("A3", 5.0),
+                formula("B3", FORMULA),
+                formula("C3", FORMULA),
+                formula("D2", "FORMULATEXT(B2)"),
+            ],
+        )
+        .table(table_xml(
+            1,
+            "Data",
+            "A1:C3",
+            &["Key", "Calc", "Sibling"],
+            false,
+        ))],
+        "",
+    );
+    let mut wb = load_native(bytes);
+    wb.evaluate_cell("Sheet1", 2, 2).unwrap();
+    assert_num_close(wb.get_value("Sheet1", 2, 2), 7.0, "requested B2");
+    assert_num_close(wb.get_value("Sheet1", 2, 1), 3.0, "precedent A2");
+    for (row, col) in [(2, 3), (3, 2), (3, 3)] {
+        assert_eq!(wb.get_value("Sheet1", row, col), None);
+    }
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Sheet1", 2, 4),
+        Some(LiteralValue::Text("=Data[[@],[Key]]*2+1".into()))
+    );
+    let exported = wb.to_xlsx_bytes().unwrap();
+    let sheet = parse_sheet(&sheet_xml(&exported));
+    for cell in ["B2", "B3", "C2", "C3"] {
+        // Native export uses the same canonical structured-reference spelling as FORMULATEXT.
+        assert_eq!(
+            sheet.cell(cell).formula.replace(' ', ""),
+            "Data[[@],[Key]]*2+1"
+        );
+    }
+    let mut restored = load_native(exported);
+    restored.evaluate_all().unwrap();
+    assert_num_close(restored.get_value("Sheet1", 3, 3), 11.0, "restored C3");
+}
+
+#[test]
 fn issue_571_native_xlsx_loads_tables_and_evaluates_structured_references() {
     // Exact reproduction from #571: Cdlac table in A1:B2 with SUMIFS, SUM, ROWS, and #This Row.
     let bytes = book(
