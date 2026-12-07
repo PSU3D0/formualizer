@@ -325,7 +325,7 @@ impl DataStore {
         self.asts.sheet_names()
     }
 
-    pub(crate) fn function_names(&self) -> impl Iterator<Item = StringId> + '_ {
+    pub(crate) fn function_names(&self) -> impl ExactSizeIterator<Item = StringId> + '_ {
         self.asts.function_names()
     }
 
@@ -435,6 +435,82 @@ impl DataStore {
             }
         }
         false
+    }
+
+    /// Rebuild only the branches above individually relocated reference leaves.
+    /// The caller matched the candidate's full text against a certified template.
+    pub(crate) fn specialize_reference_edits<'a>(
+        &mut self,
+        id: AstNodeId,
+        edits: &mut impl Iterator<Item = Option<&'a str>>,
+        dr: i64,
+        dc: i64,
+    ) -> Option<AstNodeId> {
+        use super::ast::AstNodeData as N;
+        let node = self.expanded_node(id)?;
+        let paren = self.ast_is_parenthesized(id);
+        let result = match node {
+            N::Literal(_) | N::Omitted => id,
+            N::Reference {
+                ref_type: CompactRefType::NamedRange(_),
+                ..
+            } => id,
+            N::Reference {
+                original_id,
+                ref_type,
+            } => {
+                let Some(coordinate) = edits.next()? else {
+                    return Some(id);
+                };
+                let relocated =
+                    crate::engine::graph::authority_host::relocate_compact_ref(&ref_type, dr, dc)?;
+                let original = self.resolve_ast_string(original_id);
+                let spelling = original
+                    .rsplit_once('!')
+                    .map(|(prefix, _)| format!("{prefix}!{coordinate}"));
+                self.asts
+                    .insert_reference(spelling.as_deref().unwrap_or(coordinate), relocated)
+            }
+            N::UnaryOp { operator, expr_id } => {
+                let expr = self.specialize_reference_edits(expr_id, edits, dr, dc)?;
+                if expr == expr_id {
+                    id
+                } else {
+                    self.asts.insert_unary_op(operator, expr)
+                }
+            }
+            N::BinaryOp {
+                operator,
+                left_id,
+                right_id,
+            } => {
+                let left = self.specialize_reference_edits(left_id, edits, dr, dc)?;
+                let right = self.specialize_reference_edits(right_id, edits, dr, dc)?;
+                if left == left_id && right == right_id {
+                    id
+                } else {
+                    self.asts
+                        .insert_binary_op_with_paren(operator, left, right, paren)
+                }
+            }
+            N::Function { name_id, .. } => {
+                let mut args = self.get_args(id)?.to_vec();
+                let mut changed = false;
+                for child in &mut args {
+                    let result = self.specialize_reference_edits(*child, edits, dr, dc)?;
+                    changed |= result != *child;
+                    *child = result;
+                }
+                if changed {
+                    let name = self.resolve_ast_string(name_id).to_owned();
+                    self.asts.insert_function_with_paren(&name, args, paren)
+                } else {
+                    id
+                }
+            }
+            N::Array { .. } => return None,
+        };
+        Some(result)
     }
 
     /// Convert ASTNode to arena representation

@@ -46,7 +46,7 @@ pub(crate) struct SheetIndexQueryStats {
 /// 4. **Minimal undo/redo** - know exactly which vertices were touched
 #[derive(Debug, Default)]
 pub struct SheetIndex {
-    memberships: HashSet<VertexId>,
+    memberships: rustc_hash::FxHashSet<VertexId>,
     /// Row interval tree: maps row ranges → vertices in those rows
     /// For a cell at (r,c), we store the point interval [r,r] → VertexId
     row_tree: IntervalTree<VertexId>,
@@ -65,7 +65,7 @@ impl SheetIndex {
     /// Create a new empty sheet index
     pub fn new() -> Self {
         Self {
-            memberships: HashSet::new(),
+            memberships: Default::default(),
             row_tree: IntervalTree::new(),
             col_tree: IntervalTree::new(),
             #[cfg(test)]
@@ -112,11 +112,8 @@ impl SheetIndex {
         }
         // If trees are empty we can bulk build from sorted points in O(n log n) with better constants.
         if self.row_tree.is_empty() && self.col_tree.is_empty() {
-            // Build row points
-            let mut row_items: Vec<(u32, HashSet<VertexId>)> = Vec::with_capacity(items.len());
-            let mut col_items: Vec<(u32, HashSet<VertexId>)> = Vec::with_capacity(items.len());
-            // Use temp hash maps for merging duplicates
             use rustc_hash::FxHashMap;
+            self.memberships.reserve(items.len());
             let mut row_map: FxHashMap<u32, HashSet<VertexId>> = FxHashMap::default();
             let mut col_map: FxHashMap<u32, HashSet<VertexId>> = FxHashMap::default();
             for (coord, vid) in items {
@@ -126,16 +123,10 @@ impl SheetIndex {
                 row_map.entry(coord.row()).or_default().insert(*vid);
                 col_map.entry(coord.col()).or_default().insert(*vid);
             }
-            row_items.reserve(row_map.len());
-            for (k, v) in row_map.into_iter() {
-                row_items.push((k, v));
-            }
-            col_items.reserve(col_map.len());
-            for (k, v) in col_map.into_iter() {
-                col_items.push((k, v));
-            }
-            self.row_tree.bulk_build_points(row_items);
-            self.col_tree.bulk_build_points(col_items);
+            self.row_tree
+                .bulk_build_points(row_map.into_iter().collect());
+            self.col_tree
+                .bulk_build_points(col_map.into_iter().collect());
             return;
         }
         // Fallback: incremental for already populated index

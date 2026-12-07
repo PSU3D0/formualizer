@@ -1005,6 +1005,8 @@ fn blank_zero_lookup_matrix_engine(
     let mut engine = engine_with_config(EvalConfig {
         formula_plane_mode: FormulaPlaneMode::Off,
         lookup_index_cache_max_bytes: cache_max_bytes,
+        // Keep the lift under test. Run memo hits would bypass the lookup index.
+        family_kernels: false,
         max_threads,
         ..EvalConfig::default()
     });

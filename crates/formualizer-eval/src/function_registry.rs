@@ -855,18 +855,22 @@ fn resolve_entry_read_only(ns: &str, name: &str) -> Option<(RegistryKey, Registr
     resolve_key_read_only(&state, &(norm(ns), norm(name)))
 }
 
+fn registered_function(state: &RegistryState, key: &RegistryKey) -> Option<Arc<dyn Function>> {
+    let entry = state.registrations.get(key).or_else(|| {
+        let alias = state.aliases.get(key)?;
+        state.registrations.get(&alias.target)
+    })?;
+    Some(Arc::clone(&entry.function))
+}
+
 pub fn get(ns: &str, name: &str) -> Option<Arc<dyn Function>> {
     let key = (norm(ns), norm(name));
     {
         let state = REGISTRY
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = state.registrations.get(&key).or_else(|| {
-            let alias = state.aliases.get(&key)?;
-            state.registrations.get(&alias.target)
-        });
-        if let Some(entry) = entry {
-            return Some(Arc::clone(&entry.function));
+        if let Some(function) = registered_function(&state, &key) {
+            return Some(function);
         }
         if !EXCEL_PREFIXES
             .iter()
@@ -884,7 +888,19 @@ pub fn get(ns: &str, name: &str) -> Option<Arc<dyn Function>> {
 /// not populate the global Excel-prefix alias cache.
 #[doc(hidden)]
 pub fn get_for_planning(ns: &str, name: &str) -> Option<Arc<dyn Function>> {
-    resolve_entry_read_only(ns, name).map(|(_, entry)| entry.function)
+    let mut key = (norm(ns), norm(name));
+    let state = REGISTRY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if let Some(function) = registered_function(&state, &key) {
+            return Some(function);
+        }
+        let prefix = EXCEL_PREFIXES
+            .iter()
+            .find(|prefix| key.1.starts_with(**prefix))?;
+        key.1.drain(..prefix.len());
+    }
 }
 
 pub(crate) struct GlobalRegistryFunctionProvider;

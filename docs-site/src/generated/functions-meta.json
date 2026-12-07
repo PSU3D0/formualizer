@@ -6584,7 +6584,7 @@
     "shortSummary": "Calculates annualized internal rate of return for irregularly dated cash flows.",
     "signature": "=XIRR(values, dates, [guess])",
     "typeName": "XirrFn",
-    "uniqueShare": 0.7743362831858407,
+    "uniqueShare": 0.782051282051282,
     "variadic": false
   },
   "financial/xnpv": {

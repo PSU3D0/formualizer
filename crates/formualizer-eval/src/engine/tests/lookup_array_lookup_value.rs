@@ -56,6 +56,10 @@ fn cases() -> Vec<(&'static str, Vec<Vec<LiteralValue>>)> {
             column(&[n(1.0), n(2.0), n(3.0), n(1.0), n(2.0), na()]),
         ),
         ("=COUNT(MATCH(D1:D6,H1:H3,0))", vec![vec![n(5.0)]]),
+        (
+            "=SUMPRODUCT(--ISNUMBER(MATCH(D1:D6,{\"x\",\"Y\"},0)))",
+            vec![vec![n(4.0)]],
+        ),
         ("=MATCH({15,25},I1:I3,1)", vec![vec![n(1.0), n(2.0)]]),
         (
             "=VLOOKUP(D1:D3,H1:I3,2,FALSE)",
@@ -206,4 +210,50 @@ fn array_lookup_keeps_each_form_and_a_miss_per_element() {
         let got = e.get_cell_value("Sheet1", 40 + i as u32, 12).unwrap();
         assert!(same(&got, &n(*want)), "{formula} = {got:?}");
     }
+}
+
+#[test]
+fn vector_sumproduct_preserves_membership_comparisons_and_error_order() {
+    use crate::traits::RANGE_MATERIALIZED_CELLS;
+    let mut e = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: false,
+            ..EvalConfig::default()
+        },
+    );
+    for r in 1..=64u32 {
+        e.set_cell_value("Sheet1", r, 1, n(r as f64)).unwrap();
+        e.set_cell_value("Sheet1", r, 2, t(["x", "Y*", "other", "x"][r as usize % 4]))
+            .unwrap();
+        e.set_cell_value("Sheet1", r, 3, n((r % 2) as f64)).unwrap();
+    }
+    let formula =
+        r#"=SUMPRODUCT(A1:A128,--ISNUMBER(MATCH(B1:B128,{"X","yellow"},0)),--(C1:C128=1))"#;
+    e.set_cell_formula("Sheet1", 1, 5, parse(formula).unwrap())
+        .unwrap();
+    RANGE_MATERIALIZED_CELLS.with(|count| count.set(0));
+    e.evaluate_all().unwrap();
+    assert!(RANGE_MATERIALIZED_CELLS.with(|count| count.get()) < 64);
+    assert_eq!(e.get_cell_value("Sheet1", 1, 5), Some(n(1024.0)));
+    // A numeric-text factor contributes zero even though the other factors pass.
+    e.set_cell_value("Sheet1", 1, 1, t("10")).unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 5), Some(n(1023.0)));
+    e.set_cell_value("Sheet1", 3, 2, t("other")).unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 5), Some(n(1020.0)));
+    e.set_cell_value("Sheet1", 8, 1, na()).unwrap();
+    e.set_cell_value(
+        "Sheet1",
+        3,
+        3,
+        LiteralValue::Error(ExcelErrorKind::Ref.into()),
+    )
+    .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(
+        e.get_cell_value("Sheet1", 1, 5),
+        Some(LiteralValue::Error(ExcelErrorKind::Ref.into()))
+    );
 }
