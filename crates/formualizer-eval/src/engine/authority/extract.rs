@@ -1,8 +1,7 @@
 //! Engine-fed extraction: the authority's view of one formula cell, read
 //! from the formula arena through the same reference visitor and the same
-//! name/table/source resolution the legacy graph uses
-//! (`graph/formula_analysis.rs::collect_graph_reference`), so the relation
-//! the authority stores is the one legacy installs (decision 11).
+//! name/table/source bindings used by graph ingest. Native tables have a
+//! metadata dependency and separate grid edges for their selected cells.
 //!
 //! | reference (as classified by `refs::classify`) | edges | tag, origin |
 //! |---|---|---|
@@ -10,13 +9,13 @@
 //! | any defined name | the name's symbol node (`SYMBOL_SHEET`, its slot) | X, symbol (LK) |
 //! | name defined as a cell or finite range | also the target, absolute | R1, symbol (LK) |
 //! | source scalar/table; external | none (symbol only) | — |
+//! | table | the table symbol and selected cells (current row is relative) | X, symbol (LK) |
+//! | 3-D with known endpoints | the rectangle on every sheet in the span | R1, text |
+//! | unresolved name, unknown sheet, unsupported | none; formula marked opaque | — |
 //!
 //! A name's own node (`extract_symbol`) has the name formula's references
 //! (absolute, in the name's scope; nested names are edges to their nodes) or
 //! its cell/range target as X precedents, owned by the name's LK.
-//! | table | the table's whole range, as legacy registers it | X, symbol (LK) |
-//! | 3-D with known endpoints | the rectangle on every sheet in the span | R1, text |
-//! | unresolved name, unknown sheet, unsupported | none; formula marked opaque | — |
 
 use super::geom::{MAX_COL, MAX_ROW, SYMBOL_SHEET};
 use super::proj::{AxisMap, Bound, RefProj};
@@ -25,10 +24,11 @@ use super::store::{
 };
 use super::template::template_facts;
 use crate::SheetId;
-use crate::engine::graph::DependencyGraph;
+use crate::engine::graph::{DependencyGraph, tables::ResolvedTableRange};
 use crate::engine::named_range::{NameScope, NamedDefinition, NamedRange};
 use crate::engine::refs::{self, SemanticReference};
 use crate::engine::{VertexId, arena::AstNodeId};
+use crate::reference::CellRef;
 use formualizer_common::ExcelError;
 use formualizer_parse::parser::ASTNode;
 
@@ -41,6 +41,8 @@ struct Ctx<'a> {
     sheet: SheetId,
     row: u32,
     col: u32,
+    /// Actual caller, distinct from the A1 offset origin in a relative name.
+    current_cell: Option<CellRef>,
     /// Edges expanded from a defined name are owned by this lookup.
     symbol: Option<LkKey>,
     caller_relative: bool,
@@ -204,6 +206,7 @@ impl Ctx<'_> {
             sheet: scope_sheet,
             row: 0,
             col: 0,
+            current_cell: self.current_cell.filter(|_| caller_relative),
             symbol: Some(self.symbol.clone().unwrap_or(lk)),
             caller_relative,
             expanding_names,
@@ -353,26 +356,43 @@ fn collect(ctx: &mut Ctx<'_>, r: SemanticReference<'_>) -> Result<(), ExcelError
         }
         SemanticReference::Table(t) => match ctx.graph.resolve_table_entry(&t.name) {
             Some(entry) => {
-                let rr = entry.range;
                 let lk = LkKey {
                     ctx: ctx.sheet,
                     kind: LK_TABLE,
                     name: entry.name.clone().into_boxed_str(),
                 };
-                // The table's row: redefining or dirtying the table reaches
-                // its readers; the range edge orders them after the body.
+                // Even an empty or invalid selection must be rebound on table edits.
                 if !ctx.push_symbol_node(entry.vertex, &lk) {
                     ctx.miss(DependencyGraph::unbound_symbol_key("table", &t.name));
                 }
-                ctx.push_fixed(
-                    rr.start.sheet_id,
-                    rr.start.coord.row(),
-                    rr.start.coord.col(),
-                    rr.end.coord.row(),
-                    rr.end.coord.col(),
-                    Tag::X,
-                    lk,
-                );
+                // A non-contextual formula name evaluates at A1 in its scope.
+                // Its symbol node has an unrelated row number on SYMBOL_SHEET.
+                let placement = ctx
+                    .current_cell
+                    .unwrap_or_else(|| CellRef::new_absolute(ctx.sheet, 0, 0));
+                if let Ok(ResolvedTableRange::Rect {
+                    sr0,
+                    sc0,
+                    er0,
+                    ec0,
+                    current_row,
+                }) = entry.resolve_specifier_range(t.specifier.as_ref(), Some(placement))
+                {
+                    let rows = if current_row && ctx.current_cell.is_some() {
+                        AxisMap::point(Bound::Rel(0))
+                    } else {
+                        AxisMap::fixed(sr0, er0)
+                    };
+                    ctx.edges.push(EdgeSpec {
+                        proj: RefProj {
+                            sheet: entry.sheet_id(),
+                            rows,
+                            cols: AxisMap::fixed(sc0, ec0),
+                        },
+                        tag: Tag::X,
+                        origin: OriginSpec::Symbol(ctx.symbol.clone().unwrap_or(lk)),
+                    });
+                }
             }
             None => match ctx.graph.resolve_source_table_entry(&t.name) {
                 Some(source) => {
@@ -425,6 +445,7 @@ pub fn extract_formula(
         sheet,
         row,
         col,
+        current_cell: Some(CellRef::new_absolute(sheet, row, col)),
         symbol: None,
         caller_relative: false,
         expanding_names: Vec::new(),
@@ -509,6 +530,7 @@ pub fn extract_symbol_binding(
         sheet: scope_sheet,
         row: 0,
         col: 0,
+        current_cell: None,
         symbol: Some(lk.clone()),
         caller_relative: false,
         expanding_names: vec![entry.vertex],

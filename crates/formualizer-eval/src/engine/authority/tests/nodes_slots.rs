@@ -173,7 +173,7 @@ fn engine() -> Engine<TestWorkbook> {
 fn families_become_nodes_with_literal_rows() {
     let mut e = engine();
     // Literal-uniform family B1:B30, literal-distinct family C1:C30,
-    // a two-column family D1:E20, singletons, a non-relocatable family.
+    // a two-column family D1:E20, singletons, and a named table family.
     for r in 1..=30u32 {
         e.set_cell_formula("Sheet1", r, 2, parse(format!("=A{r}*2")).unwrap())
             .unwrap();
@@ -221,13 +221,8 @@ fn families_become_nodes_with_literal_rows() {
     // have the same column offset).
     assert_eq!(dom((0, 0, 3)), (Rect::new(0, 3, 19, 4), true));
     assert!(!dom((0, 34, 1)).1);
-    // Table readers are not relocatable: ungrouped singletons.
-    assert_eq!(dom((0, 3, 7)), (Rect::cell(3, 7), false));
-    assert!(
-        store
-            .owner_group_key(store.owner_at((0, 3, 7)).unwrap())
-            .is_none()
-    );
+    // Named table references retain their column selection in the template.
+    assert_eq!(dom((0, 3, 7)), (Rect::new(0, 7, 19, 7), true));
     // Slot rows: every formula with literals has one (singletons included).
     let slot_rows = store.slots().rows();
     assert_eq!(slot_rows, 30 + 30, "B and C members carry literal rows");

@@ -25,6 +25,8 @@ pub(crate) struct TableEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedTableRange {
     Rect {
+        /// The selected row tracks the evaluating cell within the data body.
+        current_row: bool,
         sr0: u32,
         sc0: u32,
         er0: u32,
@@ -166,6 +168,7 @@ impl TableEntry {
 
         if rows == ALL {
             return Ok(ResolvedTableRange::Rect {
+                current_row: false,
                 sr0,
                 sc0: sel_sc0,
                 er0,
@@ -192,6 +195,7 @@ impl TableEntry {
                 ));
             }
             return Ok(ResolvedTableRange::Rect {
+                current_row: true,
                 sr0: row0,
                 sc0: sel_sc0,
                 er0: row0,
@@ -246,6 +250,7 @@ impl TableEntry {
         }
 
         Ok(ResolvedTableRange::Rect {
+            current_row: false,
             sr0: sel_sr0,
             sc0: sel_sc0,
             er0: sel_er0,
@@ -511,14 +516,14 @@ impl DependencyGraph {
                 .with_message(format!("Unknown table: {name}")));
         };
 
-        let Some(entry) = self.tables.remove(&canon) else {
+        let Some(vertex) = self.tables.get(&canon).map(|entry| entry.vertex) else {
             return Err(ExcelError::new(ExcelErrorKind::Name)
                 .with_message(format!("Unknown table: {name}")));
         };
 
+        let readers = self.authority_symbol_readers(vertex);
+        self.tables.remove(&canon);
         self.tables_lookup.remove(&self.table_lookup_key(&canon));
-
-        let vertex = entry.vertex;
         self.table_vertex_lookup.remove(&vertex);
 
         // Clean range deps / stripes.
@@ -532,6 +537,19 @@ impl DependencyGraph {
         self.volatile_vertices.remove(&vertex);
         self.authority_note_symbol(Some(vertex));
         self.bump_symbol_revision();
+
+        // Re-extract grid readers after removal so they register a pending
+        // binding for the name (or bind an available source table). A later
+        // definition can then restore their projections and invalidate them.
+        // Names are re-extracted by the authority when it retires this slot.
+        self.begin_deferred_dirty();
+        for &v in &readers {
+            if let Some(ast) = self.get_formula(v) {
+                self.rebuild_formula_dependencies(v, &ast);
+            }
+        }
+        self.mark_dirty_many(&readers);
+        self.end_deferred_dirty();
 
         Ok(())
     }

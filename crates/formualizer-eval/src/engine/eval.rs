@@ -2545,9 +2545,27 @@ pub struct RecalcReuseProbe {
     pub target_schedule_builds: usize,
     pub demand_builds: usize,
     pub demand_vertices: usize,
+    #[cfg(test)]
+    pub(crate) demand_stack_peak: usize,
     pub demand_clean_formulas: usize,
     pub demand_explicit_edges: usize,
     pub demand_virtual_builder_calls: usize,
+}
+
+/// Queue each demand cell once, including pending cells reached through a second range.
+/// A known authority id lets the executor translate a cell without a hash lookup.
+#[derive(Default)]
+struct DemandStack {
+    discovered: FxHashSet<crate::engine::authority::geom::Cell>,
+    pending: Vec<(crate::engine::authority::geom::Cell, u32)>,
+}
+
+impl DemandStack {
+    fn push(&mut self, cell: crate::engine::authority::geom::Cell, id: u32) {
+        if self.discovered.insert(cell) {
+            self.pending.push((cell, id));
+        }
+    }
 }
 
 #[cfg(any(test, feature = "benchmark_internal"))]
@@ -9461,6 +9479,52 @@ where
         safe && dynamic
     }
 
+    /// Native table symbols bind a formula to metadata. Only the selected cells
+    /// need to be prepared, including when the formula is still staged.
+    fn prepare_staged_table_reads(
+        &mut self,
+        formula: &crate::engine::ingest_pipeline::IngestedFormula,
+        regions: &mut VecDeque<PreparationRegion>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), ExcelError> {
+        if formula.dep_plan.table_refs.is_empty() {
+            return Ok(());
+        }
+        let ast = self
+            .graph
+            .data_store()
+            .retrieve_ast(formula.ast_id, self.graph.sheet_reg())
+            .ok_or_else(|| {
+                ExcelError::new(ExcelErrorKind::Value)
+                    .with_message("staged table reader AST is unavailable")
+            })?;
+        for reference in ast.refs() {
+            let formualizer_parse::parser::RefView::Table { name, specifier } = reference else {
+                continue;
+            };
+            self.target_preparation_checkpoint(deadline, 1)?;
+            if let Some(entry) = self.graph.resolve_table_entry(name)
+                && let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
+                    sr0,
+                    sc0,
+                    er0,
+                    ec0,
+                    ..
+                }) = entry.resolve_specifier_range(specifier, Some(formula.placement))
+            {
+                regions.push_back(PreparationRegion {
+                    sheet: self.graph.sheet_name(entry.sheet_id()).to_string(),
+                    sheet_id: entry.sheet_id(),
+                    start_row: sr0 + 1,
+                    start_col: sc0 + 1,
+                    end_row: er0 + 1,
+                    end_col: ec0 + 1,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn table_selection_region(
         &self,
         entry: &crate::engine::graph::TableEntry,
@@ -9746,7 +9810,6 @@ where
     ) -> Result<crate::engine::PreparedTargetGraphReport, ExcelError> {
         use crate::engine::{
             OpaqueReason, PreparationOutcome, PrepareScope, PreparedTargetGraphReport,
-            TableSelection,
         };
 
         self.target_preparation_checkpoint(options.deadline, 0)?;
@@ -10049,6 +10112,9 @@ where
                                     for slot in rect.r0..=rect.r1 {
                                         if let Some(symbol) =
                                             self.graph.authority_host().symbols().vertex(slot)
+                                            // For a formula reader the table symbol is metadata;
+                                            // its sibling grid edges already select the cells.
+                                            && self.graph.table_by_vertex(symbol).is_none()
                                         {
                                             symbol_vertices.push_back(symbol);
                                         }
@@ -10173,8 +10239,10 @@ where
                         }
                     }
                     if let Some(table) = self.graph.table_by_vertex(vertex) {
-                        regions
-                            .push_back(self.table_selection_region(table, &TableSelection::Whole)?);
+                        regions.push_back(self.table_selection_region(
+                            table,
+                            &crate::engine::TableSelection::Whole,
+                        )?);
                     }
                     continue;
                 }
@@ -10461,19 +10529,7 @@ where
                                 )?;
                             }
                         }
-                        for table in &ingested.dep_plan.table_refs {
-                            self.target_preparation_checkpoint(options.deadline, 1)?;
-                            if let Some(entry) = self.graph.resolve_table_entry(table) {
-                                symbol_vertices.push_back(entry.vertex);
-                            } else if self.graph.resolve_source_table_entry(table).is_none() {
-                                Self::widen_target_preparation(
-                                    options.opaque_policy,
-                                    &mut scope,
-                                    &mut reasons,
-                                    OpaqueReason::UnresolvedTable,
-                                )?;
-                            }
-                        }
+                        self.prepare_staged_table_reads(&ingested, &mut regions, options.deadline)?;
                         package.legacy.push((
                             record.row,
                             record.col,
@@ -10696,19 +10752,7 @@ where
                         )?;
                     }
                 }
-                for table in &ingested.dep_plan.table_refs {
-                    self.target_preparation_checkpoint(options.deadline, 1)?;
-                    if let Some(entry) = self.graph.resolve_table_entry(table) {
-                        symbol_vertices.push_back(entry.vertex);
-                    } else if self.graph.resolve_source_table_entry(table).is_none() {
-                        Self::widen_target_preparation(
-                            options.opaque_policy,
-                            &mut scope,
-                            &mut reasons,
-                            OpaqueReason::UnresolvedTable,
-                        )?;
-                    }
-                }
+                self.prepare_staged_table_reads(&ingested, &mut regions, options.deadline)?;
                 selected_cells.push(
                     formualizer_common::RangeAddress::new(
                         region.sheet.clone(),
@@ -19151,7 +19195,7 @@ where
         ),
         ExcelError,
     > {
-        use crate::engine::authority::geom::{Cell, Rect, SYMBOL_SHEET};
+        use crate::engine::authority::geom::{Rect, SYMBOL_SHEET};
         use crate::engine::authority::store::TagFilter;
         use rustc_hash::{FxHashMap, FxHashSet};
         let store = self
@@ -19161,24 +19205,15 @@ where
         let ids = store.ids();
         let mut to_evaluate: FxHashSet<VertexId> = FxHashSet::default();
         let mut vdeps: FxHashMap<VertexId, Vec<VertexId>> = FxHashMap::default();
-        let mut visited: FxHashSet<Cell> = FxHashSet::default();
-        // (cell, authority id or NO_VID): the id lets the side array
-        // translate the cell without a hash lookup.
-        let mut stack: Vec<(Cell, u32)> = Vec::new();
-        // Formula cells under `rect` on `sheet`: identity runs per column.
-        let push_formulas = |stack: &mut Vec<(Cell, u32)>,
-                             visited: &FxHashSet<Cell>,
-                             sheet: u16,
-                             rect: Rect| {
+        let mut stack = DemandStack::default();
+        let push_formulas = |stack: &mut DemandStack, sheet: u16, rect: Rect| {
             for col in rect.c0..=rect.c1 {
                 ids.visit_runs_in(sheet, col, rect.r0, rect.r1, &mut |h| {
                     let run = ids.run(h);
                     let r0 = run.row_start.max(rect.r0);
                     let r1 = (run.row_start + run.len - 1).min(rect.r1);
                     for row in r0..=r1 {
-                        if !visited.contains(&(sheet, row, col)) {
-                            stack.push(((sheet, row, col), run.first_id + (row - run.row_start)));
-                        }
+                        stack.push((sheet, row, col), run.first_id + (row - run.row_start));
                     }
                 });
             }
@@ -19191,21 +19226,23 @@ where
                 let (s, e) = (table.range.start, table.range.end);
                 push_formulas(
                     &mut stack,
-                    &visited,
                     s.sheet_id,
                     Rect::new(s.coord.row(), s.coord.col(), e.coord.row(), e.coord.col()),
                 );
             } else if let Some(cell) = self.graph.authority_cell_of_vertex(v) {
-                stack.push((cell, crate::engine::authority::identity::NO_VID));
+                stack.push(cell, crate::engine::authority::identity::NO_VID);
             }
         }
         let mut hits = Vec::new();
         #[cfg(any(test, feature = "benchmark_internal"))]
         let (mut probe_vertices, mut probe_clean_formulas, mut probe_edges, mut probe_dynamic) =
             (0, 0, 0, 0);
-        while let Some((cell, id)) = stack.pop() {
-            if !visited.insert(cell) {
-                continue;
+        #[cfg(test)]
+        let mut stack_peak = 0;
+        while let Some((cell, id)) = stack.pending.pop() {
+            #[cfg(test)]
+            {
+                stack_peak = stack_peak.max(stack.pending.len() + 1);
             }
             let Some(v) = self.graph.authority_vertex_of_formula(id, cell) else {
                 continue;
@@ -19250,21 +19287,21 @@ where
                         if anchor != v && self.graph.is_dirty(anchor) {
                             vdeps.entry(v).or_default().push(anchor);
                             if let Some(c) = self.graph.authority_cell_of_vertex(anchor) {
-                                stack.push((c, crate::engine::authority::identity::NO_VID));
+                                stack.push(c, crate::engine::authority::identity::NO_VID);
                             }
                         }
                     }
                 }
                 if sheet == SYMBOL_SHEET {
-                    stack.extend((rect.r0..=rect.r1).map(|slot| {
-                        (
+                    for slot in rect.r0..=rect.r1 {
+                        stack.push(
                             (SYMBOL_SHEET, slot, 0),
                             crate::engine::authority::identity::NO_VID,
-                        )
-                    }));
+                        );
+                    }
                     continue;
                 }
-                push_formulas(&mut stack, &visited, sheet, rect);
+                push_formulas(&mut stack, sheet, rect);
             }
             if self.graph.is_dynamic(v) {
                 #[cfg(any(test, feature = "benchmark_internal"))]
@@ -19274,7 +19311,7 @@ where
                 // rdi_dyn: the observed reads are demand precedents.
                 if let Some(reads) = self.graph.authority_host().observed(v) {
                     for &(sheet, r0, c0, r1, c1) in reads {
-                        push_formulas(&mut stack, &visited, sheet, Rect::new(r0, c0, r1, c1));
+                        push_formulas(&mut stack, sheet, Rect::new(r0, c0, r1, c1));
                     }
                 }
                 let (vdeps_map, _) = VirtualDepBuilder::new(self).build(&[v]);
@@ -19289,7 +19326,7 @@ where
                     for &u in deps {
                         vdeps.entry(v).or_default().push(u);
                         if let Some(c) = self.graph.authority_cell_of_vertex(u) {
-                            stack.push((c, crate::engine::authority::identity::NO_VID));
+                            stack.push(c, crate::engine::authority::identity::NO_VID);
                         }
                     }
                 }
@@ -19305,6 +19342,10 @@ where
         {
             let mut probe = self.recalc_reuse_probe.lock().unwrap();
             probe.demand_builds += 1;
+            #[cfg(test)]
+            {
+                probe.demand_stack_peak = probe.demand_stack_peak.max(stack_peak);
+            }
             probe.demand_vertices += probe_vertices;
             probe.demand_clean_formulas += probe_clean_formulas;
             probe.demand_explicit_edges += probe_edges;
@@ -21685,6 +21726,7 @@ where
                             sc0,
                             er0,
                             ec0,
+                            ..
                         } => asheet.range_view(
                             sr0 as usize,
                             sc0 as usize,
