@@ -9485,7 +9485,9 @@ where
         &mut self,
         formula: &crate::engine::ingest_pipeline::IngestedFormula,
         regions: &mut VecDeque<PreparationRegion>,
-        deadline: Option<std::time::Instant>,
+        options: &crate::engine::TargetEvalOptions<'_>,
+        scope: &mut crate::engine::PrepareScope,
+        reasons: &mut Vec<crate::engine::OpaqueReason>,
     ) -> Result<(), ExcelError> {
         if formula.dep_plan.table_refs.is_empty() {
             return Ok(());
@@ -9502,24 +9504,32 @@ where
             let formualizer_parse::parser::RefView::Table { name, specifier } = reference else {
                 continue;
             };
-            self.target_preparation_checkpoint(deadline, 1)?;
-            if let Some(entry) = self.graph.resolve_table_entry(name)
-                && let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
+            self.target_preparation_checkpoint(options.deadline, 1)?;
+            if let Some(entry) = self.graph.resolve_table_entry(name) {
+                if let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
                     sr0,
                     sc0,
                     er0,
                     ec0,
                     ..
                 }) = entry.resolve_specifier_range(specifier, Some(formula.placement))
-            {
-                regions.push_back(PreparationRegion {
-                    sheet: self.graph.sheet_name(entry.sheet_id()).to_string(),
-                    sheet_id: entry.sheet_id(),
-                    start_row: sr0 + 1,
-                    start_col: sc0 + 1,
-                    end_row: er0 + 1,
-                    end_col: ec0 + 1,
-                });
+                {
+                    regions.push_back(PreparationRegion {
+                        sheet: self.graph.sheet_name(entry.sheet_id()).to_string(),
+                        sheet_id: entry.sheet_id(),
+                        start_row: sr0 + 1,
+                        start_col: sc0 + 1,
+                        end_row: er0 + 1,
+                        end_col: ec0 + 1,
+                    });
+                }
+            } else if self.graph.resolve_source_table_entry(name).is_none() {
+                Self::widen_target_preparation(
+                    options.opaque_policy,
+                    scope,
+                    reasons,
+                    crate::engine::OpaqueReason::UnresolvedTable,
+                )?;
             }
         }
         Ok(())
@@ -10529,7 +10539,13 @@ where
                                 )?;
                             }
                         }
-                        self.prepare_staged_table_reads(&ingested, &mut regions, options.deadline)?;
+                        self.prepare_staged_table_reads(
+                            &ingested,
+                            &mut regions,
+                            options,
+                            &mut scope,
+                            &mut reasons,
+                        )?;
                         package.legacy.push((
                             record.row,
                             record.col,
@@ -10752,7 +10768,13 @@ where
                         )?;
                     }
                 }
-                self.prepare_staged_table_reads(&ingested, &mut regions, options.deadline)?;
+                self.prepare_staged_table_reads(
+                    &ingested,
+                    &mut regions,
+                    options,
+                    &mut scope,
+                    &mut reasons,
+                )?;
                 selected_cells.push(
                     formualizer_common::RangeAddress::new(
                         region.sheet.clone(),
