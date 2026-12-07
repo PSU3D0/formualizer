@@ -295,16 +295,28 @@ impl Cover {
         }
     }
 
-    /// Insert `r` and push the parts that were not yet covered (one rect
-    /// per column interval) to `fresh`.
+    /// Insert `r` and add newly covered cells to `fresh`. Extend its last
+    /// rectangle when the next column has the same uncovered row interval.
     pub fn insert_rect_fresh(&mut self, sheet: u16, r: &Rect, fresh: &mut Vec<(u16, Rect)>) {
         let mut miss = Vec::new();
         for c in r.c0..=r.c1 {
             let set = self.cols.entry((sheet, c)).or_default();
             miss.clear();
             set.missing(r.r0, r.r1, &mut miss);
+            if miss.is_empty() {
+                continue;
+            }
             for &(a, b) in &miss {
-                fresh.push((sheet, Rect::new(a, c, b, c)));
+                if let Some((s, last)) = fresh.last_mut()
+                    && *s == sheet
+                    && last.r0 == a
+                    && last.r1 == b
+                    && last.c1.checked_add(1) == Some(c)
+                {
+                    last.c1 = c;
+                } else {
+                    fresh.push((sheet, Rect::new(a, c, b, c)));
+                }
             }
             set.insert(r.r0, r.r1);
         }
@@ -389,6 +401,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fresh_rectangles_coalesce_adjacent_columns_without_filling_holes() {
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::cell(2, 1));
+        let mut fresh = Vec::new();
+        cover.insert_rect_fresh(0, &Rect::new(0, 0, 3, 5), &mut fresh);
+        assert_eq!(fresh.last(), Some(&(0, Rect::new(0, 2, 3, 5))));
+        assert_eq!(fresh.iter().map(|(_, r)| r.area()).sum::<u64>(), 23);
+        assert!(fresh.iter().all(|(_, r)| !r.contains(2, 1)));
+        assert_eq!(cover.cell_count(), 24);
     }
 
     #[test]

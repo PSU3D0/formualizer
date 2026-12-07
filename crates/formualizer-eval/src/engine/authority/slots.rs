@@ -426,6 +426,30 @@ impl SlotStore {
         Ok(())
     }
 
+    /// Fill a freshly reserved store in ascending vertex order. All rows
+    /// for the same page append together, so no search or shift is needed.
+    pub(super) fn fill_sorted(&mut self, inserts: &[(Vid, &[ValueRef])]) {
+        debug_assert_eq!(self.rows, 0);
+        debug_assert!(inserts.windows(2).all(|w| w[0].0 < w[1].0));
+        for group in inserts.chunk_by(|a, b| a.0 >> 6 == b.0 >> 6) {
+            let slot = self.page_for_insert(group[0].0 >> 6);
+            let page = &mut self.pages[slot as usize];
+            for &(id, values) in group {
+                assert!(!values.is_empty() && values.len() <= MAX_ARITY);
+                let bit = (id & 63) as u8;
+                page.meta.push(RowMeta {
+                    bit,
+                    len: values.len() as u8,
+                    start: page.vals.len() as u16,
+                });
+                page.vals.extend_from_slice(values);
+                page.mask |= 1 << bit;
+            }
+        }
+        self.rows = inserts.len();
+        self.staged = Vec::new();
+    }
+
     /// Apply a plan's removals and insertions (the same lists as `plan`).
     /// Allocates nothing: new pages come from `try_reserve`.
     pub fn apply(&mut self, plan: &SlotPlan, removes: &[Vid], inserts: &[(Vid, &[ValueRef])]) {

@@ -317,46 +317,34 @@ impl AuthorityHost {
     ) {
         reads.sort_unstable();
         reads.dedup();
-        let routing_changed = self.observed.get(&reader).is_none_or(|r| r.reads != reads);
-        let route_slots = if routing_changed {
-            if let Some(old) = self.observed.get(&reader)
-                && let Some(routes) = self.observed_routes.as_mut()
-            {
-                routes.remove(&old.reads, &old.route_slots);
+        let mut entry = self.observed.entry(reader);
+        if let std::collections::hash_map::Entry::Occupied(occupied) = &mut entry {
+            let record = occupied.get_mut();
+            if record.reads == reads {
+                if record.value_committed != value_committed {
+                    record.value_committed = value_committed;
+                    self.rev_observed_value += 1;
+                }
+                return;
             }
-            if reads.is_empty() {
-                Vec::new()
-            } else {
-                self.observed_routes
-                    .get_or_insert_with(Default::default)
-                    .insert(reader, &reads)
+            if let Some(routes) = self.observed_routes.as_mut() {
+                routes.remove(&record.reads, &record.route_slots);
             }
-        } else {
-            Vec::new()
-        };
-        if let Some(record) = self.observed.get_mut(&reader) {
-            let changed = record.reads != reads;
-            if changed {
-                record.reads = reads;
-                record.route_slots = route_slots;
-                self.rev_dyn += 1;
-            }
-            if changed || record.value_committed != value_committed {
-                self.rev_observed_value += 1;
-            }
-            record.value_committed = value_committed;
-        } else {
-            self.observed.insert(
-                reader,
-                ObservedReadRecord {
-                    reads,
-                    route_slots,
-                    value_committed,
-                },
-            );
-            self.rev_dyn += 1;
-            self.rev_observed_value += 1;
         }
+        let route_slots = if reads.is_empty() {
+            Vec::new()
+        } else {
+            self.observed_routes
+                .get_or_insert_with(Default::default)
+                .insert(reader, &reads)
+        };
+        entry.insert_entry(ObservedReadRecord {
+            reads,
+            route_slots,
+            value_committed,
+        });
+        self.rev_dyn += 1;
+        self.rev_observed_value += 1;
     }
 
     pub(crate) fn forget_observed(&mut self, reader: VertexId) {

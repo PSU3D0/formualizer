@@ -3,7 +3,7 @@
 //! fallback and levels belong to the enclosing planner. The runtime caller
 //! must supply cancellation/work charging and admit all live caller storage.
 
-use super::arc_emit::{Emission, EmitError, emit_controlled};
+use super::arc_emit::{Emission, EmitError, emit_with_shared_nodes};
 use super::arc_sweep::{Probe, Slice, Sweep, SweepError, sweep_controlled};
 use super::plan_graph::{Components, GraphError, PlanGraph};
 use super::store::AuthorityError;
@@ -77,7 +77,7 @@ fn remaining(limit: Option<u64>, held: u64) -> Result<Option<u64>, AuthorityErro
 
 /// All coexisting stage outputs are charged, not merely the largest helper
 /// peak. Borrowed caller input is excluded from the supplied remaining limit.
-/// Pair/hit witnesses stay live for future affine classification. No result
+/// Sweep hits stay live for future affine classification. No result
 /// (including selfdep/SCCs) escapes on allocation or admission failure.
 /// `arc_limit` covers emission/structural charges; `discovery_limit` separately
 /// bounds query-column discovery before the quadratic hit arrays can be built.
@@ -106,6 +106,24 @@ pub(crate) fn topology_controlled(
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
+    checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Topology, TopologyError> {
+    topology_impl::<true>(
+        slices,
+        probes,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
+}
+
+fn topology_impl<const RECORD_WITNESSES: bool>(
+    slices: &[Slice],
+    probes: &[Probe],
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
     mut checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Topology, TopologyError> {
     let sweep = sweep_controlled(
@@ -116,10 +134,22 @@ pub(crate) fn topology_controlled(
         &mut checkpoint,
     )
     .map_err(TopologyError::Sweep)?;
+    finish::<RECORD_WITNESSES>(slices.len(), 0, sweep, scratch_limit, arc_limit, checkpoint)
+}
+
+fn finish<const RECORD_WITNESSES: bool>(
+    nodes: usize,
+    shared: usize,
+    sweep: Sweep,
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    mut checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Topology, TopologyError> {
     let mut peak = sweep.peak_heap_bytes;
     let mut held = sweep.heap_bytes();
-    let emission = emit_controlled(
-        slices.len(),
+    let emission = emit_with_shared_nodes::<RECORD_WITNESSES>(
+        nodes,
+        shared,
         &sweep.columns,
         &sweep.hits,
         remaining(scratch_limit, held)?,
@@ -150,3 +180,6 @@ pub(crate) fn topology_controlled(
         peak_heap_bytes: peak,
     })
 }
+
+mod shared_ranges;
+pub(crate) use shared_ranges::plan_topology;
