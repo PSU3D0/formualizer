@@ -634,8 +634,11 @@ impl<R: EvaluationContext> Engine<R> {
                 let changed = self.changed_virtual_dep_vertices(&held.candidates, &held.old_vdeps);
                 self.resource_checkpoint(0)?;
                 let mut installed = std::mem::take(&mut self.resumable.as_mut().unwrap().installed);
-                let pending =
-                    self.freshness_finish_interrupted_pass(&completed_cycles, &mut installed);
+                let pending = self.freshness_finish_interrupted_pass(
+                    &completed_cycles,
+                    &mut installed,
+                    &held.candidates,
+                );
                 self.resumable.as_mut().unwrap().installed = installed;
                 let (pending, fr5_replan) = pending?;
                 barrier |= fr5_replan;

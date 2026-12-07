@@ -484,6 +484,7 @@ pub struct NativeXlsxAdapter {
     styles: Styles,
     /// Validated XLDAPR declarations, when the package has an admissible part.
     dynamic: Option<DynamicMetadata>,
+    dynamic_array_anchors: BTreeMap<String, HashSet<(u32, u32)>>,
     options: ReadOptions,
     budget: package::ConsumptionBudget,
     loaded: HashSet<String>,
@@ -502,6 +503,19 @@ pub struct NativeXlsxAdapter {
     external_formulas_ms: f64,
 }
 impl NativeXlsxAdapter {
+    /// Treat the listed one-based sheet coordinates as dynamic array anchors
+    /// when the source declares a single-cell legacy array. Expressions and
+    /// all unlisted array declarations retain their ordinary import behavior.
+    pub fn with_dynamic_array_anchors(mut self, anchors: &[(&str, u32, u32)]) -> Self {
+        for &(sheet, row, col) in anchors {
+            self.dynamic_array_anchors
+                .entry(sheet.to_owned())
+                .or_default()
+                .insert((row, col));
+        }
+        self
+    }
+
     /// Open an XLSX path using an explicitly selected retained backing source.
     pub fn open_path_with_source<P: AsRef<Path>>(
         path: P,
@@ -836,6 +850,7 @@ impl NativeXlsxAdapter {
             strings,
             styles,
             dynamic,
+            dynamic_array_anchors: BTreeMap::new(),
             options,
             budget,
             loaded: HashSet::new(),
@@ -1222,6 +1237,17 @@ impl NativeXlsxAdapter {
             .map(|values| values.finish(bounds))
             .transpose()?;
         let sinks_ms = sinks_timer.elapsed_ms();
+        if let Some(anchors) = self.dynamic_array_anchors.get(&sheet.name) {
+            for array in &mut sink.arrays {
+                if array.row == array.last_row
+                    && array.col == array.last_col
+                    && anchors.contains(&(array.row, array.col))
+                {
+                    array.dynamic = true;
+                    array.offset_selector = 0.0;
+                }
+            }
+        }
         sink.hidden_rows.sort_unstable();
         sink.hidden_rows.dedup();
         Ok(ParsedSheet {

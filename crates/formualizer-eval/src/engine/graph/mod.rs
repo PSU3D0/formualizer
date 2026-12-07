@@ -3805,6 +3805,25 @@ impl DependencyGraph {
             .any(|id| self.is_evaluation_vertex(id))
     }
 
+    /// The dirty set as a bitmap (a copy).
+    pub(crate) fn dirty_snapshot(&self) -> crate::engine::idset::DenseIdSet {
+        let mut set = crate::engine::idset::DenseIdSet::default();
+        set.extend(self.formula_dirty.legacy_iter());
+        set
+    }
+
+    /// Dirty vertices that [`Self::get_evaluation_vertices`] would schedule
+    /// and that are not in `before` (ascending, volatile-only excluded).
+    pub(crate) fn dirty_evaluation_vertices_since(
+        &self,
+        before: &crate::engine::idset::DenseIdSet,
+    ) -> Vec<VertexId> {
+        self.formula_dirty
+            .legacy_iter()
+            .filter(|&id| !before.contains(&id) && self.is_evaluation_vertex(id))
+            .collect()
+    }
+
     /// Clear dirty flags after successful evaluation
     pub fn clear_dirty_flags(&mut self, vertices: &[VertexId]) {
         if !vertices.is_empty() {

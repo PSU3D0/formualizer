@@ -180,6 +180,9 @@ pub(crate) struct Freshness {
     had_spills: bool,
     spill_changed: bool,
     journal_spill_regions: bool,
+    /// The dirty set when the pass began, taken only when a spill existed
+    /// (FR5 below finds the vertices the pass newly dirtied).
+    dirty_at_begin: Option<crate::engine::idset::DenseIdSet>,
     // Changed spill regions in this slice, never the cumulative installed set.
     spill_changes: smallvec::SmallVec<[(u16, Rect); 2]>,
     /// Stale readers dropped over the request (tests, telemetry).
@@ -227,6 +230,10 @@ impl<R: EvaluationContext> Engine<R> {
         f.armed = true;
         f.pass_token = std::sync::Arc::new(());
         f.had_spills = self.graph.has_spill_anchors();
+        // The held-schedule driver settles slices with its own FR5
+        // (`freshness_finish_interrupted_pass`) and never reads it.
+        f.dirty_at_begin =
+            (f.had_spills && self.resumable.is_none()).then(|| self.graph.dirty_snapshot());
     }
 
     pub(super) fn freshness_begin_target_pass(&mut self, schedule: &Schedule) {
@@ -678,6 +685,8 @@ impl<R: EvaluationContext> Engine<R> {
                 self.graph.mark_dirty_many(&missed);
             }
         }
+        let dirty_at_begin = self.freshness.dirty_at_begin.take();
+        let mut newly_dirty = false;
         // A spill can dirty an already committed reader or a previously
         // clean reader missing from the schedule. A later dependent can
         // consume that reader's old result and clear its own dirty flag.
@@ -715,6 +724,21 @@ impl<R: EvaluationContext> Engine<R> {
                     }),
                 );
             }
+            // A reader of a spill child that this pass newly dirtied (it had
+            // no edge to the anchor, so nothing dirtied it before the spill
+            // committed) never ran, while its dependents that were already
+            // dirty ran earlier in the pass against its stale value and
+            // cleared themselves. Propagate from it too so they are
+            // re-dirtied for the replan. Without a snapshot (a first spill
+            // in this pass) everything dirty outside the pass counts as new.
+            let before = dirty_at_begin.unwrap_or_else(|| {
+                let mut set = crate::engine::idset::DenseIdSet::default();
+                set.extend(to_evaluate.iter().copied());
+                set
+            });
+            let newly = self.graph.dirty_evaluation_vertices_since(&before);
+            newly_dirty = !newly.is_empty();
+            redirtied.extend(newly);
             if !redirtied.is_empty() {
                 self.graph.mark_dirty_many(&redirtied);
             }
@@ -728,12 +752,15 @@ impl<R: EvaluationContext> Engine<R> {
         }
         // Stale, unreached and re-dirtied (FR5) vertices are dirty; so is a
         // reader outside this pass whose spill child was just written. A
-        // targeted request only answers for its own candidates.
+        // targeted request answers for its own candidates, and replans once
+        // more after a spill newly dirtied a vertex: a clean target that
+        // reads a spill child is such a vertex, and its next demand walk
+        // finds it dirty (an unrelated one gives an empty walk).
         !changed.is_empty()
             || if whole_workbook {
                 self.graph.has_dirty_evaluation_vertices()
             } else {
-                to_evaluate.iter().any(|&v| self.graph.is_dirty(v))
+                newly_dirty || to_evaluate.iter().any(|&v| self.graph.is_dirty(v))
             }
     }
 
@@ -780,7 +807,9 @@ impl<R: EvaluationContext> Engine<R> {
         &mut self,
         completed_cycles: &[VertexId],
         installed_earlier: &mut crate::engine::idset::DenseIdSet,
+        candidates: &[VertexId],
     ) -> Result<(bool, bool), ExcelError> {
+        debug_assert!(candidates.is_sorted());
         // SCC tasks write through but do not mark their vertices committed.
         // Match full-pass completion for these atomic, completed tasks only.
         self.graph.clear_dirty_flags(completed_cycles);
@@ -810,10 +839,21 @@ impl<R: EvaluationContext> Engine<R> {
             {
                 self.freshness.resumable_fr5_examined += affected.len();
             }
-            let redirtied: Vec<_> = affected
+            // A dirty reader the held walk does not schedule (the spill
+            // newly dirtied it: no edge to the anchor) never runs in it, so
+            // its scheduled descendants, installed or pending, read its old
+            // value. Re-dirty them and reorder when the walk holds any.
+            let (redirtied, unscheduled): (Vec<_>, Vec<_>) = affected
                 .into_iter()
-                .filter(|v| installed_earlier.contains(v) && self.graph.is_dirty(*v))
-                .collect();
+                .filter(|v| {
+                    self.graph.is_dirty(*v)
+                        && (installed_earlier.contains(v) || candidates.binary_search(v).is_err())
+                })
+                .partition(|v| installed_earlier.contains(v));
+            if !unscheduled.is_empty() {
+                let reached = self.graph.mark_dirty_many(&unscheduled);
+                replan |= reached.iter().any(|v| candidates.binary_search(v).is_ok());
+            }
             if !redirtied.is_empty() {
                 self.graph.mark_dirty_many(&redirtied);
                 // A later slice of the old walk could otherwise publish a
