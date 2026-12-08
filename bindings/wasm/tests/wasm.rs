@@ -1,8 +1,8 @@
 #![cfg(target_arch = "wasm32")]
 
 use formualizer_wasm::{
-    FormulaDialect, Parser, Reference, SheetPortSession, Tokenizer, Workbook, parse,
-    recalculate_xlsx_bytes, tokenize,
+    FormulaDialect, Parser, Reference, SheetPortSession, Tokenizer, Workbook,
+    list_builtin_functions, parse, recalculate_xlsx_bytes, tokenize,
 };
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use std::io::{Cursor, Read, Write};
@@ -1132,6 +1132,61 @@ fn test_unregister_function_behavior() {
         .unwrap();
     let value = wb.evaluate_cell("Sheet1".to_string(), 1, 1).unwrap();
     assert!(value.as_string().unwrap().contains("#NAME?"));
+}
+
+#[wasm_bindgen_test]
+fn test_list_builtin_functions_matches_the_rust_catalog() {
+    let list: js_sys::Array = list_builtin_functions().unwrap().dyn_into().unwrap();
+    let rust = formualizer::eval::builtins::catalog();
+    assert_eq!(list.length() as usize, rust.len());
+    assert_eq!(list.length(), 434);
+
+    let entries = list
+        .iter()
+        .map(|entry| entry.dyn_into::<Object>().unwrap())
+        .collect::<Vec<_>>();
+    for (entry, info) in entries.iter().zip(rust) {
+        assert_eq!(js_get_string(entry, "name"), info.name);
+        assert_eq!(js_get_f64(entry, "minArgs"), info.min_args as f64);
+        let args: js_sys::Array = js_get(entry, "args").dyn_into().unwrap();
+        assert_eq!(args.length() as usize, info.args.len(), "{}", info.name);
+    }
+
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|entry| js_get_string(entry, "name") == name)
+            .unwrap()
+    };
+
+    let stdev = find("STDEV.S");
+    let aliases: js_sys::Array = js_get(stdev, "aliases").dyn_into().unwrap();
+    assert_eq!(aliases.get(0).as_string().as_deref(), Some("STDEV"));
+    assert_eq!(js_get_string(stdev, "docsPath"), "stats/stdev-s");
+    assert!(!js_get_string(stdev, "description").is_empty());
+    assert!(js_get(stdev, "maxArgs").is_null());
+
+    let sumifs = find("SUMIFS");
+    let repeat: Object = js_get(sumifs, "repeat").dyn_into().unwrap();
+    assert_eq!(js_get_f64(&repeat, "start"), 3.0);
+    assert_eq!(js_get_f64(&repeat, "len"), 2.0);
+    let args: js_sys::Array = js_get(sumifs, "args").dyn_into().unwrap();
+    let first: Object = args.get(0).dyn_into().unwrap();
+    assert_eq!(js_get_string(&first, "name"), "sum_range");
+    assert!(js_get_bool(&first, "required"));
+    assert_eq!(
+        js_sys::Object::keys(&first)
+            .join(",")
+            .as_string()
+            .as_deref(),
+        Some("name,required")
+    );
+
+    let if_fn = find("IF");
+    assert_eq!(js_get_f64(if_fn, "maxArgs"), 3.0);
+    assert!(js_get(if_fn, "repeat").is_null());
+    assert!(!js_get_bool(if_fn, "volatile"));
+    assert!(js_get_bool(find("NOW"), "volatile"));
 }
 
 #[wasm_bindgen_test]

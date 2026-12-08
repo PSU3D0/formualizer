@@ -305,6 +305,23 @@ export async function parse(
   });
 }
 
+/** The documented signature of one builtin function; see {@link listBuiltinFunctions}. */
+export type BuiltinFunctionInfo = wasm.BuiltinFunctionInfo;
+/** One argument slot of a {@link BuiltinFunctionInfo}. */
+export type BuiltinArgInfo = wasm.BuiltinArgInfo;
+/** The repeating slots of a {@link BuiltinFunctionInfo}. */
+export type BuiltinArgRepeat = wasm.BuiltinArgRepeat;
+
+/**
+ * The documented signature of every builtin function, sorted by name: aliases,
+ * a one-line description, argument names and the arity a call accepts.
+ * Synchronous and needs no workbook. Custom functions are listed by
+ * `Workbook.listFunctions`.
+ */
+export function listBuiltinFunctions(): BuiltinFunctionInfo[] {
+  return wasm.listBuiltinFunctions();
+}
+
 export type CellScalar = null | undefined | boolean | number | bigint | string | Date | CellErrorInput | TraceErrorValue;
 export type CellArray = CellScalar[] | CellScalar[][];
 export type CellValue = CellScalar | CellArray;
