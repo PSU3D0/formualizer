@@ -2000,6 +2000,13 @@ fn row_visibility_contract(
 #[derive(Debug)]
 pub struct SubtotalFn;
 
+/// Aggregates references with the operation a function number selects, skipping nested subtotals.
+///
+/// # Remarks
+/// - Function numbers 1–11 select AVERAGE, COUNT, COUNTA, MAX, MIN, PRODUCT, STDEV.S, STDEV.P, SUM, VAR.S and VAR.P.
+/// - Rows hidden by a filter are always skipped; 101–111 select the same operations and also skip manually hidden rows.
+/// - Referenced cells that hold SUBTOTAL or AGGREGATE results are skipped, so nested totals are not counted twice.
+///
 /// [formualizer-docgen:schema:start]
 /// Name: SUBTOTAL
 /// Type: SubtotalFn

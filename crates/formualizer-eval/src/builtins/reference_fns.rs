@@ -182,6 +182,7 @@ fn resolve_reference_bounds<'b>(
     }
 }
 
+/// Returns the number of areas in a reference, counting each part of a union separately.
 #[derive(Debug)]
 struct AreasFn;
 

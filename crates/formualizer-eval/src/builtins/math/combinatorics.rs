@@ -260,12 +260,12 @@ impl Function for GcdFn {
 #[derive(Debug)]
 pub struct LcmFn;
 
-/// Excel returns #NUM! when the least common multiple reaches 2^53.
 /// Returns the least common multiple of integers supplied as values or ranges.
 ///
 /// `LCM` truncates fractional arguments toward zero and combines values iteratively.
 ///
 /// # Remarks
+/// - Excel returns #NUM! when the least common multiple reaches 2^53.
 /// - Inputs must be non-negative and within the supported Excel-compatible range.
 /// - If any input is `0`, the resulting least common multiple is `0`.
 /// - Any argument error propagates immediately.
