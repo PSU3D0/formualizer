@@ -23,6 +23,8 @@ pkg-fmt = "zip"
 
 [features]
 default = ["signals", "system-clock"]
+# Use mimalloc as the global allocator (ignored on musl, which uses jemalloc).
+mimalloc = ["dep:mimalloc"]
 system-clock = ["formualizer-workbook/system-clock"]
 # Bindings disable defaults and supply their own cancellation token.
 signals = ["dep:ctrlc"]
@@ -36,6 +38,7 @@ clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 ctrlc = { version = "3.5.2", optional = true }
+mimalloc = { version = "0.1.48", optional = true }
 
 # musl's allocator makes the parallel evaluator orders of magnitude slower
 # (a 9k SUMPRODUCT workbook: >90 s vs ~7.6 s with jemalloc, matching glibc).

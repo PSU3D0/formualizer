@@ -57,3 +57,16 @@ Formula results such as `#DIV/0!` are calculations, not command failures. Extern
 ## License
 
 MIT OR Apache-2.0.
+
+## Optional mimalloc allocator
+
+The `mimalloc` feature links [mimalloc](https://github.com/microsoft/mimalloc) as the
+global allocator. It is off by default, and on musl targets the existing jemalloc
+setting applies instead.
+
+```sh
+cargo install formualizer-cli --features mimalloc
+```
+
+On the models measured it shortened `recalc` by roughly 5-20% on macOS and glibc Linux,
+at the cost of a higher peak resident size on small workbooks.
