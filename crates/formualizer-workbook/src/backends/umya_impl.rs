@@ -1572,9 +1572,14 @@ where
             if engine.has_staged_formulas() {
                 engine.build_graph_all().map_err(IoError::Engine)?;
             }
-            for (sheet, array) in array_declarations {
-                array.declare(engine, &sheet).map_err(IoError::Engine)?;
-            }
+            engine
+                .with_declaration_window(|engine| {
+                    for (sheet, array) in array_declarations {
+                        array.declare(engine, &sheet)?;
+                    }
+                    Ok(())
+                })
+                .map_err(IoError::Engine)?;
         }
 
         let t_finalize = Instant::now();
