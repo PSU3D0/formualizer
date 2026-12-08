@@ -806,6 +806,22 @@ impl VertexStore {
         }
     }
 
+    /// Clear the dirty bit of a deleted (tombstoned) vertex without setting
+    /// `dirty_cleared`: no live formula became clean.
+    ///
+    /// Callers MUST invoke this only when tombstoning a vertex; calling it on a
+    /// live formula would hide a clean formula from `dirty_ever_cleared()`.
+    pub(crate) fn clear_dirty_deleted(&self, id: VertexId) {
+        if id.0 < FIRST_NORMAL_VERTEX {
+            return;
+        }
+        let idx = (id.0 - FIRST_NORMAL_VERTEX) as usize;
+        if idx >= self.flags.len() {
+            return;
+        }
+        self.flags[idx].fetch_and(!0x01, Ordering::Release);
+    }
+
     #[inline]
     pub fn set_volatile(&self, id: VertexId, volatile: bool) {
         if id.0 < FIRST_NORMAL_VERTEX {

@@ -736,7 +736,7 @@ impl DependencyGraph {
     }
 
     pub(crate) fn clear_formula_vertex_dirty(&mut self, vertex_id: VertexId) {
-        self.store.set_dirty(vertex_id, false);
+        self.store.clear_dirty_deleted(vertex_id);
         self.formula_dirty.legacy_remove(&vertex_id);
         self.row_visibility_scan_armed = true;
     }
@@ -3639,6 +3639,10 @@ impl DependencyGraph {
     /// `begin_deferred_dirty`). Evaluation must never start in this state.
     pub fn deferred_dirty_active(&self) -> bool {
         self.deferred_dirty_depth > 0
+    }
+
+    pub(crate) fn dirty_ever_cleared(&self) -> bool {
+        self.store.dirty_ever_cleared()
     }
 
     /// Get all vertices that need evaluation

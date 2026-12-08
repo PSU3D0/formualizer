@@ -17,6 +17,7 @@ mod cycle_detection;
 mod database_blank_semantics;
 mod database_criteria_excel;
 mod date_arithmetic_negative_serial;
+mod declaration_window;
 mod default_sheet_resolution;
 mod deferred_dirty;
 mod demand_driven;
