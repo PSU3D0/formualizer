@@ -3,6 +3,9 @@ pub use formualizer::ASTNode
 pub use formualizer::ASTNodeType
 pub use formualizer::AreaLocation
 pub use formualizer::BoundPort
+pub use formualizer::BuiltinArgInfo
+pub use formualizer::BuiltinArgRepeat
+pub use formualizer::BuiltinFunctionInfo
 pub use formualizer::CellAddress
 pub use formualizer::CellSnapshot
 pub use formualizer::CellSnapshotReport
@@ -88,6 +91,7 @@ pub use formualizer::XlsxPassReport
 pub use formualizer::XlsxRecalculateLimits
 pub use formualizer::XlsxRecalculateOptions
 pub use formualizer::XlsxRecalculateResult
+pub use formualizer::builtin_catalog
 pub use formualizer::canonical_formula
 pub use formualizer::common
 pub use formualizer::eval
