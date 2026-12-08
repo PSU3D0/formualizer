@@ -91,3 +91,8 @@ pub use formualizer_eval::engine::inspect::{
 
 #[cfg(feature = "eval")]
 pub use formualizer_eval::engine::eval::EvalPlan;
+
+#[cfg(feature = "eval")]
+pub use formualizer_eval::builtins::{
+    BuiltinArgInfo, BuiltinArgRepeat, BuiltinFunctionInfo, catalog as builtin_catalog,
+};

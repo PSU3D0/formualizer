@@ -22,6 +22,8 @@ struct Signature<'a> {
     min: usize,
     max: Option<usize>,
     step: usize,
+    /// First slot and slot count of the group a `...` repeats.
+    repeat: Option<(usize, usize)>,
 }
 
 impl Signature<'_> {
@@ -46,15 +48,44 @@ fn signatures() -> Result<BTreeMap<&'static str, Signature<'static>>> {
         let mut depth = 0;
         let mut matched_bytes = 0;
         let mut slots = Vec::new();
-        for item in token.find_iter(syntax) {
+        // Each open bracket or parenthesis records the slot it starts at. A
+        // `...` repeats the group that ends just before it, or, as the last
+        // item inside brackets, every slot of those brackets.
+        let mut open_groups = Vec::new();
+        let mut last_unit = None;
+        let mut repeat = None;
+        let tokens = token.find_iter(syntax).collect::<Vec<_>>();
+        for (index, item) in tokens.iter().enumerate() {
             matched_bytes += item.len();
             match item.as_str() {
-                "[" => depth += 1,
-                "]" => {
-                    ensure!(depth > 0, "unmatched bracket in {names}");
-                    depth -= 1;
+                "[" | "(" => {
+                    if item.as_str() == "[" {
+                        depth += 1;
+                    }
+                    open_groups.push(slots.len());
                 }
-                "(" | ")" | "," | "..." => (),
+                "]" | ")" => {
+                    if item.as_str() == "]" {
+                        ensure!(depth > 0, "unmatched bracket in {names}");
+                        depth -= 1;
+                    }
+                    let start = open_groups
+                        .pop()
+                        .with_context(|| format!("unmatched group in {names}"))?;
+                    last_unit = Some((start, slots.len() - start));
+                }
+                "..." => {
+                    ensure!(repeat.is_none(), "more than one ... in {names}");
+                    let unit = if tokens.get(index + 1).map(|next| next.as_str()) == Some("]") {
+                        open_groups
+                            .last()
+                            .map(|&start| (start, slots.len() - start))
+                    } else {
+                        last_unit
+                    };
+                    repeat = Some(unit.with_context(|| format!("nothing to repeat in {names}"))?);
+                }
+                "," => (),
                 name => {
                     ensure!(
                         !name
@@ -66,12 +97,14 @@ fn signatures() -> Result<BTreeMap<&'static str, Signature<'static>>> {
                         !slots.iter().any(|(slot, _)| *slot == name),
                         "duplicate slot in {names}: {name}"
                     );
+                    last_unit = Some((slots.len(), 1));
                     slots.push((name, depth == 0));
                 }
             }
         }
         ensure!(
             depth == 0
+                && open_groups.is_empty()
                 && matched_bytes == syntax.bytes().filter(|b| !b.is_ascii_whitespace()).count(),
             "invalid signature for {names}: {syntax}"
         );
@@ -91,7 +124,8 @@ fn signatures() -> Result<BTreeMap<&'static str, Signature<'static>>> {
                             slots: slots.clone(),
                             min,
                             max,
-                            step
+                            step,
+                            repeat,
                         }
                     )
                     .is_none(),
@@ -156,6 +190,7 @@ fn set_signature(entry: &mut FunctionRefEntry, signature: &Signature<'_>) -> Res
     }
     entry.min_args = Some(signature.min);
     entry.max_args = signature.max;
+    entry.repeat = signature.repeat;
     entry.variadic = Some(signature.max.is_none());
     entry.signature = Some(if matches!(name.as_str(), "TRUE" | "FALSE") {
         format!("={name}")
@@ -838,6 +873,30 @@ pub(super) fn same_displayed_page(current: &str, updated: &str) -> bool {
                 }
             }
             _ => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signatures;
+
+    #[test]
+    fn repeat_is_the_group_before_the_ellipsis() {
+        let signatures = signatures().unwrap();
+        for (name, repeat) in [
+            ("IF", None),
+            ("SUM", Some((1, 1))),
+            ("LAMBDA", Some((0, 1))),
+            ("MAP", Some((1, 1))),
+            ("IFS", Some((2, 2))),
+            ("LET", Some((2, 2))),
+            ("SWITCH", Some((3, 2))),
+            ("SORTBY", Some((3, 2))),
+            ("SUMIFS", Some((3, 2))),
+            ("TEXTJOIN", Some((3, 1))),
+        ] {
+            assert_eq!(signatures[name].repeat, repeat, "{name}");
         }
     }
 }

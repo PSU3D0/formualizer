@@ -13,6 +13,7 @@ use std::process::Command as ProcessCommand;
 use syn::visit::Visit;
 use syn::{Expr, ExprCall, ImplItem, Item, ItemImpl, ItemStruct, Lit, Meta, Type};
 
+mod catalog;
 mod content_dates;
 mod ref_examples;
 
@@ -163,6 +164,7 @@ struct RuntimeFunctionMeta {
     signature: String,
     args: Vec<RuntimeArgMeta>,
     caps: Vec<String>,
+    aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,9 @@ struct FunctionRefEntry {
     arg_schema: Option<String>,
     args: Vec<RuntimeArgMeta>,
     caps: Vec<String>,
+    aliases: Vec<String>,
+    /// First slot and slot count of the repeating group, from the signature.
+    repeat: Option<(usize, usize)>,
     implementation_return_type: Option<&'static str>,
     short_summary: String,
     overview: String,
@@ -704,6 +709,7 @@ fn run_docs_ref(args: DocsRefArgs) -> Result<()> {
         &inventory,
         &runtime_meta,
         Path::new("docs-site/src/generated/functions-meta.json"),
+        Some(Path::new(catalog::CATALOG_PATH)),
         &engine.standing_line(),
         &compatibility.unavailable_functions,
     )?;
@@ -724,6 +730,7 @@ fn run_docs_ref_with_inventory(
     inventory: &BuiltinInventory,
     runtime_meta: &BTreeMap<String, RuntimeFunctionMeta>,
     metadata_path: &Path,
+    catalog_path: Option<&Path>,
     standing_line: &str,
     unavailable_functions: &BTreeSet<String>,
 ) -> Result<()> {
@@ -875,6 +882,18 @@ fn run_docs_ref_with_inventory(
         &mut changed_files,
     )?;
 
+    if let Some(catalog_path) = catalog_path
+        && !explicitly_filtered
+    {
+        apply_or_check_file(
+            catalog_path,
+            &catalog::render(&all_entries)?,
+            args.apply,
+            &mut stale_files,
+            &mut changed_files,
+        )?;
+    }
+
     stale_files.sort();
     stale_files.dedup();
 
@@ -977,6 +996,8 @@ fn collect_function_ref_entries(
             caps: runtime
                 .map(|meta| meta.caps.clone())
                 .unwrap_or_else(|| impl_info.caps.clone()),
+            aliases: runtime.map(|meta| meta.aliases.clone()).unwrap_or_default(),
+            repeat: None,
             short_summary: parsed_doc.short_summary,
             overview: parsed_doc.overview,
             remarks: parsed_doc.remarks,
@@ -2718,6 +2739,11 @@ fn collect_runtime_function_meta() -> Result<BTreeMap<String, RuntimeFunctionMet
                 signature,
                 args,
                 caps,
+                aliases: function
+                    .aliases()
+                    .iter()
+                    .map(|alias| alias.to_uppercase())
+                    .collect(),
             },
         );
     }
@@ -3358,6 +3384,7 @@ fn register() { register_builtin(Arc::new(RefFn)); }
             &inventory,
             &BTreeMap::new(),
             &metadata_path,
+            None,
             "Example results from Formualizer.",
             &Default::default(),
         )
@@ -3374,6 +3401,7 @@ fn register() { register_builtin(Arc::new(RefFn)); }
             &inventory,
             &BTreeMap::new(),
             &metadata_path,
+            None,
             "Example results from Formualizer.",
             &Default::default(),
         )
