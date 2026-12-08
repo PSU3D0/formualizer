@@ -12,8 +12,10 @@ use formualizer_common::{
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use std::sync::Arc;
 #[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone)]
@@ -708,6 +710,10 @@ pub struct DependencyGraph {
     // handled deleted references, in case they are reintroduced.
     pub tombstone_registry: TombstoneRegistry,
 
+    /// The skip of the declaration window open on this graph, shared with that
+    /// window, which turns it off when its call ends, wherever this graph is then.
+    declaration_window: Option<Arc<AtomicBool>>,
+
     #[cfg(test)]
     instr: std::sync::Mutex<GraphInstrumentation>,
     #[cfg(test)]
@@ -1260,6 +1266,15 @@ impl DependencyGraph {
         }
         self.first_load_assume_new = enabled;
         if leaving {
+            #[cfg(test)]
+            if !self.store.dirty_ever_cleared() {
+                for v in self.vertex_formulas.keys() {
+                    debug_assert!(
+                        self.store.is_deleted(v) || self.store.is_dirty(v),
+                        "load closure skip requires every formula dirty; {v:?} is clean"
+                    );
+                }
+            }
             self.authority_sync();
         }
     }
@@ -2039,6 +2054,7 @@ impl DependencyGraph {
             first_load_assume_new: false,
             ensure_touched_sheets: FxHashSet::default(),
             tombstone_registry: TombstoneRegistry::default(),
+            declaration_window: None,
             #[cfg(test)]
             instr: std::sync::Mutex::new(GraphInstrumentation::default()),
             #[cfg(test)]
@@ -3643,6 +3659,69 @@ impl DependencyGraph {
 
     pub(crate) fn dirty_ever_cleared(&self) -> bool {
         self.store.dirty_ever_cleared()
+    }
+
+    /// Walks may be skipped: an open window, on a graph that never cleared a flag.
+    #[inline]
+    pub(crate) fn declaration_window_skips_closures(&self) -> bool {
+        self.declaration_window
+            .as_ref()
+            .is_some_and(|on| on.load(Ordering::Relaxed))
+            && !self.store.dirty_ever_cleared()
+    }
+
+    /// Install a fresh token that is on, replacing any token left off, and return
+    /// a shared handle to it.
+    pub(crate) fn open_declaration_window(&mut self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(true));
+        self.declaration_window = Some(Arc::clone(&token));
+        token
+    }
+
+    /// Whether this graph holds a declaration-window token that is currently on.
+    #[inline]
+    pub(crate) fn declaration_window_open(&self) -> bool {
+        self.declaration_window
+            .as_ref()
+            .is_some_and(|on| on.load(Ordering::Relaxed))
+    }
+
+    /// Whether this graph currently holds `token`.
+    pub(crate) fn holds_declaration_window(&self, token: &Arc<AtomicBool>) -> bool {
+        self.declaration_window
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, token))
+    }
+
+    /// Take the declaration-window token out and, in debug builds when no dirty
+    /// flag was ever cleared, assert that every live formula vertex is dirty and
+    /// present in `formula_dirty`.
+    pub(crate) fn close_declaration_window(&mut self) {
+        self.declaration_window = None;
+        #[cfg(debug_assertions)]
+        if !self.store.dirty_ever_cleared() {
+            let mut not_dirty = 0usize;
+            let mut not_in_formula_dirty = 0usize;
+            for v in self.vertex_formulas.keys() {
+                if self.store.is_deleted(v) {
+                    continue;
+                }
+                if !self.store.is_dirty(v) {
+                    not_dirty += 1;
+                }
+                if !self.formula_dirty.legacy_contains(&v) {
+                    not_in_formula_dirty += 1;
+                }
+            }
+            debug_assert_eq!(
+                not_dirty, 0,
+                "declaration window close requires every live formula dirty; {not_dirty} clean"
+            );
+            debug_assert_eq!(
+                not_in_formula_dirty, 0,
+                "declaration window close requires every live formula in formula_dirty; {not_in_formula_dirty} missing"
+            );
+        }
     }
 
     /// Get all vertices that need evaluation
