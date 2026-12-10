@@ -1527,6 +1527,44 @@ fn stack_and_choose_copies_stop_at_the_array_text_budget() {
     }
 }
 
+/// FILTER copies every cell across `array_cols` into dense rows (and expands
+/// a wide corner tail across `bottom_tail`), so it must charge those copies
+/// against `materialized_array_text_bytes` while keeping compact vertical tails
+/// charged once.
+#[test]
+fn filter_dense_text_copies_stop_at_the_array_text_budget() {
+    const BUDGET: u64 = 1 << 20;
+    // Active row with a wide right tail (16,384 cols x 1,000 bytes = 16.38 MB)
+    // and multi-row range with a wide corner tail both exceed a 1 MiB budget.
+    for (formula, expected_default) in [
+        ("=SUM(LEN(FILTER(2:2&REPT(\"x\",1000),TRUE)))", 16_384_000.0),
+        ("=SUM(LEN(FILTER(2:5&REPT(\"x\",1000),TRUE)))", 65_536_000.0),
+    ] {
+        assert!(
+            is_error(
+                &eval_with_text_budget(Some(BUDGET), 1, formula),
+                ExcelErrorKind::Num
+            ),
+            "{formula}"
+        );
+        assert_eq!(
+            eval_with_text_budget(None, 1, formula),
+            LiteralValue::Number(expected_default),
+            "{formula} under the default budget"
+        );
+    }
+    // A compact single-column vertical tail stays compact under FILTER and is
+    // not charged per tail row when consumed without a dense copy.
+    assert_eq!(
+        eval_with_text_budget(
+            Some(BUDGET),
+            10,
+            "=SUM(LEN(FILTER(B:B&REPT(\"x\",100),TRUE)))"
+        ),
+        LiteralValue::Number(104_857_611.0)
+    );
+}
+
 #[test]
 fn textsplit_searches_each_delimiter_about_once_whatever_their_order() {
     // Draft 40: a delimiter that is not in the text was searched for to the
