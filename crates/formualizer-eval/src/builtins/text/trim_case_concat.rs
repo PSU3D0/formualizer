@@ -1,4 +1,4 @@
-use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
+use super::{super::utils::ARG_ANY_ONE, scalar_text_value, value_text};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, ResolvedArgument};
@@ -53,7 +53,7 @@ fn literal_to_text(v: &LiteralValue) -> Result<String, ExcelError> {
         LiteralValue::Int(i) => i.to_string(),
         LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
         LiteralValue::Error(e) => return Err(e.clone()),
-        other => other.to_string(),
+        other => value_text(other),
     })
 }
 
@@ -561,6 +561,72 @@ impl Function for ConcatenateFn {
     }
 }
 
+/// TEXTJOIN's delimiters. A range or an array of several values supplies
+/// one delimiter per join, used in turn and then repeated. An error among
+/// them is the result.
+enum JoinDelimiters<'b> {
+    One(String),
+    Values(Vec<LiteralValue>),
+    View(crate::engine::range_view::RangeView<'b>),
+}
+
+impl<'b> JoinDelimiters<'b> {
+    fn read(arg: &ArgumentHandle<'_, 'b>) -> Result<Self, ExcelError> {
+        Ok(match arg.value_for_text()? {
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+                let values: Vec<LiteralValue> = rows.into_iter().flatten().collect();
+                match values.len() {
+                    0 => Self::One(String::new()),
+                    1 => Self::One(literal_to_text(&values[0])?),
+                    _ => {
+                        if let Some(LiteralValue::Error(error)) = values
+                            .iter()
+                            .find(|value| matches!(value, LiteralValue::Error(_)))
+                        {
+                            return Err(error.clone());
+                        }
+                        Self::Values(values)
+                    }
+                }
+            }
+            CalcValue::Range(view) => match view.dims() {
+                (rows, cols) if rows * cols > 1 => {
+                    view.for_each_cell(&mut |cell| match cell {
+                        LiteralValue::Error(error) => Err(error.clone()),
+                        _ => Ok(()),
+                    })?;
+                    Self::View(view)
+                }
+                (rows, cols) if rows * cols == 1 => {
+                    Self::One(literal_to_text(&view.get_cell(0, 0))?)
+                }
+                _ => Self::One(String::new()),
+            },
+            CalcValue::Scalar(value) | CalcValue::AnnotatedScalar(value, _) => {
+                Self::One(literal_to_text(&value)?)
+            }
+            CalcValue::Callable(_) => {
+                return Err(ExcelError::new(ExcelErrorKind::Calc)
+                    .with_message("LAMBDA value must be invoked"));
+            }
+        })
+    }
+
+    /// The delimiter for the `index`-th join (from 0).
+    fn nth(&self, index: usize) -> Result<std::borrow::Cow<'_, str>, ExcelError> {
+        Ok(match self {
+            Self::One(delimiter) => delimiter.as_str().into(),
+            Self::Values(values) => literal_to_text(&values[index % values.len()])?.into(),
+            Self::View(view) => {
+                let (rows, cols) = view.dims();
+                let index = index % (rows * cols);
+                literal_to_text(&view.get_cell(index / cols, index % cols))?.into()
+            }
+        })
+    }
+}
+
 // TEXTJOIN(delimiter, ignore_empty, text1, [text2, ...])
 #[derive(Debug)]
 pub struct TextJoinFn;
@@ -573,6 +639,7 @@ pub struct TextJoinFn;
 /// - `ignore_empty=FALSE` includes empty items, which can produce adjacent delimiters.
 /// - Text ranges and arrays are flattened in row-major order.
 /// - Delimiter and values are coerced to text.
+/// - A delimiter range or array supplies one delimiter per join, used in turn and then repeated.
 /// - Any error in inputs propagates immediately.
 /// - Results longer than 32,767 characters return `#VALUE!`.
 ///
@@ -635,7 +702,14 @@ impl Function for TextJoinFn {
         }
 
         // Get delimiter
-        let delimiter = to_text(&args[0])?;
+        let delimiters = JoinDelimiters::read(&args[0])?;
+        let mut delimiters_used = 0usize;
+        let mut append_delimiter =
+            |out: &mut String, out_chars: &mut usize| -> Result<(), ExcelError> {
+                let delimiter = delimiters.nth(delimiters_used)?;
+                delimiters_used += 1;
+                append_with_limit(out, out_chars, &delimiter)
+            };
 
         // Get ignore_empty flag (Excel defaults an omitted 2nd argument `,,` to TRUE,
         // whereas an explicit reference to a blank cell evaluates to Empty -> FALSE).
@@ -669,7 +743,7 @@ impl Function for TextJoinFn {
                     LiteralValue::Empty => {
                         if !ignore_empty {
                             if has_item {
-                                append_with_limit(&mut out, &mut out_chars, &delimiter)?;
+                                append_delimiter(&mut out, &mut out_chars)?;
                             }
                             has_item = true;
                         }
@@ -686,11 +760,11 @@ impl Function for TextJoinFn {
                             }
                             LiteralValue::Int(i) => i.to_string(),
                             LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
-                            _ => value.to_string(),
+                            _ => value_text(value),
                         };
                         if !ignore_empty || !s.is_empty() {
                             if has_item {
-                                append_with_limit(&mut out, &mut out_chars, &delimiter)?;
+                                append_delimiter(&mut out, &mut out_chars)?;
                             }
                             append_with_limit(&mut out, &mut out_chars, &s)?;
                             has_item = true;

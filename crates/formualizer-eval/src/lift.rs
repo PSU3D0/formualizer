@@ -231,6 +231,26 @@ fn tailed_active_dims(
     Some((active_rows, active_cols))
 }
 
+fn liftable(schema: &[ArgSchema], idx: usize) -> bool {
+    spec_for(schema, idx).is_some_and(|spec| {
+        matches!(spec.shape, ShapeKind::Scalar)
+            && !spec.by_ref
+            && !matches!(spec.coercion, CoercionPolicy::Criteria)
+    })
+}
+
+/// Whether a scalar parameter of `schema` holds more than one cell, so that
+/// [`lift_scalar_arguments`] may lift the call. Lets a function prepare its
+/// other arguments once before the call is lifted.
+pub(crate) fn has_multi_cell_scalar_argument(
+    args: &[ArgumentHandle<'_, '_>],
+    schema: &[ArgSchema],
+) -> bool {
+    args.iter().enumerate().any(|(idx, arg)| {
+        liftable(schema, idx) && arg.value().is_ok_and(|value| multi_cell(&value))
+    })
+}
+
 /// Evaluate `function` once per element when a scalar parameter holds more
 /// than one cell; `None` when no argument needs lifting.
 pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
@@ -243,12 +263,7 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
     let mut operands: Vec<Option<Operand<'b>>> = Vec::with_capacity(args.len());
     let mut any = false;
     for (idx, arg) in args.iter().enumerate() {
-        let liftable = spec_for(schema, idx).is_some_and(|spec| {
-            matches!(spec.shape, ShapeKind::Scalar)
-                && !spec.by_ref
-                && !matches!(spec.coercion, CoercionPolicy::Criteria)
-        });
-        if !liftable {
+        if !liftable(schema, idx) {
             operands.push(None);
             continue;
         }

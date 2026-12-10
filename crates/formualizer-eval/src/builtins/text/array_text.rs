@@ -6,7 +6,7 @@
 
 use super::{
     super::utils::{WorkPoll, collapse_if_scalar},
-    scalar_text_value,
+    delimiter_texts, delimiters_value, first_element, scalar_text_value, value_text,
 };
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
@@ -16,68 +16,14 @@ use formualizer_macros::func_caps;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
+        CalcValue::Scalar(LiteralValue::Array(rows))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => first_element(rows),
         CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
         CalcValue::Range(rv) => rv.get_cell(0, 0),
         CalcValue::Callable(_) => LiteralValue::Error(
             ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
         ),
     })
-}
-
-/// Coerce a LiteralValue to text
-fn coerce_text(v: &LiteralValue) -> String {
-    match v {
-        LiteralValue::Text(s) => s.clone(),
-        LiteralValue::Empty => String::new(),
-        LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
-        other => other.to_string(),
-    }
-}
-
-/// Get delimiters from an argument (can be single value or array)
-fn get_delimiters(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<String>, ExcelError> {
-    let cv = arg.value_for_text()?;
-    match cv {
-        CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => match v {
-            LiteralValue::Error(e) => Err(e),
-            LiteralValue::Array(arr) => {
-                let mut delims = Vec::new();
-                for row in arr {
-                    for cell in row {
-                        let s = coerce_text(&cell);
-                        if !s.is_empty() {
-                            delims.push(s);
-                        }
-                    }
-                }
-                Ok(delims)
-            }
-            other => {
-                let s = coerce_text(&other);
-                if s.is_empty() {
-                    Ok(vec![])
-                } else {
-                    Ok(vec![s])
-                }
-            }
-        },
-        CalcValue::Range(rv) => {
-            let mut delims = Vec::new();
-            rv.for_each_cell(&mut |cell| {
-                let s = coerce_text(cell);
-                if !s.is_empty() {
-                    delims.push(s);
-                }
-                Ok(())
-            })?;
-            Ok(delims)
-        }
-        CalcValue::Callable(_) => {
-            Err(ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"))
-        }
-    }
 }
 
 // ============================================================================
@@ -313,6 +259,22 @@ fn find_from(
     Ok(None)
 }
 
+/// TEXTSPLIT's parameters with the delimiter arguments marked as taking
+/// arrays: a call is lifted over its other arguments only.
+static TEXTSPLIT_LIFT: std::sync::LazyLock<Vec<ArgSchema>> = std::sync::LazyLock::new(|| {
+    let mut schema = arg_textsplit();
+    schema[1].shape = ShapeKind::Range;
+    schema[2].shape = ShapeKind::Range;
+    schema
+});
+
+fn row_delimiters(args: &[ArgumentHandle<'_, '_>]) -> Result<Vec<String>, ExcelError> {
+    match args.get(2) {
+        Some(arg) => delimiter_texts(arg),
+        None => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug)]
 pub struct TextSplitFn;
 /// Splits text into a dynamic 2D array by column and optional row delimiters.
@@ -324,6 +286,8 @@ pub struct TextSplitFn;
 /// - `match_mode=0` is case-sensitive, `match_mode=1` is case-insensitive.
 /// - `ignore_empty=TRUE` drops empty segments created by adjacent delimiters.
 /// - Rows are padded to equal width using `pad_with` (default `#N/A`).
+/// - A range or array of texts splits each element on its own and returns the first value of
+///   each split, as Excel does (it cannot return an array of arrays).
 ///
 /// # Examples
 ///
@@ -380,27 +344,42 @@ impl Function for TextSplitFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
+        // A text argument of several cells splits each cell on its own; each
+        // element contributes the first value of its split.
+        if crate::lift::has_multi_cell_scalar_argument(args, &TEXTSPLIT_LIFT)
+            && let (Ok(columns), Ok(rows)) = (delimiter_texts(&args[1]), row_delimiters(args))
+        {
+            // The delimiters are read once for all elements.
+            let lifted: Vec<ArgumentHandle<'a, 'b>> = args
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| match index {
+                    1 => arg.with_fixed_value(Ok(delimiters_value(&columns))),
+                    2 => arg.with_fixed_value(Ok(delimiters_value(&rows))),
+                    _ => arg.with_fixed_value(arg.value()),
+                })
+                .collect();
+            if let Some(result) =
+                crate::lift::lift_scalar_arguments(self, self.caps(), &lifted, &TEXTSPLIT_LIFT, ctx)
+            {
+                return result;
+            }
+        }
+
         // Get text to split
         let text_val = scalar_text_value(&args[0])?;
         let text = match text_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
+            other => value_text(&other),
         };
 
         // Get column delimiters
-        let col_delimiters = get_delimiters(&args[1])?;
+        let col_delimiters = delimiter_texts(&args[1])?;
 
         // Get optional row delimiters
-        let row_delimiters = if args.len() > 2 {
-            // Check if row_delimiter argument is provided and not omitted
-            let val = scalar_text_value(&args[2])?;
-            match val {
-                LiteralValue::Empty => vec![],
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                _ => get_delimiters(&args[2])?,
-            }
-        } else {
-            vec![]
+        let row_delimiters = match row_delimiters(args) {
+            Ok(delimiters) => delimiters,
+            Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
         // Get ignore_empty (default FALSE)

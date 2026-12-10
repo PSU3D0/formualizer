@@ -30,6 +30,8 @@ The Formualizer engine in this repository at 0.17.0 plus unreleased changes comp
  - `match_mode=0` is case-sensitive, `match_mode=1` is case-insensitive.
  - `ignore_empty=TRUE` drops empty segments created by adjacent delimiters.
  - Rows are padded to equal width using `pad_with` (default `#N/A`).
+ - A range or array of texts splits each element on its own and returns the first value of
+   each split, as Excel does (it cannot return an array of arrays).
 
 ## Examples
 

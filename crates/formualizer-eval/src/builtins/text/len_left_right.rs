@@ -1,4 +1,4 @@
-use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
+use super::{super::utils::ARG_ANY_ONE, scalar_text_value, value_text};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -84,7 +84,7 @@ impl Function for LenFn {
             LiteralValue::Number(f) => {
                 crate::coercion::number_to_text(f).encode_utf16().count() as i64
             }
-            other => other.to_string().encode_utf16().count() as i64,
+            other => value_text(&other).encode_utf16().count() as i64,
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(count)))
     }
@@ -165,7 +165,7 @@ impl Function for LeftFn {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
         let n: i64 = if args.len() == 2 {
             number_like(&args[1])?
@@ -260,7 +260,7 @@ impl Function for RightFn {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
         let n: i64 = if args.len() == 2 {
             number_like(&args[1])?
