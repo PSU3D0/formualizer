@@ -3275,13 +3275,22 @@ impl Function for FilterFn {
             false
         };
 
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut text_meter = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
         let mut result: Vec<Vec<LiteralValue>> = Vec::new();
         for r in 0..active_rows {
+            poll.advance(array_cols as u64 + include_ac.min(include_cols) as u64 + 1)?;
             let include_r = if include_rows == array_rows { r } else { 0 };
             if row_matches_include(include_r) {
                 let mut row_out: Vec<LiteralValue> = Vec::with_capacity(array_cols);
                 for c in 0..array_cols {
-                    row_out.push(array_view.get_cell(r, c));
+                    let cell = array_view.get_cell(r, c);
+                    if let Err(err) = text_meter.charge(&cell) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(err)));
+                    }
+                    row_out.push(cell);
                 }
                 result.push(row_out);
             }
@@ -3310,14 +3319,19 @@ impl Function for FilterFn {
             };
 
             if tail_matches {
+                poll.advance(array_cols as u64)?;
                 let (_, array_ac) = array_view.active_dims();
                 let mut bottom_tail = Vec::with_capacity(array_cols);
                 for c in 0..array_cols {
-                    if c < array_ac {
-                        bottom_tail.push(array_view.bottom_tail_cell(c));
+                    let cell = if c < array_ac {
+                        array_view.bottom_tail_cell(c)
                     } else {
-                        bottom_tail.push(array_view.corner_tail_cell());
+                        array_view.corner_tail_cell()
+                    };
+                    if let Err(err) = text_meter.charge(&cell) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(err)));
                     }
+                    bottom_tail.push(cell);
                 }
                 let matched_core_rows = result.len();
                 let total_rows = matched_core_rows + tail_rows;
