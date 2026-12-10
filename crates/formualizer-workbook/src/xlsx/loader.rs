@@ -1551,9 +1551,14 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                 if engine.has_staged_formulas() {
                     engine.build_graph_all().map_err(IoError::from)?;
                 }
-                for (sheet, array) in arrays {
-                    array.declare(engine, &sheet).map_err(IoError::from)?;
-                }
+                engine
+                    .with_declaration_window(|engine| {
+                        for (sheet, array) in arrays {
+                            array.declare(engine, &sheet)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(IoError::from)?;
             }
             self.name_diagnostics = self.names.import_diagnostics()?;
             for diagnostic in &self.name_diagnostics {

@@ -3321,6 +3321,37 @@ pub struct LayerInfo {
     pub sample_cells: Vec<String>, // Sample of up to 5 cell addresses
 }
 
+/// Opened only by [`Engine::with_declaration_window`].
+struct DeclarationWindow<'a, R: EvaluationContext> {
+    engine: &'a mut Engine<R>,
+    on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<'a, R: EvaluationContext> DeclarationWindow<'a, R> {
+    fn open(engine: &'a mut Engine<R>) -> Self {
+        let on = engine.graph.open_declaration_window();
+        Self { engine, on }
+    }
+
+    fn engine(&mut self) -> &mut Engine<R> {
+        self.engine
+    }
+}
+
+impl<R: EvaluationContext> Drop for DeclarationWindow<'_, R> {
+    fn drop(&mut self) {
+        // First, and always: the skip ends in whichever engine holds the token.
+        self.on.store(false, std::sync::atomic::Ordering::Relaxed);
+        if std::thread::panicking() || self.engine.is_poisoned() {
+            return;
+        }
+        // The engine in the slot may not be the one the window opened on.
+        if self.engine.graph.holds_declaration_window(&self.on) {
+            self.engine.graph.close_declaration_window();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalPlan {
     pub total_vertices_to_evaluate: usize,
@@ -16158,6 +16189,42 @@ where
     pub fn end_deferred_dirty(&mut self) {
         self.assert_not_poisoned();
         let _ = self.graph.end_deferred_dirty();
+    }
+
+    /// Whether an evaluation may have left state on this engine.
+    pub(crate) fn has_evaluation_state(&self) -> bool {
+        self.graph.dirty_ever_cleared()
+            || !self.spill_blocker_waiters.is_empty()
+            || !self.blocked_pending_spills.is_empty()
+    }
+
+    /// Whether a caller-owned deferred-dirty scope is currently open on the graph.
+    #[doc(hidden)]
+    pub fn deferred_dirty_active(&self) -> bool {
+        self.graph.deferred_dirty_active()
+    }
+
+    /// Runs `declare` inside a declaration window when that is sound: no
+    /// evaluation has left state on this engine and no deferred-dirty scope is
+    /// open. Otherwise, or inside a window already open, runs `declare` as is.
+    /// In the window a dirty mark sets its seeds and makes no dependency walk.
+    /// The window ends with this call, however `declare` leaves it: returned,
+    /// failed, unwound, or with the engine swapped out of `&mut self`.
+    /// For array-declaration loops (#758).
+    #[doc(hidden)]
+    pub fn with_declaration_window<T>(
+        &mut self,
+        declare: impl FnOnce(&mut Self) -> Result<T, ExcelError>,
+    ) -> Result<T, ExcelError> {
+        if self.is_poisoned()
+            || self.has_evaluation_state()
+            || self.graph.deferred_dirty_active()
+            || self.graph.declaration_window_open()
+        {
+            return declare(self);
+        }
+        let mut window = DeclarationWindow::open(self);
+        declare(window.engine())
     }
 
     /// Total vertices processed by dirty-propagation BFS loops since graph

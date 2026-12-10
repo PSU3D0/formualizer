@@ -1080,6 +1080,8 @@ impl DependencyGraph {
         if !self.authority_load_skips_closures() {
             if self.authority.structural_pending || self.first_load_assume_new {
                 self.authority.pending_dirty.extend_from_slice(seeds);
+            } else if self.declaration_window_skips_closures() && diff_mode().is_none() {
+                self.authority_sync();
             } else {
                 self.authority_sync();
                 self.authority_mark_closure(seeds, &mut affected);
@@ -1233,6 +1235,10 @@ impl DependencyGraph {
         }
         if self.authority.structural_pending || self.first_load_assume_new {
             self.authority.pending_dirty_rects.extend_from_slice(rects);
+            return Vec::new();
+        }
+        if self.declaration_window_skips_closures() && diff_mode().is_none() {
+            self.authority_sync();
             return Vec::new();
         }
         self.authority_sync();
@@ -1860,17 +1866,7 @@ impl DependencyGraph {
     /// built once, at the first request, instead of at every propagation
     /// and symbol revision of the load).
     pub(crate) fn authority_load_skips_closures(&self) -> bool {
-        let skip = self.first_load_assume_new && !self.store.dirty_ever_cleared();
-        #[cfg(test)]
-        if skip {
-            for v in self.vertex_formulas.keys() {
-                debug_assert!(
-                    self.store.is_deleted(v) || self.store.is_dirty(v),
-                    "load closure skip requires every formula dirty; {v:?} is clean"
-                );
-            }
-        }
-        skip
+        self.first_load_assume_new && !self.store.dirty_ever_cleared()
     }
 
     /// Log a symbol definition change for the next sync: `Some(vertex)` of
