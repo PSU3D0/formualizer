@@ -70,6 +70,7 @@ struct CalculationNameCandidates {
 #[derive(Default)]
 struct CalculationNameIndex {
     names: HashMap<(Option<usize>, String), CalculationNameCandidates>,
+    definition_counts: HashMap<(Option<usize>, String), usize>,
     sheets: HashMap<String, usize>,
 }
 
@@ -171,6 +172,9 @@ impl CalculationNames {
     }
     pub(in crate::xlsx) fn raw_calculation_names(&self) -> &Vec<(String, String, Option<usize>)> {
         &self.raw
+    }
+    pub(in crate::xlsx) fn declared_sheet_names(&self) -> &[String] {
+        &self.sheet_names
     }
     pub(in crate::xlsx) fn has_calculation_name(&self, name: &str, sheet: usize) -> bool {
         self.calculation_name_index(name, Some(sheet)).is_some()
@@ -294,13 +298,32 @@ impl CalculationNames {
             .flatten()
     }
 
+    fn names_only_kept_sheets(&self, ast: &ASTNode, scope: Option<usize>) -> bool {
+        use formualizer_parse::parser::RefView;
+        let base = scope.and_then(|id| self.sheet_names.get(id).map(String::as_str));
+        let mut kept = true;
+        ast.visit_refs(|r| match r {
+            RefView::Cell { sheet, .. } | RefView::Range { sheet, .. } => {
+                if let Some(sheet) = sheet.or(base)
+                    && self.is_inert_sheet(sheet)
+                {
+                    kept = false;
+                }
+            }
+            _ => {}
+        });
+        kept
+    }
+
+    fn definition_count(&self, name: &str, scope: Option<usize>) -> usize {
+        self.calculation_name_index_map()
+            .definition_counts
+            .get(&(scope, name.to_lowercase()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn grounded_name_ast(&self, name: &str, text: &str, scope: Option<usize>) -> Option<ASTNode> {
-        if self
-            .refused_external_names
-            .contains(&name.to_ascii_lowercase())
-        {
-            return formualizer_parse::parser::parse("=#REF!").ok();
-        }
         use formualizer_parse::parser::ASTNodeType as N;
         if Self::cancellation_checkpoint(self.cancel.as_ref()).is_err() {
             return None;
@@ -309,6 +332,25 @@ impl CalculationNames {
         if scope.is_some_and(|id| id >= sheets.len()) {
             return None;
         }
+        let masked = self
+            .refused_external_names
+            .contains(&name.to_ascii_lowercase());
+        let mask = || formualizer_parse::parser::parse("=#REF!").ok();
+        let parsed = formualizer_parse::parser::parse(format!(
+            "={}",
+            text.trim().strip_prefix('=').unwrap_or(text.trim())
+        ))
+        .ok();
+        if masked
+            && !parsed.as_ref().is_some_and(|ast| {
+                crate::cached_external_links::absolute_local_leaf(text, Some(ast))
+                    && self.names_only_kept_sheets(ast, scope)
+                    && self.definition_count(name, scope) == 1
+            })
+        {
+            return mask();
+        }
+        let mut ast = parsed?;
         let external = |raw: &str| self.external_admitted(raw);
         struct Grounding<'a> {
             base: Option<&'a String>,
@@ -554,11 +596,6 @@ impl CalculationNames {
                 }
             }
         }
-        let mut ast = formualizer_parse::parser::parse(format!(
-            "={}",
-            text.trim().strip_prefix('=').unwrap_or(text.trim())
-        ))
-        .ok()?;
         let mut reads_linked_range = false;
         ast.visit_refs(|r| {
             if let formualizer_parse::parser::RefView::NamedRange { name } = r {
@@ -593,7 +630,12 @@ impl CalculationNames {
             known_lambda: &known_lambda,
             allow_relative: !legacy,
         };
-        (!reads_linked_range && grounding.ground(&mut ast, &[])).then_some(ast)
+        let grounded = (!reads_linked_range && grounding.ground(&mut ast, &[])).then_some(ast);
+        if masked {
+            grounded.or_else(mask)
+        } else {
+            grounded
+        }
     }
 
     pub(in crate::xlsx) fn unimported_document_names(&self) -> Vec<String> {
@@ -701,6 +743,10 @@ impl CalculationNames {
                 if Self::cancellation_checkpoint(self.cancel.as_ref()).is_err() {
                     return index;
                 }
+                *index
+                    .definition_counts
+                    .entry((*scope, name.to_lowercase()))
+                    .or_insert(0) += 1;
                 let ascii = index
                     .names
                     .entry((*scope, name.to_ascii_lowercase()))

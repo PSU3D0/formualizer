@@ -941,3 +941,398 @@ fn refused_local_name_does_not_spread_through_a_linked_name_it_spells() {
     );
     assert!(is_ref_error(wb.get_value("Sheet1", 2, 1)));
 }
+
+const WB_CURRENT_CASE: &str = "<definedName name=\"CurrentCase\">Assumptions!$E$1</definedName>";
+const LOCAL_CURRENT_CASE: &str =
+    "<definedName name=\"CurrentCase\" localSheetId=\"1\">[1]Source!$A$1</definedName>";
+
+fn source_link() -> String {
+    book_link(&["Source"], Some(&[(0, false, &[("A1", "", "9")])]))
+}
+
+fn both_orders(first: &str, second: &str) -> [String; 2] {
+    [format!("{first}{second}"), format!("{second}{first}")]
+}
+
+fn twin_book(
+    assumptions_extra: Vec<(String, String)>,
+    other_cells: Vec<(String, String)>,
+    names: &str,
+) -> Vec<u8> {
+    let mut assumptions = vec![num("A1", 7.0), num("C1", 42.0), num("E1", 3.0)];
+    assumptions.extend(assumptions_extra);
+    with_links(
+        &book(
+            &[
+                Ws::new("Assumptions", assumptions),
+                Ws::new("Other", other_cells),
+            ],
+            names,
+        ),
+        &[source_link()],
+    )
+}
+
+fn with_chartsheet_between(bytes: &[u8]) -> Vec<u8> {
+    let mut parts = unpack(bytes);
+    parts = edit(
+        parts,
+        "xl/workbook.xml",
+        "<sheet name=\"Other\"",
+        "<sheet name=\"Chart1\" sheetId=\"3\" r:id=\"rIdChart1\"/><sheet name=\"Other\"",
+    );
+    parts = edit(
+        parts,
+        WB_RELS,
+        "</Relationships>",
+        &format!(
+            "<Relationship Id=\"rIdChart1\" Type=\"{OFFICE}/chartsheet\" Target=\"chartsheets/sheet1.xml\"/></Relationships>"
+        ),
+    );
+    parts = edit(
+        parts,
+        TYPES,
+        "</Types>",
+        "<Override PartName=\"/xl/chartsheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml\"/></Types>",
+    );
+    parts.insert(
+        "xl/chartsheets/sheet1.xml".into(),
+        format!("<chartsheet xmlns=\"{MAIN}\"/>"),
+    );
+    parts.insert(
+        "xl/chartsheets/_rels/sheet1.xml.rels".into(),
+        format!(
+            "<Relationships xmlns=\"{RELS}\"><Relationship Id=\"drawing\" Type=\"{OFFICE}/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>"
+        ),
+    );
+    parts.insert("xl/drawings/drawing1.xml".into(), "<drawing/>".into());
+    parts.insert("xl/charts/chart1.xml".into(), "<chart/>".into());
+    pack(&parts)
+}
+
+#[test]
+fn workbook_name_beside_a_linked_twin_recalculates() {
+    for names in both_orders(WB_CURRENT_CASE, LOCAL_CURRENT_CASE) {
+        let bytes = twin_book(
+            vec![formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))")],
+            vec![],
+            &names,
+        );
+        let out = recalc(&bytes);
+        assert_eq!(value_at(&out.bytes, 1, "A3").as_deref(), Some("49"));
+    }
+}
+
+#[test]
+fn workbook_name_beside_a_linked_twin_loads() {
+    for names in both_orders(WB_CURRENT_CASE, LOCAL_CURRENT_CASE) {
+        let bytes = twin_book(
+            vec![formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))")],
+            vec![],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 1),
+            Some(formualizer_common::LiteralValue::Number(49.0))
+        );
+    }
+}
+
+#[test]
+fn linked_twin_stays_external_where_it_binds() {
+    let assert_refused_both = |bytes: Vec<u8>, sheet: &str, row: u32, col: u32, label: &str| {
+        refuses(&bytes, "OFFSET over an external reference");
+        let wb = ordinary_workbook(bytes);
+        assert!(is_ref_error(wb.get_value(sheet, row, col)), "{label}");
+    };
+    for names in both_orders(WB_CURRENT_CASE, LOCAL_CURRENT_CASE) {
+        // (b1)
+        assert_refused_both(
+            twin_book(
+                vec![],
+                vec![formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))")],
+                &names,
+            ),
+            "Other",
+            3,
+            1,
+            "b1",
+        );
+        // (b2)
+        assert_refused_both(
+            twin_book(
+                vec![],
+                vec![formula("A3", "SUM(OFFSET(A1,,,,[0]!CurrentCase))")],
+                &names,
+            ),
+            "Other",
+            3,
+            1,
+            "b2",
+        );
+        // (b3)
+        assert_refused_both(
+            twin_book(
+                vec![formula("A3", "SUM(OFFSET(A1,,,,Other!CurrentCase))")],
+                vec![],
+                &names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b3",
+        );
+        // (b4)
+        let b4_names = format!("{names}<definedName name=\"Cäse\">[1]Source!$A$1</definedName>");
+        assert_refused_both(
+            twin_book(
+                vec![
+                    formula("B3", "Cäse"),
+                    formula("A3", "SUM(OFFSET(A1,,,,CurrentCase+CÄse))"),
+                ],
+                vec![],
+                &b4_names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b4",
+        );
+        // (b5)
+        assert_refused_both(
+            twin_book(
+                vec![formula(
+                    "A3",
+                    "_xlfn._xlws.LET(CurrentCase,[1]Source!$A$1,SUM(OFFSET(A1,,,,CurrentCase)))",
+                )],
+                vec![],
+                &names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b5",
+        );
+        // (b6)
+        assert_refused_both(
+            twin_book(
+                vec![formula(
+                    "A3",
+                    "SUM(OFFSET(A1,,,,CurrentCase))+SUM([1]Source!$A$1:$AZ$1048576)",
+                )],
+                vec![],
+                &names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b6",
+        );
+        // (b7)
+        let b7_names = format!(
+            "{names}<definedName name=\"LinkValue\">[1]Source!$A$1</definedName><definedName name=\"_xlfn.WidthFn\">_xlfn.LAMBDA(_xlpm.x,LinkValue)</definedName>"
+        );
+        assert_refused_both(
+            twin_book(
+                vec![
+                    formula("B3", "IF(FALSE,_xlfn.WidthFn,0)"),
+                    formula("A3", "SUM(OFFSET(A1,,,,CurrentCase+_xlfn.WidthFn(0)))"),
+                ],
+                vec![],
+                &b7_names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b7",
+        );
+        // (b8)
+        let b8_names =
+            format!("{names}<definedName name=\"LinkValue\">[1]Source!$A$1</definedName>");
+        assert_refused_both(
+            twin_book(
+                vec![
+                    formula("B3", "LinkValue"),
+                    formula(
+                        "A3",
+                        "SUM(OFFSET(A1,,,,CurrentCase+_xlfn.INDIRECT(\"LinkValue\")))",
+                    ),
+                ],
+                vec![],
+                &b8_names,
+            ),
+            "Assumptions",
+            3,
+            1,
+            "b8",
+        );
+    }
+}
+
+#[test]
+fn refused_linked_twin_leaves_the_workbook_name_readable() {
+    let wb_name = "<definedName name=\"CurrentCase\">Assumptions!$E$1+0</definedName>";
+    let twin =
+        "<definedName name=\"CurrentCase\" localSheetId=\"1\">[1]Source!$A$1:$B$1*2</definedName>";
+    for names in both_orders(wb_name, twin) {
+        let bytes = twin_book(
+            vec![
+                formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))"),
+                formula("A4", "IFERROR(Other!CurrentCase,42)"),
+            ],
+            vec![formula("A3", "CurrentCase")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 1),
+            Some(formualizer_common::LiteralValue::Number(49.0))
+        );
+        assert!(is_ref_error(wb.get_value("Other", 3, 1)));
+        assert!(is_ref_error(wb.get_value("Assumptions", 4, 1)));
+    }
+}
+
+#[test]
+fn linked_twin_after_a_chartsheet_keeps_its_scope() {
+    let twin = "<definedName name=\"CurrentCase\" localSheetId=\"2\">[1]Source!$A$1</definedName>";
+    for names in both_orders(WB_CURRENT_CASE, twin) {
+        // (d2) Other!A3 stays refused on both paths.
+        let d2 = with_chartsheet_between(&twin_book(
+            vec![],
+            vec![formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))")],
+            &names,
+        ));
+        refuses(&d2, "OFFSET over an external reference");
+        let wb = ordinary_workbook(d2);
+        assert!(is_ref_error(wb.get_value("Other", 3, 1)));
+
+        // (d1) Assumptions!A3 gives 49 on both paths.
+        let d1 = with_chartsheet_between(&twin_book(
+            vec![formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))")],
+            vec![],
+            &names,
+        ));
+        let out = recalc(&d1);
+        assert_eq!(value_at(&out.bytes, 1, "A3").as_deref(), Some("49"));
+        let wb = ordinary_workbook(d1);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 1),
+            Some(formualizer_common::LiteralValue::Number(49.0))
+        );
+    }
+}
+
+#[test]
+fn refused_twin_with_an_out_of_range_scope_loads() {
+    let wb_name = "<definedName name=\"CurrentCase\">Assumptions!$E$1+0</definedName>";
+    let twin =
+        "<definedName name=\"CurrentCase\" localSheetId=\"9\">[1]Source!$A$1:$B$1*2</definedName>";
+    for names in both_orders(wb_name, twin) {
+        let bytes = twin_book(
+            vec![
+                formula("A3", "SUM(OFFSET(A1,,,,CurrentCase))"),
+                formula("A4", "IFERROR(Other!CurrentCase,42)"),
+            ],
+            vec![formula("A3", "CurrentCase")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 1),
+            Some(formualizer_common::LiteralValue::Number(49.0))
+        );
+    }
+}
+
+#[test]
+fn relative_name_beside_a_refused_twin_keeps_todays_value() {
+    let wb_name = "<definedName name=\"Cäse\">Assumptions!XFD$1</definedName>";
+    let twin = "<definedName name=\"Cäse\" localSheetId=\"1\">[1]Source!$A$1:$B$1*2</definedName>";
+    for names in both_orders(wb_name, twin) {
+        let bytes = twin_book(
+            vec![num("XFD1", 3.0), formula("B3", "CÄse")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 2),
+            Some(formualizer_common::LiteralValue::Number(3.0))
+        );
+    }
+}
+
+#[test]
+fn absolute_name_that_cannot_register_keeps_todays_mask() {
+    let twin_case =
+        "<definedName name=\"Cäse\" localSheetId=\"1\">[1]Source!$A$1:$B$1*2</definedName>";
+    // Different-case sheet name keeps today's registration.
+    let wrong_case = "<definedName name=\"Cäse\">assumptions!$E$1</definedName>";
+    for names in both_orders(wrong_case, twin_case) {
+        let bytes = twin_book(
+            vec![formula("B3", "CÄse")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 3, 2),
+            Some(formualizer_common::LiteralValue::Number(3.0))
+        );
+    }
+    // Missing sheet keeps today's mask/registration (creating Ghost).
+    let missing_sheet = "<definedName name=\"Cäse\">Ghost!$A$1</definedName>";
+    for names in both_orders(missing_sheet, twin_case) {
+        let bytes = twin_book(
+            vec![formula("B4", "SHEETS()")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 4, 2),
+            Some(formualizer_common::LiteralValue::Number(3.0))
+        );
+    }
+    // Chartsheet formula keeps today's mask so the load succeeds.
+    let chart_name = "<definedName name=\"CurrentCase\">Chart1!$A$1+0</definedName>";
+    let twin_chart =
+        "<definedName name=\"CurrentCase\" localSheetId=\"2\">[1]Source!$A$1:$B$1*2</definedName>";
+    for names in both_orders(chart_name, twin_chart) {
+        let bytes = with_chartsheet_between(&twin_book(
+            vec![formula("B5", "40+2")],
+            vec![formula("A3", "CurrentCase")],
+            &names,
+        ));
+        let wb = ordinary_workbook(bytes);
+        assert_eq!(
+            wb.get_value("Assumptions", 5, 2),
+            Some(formualizer_common::LiteralValue::Number(42.0))
+        );
+    }
+}
+
+#[test]
+fn restored_name_can_expose_a_cycle() {
+    let wb_name = "<definedName name=\"Cäse\">Assumptions!$B$3+0</definedName>";
+    let twin = "<definedName name=\"Cäse\" localSheetId=\"1\">[1]Source!$A$1:$B$1*2</definedName>";
+    for names in both_orders(wb_name, twin) {
+        let bytes = twin_book(
+            vec![formula("B3", "IFERROR(CÄse,3)")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert!(
+            matches!(
+                wb.get_value("Assumptions", 3, 2),
+                Some(formualizer_common::LiteralValue::Error(e))
+                    if e.kind == formualizer_common::ExcelErrorKind::Circ
+            ),
+            "got {:?}",
+            wb.get_value("Assumptions", 3, 2)
+        );
+    }
+}

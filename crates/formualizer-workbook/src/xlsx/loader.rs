@@ -708,6 +708,7 @@ impl NativeXlsxAdapter {
                 Cursor::new(bytes.as_ref()),
                 &formulas,
                 self.names.raw_calculation_names(),
+                self.names.declared_sheet_names(),
                 &self.options,
                 &mut self.budget,
             )?)
