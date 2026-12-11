@@ -145,6 +145,27 @@ mod tests {
     }
 }
 
+/// Workers stage their observations independently. Commit and invalidation
+/// always look up a single vertex, so no operation needs to lock two shards.
+#[derive(Default)]
+struct ReadStaging([Mutex<FxHashMap<VertexId, Vec<ReadRect>>>; 32]);
+
+impl ReadStaging {
+    fn shard(&self, vertex: VertexId) -> &Mutex<FxHashMap<VertexId, Vec<ReadRect>>> {
+        &self.0[vertex.as_index() % self.0.len()]
+    }
+
+    fn shard_mut(&mut self, vertex: VertexId) -> &mut FxHashMap<VertexId, Vec<ReadRect>> {
+        self.0[vertex.as_index() % self.0.len()].get_mut().unwrap()
+    }
+
+    fn clear(&mut self) {
+        for shard in &mut self.0 {
+            shard.get_mut().unwrap().clear();
+        }
+    }
+}
+
 /// Per-request freshness state.
 #[derive(Default)]
 pub(crate) struct Freshness {
@@ -158,7 +179,7 @@ pub(crate) struct Freshness {
     stale: Mutex<FxHashMap<VertexId, Vec<VertexId>>>,
     /// Reads of fresh dynamic evaluations, moved into the authority's
     /// observed set (`rdi_dyn`) at their commit.
-    fresh_reads: Mutex<FxHashMap<VertexId, Vec<ReadRect>>>,
+    fresh_reads: ReadStaging,
     /// A stale reader was dropped in the current unit (FR4).
     barrier: bool,
     /// Scheduled vertices the barrier kept from running.
@@ -225,7 +246,7 @@ impl<R: EvaluationContext> Engine<R> {
         f.stale_this_pass.clear();
         f.group_dropped.clear();
         f.stale.get_mut().unwrap().clear();
-        f.fresh_reads.get_mut().unwrap().clear();
+        f.fresh_reads.clear();
         f.direct_spill_cycles = 0;
         f.armed = true;
         f.pass_token = std::sync::Arc::new(());
@@ -349,7 +370,7 @@ impl<R: EvaluationContext> Engine<R> {
         sheet: u16,
         rect: &Rect,
     ) -> bool {
-        let fresh = self.freshness.fresh_reads.lock().unwrap();
+        let fresh = self.freshness.fresh_reads.shard(vertex).lock().unwrap();
         let Some(reads) = fresh.get(&vertex) else {
             return false;
         };
@@ -395,11 +416,7 @@ impl<R: EvaluationContext> Engine<R> {
     /// reads become replan hints and the unit raises the barrier (FR4).
     pub(super) fn freshness_drop_stale(&mut self, vertex: VertexId) -> bool {
         if self.freshness.group_dropped.remove(&vertex) {
-            self.freshness
-                .fresh_reads
-                .get_mut()
-                .unwrap()
-                .remove(&vertex);
+            self.freshness.fresh_reads.shard_mut(vertex).remove(&vertex);
             self.freshness.stale_this_pass.push(vertex);
             self.freshness.barrier = true;
             return true;
@@ -493,9 +510,9 @@ impl<R: EvaluationContext> Engine<R> {
         // Publish routing hints now so a spill can re-dirty the reader even
         // on the first pass. Keep the one-use evidence staged for its actual
         // write; these hints do not attest an installed value.
-        let fresh_reads = self.freshness.fresh_reads.get_mut().unwrap();
+        let fresh_reads = &mut self.freshness.fresh_reads;
         for &member in &members {
-            if let Some(reads) = fresh_reads.get(&member) {
+            if let Some(reads) = fresh_reads.shard_mut(member).get(&member) {
                 self.graph.authority_host_mut().set_observed_with_value(
                     member,
                     reads.clone(),
@@ -569,13 +586,7 @@ impl<R: EvaluationContext> Engine<R> {
         effects: &mut smallvec::SmallVec<[crate::engine::effects::Effect; 2]>,
     ) {
         use crate::engine::effects::{Effect, RecordedResult};
-        let Some(reads) = self
-            .freshness
-            .fresh_reads
-            .get_mut()
-            .unwrap()
-            .remove(&vertex)
-        else {
+        let Some(reads) = self.freshness.fresh_reads.shard_mut(vertex).remove(&vertex) else {
             return;
         };
         let Some(effect) = effects.iter_mut().rfind(
@@ -630,7 +641,7 @@ impl<R: EvaluationContext> Engine<R> {
     /// Failed outer requests cannot leave scheduling observations attesting
     /// partially applied values, including a failure in final reconciliation.
     pub(super) fn freshness_discard_read_evidence(&mut self) {
-        self.freshness.fresh_reads.get_mut().unwrap().clear();
+        self.freshness.fresh_reads.clear();
         self.freshness.armed = false;
         self.graph
             .authority_host_mut()
@@ -975,6 +986,7 @@ impl<R: EvaluationContext> Engine<R> {
         if dirty.is_empty() {
             self.freshness
                 .fresh_reads
+                .shard(vertex)
                 .lock()
                 .unwrap()
                 .insert(vertex, reads);
