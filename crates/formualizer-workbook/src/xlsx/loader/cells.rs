@@ -317,7 +317,7 @@ fn style_only_cell(input: &[u8]) -> Option<(&[u8], usize)> {
 /// optional metadata. Unrecognized syntax goes through the general cell loop.
 struct SharedFollower<'a> {
     coord: &'a [u8],
-    style: &'a [u8],
+    style: Option<&'a [u8]>,
     shared_index: usize,
     value: Value<'static>,
     consumed: usize,
@@ -330,31 +330,53 @@ fn shared_follower(input: &[u8]) -> Option<SharedFollower<'_>> {
     if !coord.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
-    let rest = attributes[end..].strip_prefix(b"\" s=\"")?;
-    let end = rest.iter().take(11).position(|&b| b == b'"')?;
-    let style = &rest[..end];
-    if style.is_empty() || !style.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let rest = &rest[end + 1..];
-    let (rest, string) = match rest.strip_prefix(b" t=\"str\"") {
-        Some(rest) => (rest, true),
-        None => (rest, false),
+    let mut rest = &attributes[end + 1..];
+    let style = if let Some(raw) = rest.strip_prefix(b" s=\"") {
+        let end = raw.iter().take(11).position(|&b| b == b'"')?;
+        if end == 0 || !raw[..end].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        rest = &raw[end + 1..];
+        Some(&raw[..end])
+    } else {
+        None
+    };
+    let kind = if let Some(raw) = rest.strip_prefix(b" t=\"") {
+        let end = raw.iter().take(4).position(|&b| b == b'"')?;
+        let kind = &raw[..end];
+        if !matches!(kind, b"str" | b"n" | b"b" | b"e") {
+            return None;
+        }
+        rest = &raw[end + 1..];
+        Some(kind)
+    } else {
+        None
     };
     let rest = rest.strip_prefix(b"><f t=\"shared\" si=\"")?;
     let end = rest.iter().take(20).position(|&b| b == b'"')?;
     let shared_index = atoi_simd::parse::<usize, true, false>(&rest[..end]).ok()?;
-    let cached = rest[end..].strip_prefix(b"\"/><v>")?;
-    let end = cached.iter().take(32).position(|&b| b == b'<')?;
-    let tail = cached[end..].strip_prefix(b"</v></c>")?;
-    let value = match (string, &cached[..end]) {
-        (true, b"") => Value::Text(Cow::Owned(String::new())),
-        (false, b"") => Value::Empty,
-        (false, raw) => {
-            let number = fast_float2::parse::<f64, _>(raw).ok()?;
-            Value::Number(if number == 0.0 { 0.0 } else { number })
+    let rest = rest[end..].strip_prefix(b"\"/>")?;
+    let (cached, tail) = if let Some(raw) = rest.strip_prefix(b"<v>") {
+        let end = raw.iter().take(32).position(|&b| b == b'<')?;
+        (Some(&raw[..end]), raw[end..].strip_prefix(b"</v></c>")?)
+    } else if let Some(tail) = rest.strip_prefix(b"<v/></c>") {
+        (Some(&b""[..]), tail)
+    } else {
+        (None, rest.strip_prefix(b"</c>")?)
+    };
+    // Missing caches and empty string caches are distinct in the event reader.
+    let value = match cached {
+        None => Value::Empty,
+        Some(b"") if kind != Some(b"str") => Value::Empty,
+        Some(raw) if raw.contains(&b'&') || raw.contains(&b'\r') => return None,
+        Some(raw) if kind == Some(b"str") => {
+            // Let the XML decoder handle the worksheet's declared encoding.
+            if !raw.is_ascii() {
+                return None;
+            }
+            Value::Text(Cow::Owned(std::str::from_utf8(raw).ok()?.to_owned()))
         }
-        _ => return None,
+        Some(raw) => scalar(raw, kind).ok()?,
     };
     Some(SharedFollower {
         coord,
@@ -681,7 +703,7 @@ pub(super) fn scan(
                             }
                             let format = match follower.value {
                                 Value::Number(n) => {
-                                    sink.styles.format_index(Some(index(follower.style)), n)
+                                    sink.styles.format_index(follower.style.map(index), n)
                                 }
                                 _ => None,
                             };
@@ -1029,15 +1051,36 @@ mod tests {
         input.extend_from_slice(b"<c/>");
         let follower = shared_follower(&input).unwrap();
         assert_eq!(follower.coord, b"B2");
-        assert_eq!(follower.style, b"19");
+        assert_eq!(follower.style, Some(b"19".as_slice()));
         assert_eq!(follower.shared_index, 7);
         assert!(matches!(follower.value, Value::Number(n) if n == -2.25));
         assert_eq!(follower.consumed, cell.len());
 
         let string = br#"<c r="C2" s="1" t="str"><f t="shared" si="7"/><v></v></c>"#;
         assert!(matches!(shared_follower(string).unwrap().value, Value::Text(s) if s.is_empty()));
+        for cell in [
+            br#"<c r="D2"><f t="shared" si="7"/><v>42</v></c>"#.as_slice(),
+            br#"<c r="D2" t="n"><f t="shared" si="7"/><v>42</v></c>"#,
+        ] {
+            let follower = shared_follower(cell).unwrap();
+            assert!(follower.style.is_none());
+            assert!(matches!(follower.value, Value::Number(42.0)));
+            assert_eq!(follower.consumed, cell.len());
+        }
+        let uncached = br#"<c r="D2" t="str"><f t="shared" si="7"/></c>"#;
+        assert!(matches!(
+            shared_follower(uncached).unwrap().value,
+            Value::Empty
+        ));
+        let empty = br#"<c r="D2" t="str"><f t="shared" si="7"/><v/></c>"#;
+        assert!(matches!(shared_follower(empty).unwrap().value, Value::Text(s) if s.is_empty()));
+        let text = br#"<c r="D2" t="str"><f t="shared" si="7"/><v>OK</v></c>"#;
+        assert!(matches!(shared_follower(text).unwrap().value, Value::Text(s) if s == "OK"));
         for other in [
             br#"<c r="C2" s="1" cm="2"><f t="shared" si="7"/><v>0</v></c>"#.as_slice(),
+            br#"<c r="C2" t="str"><f t="shared" si="7"/><v>A&amp;B</v></c>"#,
+            r#"<c r="C2" t="str"><f t="shared" si="7"/><v>café</v></c>"#.as_bytes(),
+            br#"<c r="C2" t="e"><f t="shared" si="7"/><v>invalid</v></c>"#,
             br#"<c r="C2" s="1"><f t="shared" si="7"/><v>2&amp;3</v></c>"#,
             br#"<c r="C2" s="1"><f t="shared" si="7"/><v>2</v></x>"#,
         ] {

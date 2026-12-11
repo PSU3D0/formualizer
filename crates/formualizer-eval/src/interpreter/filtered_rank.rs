@@ -118,6 +118,7 @@ impl<'a> Interpreter<'a> {
     fn rank_predicates(
         &self,
         ds: &DataStore,
+        reg: &SheetRegistry,
         id: AstNodeId,
         expected: (usize, usize),
         depth: usize,
@@ -135,38 +136,20 @@ impl<'a> Interpreter<'a> {
             return None;
         };
         if *operator == BinaryOperator::Multiply {
-            self.rank_predicates(ds, *left_id, expected, depth + 1, predicates)?;
-            return self.rank_predicates(ds, *right_id, expected, depth + 1, predicates);
+            self.rank_predicates(ds, reg, *left_id, expected, depth + 1, predicates)?;
+            return self.rank_predicates(ds, reg, *right_id, expected, depth + 1, predicates);
         }
-        if !matches!(
-            operator,
-            BinaryOperator::Equal
-                | BinaryOperator::NotEqual
-                | BinaryOperator::Greater
-                | BinaryOperator::GreaterEqual
-                | BinaryOperator::Less
-                | BinaryOperator::LessEqual
-        ) {
+        if !is_comparison(*operator) {
             return None;
         }
-        let operand = self.arena_literal(ds, *right_id)?;
-        if !matches!(
-            operand,
-            LiteralValue::Text(_)
-                | LiteralValue::Number(_)
-                | LiteralValue::Int(_)
-                | LiteralValue::Boolean(_)
-        ) {
-            return None;
-        }
-        let view = self.resolve_arena_argument_range(*left_id, ds)?.ok()?;
+        let view = self.finite_vector_view(ds, *left_id)?;
         if view.dims() != expected {
             return None;
         }
         predicates.push(RankPredicate {
             view,
             operator: *operator,
-            operand,
+            operand: self.vector_comparison_operand(ds, reg, *right_id)?,
         });
         Some(())
     }
@@ -209,7 +192,7 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let mut predicates = smallvec::SmallVec::new();
-        self.rank_predicates(ds, *condition, expected, 0, &mut predicates)?;
+        self.rank_predicates(ds, reg, *condition, expected, 0, &mut predicates)?;
         // Only a literal or the shape of an explicit, finite reference can be probed before the data.
         if self.arena_literal(ds, *rank).is_none() {
             let shape = self

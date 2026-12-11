@@ -12,49 +12,13 @@ enum Factor {
 }
 
 impl<'a> Interpreter<'a> {
-    fn product_scalar(&self, ds: &DataStore, id: AstNodeId) -> bool {
-        match ds.get_node(id) {
-            Some(AstNodeData::Literal(_)) => true,
-            Some(AstNodeData::UnaryOp {
-                operator: UnaryOperator::Minus,
-                expr_id,
-            }) => {
-                matches!(ds.get_node(*expr_id), Some(AstNodeData::Literal(_)))
-            }
-            Some(AstNodeData::Reference { ref_type, .. }) => {
-                matches!(ds.compact_ref(*ref_type), CompactRefType::Cell { .. })
-            }
-            _ => false,
-        }
-    }
-
-    fn product_view(&self, ds: &DataStore, id: AstNodeId) -> Option<RangeView<'a>> {
-        let AstNodeData::Reference { ref_type, .. } = ds.get_node(id)? else {
-            return None;
-        };
-        let CompactRefType::Range {
-            start_row,
-            end_row,
-            start_col,
-            end_col,
-            ..
-        } = ds.compact_ref(*ref_type)
-        else {
-            return None;
-        };
-        if *start_row == 0 || *start_col == 0 || *end_row == u32::MAX || *end_col == u32::MAX {
-            return None;
-        }
-        self.resolve_arena_argument_range(id, ds)?.ok()
-    }
-
     fn product_factor(
         &self,
         ds: &DataStore,
         reg: &SheetRegistry,
         id: AstNodeId,
     ) -> Option<(RangeView<'a>, Factor)> {
-        if let Some(view) = self.product_view(ds, id) {
+        if let Some(view) = self.finite_vector_view(ds, id) {
             return Some((view, Factor::Numeric));
         }
         let minus_arg = |id| match ds.get_node(id)? {
@@ -71,36 +35,11 @@ impl<'a> Interpreter<'a> {
             right_id,
         }) = ds.get_node(mask)
         {
-            if !matches!(
-                operator,
-                BinaryOperator::Equal
-                    | BinaryOperator::NotEqual
-                    | BinaryOperator::Less
-                    | BinaryOperator::LessEqual
-                    | BinaryOperator::Greater
-                    | BinaryOperator::GreaterEqual
-            ) {
+            if !is_comparison(*operator) {
                 return None;
             }
-            // Restrict speculative evaluation to side-effect-free scalar syntax.
-            if !self.product_scalar(ds, *right_id)
-                && !["MONTH", "YEAR", "EOMONTH"].iter().any(|name| {
-                    self.builtin_args(ds, *right_id, name).is_some_and(|args| {
-                        args.len() == (if *name == "EOMONTH" { 2 } else { 1 })
-                            && args.iter().all(|arg| self.product_scalar(ds, *arg))
-                    })
-                })
-            {
-                return None;
-            }
-            let view = self.product_view(ds, *left_id)?;
-            let value = self
-                .evaluate_arena_ast_inner(*right_id, ds, reg)
-                .ok()?
-                .into_literal();
-            if matches!(value, LiteralValue::Array(_) | LiteralValue::Error(_)) {
-                return None;
-            }
+            let view = self.finite_vector_view(ds, *left_id)?;
+            let value = self.vector_comparison_operand(ds, reg, *right_id)?;
             return Some((view, Factor::Compare(*operator, value)));
         }
         let [lookup] = self.builtin_args(ds, mask, "ISNUMBER")? else {
@@ -111,7 +50,7 @@ impl<'a> Interpreter<'a> {
         };
         if !matches!(
             self.arena_literal(ds, *mode)?,
-            LiteralValue::Int(0) | LiteralValue::Number(0.0)
+            LiteralValue::Int(0) | LiteralValue::Number(0.0) | LiteralValue::Boolean(false)
         ) {
             return None;
         }
@@ -135,7 +74,10 @@ impl<'a> Interpreter<'a> {
             };
             candidates.push(crate::text_collation::narrow_key(&text));
         }
-        Some((self.product_view(ds, *needles)?, Factor::Member(candidates)))
+        Some((
+            self.finite_vector_view(ds, *needles)?,
+            Factor::Member(candidates),
+        ))
     }
 
     pub(super) fn vector_sumproduct(

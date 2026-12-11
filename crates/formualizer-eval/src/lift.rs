@@ -21,7 +21,7 @@ use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{CoercionPolicy, ExcelError, ExcelErrorKind, LiteralValue};
 
 /// The schema entry validation applies to argument `idx`.
-fn spec_for(schema: &[ArgSchema], idx: usize) -> Option<&ArgSchema> {
+pub(crate) fn spec_for(schema: &[ArgSchema], idx: usize) -> Option<&ArgSchema> {
     if schema.len() == 1 {
         return schema.first();
     }

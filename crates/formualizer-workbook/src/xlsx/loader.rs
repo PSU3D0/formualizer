@@ -104,7 +104,20 @@ mod retained_tests {
         let mut native = NativeXlsxAdapter::open_bytes(bytes.to_vec()).unwrap();
         let sheet = SheetSource {
             name: "test".into(),
-            data: br#"<worksheet><sheetData><row><c r="A1"><f t="shared" si="7" ref="A1:D1">1</f><v>1</v></c><c r="C1" s="0"><f t="shared" si="7"/><v>-2.25</v></c><c r="D1" s="0" t="str"><f t="shared" si="7"/><v></v></c><c><v>42</v></c></row></sheetData></worksheet>"#.to_vec(),
+            data: concat!(
+                r#"<worksheet><sheetData><row><c r="A1"><f t="shared" si="7" ref="A1:J1">1</f><v>1</v></c>"#,
+                r#"<c r="C1" s="0"><f t="shared" si="7"/><v>-2.25</v></c>"#,
+                r#"<c r="D1" s="0" t="str"><f t="shared" si="7"/><v></v></c>"#,
+                r#"<c r="E1"><f t="shared" si="7"/><v>12</v></c>"#,
+                r#"<c r="F1" t="n"><f t="shared" si="7"/><v>1e3</v></c>"#,
+                r#"<c r="G1" t="str"><f t="shared" si="7"/><v/></c>"#,
+                r#"<c r="H1" t="b"><f t="shared" si="7"/><v>1</v></c>"#,
+                r#"<c r="I1" t="e"><f t="shared" si="7"/><v>#N/A</v></c>"#,
+                r#"<c r="J1"><f t="shared" si="7"/></c>"#,
+                "<c><v>42</v></c></row></sheetData></worksheet>",
+            )
+            .as_bytes()
+            .to_vec(),
             tables: Vec::new(),
             reader: OnceLock::new(),
             reader_parsed: OnceLock::new(),
@@ -127,18 +140,18 @@ mod retained_tests {
         native.options.cancel = Some(formualizer_eval::engine::CancelToken::new());
         let ordinary = scan(&native);
         assert!(fast.stream_error.is_none() && ordinary.stream_error.is_none());
-        assert_eq!(fast.records.len(), 3);
+        assert_eq!(fast.records.len(), 9);
         assert_eq!(fast.records, ordinary.records);
         let fast = fast.reader_values.unwrap();
         let ordinary = ordinary.reader_values.unwrap();
-        for col in 0..5 {
+        for col in 0..11 {
             assert_eq!(
                 fast.arrow.get_cell_value(0, col),
                 ordinary.arrow.get_cell_value(0, col)
             );
         }
         assert_eq!(
-            fast.arrow.get_cell_value(0, 4),
+            fast.arrow.get_cell_value(0, 10),
             formualizer_common::LiteralValue::Number(42.0)
         );
     }

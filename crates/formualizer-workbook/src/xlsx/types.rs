@@ -311,26 +311,30 @@ impl Reference {
         let mut iter = name.iter().peekable();
         let mut col: u32 = 0;
         let mut row: u32 = 0;
+        let mut saw_digit = false;
         let mut absolute_col = false;
         let mut absolute_row = false;
 
         while let Some(&c) = iter.next() {
+            // A zero digit still starts the row. Otherwise a name such as
+            // A0B2 or a numeric constant such as 0E3 becomes a cell.
+            let in_row = if LEGACY_WRAP { row > 0 } else { saw_digit };
             match (c, iter.peek()) {
                 (b'$', Some(b'A'..=b'Z' | b'a'..=b'z')) => {
-                    if row > 0 || col > 0 {
+                    if in_row || col > 0 {
                         return Err(XlsxError::Alphanumeric(c));
                     }
                     absolute_col = true;
                 }
                 (b'$', Some(b'0'..=b'9')) => {
-                    if row > 0 {
+                    if in_row {
                         return Err(XlsxError::Alphanumeric(c));
                     }
                     absolute_row = true;
                 }
                 (b'$', _) => return Err(XlsxError::Alphanumeric(c)),
                 (c @ (b'A'..=b'Z' | b'a'..=b'z'), _) => {
-                    if row > 0 {
+                    if in_row {
                         return Err(XlsxError::Alphanumeric(c));
                     }
                     let digit = u32::from(c.to_ascii_uppercase() - b'A') + 1;
@@ -343,6 +347,7 @@ impl Reference {
                     };
                 }
                 (c @ b'0'..=b'9', _) => {
+                    saw_digit = true;
                     let digit = u32::from(c - b'0');
                     row = if LEGACY_WRAP {
                         row.wrapping_mul(10).wrapping_add(digit)
@@ -356,6 +361,9 @@ impl Reference {
             }
         }
 
+        if !LEGACY_WRAP && saw_digit && row == 0 {
+            return Err(XlsxError::RangeWithoutRowComponent);
+        }
         match (col.checked_sub(1), row.checked_sub(1)) {
             (Some(col), Some(row)) => Reference::cell(row, col, absolute_row, absolute_col),
             (Some(col), None) => Reference::column(col, absolute_col),
@@ -798,6 +806,16 @@ mod tests {
             );
         }
         assert_eq!(shared_formula_reference_spans("S!A1:A1!B2"), [(2, 10)]);
+    }
+
+    #[test]
+    fn shared_translation_keeps_names_and_zero_mantissas() {
+        let formula = "A0B2+0E3+SUM(A0:B0)+A1+SUM(A:B)+SUM(1:2)";
+        assert_eq!(
+            expand_shared_formula(formula, (0, 0), (1, 1)).unwrap(),
+            "A0B2+0E3+SUM(A0:B0)+B2+SUM(B:C)+SUM(2:3)"
+        );
+        assert!(legacy_shared_qualifier_changes("'A0B2'!"));
     }
 
     #[test]
