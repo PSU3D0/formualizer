@@ -91,6 +91,10 @@ excluded_features() {
     formualizer)
       printf '%s\n' 'arrow,js-runtime,wasm-js'
       ;;
+    formualizer-cli)
+      # Only the standalone binary selects a global allocator.
+      printf '%s\n' 'mimalloc'
+      ;;
     formualizer-eval)
       printf '%s\n' 'benchmark_internal,js-runtime,legacy_oracle,test-support,unified_authority'
       ;;
