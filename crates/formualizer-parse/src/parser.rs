@@ -389,6 +389,34 @@ fn sheet_name_needs_quoting(name: &str) -> bool {
     formualizer_common::a1_sheet_name_needs_quoting(name)
 }
 
+/// Re-spell a sheet-qualified defined name (`Sheet1!Tax`, `'Q1 Sales'!Tax`)
+/// so its qualifier names `new_sheet`, quoting (and doubling `'`) as a
+/// reference to `new_sheet` would.
+///
+/// The qualifier is matched against `target_sheet` case-insensitively, as
+/// sheet names are; `None` matches every qualifier. Returns `None` when the
+/// name is bare, external (`[1]Sheet!Tax`) or qualified by another sheet.
+fn respell_sheet_qualified_name(
+    name: &str,
+    target_sheet: Option<&str>,
+    new_sheet: &str,
+) -> Option<String> {
+    let (SheetSpec::Single(sheet), bare) = ReferenceType::extract_sheet_spec(name) else {
+        return None;
+    };
+    if bare.is_empty() || sheet.contains(['[', ']']) {
+        return None;
+    }
+    if target_sheet.is_some_and(|target| target.to_lowercase() != sheet.to_lowercase()) {
+        return None;
+    }
+    Some(if sheet_name_needs_quoting(new_sheet) {
+        format!("'{}'!{bare}", new_sheet.replace('\'', "''"))
+    } else {
+        format!("{new_sheet}!{bare}")
+    })
+}
+
 #[derive(Debug, Clone)]
 struct OpenFormulaRefPart {
     sheet: Option<String>,
@@ -2451,6 +2479,18 @@ impl ASTNode {
                     }
                     if target_name.is_none() || target_name == Some(sheet_last.as_str()) {
                         *sheet_last = new_name.to_string();
+                    }
+                }
+                // A sheet-qualified defined name (`Sheet1!Tax`, `'Q1 Sales'!Tax`)
+                // keeps its qualifier in the name text: re-spell it for the
+                // new sheet.
+                ASTNodeType::Reference {
+                    reference: ReferenceType::NamedRange(name),
+                    ..
+                } => {
+                    if let Some(renamed) = respell_sheet_qualified_name(name, target_name, new_name)
+                    {
+                        *name = renamed;
                     }
                 }
                 ASTNodeType::UnaryOp { expr, .. } => stack.push(expr),

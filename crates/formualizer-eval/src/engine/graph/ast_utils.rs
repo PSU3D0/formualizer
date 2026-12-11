@@ -112,6 +112,16 @@ pub(super) fn update_sheet_references_in_ast(
     }
 }
 
+/// `bare` qualified by `sheet` as a formula spells it: quoted, with `'`
+/// doubled, when a reference to `sheet` would be.
+fn sheet_qualified_name(sheet: &str, bare: &str) -> String {
+    if formualizer_common::a1_sheet_name_needs_quoting(sheet) {
+        format!("'{}'!{bare}", sheet.replace('\'', "''"))
+    } else {
+        format!("{sheet}!{bare}")
+    }
+}
+
 pub(super) fn update_internal_sheet_references(
     ast: &ASTNode,
     source_name: &str,
@@ -169,6 +179,18 @@ pub(super) fn update_internal_sheet_references(
                         }
                     } else {
                         reference.clone()
+                    }
+                }
+                // `Src!Tax` reads the source sheet's own `Tax`, which the
+                // duplicate copies: the copy reads its own (`Copy!Tax`).
+                ReferenceType::NamedRange(name) => {
+                    match super::names::split_sheet_qualified_name(name) {
+                        Some((sheet, bare))
+                            if sheet.to_lowercase() == source_name.to_lowercase() =>
+                        {
+                            ReferenceType::NamedRange(sheet_qualified_name(new_name, bare))
+                        }
+                        _ => reference.clone(),
                     }
                 }
                 _ => reference.clone(),

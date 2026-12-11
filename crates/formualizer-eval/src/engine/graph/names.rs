@@ -1115,7 +1115,7 @@ impl DependencyGraph {
 
 /// Split `Sheet!Name` or `'My Sheet'!Name` into the sheet and the name. A
 /// plain name, or text whose part after `!` is not a name, is not qualified.
-fn split_sheet_qualified_name(name: &str) -> Option<(String, &str)> {
+pub(super) fn split_sheet_qualified_name(name: &str) -> Option<(String, &str)> {
     let bang = name.rfind('!')?;
     let (sheet, local) = (&name[..bang], &name[bang + 1..]);
     if local.is_empty()
