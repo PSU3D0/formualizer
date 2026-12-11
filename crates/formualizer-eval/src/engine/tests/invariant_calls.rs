@@ -394,6 +394,64 @@ fn invariant_root_evaluates_once_and_preserves_values_and_formats() {
 }
 
 #[test]
+fn invariant_root_uses_whole_range_arguments_across_edits() {
+    let formulas = [
+        "=IFERROR(MATCH($D$1,$A$1:$A$3,0),-1)",
+        "=INDEX($B$1:$B$3,MATCH($D$1,$A$1:$A$3,$D$2))",
+        "=IFERROR(VLOOKUP($D$1,$A$1:$B$3,2,FALSE),-1)",
+        "=SUMPRODUCT($A$1:$A$3,$B$1:$B$3)",
+        "=IF($D$1>1.5,10,20)",
+    ];
+    for parallel in [false, true] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: parallel,
+                family_lift: false,
+                ..arrow_eval_config()
+            },
+        );
+        for row in 1..=3 {
+            for (col, value) in [(1, row), (2, row * 10)] {
+                engine
+                    .set_cell_value("Sheet1", row, col, LiteralValue::Number(f64::from(value)))
+                    .unwrap();
+            }
+        }
+        engine
+            .set_cell_value("Sheet1", 2, 4, LiteralValue::Number(1.0))
+            .unwrap();
+        for row in 1..=ROWS {
+            for (i, formula) in formulas.iter().enumerate() {
+                engine
+                    .set_cell_formula("Sheet1", row, 5 + i as u32, parse(formula).unwrap())
+                    .unwrap();
+            }
+        }
+        for (needle, expected, evaluations) in [
+            (2.0, [2.0, 20.0, 20.0, 140.0, 10.0], 5),
+            (1.5, [-1.0, 10.0, -1.0, 140.0, 20.0], 9),
+        ] {
+            engine
+                .set_cell_value("Sheet1", 1, 4, LiteralValue::Number(needle))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            for row in 1..=ROWS {
+                for (i, value) in expected.iter().enumerate() {
+                    assert_eq!(
+                        engine.get_cell_value("Sheet1", row, 5 + i as u32),
+                        Some(LiteralValue::Number(*value)),
+                        "{} at row {row}, needle={needle}, parallel={parallel}",
+                        formulas[i]
+                    );
+                }
+            }
+            assert_eq!(engine.broadcast_root_evaluations_for_test(), evaluations);
+        }
+    }
+}
+
+#[test]
 fn invariant_root_does_not_broadcast_across_literal_bindings_or_varying_refs() {
     for parallel in [false, true] {
         let run = |fast| {

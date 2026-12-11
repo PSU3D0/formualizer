@@ -445,6 +445,65 @@ fn resource_failure_mid_request_keeps_spill_readers_retryable() {
 }
 
 #[test]
+fn same_footprint_refresh_tracks_types_and_rows_of_a_rectangular_spill() {
+    for parallel in [false, true] {
+        let mut engine = Engine::new(TestWorkbook::new(), cfg(parallel));
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(1))
+            .unwrap();
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            1,
+            2,
+            r#"=IF(A1,{42,"keep",TRUE;"left",FALSE,10},{52,"keep","TRUE";"right",FALSE,30})"#,
+        );
+        for (row, col, formula) in [
+            (4, 2, "=B1+1"),
+            (4, 3, "=C1"),
+            (4, 4, "=ISTEXT(D1)"),
+            (5, 2, "=B2"),
+            (5, 3, "=C2"),
+            (5, 4, "=D2+1"),
+        ] {
+            set_formula(&mut engine, "Sheet1", row, col, formula);
+        }
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            val(&engine, "Sheet1", 4, 4),
+            Some(LiteralValue::Boolean(false))
+        );
+        assert_eq!(
+            val(&engine, "Sheet1", 5, 2),
+            Some(LiteralValue::Text("left".into()))
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(0))
+            .unwrap();
+        let edited = engine.evaluate_all().unwrap();
+        assert_eq!(edited.computed_vertices, 5, "anchor and four readers");
+        assert_eq!(val(&engine, "Sheet1", 4, 2), n(53.0));
+        assert_eq!(
+            val(&engine, "Sheet1", 4, 3),
+            Some(LiteralValue::Text("keep".into()))
+        );
+        assert_eq!(
+            val(&engine, "Sheet1", 4, 4),
+            Some(LiteralValue::Boolean(true))
+        );
+        assert_eq!(
+            val(&engine, "Sheet1", 5, 2),
+            Some(LiteralValue::Text("right".into()))
+        );
+        assert_eq!(
+            val(&engine, "Sheet1", 5, 3),
+            Some(LiteralValue::Boolean(false))
+        );
+        assert_eq!(val(&engine, "Sheet1", 5, 4), n(31.0));
+    }
+}
+
+#[test]
 fn same_footprint_spill_only_wakes_readers_of_changed_children() {
     for parallel in [false, true] {
         let mut engine = Engine::new(TestWorkbook::new(), cfg(parallel));

@@ -68,6 +68,14 @@ pub(super) fn pure_listed_function(
     functions: &crate::interpreter::ResolvedFunctions,
     name: &str,
 ) -> bool {
+    invariant_call_allowed(functions, name, false)
+}
+
+fn invariant_call_allowed(
+    functions: &crate::interpreter::ResolvedFunctions,
+    name: &str,
+    checked_root: bool,
+) -> bool {
     use crate::function::FnCaps;
     INVARIANT_FUNCTIONS
         .iter()
@@ -77,12 +85,12 @@ pub(super) fn pure_listed_function(
                 crate::external_callbacks::metadata(fun, crate::function::FnCaps::empty, || {
                     fun.caps()
                 });
+            // Only a broadcast root checks the actual result for a scalar
+            // before reusing it. IF and IFERROR can return either shape.
             caps.contains(FnCaps::PURE)
+                && (checked_root || !caps.contains(FnCaps::MAY_SPILL))
                 && !caps.intersects(
-                    FnCaps::VOLATILE
-                        | FnCaps::DYNAMIC_DEPENDENCY
-                        | FnCaps::LOCAL_ENVIRONMENT
-                        | FnCaps::MAY_SPILL,
+                    FnCaps::VOLATILE | FnCaps::DYNAMIC_DEPENDENCY | FnCaps::LOCAL_ENVIRONMENT,
                 )
         })
 }
@@ -325,54 +333,47 @@ impl LiftProgram {
                     && Self::invariant_in(functions, ds, *right_id, false, broadcast_root, names)
             }
             Some(AstNodeData::Function { name_id, .. }) => {
-                let name = ds.resolve_ast_string(*name_id);
-                if !pure_listed_function(functions, name)
-                    || broadcast_root.is_some_and(|root| {
-                        functions
-                            .get_for_optimized_call(*name_id, true)
-                            .is_none_or(|fun| {
-                                root != id
-                                    && fun
-                                        .caps()
-                                        .contains(crate::function::FnCaps::RETURNS_REFERENCE)
-                            })
-                    })
+                use crate::args::ShapeKind;
+                use crate::function::FnCaps;
+                use crate::function_contract::FunctionDependencyClass;
+
+                if !invariant_call_allowed(
+                    functions,
+                    ds.resolve_ast_string(*name_id),
+                    broadcast_root == Some(id),
+                ) {
+                    return false;
+                }
+                let Some(args) = ds.get_args(id) else {
+                    return false;
+                };
+                let Some(root) = broadcast_root else {
+                    return args
+                        .iter()
+                        .all(|&arg| Self::invariant_in(functions, ds, arg, true, None, names));
+                };
+                let Some(fun) = functions.get_for_optimized_call(*name_id, true) else {
+                    return false;
+                };
+                let caps = fun.caps();
+                // Standalone lookups keep their own memo and index admission.
+                // Nested lookups can share a scalar result for any fixed mode.
+                if (id == root && caps.contains(FnCaps::LOOKUP))
+                    || (id != root && caps.contains(FnCaps::RETURNS_REFERENCE))
                 {
                     return false;
                 }
-                ds.get_args(id).is_some_and(|args| {
-                    if let Some(root) = broadcast_root
-                        && name.eq_ignore_ascii_case("MATCH")
-                    {
-                        // Standalone MATCH stays on its normal cache admission
-                        // path. Only an explicit exact selector inside INDEX
-                        // is a candidate here.
-                        let index_root = matches!(
-                            ds.get_node(root),
-                            Some(AstNodeData::Function { name_id, .. })
-                                if ds.resolve_ast_string(*name_id).eq_ignore_ascii_case("INDEX")
-                        );
-                        let exact = matches!(
-                            args.get(2).and_then(|&mode| ds.get_node(mode)),
-                            Some(AstNodeData::Literal(value))
-                                if matches!(ds.retrieve_value(*value), LiteralValue::Int(0) | LiteralValue::Number(0.0))
-                        );
-                        if !index_root || !exact {
-                            return false;
-                        }
-                    }
-                    args.iter().enumerate().all(|(index, &arg)| {
-                        // Only positions known to consume the entire range may
-                        // admit one. Scalar coercion can depend on the caller.
-                        let range_ok = broadcast_root.is_none()
-                            || matches!(
-                                name,
-                                "SUM" | "COUNT" | "COUNTA" | "MIN" | "MAX" | "AVERAGE"
-                            )
-                            || (name == "INDEX" && index == 0)
-                            || (name == "MATCH" && index == 1);
-                        Self::invariant_in(functions, ds, arg, range_ok, broadcast_root, names)
-                    })
+                // A scalar argument can implicitly intersect the caller's row.
+                // Only admit ranges consumed whole by the sealed builtin.
+                let reduction = fun.dependency_contract(args.len()).is_some_and(|contract| {
+                    contract.class == FunctionDependencyClass::StaticReduction
+                });
+                let schema = fun.arg_schema();
+                args.iter().enumerate().all(|(index, &arg)| {
+                    let range_ok = reduction
+                        || crate::lift::spec_for(schema, index)
+                            .is_some_and(|spec| spec.shape == ShapeKind::Range);
+                    Self::invariant_in(functions, ds, arg, range_ok, broadcast_root, names)
                 })
             }
             _ => false,

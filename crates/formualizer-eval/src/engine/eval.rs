@@ -20521,7 +20521,7 @@ impl ShimSpillManager {
         graph: &mut DependencyGraph,
         anchor_vertex: VertexId,
         targets: &[CellRef],
-        rows: Vec<Vec<LiteralValue>>,
+        rows: &[Vec<LiteralValue>],
         changed_children: Option<&[CellRef]>,
         mut value_probe: F,
     ) -> Result<(), ExcelError>
@@ -20611,7 +20611,12 @@ impl ShimSpillManager {
             graph.refresh_spill_children(anchor_vertex, &rows[0][0], changed);
             Ok(())
         } else {
-            graph.commit_spill_region_atomic_with_fault(anchor_vertex, targets.to_vec(), rows, None)
+            graph.commit_spill_region_atomic_with_fault(
+                anchor_vertex,
+                targets.to_vec(),
+                rows.to_vec(),
+                None,
+            )
         };
         if let Some(id) = self.active_locks.remove(&anchor_vertex) {
             self.region_locks.release(id);
@@ -23457,12 +23462,17 @@ where
         delta: Option<&mut DeltaCollector>,
     ) -> Result<(), ExcelError> {
         self.guard_pending_spill_commit(anchor_vertex, targets)?;
-        let prev_spill_cells = self.graph.spill_cells_to_clear(anchor_vertex);
-
         let changed_children = if delta.is_none() {
             self.changed_owned_spill_children(anchor_vertex, targets, &rows)
         } else {
             None
+        };
+        // A refresh retains the entire old footprint. Only a replacement
+        // needs a separate list of cells to clear or report.
+        let prev_spill_cells = if changed_children.is_some() {
+            Vec::new()
+        } else {
+            self.graph.spill_cells_to_clear(anchor_vertex)
         };
 
         if let Some(delta) = delta
@@ -23526,7 +23536,7 @@ where
             &mut self.graph,
             anchor_vertex,
             targets,
-            rows.clone(),
+            &rows,
             changed_children.as_deref(),
             |g, cell| {
                 let sheet_name = g.sheet_name(cell.sheet_id);
@@ -23561,7 +23571,7 @@ where
             && self.config.delta_overlay_enabled
             && self.config.write_formula_overlay_enabled
         {
-            if changed_children.is_none() && !prev_spill_cells.is_empty() {
+            if !prev_spill_cells.is_empty() {
                 let target_set: std::collections::HashSet<CellRef, CoordBuildHasher> =
                     targets.iter().copied().collect();
                 let empty = LiteralValue::Empty;
