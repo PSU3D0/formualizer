@@ -371,3 +371,72 @@ fn vector_sumproduct_scalar_expressions_and_scalar_errors() {
     engine.evaluate_all().unwrap();
     assert_eq!(engine.get_cell_value("Sheet1", 5, 1), Some(na()));
 }
+
+#[test]
+fn compact_numeric_row_temporaries_preserve_formula_results() {
+    use formualizer_common::DateSystem;
+
+    let row = "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}";
+    for date_system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: false,
+                date_system,
+                ..EvalConfig::default()
+            },
+        );
+        for col in 1..=16 {
+            engine
+                .set_cell_value("Sheet1", 1, col, n(col as f64))
+                .unwrap();
+        }
+        // Numeric array expressions and reference ranges must agree through
+        // reductions, lookup, selection, broadcasting and errors.
+        for (index, template) in [
+            "SUM(INPUT)",
+            "AVERAGE(INPUT)",
+            "MIN(INPUT)",
+            "MAX(INPUT)",
+            "COUNT(INPUT)",
+            "SUMPRODUCT(INPUT,INPUT)",
+            "SUMPRODUCT(INPUT+1,INPUT)",
+            r#"SUMIF(INPUT,">5",INPUT)"#,
+            r#"COUNTIF(INPUT,"<=8")"#,
+            "MATCH(9,INPUT,0)",
+            "MATCH(9.5,INPUT,1)",
+            "HLOOKUP(9,INPUT,1,FALSE)",
+            "INDEX(INPUT,1,9)",
+            "SUM(TRANSPOSE(INPUT))",
+            "SUM(IF(INPUT>8,INPUT,-INPUT))",
+            "SUM(IFERROR(1/(INPUT-8),99))",
+            "SUM(ABS(-INPUT))",
+            "SUM(INPUT+TRANSPOSE(INPUT))",
+            "SUMPRODUCT(1/(INPUT-8),1/(INPUT-2))",
+            "SUMPRODUCT(IF(INPUT=8,NA(),INPUT),IF(INPUT=2,1/0,INPUT))",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let literal = format!("={}", template.replace("INPUT", row));
+            let reference = format!("={}", template.replace("INPUT", "A1:P1"));
+            engine
+                .set_cell_formula("Sheet1", index as u32 + 3, 1, parse(&literal).unwrap())
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", index as u32 + 3, 2, parse(&reference).unwrap())
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let got = engine
+                .get_cell_value("Sheet1", index as u32 + 3, 1)
+                .unwrap();
+            let expected = engine
+                .get_cell_value("Sheet1", index as u32 + 3, 2)
+                .unwrap();
+            assert!(
+                same(&got, &expected),
+                "{literal}: {got:?}, range: {expected:?}"
+            );
+        }
+    }
+}

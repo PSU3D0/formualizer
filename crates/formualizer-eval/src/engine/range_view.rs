@@ -830,12 +830,14 @@ impl<'a> RangeView<'a> {
         if let Some(tail) = &self.tail {
             if tail_cols > 0 {
                 for r in 0..ar {
+                    self.poll_axis_cancelled(r)?;
                     let v = tail.right_tail.get(r).unwrap_or(&LiteralValue::Empty);
                     f(v, tail_cols)?;
                 }
             }
             if tail_rows > 0 {
                 for c in 0..ac {
+                    self.poll_axis_cancelled(c)?;
                     let v = tail.bottom_tail.get(c).unwrap_or(&LiteralValue::Empty);
                     f(v, tail_rows)?;
                 }
@@ -1020,77 +1022,60 @@ impl<'a> RangeView<'a> {
         // chunk per column, so a fixed chunk made a 1 x N array cost ~16 KB
         // per column whatever its height (#621).
         let chunk_rows = nrows.clamp(1, 32 * 1024);
-        // Horizontal numeric array expressions often feed reductions. Share
-        // one values buffer across their one-cell columns, avoiding the
-        // builders and null buffers for the four unused lanes in each column.
-        let numeric_row = if let [row] = rows.as_slice()
+        // Horizontal numeric array expressions often feed reductions. Keep
+        // their one-cell columns in the existing compact tail representation.
+        if let [row] = rows.as_slice()
             && row.len() >= 16
+            && row
+                .iter()
+                .all(|v| matches!(v, LiteralValue::Number(_) | LiteralValue::Int(_)))
         {
-            row.iter()
-                .map(|v| match v {
-                    LiteralValue::Number(n) => Some(*n),
-                    LiteralValue::Int(i) => Some(*i as f64),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-        } else {
-            None
-        };
-        let sheet = if let Some(numbers) = numeric_row {
             if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
                 return Err(ExcelError::new(
                     formualizer_common::ExcelErrorKind::Cancelled,
                 ));
             }
-            let numbers = arrow_array::Float64Array::from(numbers);
-            let tag = Arc::new(arrow_array::UInt8Array::from(vec![
-                arrow_store::TypeTag::Number as u8,
-            ]));
-            let columns = (0..ncols)
-                .map(|index| {
-                    let chunk = arrow_store::ArrowSheet::build_chunk(
-                        Arc::clone(&tag),
-                        Some(Arc::new(numbers.slice(index, 1))),
-                        None,
-                        None,
-                        None,
-                        None,
-                        arrow_store::ColumnChunkMeta {
-                            len: 1,
-                            non_null_num: 1,
-                            ..Default::default()
-                        },
-                        Default::default(),
-                        Default::default(),
-                    );
-                    arrow_store::ArrowColumn {
-                        index: index as u32,
-                        chunks: vec![chunk],
-                        sparse_chunks: Default::default(),
-                    }
-                })
-                .collect();
-            arrow_store::ArrowSheet {
+            // Every column has exactly one value. A bottom tail with zero
+            // core rows stores those values directly, each with multiplicity
+            // one, without allocating an Arrow column and chunk per value.
+            let mut numbers = rows.into_iter().next().unwrap();
+            for value in &mut numbers {
+                if let LiteralValue::Int(i) = value {
+                    *value = LiteralValue::Number(*i as f64);
+                }
+            }
+            let core = Arc::new(arrow_store::ArrowSheet {
                 name: "__tmp".into(),
                 date_system,
-                columns,
-                nrows: 1,
-                chunk_starts: vec![0],
+                columns: Vec::new(),
+                nrows: 0,
+                chunk_starts: Vec::new(),
                 chunk_rows: 1,
+            });
+            return Ok(Self::from_core_and_tail(
+                1,
+                ncols,
+                0,
+                ncols,
+                core,
+                Vec::new(),
+                numbers,
+                LiteralValue::Empty,
+                cancel_token,
+                DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            ));
+        }
+        let mut ib = IngestBuilder::new("__tmp", ncols, chunk_rows, date_system);
+        for mut r in rows {
+            if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(ExcelError::new(
+                    formualizer_common::ExcelErrorKind::Cancelled,
+                ));
             }
-        } else {
-            let mut ib = IngestBuilder::new("__tmp", ncols, chunk_rows, date_system);
-            for mut r in rows {
-                if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
-                    return Err(ExcelError::new(
-                        formualizer_common::ExcelErrorKind::Cancelled,
-                    ));
-                }
-                r.resize(ncols, LiteralValue::Empty);
-                ib.append_row(&r).expect("append_row for RangeView");
-            }
-            ib.finish()
-        };
+            r.resize(ncols, LiteralValue::Empty);
+            ib.append_row(&r).expect("append_row for RangeView");
+        }
+        let sheet = ib.finish();
         let sheet = Arc::new(sheet);
 
         if nrows == 0 || ncols == 0 {
@@ -4134,6 +4119,57 @@ mod tests {
         })
         .unwrap();
         assert!((sum - 7.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn owned_numeric_row_uses_compact_columns_and_preserves_projections() {
+        let values: Vec<_> = (0..64).map(|i| LiteralValue::Int(i - 32)).collect();
+        for date_system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            let view = RangeView::from_owned_rows(vec![values.clone()], date_system);
+            assert_eq!(view.dims(), (1, 64));
+            assert!(view.sheet().columns.is_empty());
+            let slice = view.sub_view(0, 7, 1, 20);
+            let mut cells = Vec::new();
+            slice
+                .visit_axis_values(
+                    crate::engine::lookup_index_cache::LookupAxis::RowInView(0),
+                    &mut |_, value| {
+                        cells.push(value);
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                cells,
+                (7..27)
+                    .map(|i| LiteralValue::Number((i - 32) as f64))
+                    .collect::<Vec<_>>()
+            );
+            let numbers: Vec<_> = slice.numbers_slices().collect();
+            let (_, rows, columns) = numbers[0].as_ref().unwrap();
+            assert_eq!(*rows, 1);
+            assert_eq!(columns.len(), 20);
+            for (i, column) in columns.iter().enumerate() {
+                assert_eq!(column.value(0), (i as f64) - 25.0);
+            }
+        }
+        let token = CancelToken::new();
+        let view = RangeView::from_owned_rows(vec![values.clone()], DateSystem::Excel1900)
+            .with_cancel_token(Some(token.clone()));
+        token.cancel();
+        let error = view.for_each_tail_entry(|_, _| Ok(())).unwrap_err();
+        assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
+        assert_eq!(
+            view.with_cell_budget(32)
+                .cell_materialization_error()
+                .unwrap()
+                .kind,
+            formualizer_common::ExcelErrorKind::Num
+        );
+        let error =
+            RangeView::try_from_owned_rows(vec![values], DateSystem::Excel1900, Some(token))
+                .unwrap_err();
+        assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
     }
 
     #[test]
