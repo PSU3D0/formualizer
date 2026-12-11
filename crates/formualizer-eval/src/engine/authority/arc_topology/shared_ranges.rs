@@ -6,6 +6,7 @@ use super::{Topology, TopologyError, add, finish, remaining, topology_impl};
 use crate::engine::authority::{
     arc_emit::{Column, Hit},
     arc_sweep::{Probe, Slice, sweep_with_extra_outputs},
+    plan_control::PlanControl,
     store::AuthorityError,
 };
 use formualizer_common::ExcelError;
@@ -21,16 +22,22 @@ fn group_candidates(
     wide: &mut [usize],
     probes: &[Probe],
     available: Option<u64>,
-    work: &mut u64,
-) -> Result<(usize, u64), AuthorityError> {
+    control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
+) -> Result<(usize, u64), TopologyError> {
     use std::hash::BuildHasher;
     if wide.len() < 4096 {
         return Ok((wide.len(), 0));
     }
-    if wide.is_sorted_by(|&a, &b| {
-        *work += 1;
-        (probes[a].sheet, probes[a].image) <= (probes[b].sheet, probes[b].image)
-    }) {
+    let key = |i: usize| (probes[i].sheet, probes[i].image);
+    let mut sorted = true;
+    for pair in wide.windows(2) {
+        control.tick()?;
+        if key(pair[0]) > key(pair[1]) {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
         return Ok((0, 0));
     }
     let Some(count) = wide.len().checked_next_power_of_two() else {
@@ -52,18 +59,20 @@ fn group_candidates(
         return Ok((wide.len(), 0));
     }
     frequency.resize(count, 0);
+    control.charge(count as u64)?;
     for &i in wide.iter() {
+        control.tick()?;
         let f = &mut frequency[bucket(i)];
         *f = f.saturating_add(1);
     }
     let mut candidates = 0;
     for i in 0..wide.len() {
+        control.tick()?;
         if usize::from(frequency[bucket(wide[i])]) >= MIN_READERS {
             wide.swap(candidates, i);
             candidates += 1;
         }
     }
-    *work += count as u64 + 2 * wide.len() as u64;
     Ok((candidates, scratch))
 }
 
@@ -123,38 +132,59 @@ pub(crate) fn plan_topology(
     if probes.len() < MIN_WIDE_PROBES {
         return ordinary(&mut checkpoint);
     }
-    let wide_count = probes.iter().filter(|p| eligible(slices, p)).count();
+    let mut control = PlanControl::new(&mut checkpoint)?;
+    let mut wide_count = 0;
+    for p in probes {
+        control.tick()?;
+        wide_count += usize::from(eligible(slices, p));
+    }
     if wide_count < MIN_WIDE_PROBES {
+        control.flush()?;
+        let work = control.total();
         let mut result = ordinary(&mut checkpoint)?;
-        result.sweep.work.input += probes.len() as u64;
+        result.sweep.work.input += work;
         return Ok(result);
     }
 
     let index_bytes = bytes::<usize>(wide_count)?;
     remaining(limit, index_bytes)?;
     let mut wide = reserve(wide_count)?;
-    wide.extend((0..probes.len()).filter(|&i| eligible(slices, &probes[i])));
+    for (i, p) in probes.iter().enumerate() {
+        control.tick()?;
+        if eligible(slices, p) {
+            wide.push(i);
+        }
+    }
     let key = |i: usize| (probes[i].sheet, probes[i].image);
-    let mut work = (2 * probes.len()) as u64;
-    let (candidates, buckets) =
-        group_candidates(&mut wide, probes, remaining(limit, index_bytes)?, &mut work)?;
+    let (candidates, buckets) = group_candidates(
+        &mut wide,
+        probes,
+        remaining(limit, index_bytes)?,
+        &mut control,
+    )?;
     let grouping_peak = add(index_bytes, buckets)?;
+    let mut comparisons = 0;
     wide[..candidates].sort_unstable_by(|&a, &b| {
-        work += 1;
+        comparisons += 1;
         key(a).cmp(&key(b))
     });
+    control.charge(comparisons)?;
     let groups = || wide.chunk_by(|&a, &b| key(a) == key(b));
     let mut shared = 0;
     let mut readers = 0;
+    // Each partition pass visits the entire index, including groups filtered out.
+    control.charge(wide_count as u64)?;
     for group in groups().filter(|g| g.len() >= MIN_READERS) {
         shared += 1;
         readers += group.len();
     }
     if shared == 0 {
         drop(wide);
+        control.flush()?;
+        let work = control.total();
         let mut result = ordinary(&mut checkpoint)?;
         result.peak_heap_bytes = result.peak_heap_bytes.max(grouping_peak);
-        result.sweep.work.input += work + wide_count as u64;
+        result.sweep.work.input += work;
         return Ok(result);
     }
     let reduced_len = probes.len() - readers + shared;
@@ -175,10 +205,12 @@ pub(crate) fn plan_topology(
         original.push(index);
     };
     for (i, p) in probes.iter().enumerate() {
+        control.tick()?;
         if !eligible(slices, p) {
             push(i);
         }
     }
+    control.charge(wide_count as u64)?;
     for group in groups().filter(|g| g.len() < MIN_READERS) {
         for &i in group {
             push(i);
@@ -187,11 +219,14 @@ pub(crate) fn plan_topology(
     // Shared probes form one suffix. A sweep hit is then associated with
     // its group by subtraction, without a group/copy tuple per ordinary probe.
     let shared_start = reduced_len - shared;
+    control.charge(wide_count as u64)?;
     for group in groups().filter(|g| g.len() >= MIN_READERS) {
         push(group[0]);
         targets.push((Targets::Empty, group.len()));
     }
 
+    control.flush()?;
+    let grouping_work = control.total();
     let mut sweep = sweep_with_extra_outputs(
         slices,
         &reduced,
@@ -203,9 +238,10 @@ pub(crate) fn plan_topology(
     .map_err(TopologyError::Sweep)?;
     let peak = add(held, sweep.peak_heap_bytes)?;
     drop(reduced);
-    let raw_hits = sweep.hits.len() as u64;
+    let mut control = PlanControl::new(&mut checkpoint)?;
     let mut pairwise_hits = 0u64;
     for (hit, &q) in sweep.hits.iter().zip(&sweep.probes) {
+        control.tick()?;
         let count = hit.end - hit.start;
         if q < shared_start {
             pairwise_hits = add(pairwise_hits, count as u64)?;
@@ -231,6 +267,7 @@ pub(crate) fn plan_topology(
     }
     let mut nodes = slices.len();
     for (target, _) in &mut targets {
+        control.tick()?;
         if let Targets::Many { node } = target {
             *node = nodes;
             nodes = nodes.checked_add(1).ok_or(AuthorityError::Alloc)?;
@@ -239,6 +276,7 @@ pub(crate) fn plan_topology(
     // Preserve the original probe ID of each retained or redirected hit.
     let mut write = 0;
     for i in 0..sweep.hits.len() {
+        control.tick()?;
         let q = sweep.probes[i];
         let mut hit = sweep.hits[i];
         if q >= shared_start {
@@ -262,6 +300,7 @@ pub(crate) fn plan_topology(
             end: nodes,
         });
     }
+    control.charge(wide_count as u64)?;
     for ((target, _), group) in targets
         .iter()
         .zip(groups().filter(|g| g.len() >= MIN_READERS))
@@ -272,6 +311,7 @@ pub(crate) fn plan_topology(
             Targets::Many { node } => (shared_column, node),
         };
         for &q in group {
+            control.tick()?;
             sweep.hits.push(Hit {
                 reader: probes[q].reader,
                 column,
@@ -281,12 +321,8 @@ pub(crate) fn plan_topology(
             sweep.probes.push(q);
         }
     }
-    sweep.work.input += work
-        + probes.len() as u64
-        + 5 * wide_count as u64
-        + 2 * raw_hits
-        + shared as u64
-        + readers as u64;
+    control.flush()?;
+    sweep.work.input += grouping_work + control.total();
     drop(wide);
     drop(targets);
     let mut result = finish::<false>(
@@ -328,7 +364,8 @@ mod tests {
         counts.retain(|_, count| *count >= MIN_READERS);
         for limit in [None, Some(0)] {
             let mut ids: Vec<_> = (0..probes.len()).collect();
-            let (n, bytes) = group_candidates(&mut ids, &probes, limit, &mut 0).unwrap();
+            let mut control = PlanControl::new(|_| Ok(())).unwrap();
+            let (n, bytes) = group_candidates(&mut ids, &probes, limit, &mut control).unwrap();
             if limit.is_some() {
                 assert_eq!((n, bytes), (probes.len(), 0));
             } else {

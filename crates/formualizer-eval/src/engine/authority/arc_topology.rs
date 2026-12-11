@@ -37,6 +37,11 @@ impl From<AuthorityError> for TopologyError {
         Self::Authority(e)
     }
 }
+impl From<ExcelError> for TopologyError {
+    fn from(e: ExcelError) -> Self {
+        Self::Runtime(e)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Topology {
