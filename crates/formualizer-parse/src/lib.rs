@@ -21,7 +21,7 @@ pub use tokenizer::{
     RecoveryAction, Token, TokenDiagnostic, TokenSpan, TokenStream, TokenSubType, TokenType,
     TokenView, Tokenizer, TokenizerError,
 };
-pub use types::{FormulaDialect, ParsingError};
+pub use types::{FormulaDialect, ParserErrorKind, ParsingError};
 
 // Re-export common types
 pub use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
