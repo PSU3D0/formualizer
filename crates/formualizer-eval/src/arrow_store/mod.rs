@@ -1100,13 +1100,25 @@ impl IngestBuilder {
         chunk_rows: usize,
         date_system: crate::engine::DateSystem,
     ) -> Self {
+        Self::with_row_hint(sheet_name, ncols, chunk_rows, date_system, FIRST_CHUNK_ROWS)
+    }
+
+    /// Use the sheet's estimated row count to size the first chunk's lanes.
+    /// The estimate never limits appended rows or changes chunk boundaries.
+    pub fn with_row_hint(
+        sheet_name: &str,
+        ncols: usize,
+        chunk_rows: usize,
+        date_system: crate::engine::DateSystem,
+        row_hint: usize,
+    ) -> Self {
         let mut chunks = Vec::with_capacity(ncols);
         chunks.resize_with(ncols, Vec::new);
         // The first chunk's lanes start small and grow: a sheet with fewer
         // rows than a chunk (most sheets) never reserves chunk-row lanes
         // for every column, which dominated the load peak of wide sheets.
         // Later chunks follow a full one, so they reserve a whole chunk.
-        let cap = chunk_rows.clamp(1, FIRST_CHUNK_ROWS);
+        let cap = chunk_rows.min(row_hint).clamp(1, FIRST_CHUNK_ROWS);
         Self {
             name: Arc::from(sheet_name.to_string()),
             ncols,
@@ -1601,6 +1613,11 @@ impl IngestBuilder {
                 overlay: Overlay::new(),
                 computed_overlay: Overlay::new(),
             };
+            // Most sheets fit in one chunk. Vec's first push otherwise reserves
+            // four of these large metadata structs for every column.
+            if self.chunks[c].is_empty() {
+                self.chunks[c].reserve_exact(1);
+            }
             self.chunks[c].push(chunk);
 
             self.lane_counts[c] = LaneCounts::default();
@@ -1615,7 +1632,10 @@ impl IngestBuilder {
         self.finish_chunk();
 
         let mut columns = Vec::with_capacity(self.ncols);
-        for (idx, chunks) in self.chunks.into_iter().enumerate() {
+        for (idx, mut chunks) in self.chunks.into_iter().enumerate() {
+            // Loading is complete; spare geometric growth slots need not stay
+            // resident for the lifetime of the workbook.
+            chunks.shrink_to_fit();
             columns.push(ArrowColumn {
                 chunks,
                 sparse_chunks: FxHashMap::default(),
@@ -6592,6 +6612,36 @@ mod growth_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn ingest_row_hint_only_affects_initial_capacity() {
+        for hint in [0, 1, 200_000] {
+            let mut builder = IngestBuilder::with_row_hint(
+                "S",
+                2,
+                128,
+                crate::engine::DateSystem::Excel1900,
+                hint,
+            );
+            for i in 0..257 {
+                builder
+                    .append_row(&[
+                        LiteralValue::Number(i as f64),
+                        LiteralValue::Text(format!("item {i}")),
+                    ])
+                    .unwrap();
+            }
+            let sheet = builder.finish();
+            assert_eq!(sheet.chunk_starts, [0, 128, 256]);
+            for i in [0, 127, 128, 255, 256] {
+                assert_eq!(sheet.get_cell_value(i, 0), LiteralValue::Number(i as f64));
+                assert_eq!(
+                    sheet.get_cell_value(i, 1),
+                    LiteralValue::Text(format!("item {i}"))
+                );
+            }
+        }
+    }
+
     /// FORM-000130: lazy next-chunk provisioning and the text reserve policy
     /// must not change chunk layout, lane presence, null semantics or formats,
     /// at exact chunk multiples, partial terminal chunks and lane transitions.
@@ -6650,6 +6700,11 @@ mod tests {
             assert_eq!(sheet.chunk_starts.len(), expected_chunks);
             for (ci, col) in sheet.columns.iter().enumerate() {
                 assert_eq!(col.chunks.len(), expected_chunks, "col {ci} rows {rows}");
+                assert_eq!(
+                    col.chunks.capacity(),
+                    expected_chunks,
+                    "no unused chunk metadata: col {ci} rows {rows}"
+                );
                 for (k, chunk) in col.chunks.iter().enumerate() {
                     let start = k * chunk_rows;
                     let len = chunk_rows.min(rows - start);
