@@ -9,6 +9,9 @@ mod date_parts;
 mod date_time;
 mod date_value;
 mod edate_eomonth;
+mod excel_day;
+#[cfg(test)]
+mod phantom_leap_day_tests;
 mod serial;
 mod today_now;
 pub(crate) mod weekday_workday;

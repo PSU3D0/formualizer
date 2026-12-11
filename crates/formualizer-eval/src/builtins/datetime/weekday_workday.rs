@@ -1,5 +1,6 @@
 //! WEEKDAY, WEEKNUM, DATEDIF, NETWORKDAYS, WORKDAY functions
 
+use super::excel_day::{ExcelDay, days_in_month};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -27,6 +28,41 @@ fn weekday_index_from_serial(system: DateSystem, serial: i64) -> i64 {
         DateSystem::Excel1900 => serial.rem_euclid(7),
         DateSystem::Excel1904 => (serial + EXCEL_1904_EPOCH_OFFSET).rem_euclid(7),
     }
+}
+
+/// ISO 8601 week of a whole-day serial, from Excel's serial-based weekday.
+///
+/// Shared by `WEEKNUM(serial, 21)` and `ISOWEEKNUM`, which are the same
+/// function in Excel.
+pub(super) fn iso_week_from_serial(system: DateSystem, serial_int: i64) -> Result<i64, ExcelError> {
+    // 0=Sat, 1=Sun, 2=Mon, ..., 6=Fri
+    let d = weekday_index_from_serial(system, serial_int);
+    // ISO weekday: Mon=1, ..., Sun=7
+    let iso_wd = if d < 2 { d + 6 } else { d - 1 };
+
+    // Thursday of this ISO week
+    let thu_serial = serial_int - iso_wd + 4;
+
+    // The ISO week of the first days of the epoch year reaches back before
+    // the first representable serial, so the answer is fixed per system:
+    // 1899-12-31 falls in ISO week 52 of 1899, 1903-12-31 in week 53 of 1903.
+    let (first_serial, week_before_epoch) = match system {
+        DateSystem::Excel1900 => (1i64, 52i64),
+        DateSystem::Excel1904 => (0i64, 53i64),
+    };
+    if thu_serial < first_serial {
+        return Ok(week_before_epoch);
+    }
+
+    // Get year of the Thursday
+    let thu_date = try_serial_to_date_for(system, thu_serial as f64)?;
+    let thu_year = thu_date.year();
+
+    // Serial for Jan 1 of that year
+    let jan1 = NaiveDate::from_ymd_opt(thu_year, 1, 1).ok_or_else(ExcelError::new_num)?;
+    let jan1_serial = date_to_serial_for(system, &jan1) as i64;
+
+    Ok((thu_serial - jan1_serial) / 7 + 1)
 }
 
 /// Day of year on a 365-day calendar with February 29 rolled to March 1.
@@ -275,36 +311,9 @@ impl Function for WeeknumFn {
         }
 
         if return_type == 21 {
-            // ISO week number: computed from serial-based weekday
-            // 0=Sat, 1=Sun, 2=Mon, ..., 6=Fri
-            let d = weekday_index_from_serial(system, serial_int);
-            // ISO weekday: Mon=1, ..., Sun=7
-            let iso_wd = if d < 2 { d + 6 } else { d - 1 };
-
-            // Thursday of this ISO week
-            let thu_serial = serial_int - iso_wd + 4;
-
-            // The ISO week of the first days of the epoch year reaches back before
-            // the first representable serial, so the answer is fixed per system:
-            // 1899-12-31 falls in ISO week 52 of 1899, 1903-12-31 in week 53 of 1903.
-            let (first_serial, week_before_epoch) = match system {
-                DateSystem::Excel1900 => (1i64, 52i64),
-                DateSystem::Excel1904 => (0i64, 53i64),
-            };
-            if thu_serial < first_serial {
-                return Ok(CalcValue::Scalar(LiteralValue::Int(week_before_epoch)));
-            }
-
-            // Get year of the Thursday
-            let thu_date = try_serial_to_date_for(system, thu_serial as f64)?;
-            let thu_year = thu_date.year();
-
-            // Serial for Jan 1 of that year
-            let jan1 = NaiveDate::from_ymd_opt(thu_year, 1, 1).unwrap();
-            let jan1_serial = date_to_serial_for(system, &jan1) as i64;
-
-            let week = (thu_serial - jan1_serial) / 7 + 1;
-            return Ok(CalcValue::Scalar(LiteralValue::Int(week)));
+            return Ok(CalcValue::Scalar(LiteralValue::Int(iso_week_from_serial(
+                system, serial_int,
+            )?)));
         }
 
         // Non-ISO week number using serial-based weekday for Jan 1
@@ -439,66 +448,48 @@ impl Function for DatedifFn {
             ));
         }
 
-        let start_date = try_serial_to_date_for(system, start_serial)?;
-        let end_date = try_serial_to_date_for(system, end_serial)?;
+        let start_date = ExcelDay::from_serial(system, start_serial)?;
+        let end_date = ExcelDay::from_serial(system, end_serial)?;
 
         let result = match unit.as_str() {
             "Y" => {
                 // Complete years
-                let mut years = end_date.year() - start_date.year();
-                if (end_date.month(), end_date.day()) < (start_date.month(), start_date.day()) {
+                let mut years = end_date.year - start_date.year;
+                if (end_date.month, end_date.day) < (start_date.month, start_date.day) {
                     years -= 1;
                 }
                 years as i64
             }
             "M" => {
                 // Complete months
-                let mut months = (end_date.year() - start_date.year()) * 12
-                    + (end_date.month() as i32 - start_date.month() as i32);
-                if end_date.day() < start_date.day() {
+                let mut months = (end_date.year - start_date.year) * 12
+                    + (end_date.month as i32 - start_date.month as i32);
+                if end_date.day < start_date.day {
                     months -= 1;
                 }
                 months as i64
             }
             "D" => {
                 // Days
-                (end_date - start_date).num_days()
+                end_date.serial - start_date.serial
             }
             "MD" => {
                 // Days ignoring months and years
-                let mut days = end_date.day() as i64 - start_date.day() as i64;
+                let mut days = end_date.day as i64 - start_date.day as i64;
                 if days < 0 {
-                    // Get days in the previous month
-                    let prev_month = if end_date.month() == 1 {
-                        NaiveDate::from_ymd_opt(end_date.year() - 1, 12, 1)
+                    let (year, month) = if end_date.month == 1 {
+                        (end_date.year - 1, 12)
                     } else {
-                        NaiveDate::from_ymd_opt(end_date.year(), end_date.month() - 1, 1)
-                    }
-                    .unwrap();
-                    let days_in_prev_month = (NaiveDate::from_ymd_opt(
-                        if prev_month.month() == 12 {
-                            prev_month.year() + 1
-                        } else {
-                            prev_month.year()
-                        },
-                        if prev_month.month() == 12 {
-                            1
-                        } else {
-                            prev_month.month() + 1
-                        },
-                        1,
-                    )
-                    .unwrap()
-                        - prev_month)
-                        .num_days();
-                    days += days_in_prev_month;
+                        (end_date.year, end_date.month - 1)
+                    };
+                    days += i64::from(days_in_month(year, month));
                 }
                 days
             }
             "YM" => {
                 // Months ignoring years
-                let mut months = end_date.month() as i64 - start_date.month() as i64;
-                if end_date.day() < start_date.day() {
+                let mut months = end_date.month as i64 - start_date.month as i64;
+                if end_date.day < start_date.day {
                     months -= 1;
                 }
                 if months < 0 {
@@ -508,8 +499,8 @@ impl Function for DatedifFn {
             }
             "YD" => {
                 // Compare the month and day on a common 365-day calendar.
-                let start_doy = non_leap_day_of_year(start_date.month(), start_date.day());
-                let end_doy = non_leap_day_of_year(end_date.month(), end_date.day());
+                let start_doy = non_leap_day_of_year(start_date.month, start_date.day);
+                let end_doy = non_leap_day_of_year(end_date.month, end_date.day);
                 if end_doy >= start_doy {
                     end_doy - start_doy
                 } else {
