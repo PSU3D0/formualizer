@@ -2516,8 +2516,9 @@ impl Function for DollarfrFn {
     }
 }
 
-/// RRI(nper, pv, fv) — equivalent interest rate for growth of an investment.
-/// Returns (fv/pv)^(1/nper) - 1  (i.e. CAGR).
+/// Returns the equivalent interest rate per period for an investment to grow from `pv` to `fv` over `nper` periods.
+///
+/// The result is `(fv/pv)^(1/nper) - 1`, the compound annual growth rate when periods are years.
 #[derive(Debug)]
 pub struct RriFn;
 /// [formualizer-docgen:schema:start]
@@ -2579,9 +2580,7 @@ impl Function for RriFn {
     }
 }
 
-/// Returns the interest paid on the outstanding principal for a specific period
-/// of an investment with even principal payments.
-/// Calculates interest paid in a period for a loan repaid with equal-principal payments.
+/// Returns the interest paid in one period of a loan repaid in equal principal installments.
 ///
 /// Unlike `IPMT`, `ISPMT` assumes the principal is repaid in equal installments
 /// so the interest portion decreases linearly over the life of the loan.
