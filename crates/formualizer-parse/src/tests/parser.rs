@@ -2695,6 +2695,82 @@ mod reference_tests {
     }
 
     #[test]
+    fn test_table_column_name_with_bang_is_not_sheet_qualified() {
+        use crate::parser::SpecialItem;
+
+        let ReferenceType::Table(table_ref) = ReferenceType::from_string("Table1[!x]").unwrap()
+        else {
+            panic!("Expected Table reference");
+        };
+        assert_eq!(table_ref.name, "Table1");
+        assert_eq!(
+            table_ref.specifier,
+            Some(TableSpecifier::Column("!x".to_string()))
+        );
+
+        let ReferenceType::Table(table_ref) =
+            ReferenceType::from_string("Table1[[#This Row],[!0-year T.Bonds]]").unwrap()
+        else {
+            panic!("Expected Table reference");
+        };
+        assert_eq!(table_ref.name, "Table1");
+        let Some(TableSpecifier::Combination(parts)) = table_ref.specifier else {
+            panic!("Expected Combination specifier");
+        };
+        let parts: Vec<TableSpecifier> = parts.into_iter().map(|p| *p).collect();
+        assert_eq!(
+            parts,
+            vec![
+                TableSpecifier::SpecialItem(SpecialItem::ThisRow),
+                TableSpecifier::Column("!0-year T.Bonds".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_table_column_name_with_escaped_bracket_and_bang() {
+        // `']` is an escaped `]` inside the column name, so the following `!`
+        // is still inside the brackets.
+        let ReferenceType::Table(table_ref) = ReferenceType::from_string("Table1[a']!b]").unwrap()
+        else {
+            panic!("Expected Table reference");
+        };
+        assert_eq!(table_ref.name, "Table1");
+        assert_eq!(
+            table_ref.specifier,
+            Some(TableSpecifier::Column("a]!b".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_table_column_name_with_bang_in_formula() {
+        let ast = Parser::new("=SUM(Table1[[#This Row],[!0-year T.Bonds]])")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ASTNodeType::Function { args, .. } = &ast.node_type else {
+            panic!("expected SUM");
+        };
+        let ASTNodeType::Reference { reference, .. } = &args[0].node_type else {
+            panic!("expected a reference");
+        };
+        assert!(
+            matches!(reference, ReferenceType::Table(t) if t.name == "Table1"),
+            "expected Table reference, got {reference:?}"
+        );
+    }
+
+    #[test]
+    fn test_bang_after_external_book_bracket_is_sheet_separator() {
+        let ReferenceType::External(ext) = ReferenceType::from_string("[1]Sheet1!A1").unwrap()
+        else {
+            panic!("Expected External reference");
+        };
+        assert_eq!(ext.book, ExternalBookRef::Token("[1]".to_string()));
+        assert_eq!(ext.sheet, "Sheet1");
+    }
+
+    #[test]
     fn test_table_multiple_item_specifiers() {
         // Test a table reference with multiple item specifiers
         let reference = "Table1[[#Headers],[#Data]]";
