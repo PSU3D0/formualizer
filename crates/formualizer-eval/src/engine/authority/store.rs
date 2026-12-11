@@ -27,7 +27,7 @@
 use super::avl::AvlMap;
 use super::canon::{self, CanonWork};
 use super::dir::{DirPlan, Directory};
-use super::geom::{Cell, Cover, Rect, SYMBOL_SHEET, sheet_slot};
+use super::geom::{Cell, Cover, Rect, SYMBOL_SHEET, TraversalCover, sheet_slot};
 pub use super::groups::Group;
 use super::groups::{
     GroupKey, GroupPlan, GroupTable, Members, l_hash, members_cap_after, members_heap,
@@ -1423,7 +1423,8 @@ impl Store {
     /// coverage-difference traversal (§5.2): each popped piece is queried
     /// once and only uncovered parts of its answer are pushed.
     pub fn dependents(&self, seeds: &[(u16, Rect)], filter: TagFilter) -> (Cover, u64) {
-        self.dependents_with(seeds, filter, |_, _, _| {})
+        let (cover, work) = self.dependents_with(seeds, filter, |_, _, _| {});
+        (cover.into_cover(), work)
     }
 
     /// The static relation and the additional runtime routes share one exact
@@ -1434,12 +1435,14 @@ impl Store {
         seeds: &[(u16, Rect)],
         filter: TagFilter,
         mut additional: impl FnMut(u16, &Rect, &mut Vec<(u16, Rect)>),
-    ) -> (Cover, u64) {
-        let mut cover = Cover::new();
+    ) -> (TraversalCover, u64) {
+        let mut cover = TraversalCover::default();
         // A wide rectangle can be reported by thousands of distinct edges.
         // Keep the covered row interval for recently seen column spans so a
-        // repeated hit need not look up every column in the exact cover.
+        // repeated hit need not visit every band when narrow references
+        // have already split the original wide rectangle.
         let mut wide_spans: [Option<(u16, Rect)>; 64] = [None; 64];
+        let mut missing = Vec::new();
         let mut work = 0;
         let mut frontier = seeds.to_vec();
         let mut next = Vec::new();
@@ -1473,7 +1476,7 @@ impl Store {
                             *slot = Some((ds, d));
                         }
                     }
-                    cover.insert_rect_fresh(ds, &d, &mut next);
+                    cover.insert_rect_fresh(ds, &d, &mut next, &mut missing);
                 }
             }
             std::mem::swap(&mut frontier, &mut next);

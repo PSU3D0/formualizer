@@ -93,6 +93,7 @@ fn dirty_frontiers_preserve_gaps_between_wide_ranges() {
             _ => {}
         });
     assert_eq!(origin_queries, 1);
+    let cover = cover.into_cover();
     assert_eq!(cover.cell_count(), 50);
     assert!(cover.intersects_rect(3, &Rect::cell(0, 0)));
 }
