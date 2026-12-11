@@ -1231,20 +1231,61 @@ fn cash_flow_signs(values: &[f64], token: Option<&CancelToken>) -> Result<bool, 
     Ok(false)
 }
 
+/// Reads one array or range entry as a cash flow: `Ok(None)` skips it.
+type CashFlowCell = fn(&LiteralValue, DateSystem) -> Result<Option<f64>, ExcelError>;
+
+/// XIRR reads every values and dates entry that coerces to a serial number.
+fn dated_cash_flow(
+    cell: &LiteralValue,
+    date_system: DateSystem,
+) -> Result<Option<f64>, ExcelError> {
+    Ok(to_serial_strict(cell, date_system).ok())
+}
+
+/// IRR and MIRR count numbers (including dates and times) and ignore blank,
+/// text and logical entries, as Excel does; zeros remain cash flows. The
+/// first error entry is returned.
+fn periodic_cash_flow(
+    cell: &LiteralValue,
+    date_system: DateSystem,
+) -> Result<Option<f64>, ExcelError> {
+    match cell {
+        LiteralValue::Error(error) => Err(error.clone()),
+        LiteralValue::Number(_)
+        | LiteralValue::Int(_)
+        | LiteralValue::Date(_)
+        | LiteralValue::DateTime(_)
+        | LiteralValue::Time(_)
+        | LiteralValue::Duration(_) => Ok(to_serial_strict(cell, date_system).ok()),
+        _ => Ok(None),
+    }
+}
+
+fn push_cash_flows(
+    cells: &[LiteralValue],
+    date_system: DateSystem,
+    read: CashFlowCell,
+    values: &mut Vec<f64>,
+) -> Result<(), ExcelError> {
+    for cell in cells {
+        if let Some(value) = read(cell, date_system)? {
+            values.push(value);
+        }
+    }
+    Ok(())
+}
+
 fn extend_cash_flows(
     rows: &[Vec<LiteralValue>],
     date_system: DateSystem,
     token: Option<&CancelToken>,
+    read: CashFlowCell,
     values: &mut Vec<f64>,
 ) -> Result<(), ExcelError> {
     for row in rows {
         for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
             checkpoint(token, chunk.len() as u64)?;
-            values.extend(
-                chunk
-                    .iter()
-                    .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
-            );
+            push_cash_flows(chunk, date_system, read, values)?;
         }
     }
     Ok(())
@@ -1254,6 +1295,7 @@ fn range_cash_flows(
     range: &crate::engine::range_view::RangeView<'_>,
     date_system: DateSystem,
     token: Option<&CancelToken>,
+    read: CashFlowCell,
     values: &mut Vec<f64>,
 ) -> Result<(), ExcelError> {
     if let Some(error) = range.cell_materialization_error() {
@@ -1261,11 +1303,7 @@ fn range_cash_flows(
     }
     range.for_each_row(&mut |row| {
         checkpoint(token, row.len() as u64)?;
-        values.extend(
-            row.iter()
-                .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
-        );
-        Ok(())
+        push_cash_flows(row, date_system, read, values)
     })
 }
 
@@ -1332,7 +1370,8 @@ fn irr_solve(
 /// # Remarks
 /// - Output is a rate per cash-flow period (not automatically annualized).
 /// - Cash-flow sign convention: outflows are negative and inflows are positive.
-/// - Non-numeric cells in arrays and ranges are ignored. A scalar first argument returns `#VALUE!`.
+/// - Blank, text, and logical entries in arrays and ranges are ignored; zeros count as cash flows.
+/// - The first error in the values is returned. A scalar first argument returns `#VALUE!`.
 /// - A callable value input returns `#CALC!`.
 /// - Returns `#NUM!` if cash flows lack both signs or the solver fails to converge in 20 iterations.
 ///
@@ -1396,10 +1435,22 @@ impl Function for IrrFn {
         match args[0].value()? {
             CalcValue::Scalar(LiteralValue::Array(rows))
             | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
-                extend_cash_flows(&rows, date_system, token.as_ref(), &mut cashflows)?;
+                extend_cash_flows(
+                    &rows,
+                    date_system,
+                    token.as_ref(),
+                    periodic_cash_flow,
+                    &mut cashflows,
+                )?;
             }
             CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut cashflows)?;
+                range_cash_flows(
+                    &range,
+                    date_system,
+                    token.as_ref(),
+                    periodic_cash_flow,
+                    &mut cashflows,
+                )?;
             }
             CalcValue::Callable(_) => {
                 return Err(ExcelError::new(ExcelErrorKind::Calc)
@@ -1429,7 +1480,8 @@ impl Function for IrrFn {
 /// # Remarks
 /// - `finance_rate` and `reinvest_rate` are both rates per cash-flow period.
 /// - Cash-flow sign convention: at least one negative and one positive cash flow are required.
-/// - Non-numeric cells in arrays/ranges are ignored; direct scalar errors are propagated.
+/// - Blank, text, and logical entries in arrays/ranges are ignored; zeros count as cash flows.
+/// - The first error in the values is returned; direct scalar errors are propagated.
 /// - A callable value input returns `#CALC!`.
 /// - Returns `#NUM!` for insufficient cash flows, and `#DIV/0!` when computed positive/negative legs are invalid.
 ///
@@ -1496,31 +1548,26 @@ impl Function for MirrFn {
         match val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                cashflows.push(n);
-                            }
-                        }
-                    }
+                LiteralValue::Array(rows) => {
+                    extend_cash_flows(
+                        &rows,
+                        date_system,
+                        None,
+                        periodic_cash_flow,
+                        &mut cashflows,
+                    )?;
                 }
                 other => cashflows.push(to_serial_strict(&other, date_system)?),
             },
             CalcValue::Range(range) => {
                 // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.cell_materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            cashflows.push(n);
-                        }
-                    }
-                }
+                range_cash_flows(
+                    &range,
+                    date_system,
+                    None,
+                    periodic_cash_flow,
+                    &mut cashflows,
+                )?;
             }
             CalcValue::Callable(_) => {
                 return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -2261,12 +2308,24 @@ impl Function for XirrFn {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
                 LiteralValue::Array(rows) => {
-                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut values)?;
+                    extend_cash_flows(
+                        &rows,
+                        date_system,
+                        token.as_ref(),
+                        dated_cash_flow,
+                        &mut values,
+                    )?;
                 }
                 other => values.push(to_serial_strict(&other, date_system)?),
             },
             CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut values)?;
+                range_cash_flows(
+                    &range,
+                    date_system,
+                    token.as_ref(),
+                    dated_cash_flow,
+                    &mut values,
+                )?;
             }
             CalcValue::Callable(_) => {
                 return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -2283,12 +2342,24 @@ impl Function for XirrFn {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
                 LiteralValue::Array(rows) => {
-                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut dates)?;
+                    extend_cash_flows(
+                        &rows,
+                        date_system,
+                        token.as_ref(),
+                        dated_cash_flow,
+                        &mut dates,
+                    )?;
                 }
                 other => dates.push(to_serial_strict(&other, date_system)?),
             },
             CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut dates)?;
+                range_cash_flows(
+                    &range,
+                    date_system,
+                    token.as_ref(),
+                    dated_cash_flow,
+                    &mut dates,
+                )?;
             }
             CalcValue::Callable(_) => {
                 return Ok(CalcValue::Scalar(LiteralValue::Error(

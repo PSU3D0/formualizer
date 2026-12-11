@@ -624,8 +624,8 @@
     "sha256": "7aba3f833e3d04edf6aa084b6884554b068cc920406c825e3efa431851dc0768"
   },
   "docs-site/content/docs/reference/functions/financial/irr.mdx": {
-    "date": "2026-12-10",
-    "sha256": "6057a405cf70b1f292a18b6d35d42e9ab352b48aed87feb9210d9f0a63e301b1"
+    "date": "2026-12-11",
+    "sha256": "78ec69ac9cdaac859f26eee5c54a26a17d630c13f4eaaf34729a1f8a2f6fa40a"
   },
   "docs-site/content/docs/reference/functions/financial/ispmt.mdx": {
     "date": "2026-12-10",
@@ -636,8 +636,8 @@
     "sha256": "8d1650e2b942a80ff0b9bde9301b7239956e4547d31133afe68052408aec79c4"
   },
   "docs-site/content/docs/reference/functions/financial/mirr.mdx": {
-    "date": "2026-12-10",
-    "sha256": "65d160b8496ca3737ebcac67e66726edd6723f1bce94c920d9f8685296996d24"
+    "date": "2026-12-11",
+    "sha256": "dcb19a7bfaf19f5d658aaa4a096d021f5b63fa2a9afe7a95822fefbe1b31ebd0"
   },
   "docs-site/content/docs/reference/functions/financial/nominal.mdx": {
     "date": "2026-12-10",

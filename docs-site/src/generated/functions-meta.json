@@ -5220,7 +5220,7 @@
     "shortSummary": "Calculates periodic internal rate of return for regularly spaced cash flows.",
     "signature": "=IRR(values, [guess])",
     "typeName": "IrrFn",
-    "uniqueShare": 0.7094017094017094,
+    "uniqueShare": 0.7269076305220884,
     "variadic": false
   },
   "financial/ispmt": {
@@ -5359,7 +5359,7 @@
     "shortSummary": "Calculates modified internal rate of return with separate finance and reinvest rates.",
     "signature": "=MIRR(values, finance_rate, reinvest_rate)",
     "typeName": "MirrFn",
-    "uniqueShare": 0.7272727272727273,
+    "uniqueShare": 0.7455357142857143,
     "variadic": false
   },
   "financial/nominal": {
