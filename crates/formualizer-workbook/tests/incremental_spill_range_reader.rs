@@ -133,3 +133,54 @@ fn resumable_job_after_baseline() {
         );
     }
 }
+
+#[test]
+fn targeted_refresh_follows_a_chain_of_spill_children() {
+    for formula in ["=SUM(B8:B8)", r#"=SUM(INDIRECT("B8:B8"))"#] {
+        let mut wb = build(false);
+        wb.set_formula("T", 7, 2, "=C1:C2").unwrap();
+        wb.set_formula("T", 9, 2, formula).unwrap();
+        wb.evaluate_all().unwrap();
+        assert_eq!(num(&wb, "T", 9, 2), 2.0);
+        wb.set_value("Src", 1, 1, LiteralValue::Int(10)).unwrap();
+        let got = wb.evaluate_cell("T", 9, 2).unwrap();
+        wb.evaluate_all().unwrap();
+        assert_eq!(num(&wb, "T", 9, 2), 20.0);
+        assert_eq!(got, LiteralValue::Number(20.0));
+    }
+}
+
+#[test]
+fn resumable_many_independent_spill_readers() {
+    use formualizer_eval::engine::{EvaluationStop, RecalcOutcome};
+    let mut wb = build(false);
+    for block in 1..=8 {
+        let r = 10 * block;
+        wb.set_formula("T", r, 2, "=Src!B1:D1").unwrap();
+        wb.set_formula("T", r + 1, 3, &format!("=SUM(C{}:C{r})", r - 1))
+            .unwrap();
+        wb.set_formula("T", r + 2, 3, &format!("=C{}+Src!B1", r + 1))
+            .unwrap();
+    }
+    wb.evaluate_all().unwrap();
+    wb.set_value("Src", 1, 1, LiteralValue::Int(10)).unwrap();
+    let out = wb
+        .recalc_with(
+            Default::default(),
+            EvaluationStop::after(std::time::Duration::ZERO),
+            |wb, _| {
+                // A step can leave the old value in place, but must never
+                // publish a result mixing the old reader with the new input.
+                for block in 1..=8 {
+                    let result = num(wb, "T", 10 * block + 2, 3);
+                    assert!(result == 3.0 || result == 30.0, "block {block}: {result}");
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+    assert!(matches!(out, RecalcOutcome::Finished(_)));
+    for block in 1..=8 {
+        assert_eq!(num(&wb, "T", 10 * block + 2, 3), 30.0);
+    }
+}

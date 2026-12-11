@@ -801,14 +801,14 @@ impl<R: EvaluationContext> Engine<R> {
     /// Settle a partial pass without clearing unreached candidates. The caller
     /// only supplies completed cycles (which use write-through installation).
     /// Ordinary members are already cleared by commit. Buffered values still
-    /// awaiting installation must be dirty before FR5 propagation. Returns
-    /// (dirty work remains, the held order must be replanned).
+    /// awaiting installation must be dirty before FR5 propagation.
     pub(super) fn freshness_finish_interrupted_pass(
         &mut self,
         completed_cycles: &[VertexId],
         installed_earlier: &mut crate::engine::idset::DenseIdSet,
         candidates: &[VertexId],
-    ) -> Result<(bool, bool), ExcelError> {
+        deferred: &mut crate::engine::idset::DenseIdSet,
+    ) -> Result<(), ExcelError> {
         debug_assert!(candidates.is_sorted());
         // SCC tasks write through but do not mark their vertices committed.
         // Match full-pass completion for these atomic, completed tasks only.
@@ -830,7 +830,6 @@ impl<R: EvaluationContext> Engine<R> {
         // for changed regions only. A previously installed reader can still be
         // dirty after a later spill write; its descendants may have committed
         // and cleared themselves in between, so propagate from those roots.
-        let mut replan = false;
         let regions = std::mem::take(&mut self.freshness.spill_changes);
         if !regions.is_empty() {
             self.require_unified_authority()?;
@@ -839,34 +838,25 @@ impl<R: EvaluationContext> Engine<R> {
             {
                 self.freshness.resumable_fr5_examined += affected.len();
             }
-            // A dirty reader the held walk does not schedule (the spill
-            // newly dirtied it: no edge to the anchor) never runs in it, so
-            // its scheduled descendants, installed or pending, read its old
-            // value. Re-dirty them and reorder when the walk holds any.
-            let (redirtied, unscheduled): (Vec<_>, Vec<_>) = affected
+            // A reader missing from the walk or already installed cannot
+            // supply a fresh value to later units. Defer its dependents,
+            // letting independent spills finish in this pass instead of
+            // spending a replan for every spill in a separate slice.
+            let readers: Vec<_> = affected
                 .into_iter()
                 .filter(|v| {
                     self.graph.is_dirty(*v)
                         && (installed_earlier.contains(v) || candidates.binary_search(v).is_err())
                 })
-                .partition(|v| installed_earlier.contains(v));
-            if !unscheduled.is_empty() {
-                let reached = self.graph.mark_dirty_many(&unscheduled);
-                replan |= reached.iter().any(|v| candidates.binary_search(v).is_ok());
-            }
-            if !redirtied.is_empty() {
-                self.graph.mark_dirty_many(&redirtied);
-                // A later slice of the old walk could otherwise publish a
-                // descendant using this dirty reader's previous value, then
-                // clear its dirty flag. Reorder at this spill boundary once,
-                // rather than rescanning earlier installations on every slice.
-                replan = true;
+                .collect();
+            if !readers.is_empty() {
+                deferred.extend(self.graph.mark_dirty_many(&readers));
             }
         }
         self.freshness.armed = false;
         self.freshness.committed.clear();
         self.freshness.unflushed.clear();
-        Ok((self.graph.has_dirty_evaluation_vertices(), replan))
+        Ok(())
     }
 
     /// A request failed with a pass still armed (a commit preflight, a

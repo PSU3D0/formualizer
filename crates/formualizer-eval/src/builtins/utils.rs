@@ -569,8 +569,9 @@ pub(crate) struct EqualityCounts {
     date_text: Vec<f64>,
     /// The workbook's date system, in which date text is read.
     date_system: DateSystem,
-    /// Text cells, by `text_equality_key`.
-    text: rustc_hash::FxHashMap<String, u64>,
+    /// None denotes an empty string. Nonempty text made entirely of
+    /// ignorable characters folds to Some("") and does not match it.
+    text: rustc_hash::FxHashMap<Option<String>, u64>,
     trues: u64,
     falses: u64,
     blanks: u64,
@@ -612,7 +613,8 @@ impl EqualityCounts {
             LiteralValue::Boolean(false) => self.falses += 1,
             LiteralValue::Empty => self.blanks += 1,
             LiteralValue::Text(t) => {
-                *self.text.entry(text_equality_key(t)).or_default() += 1;
+                let key = (!t.is_empty()).then(|| text_equality_key(t));
+                *self.text.entry(key).or_default() += 1;
                 if let Some(n) = criteria_numeric_text(t) {
                     self.numeric_text
                         .push(crate::numeric_cmp::canonicalize_zero(n));
@@ -669,7 +671,8 @@ impl EqualityCounts {
             LiteralValue::Boolean(true) => Some(self.trues),
             LiteralValue::Boolean(false) => Some(self.falses),
             LiteralValue::Text(t) => {
-                let same_text = self.text.get(&text_equality_key(t)).copied().unwrap_or(0);
+                let key = (!t.is_empty()).then(|| text_equality_key(t));
+                let same_text = self.text.get(&key).copied().unwrap_or(0);
                 let blanks = if t.is_empty() { self.blanks } else { 0 };
                 let numbers = value_to_number(target).map_or(0, |n| equal_15(&self.numbers, n));
                 let dates =
@@ -687,64 +690,13 @@ pub(crate) fn text_equality_key(text: &str) -> String {
     crate::text_collation::wide_key(text)
 }
 
-fn simple_case_key(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_ascii_uppercase();
-    }
-    // one char in, one char out (`İ` lowercases to two code points and is left alone), so `?` counts it once
-    text.chars()
-        .map(|c| {
-            let mut lower = c.to_lowercase();
-            match (lower.next(), lower.next()) {
-                (Some(l), None) => fold_char(l),
-                _ => fold_char(c),
-            }
-        })
-        .collect()
-}
-
-/// A lowered character's key: the least member of its simple folding class.
-fn fold_char(ch: char) -> char {
-    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
-    if ch.is_ascii() {
-        return ch.to_ascii_uppercase();
-    }
-    #[cfg(test)]
-    fold_test_hooks::inc();
-    let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
-    // The regex folds a literal with this same call.
-    match class.try_case_fold_simple() {
-        Ok(()) => class.ranges().first().map_or(ch, |range| range.start()),
-        Err(_) => ch,
-    }
-}
-
-/// Counts the non-ASCII characters `fold_char` folds on this thread.
-#[cfg(test)]
-pub(crate) mod fold_test_hooks {
-    use std::cell::Cell;
-    thread_local! {
-        static FOLDS: Cell<usize> = const { Cell::new(0) };
-    }
-    pub(super) fn inc() {
-        FOLDS.with(|c| c.set(c.get() + 1));
-    }
-    pub(crate) fn reset() {
-        FOLDS.with(|c| c.set(0));
-    }
-    pub(crate) fn folds() -> usize {
-        FOLDS.with(Cell::get)
-    }
-}
-
 pub(crate) fn text_equal(a: &str, b: &str) -> bool {
     crate::text_collation::equal(a, b)
 }
 
 /// Wildcard criteria match text cells only: Excel never matches a number,
 /// boolean, error or blank cell against `*`, `?` or `~` patterns.
-/// Case is ignored as the mask's `ilike` ignores it (see `text_equal`), and
-/// `?` is one character, as the mask's `_` is.
+/// Case-insensitive patterns use the narrow key and `?` matches one UTF-16 unit.
 fn text_like_match(pattern: &str, case_insensitive: bool, v: &LiteralValue) -> bool {
     match v {
         LiteralValue::Text(t) => LikeMatcher::new(pattern, case_insensitive).matches(t),
@@ -756,51 +708,27 @@ fn text_like_match(pattern: &str, case_insensitive: bool, v: &LiteralValue) -> b
 /// `matches` gives what `text_like_match` gives for a text cell.
 struct LikeMatcher {
     case_insensitive: bool,
-    /// Whether the pattern is ASCII.
-    ascii: bool,
-    /// Matched against unchanged text when case is respected, and against
-    /// ASCII-lowercased ASCII text when it is ignored and the pattern is ASCII.
-    plain: WildcardPattern,
-    /// Matched against `simple_case_key` of the text when case is ignored and
-    /// either side is not ASCII. Keys map character to character, and `*`,
-    /// `?` and `~` to themselves. An ASCII pattern's key (its uppercase) is
-    /// built on first use.
-    keyed: std::cell::OnceCell<WildcardPattern>,
+    pattern: WildcardPattern,
 }
 
 impl LikeMatcher {
     fn new(pattern: &str, case_insensitive: bool) -> Self {
-        let keyed = std::cell::OnceCell::new();
-        let plain = if !case_insensitive {
-            pattern.to_string()
-        } else if pattern.is_ascii() {
-            pattern.to_ascii_lowercase()
+        let pattern = if case_insensitive {
+            crate::text_collation::narrow_key(pattern)
         } else {
-            // Only the key is used: this pattern is never matched as ASCII.
-            let _ = keyed.set(WildcardPattern::new(crate::text_collation::narrow_key(
-                pattern,
-            )));
-            String::new()
+            pattern.to_owned()
         };
         Self {
             case_insensitive,
-            ascii: pattern.is_ascii(),
-            plain: WildcardPattern::new(plain),
-            keyed,
+            pattern: WildcardPattern::new(pattern),
         }
     }
 
     fn matches(&self, s: &str) -> bool {
-        if !self.case_insensitive {
-            self.plain.matches(s)
-        } else if self.ascii && s.is_ascii() {
-            self.plain.matches(&s.to_ascii_lowercase())
+        if self.case_insensitive {
+            self.pattern.matches(&crate::text_collation::narrow_key(s))
         } else {
-            self.keyed
-                .get_or_init(|| {
-                    WildcardPattern::new(crate::text_collation::narrow_key(&self.plain.text))
-                })
-                .matches(&crate::text_collation::narrow_key(s))
+            self.pattern.matches(s)
         }
     }
 }
@@ -933,11 +861,11 @@ impl<'p> CriteriaMatcher<'p> {
             (PreparedOperand::Like(like), P::TextLike { .. }) => like.matches(cell),
             (PreparedOperand::Like(like), P::NotTextLike { .. }) => !like.matches(cell),
             (PreparedOperand::Equal { text, key }, P::Eq(target)) => {
-                prepared_text_equal(text, key, cell)
+                crate::text_collation::equal_to_key(text, key, cell)
                     || number_equals_date_text(target, v, self.system)
             }
             (PreparedOperand::Equal { text, key }, P::Ne(_)) => {
-                !prepared_text_equal(text, key, cell)
+                !crate::text_collation::equal_to_key(text, key, cell)
             }
             (PreparedOperand::Order(order), P::TextGt(_)) => order.compare(cell).is_gt(),
             (PreparedOperand::Order(order), P::TextGe(_)) => order.compare(cell).is_ge(),
@@ -948,18 +876,9 @@ impl<'p> CriteriaMatcher<'p> {
     }
 }
 
-/// `text_equal(operand, cell)` with the operand's key already built.
-pub(crate) fn prepared_text_equal(operand: &str, operand_key: &str, cell: &str) -> bool {
-    if operand.is_ascii() && cell.is_ascii() {
-        return operand.eq_ignore_ascii_case(cell);
-    }
-    text_equality_key(cell) == operand_key
-}
-
 /// Match spreadsheet wildcards without recursive branching or token allocation.
 /// `~` escapes only `*`, `?`, and `~`; other/trailing tildes remain literal.
-/// Criteria match bytes of ASCII text and characters otherwise; SEARCH supplies
-/// characters and accepts a prefix.
+/// Criteria match ASCII bytes or UTF-16 units. Prefix mode accepts trailing text.
 /// Only the latest star needs a retry position: it can absorb any intervening text.
 /// Space is O(1), with at most O(pattern length * text length) matching work.
 pub(crate) fn wildcard_match_units<T: Copy + Eq + From<u8>>(

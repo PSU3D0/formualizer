@@ -13,10 +13,20 @@ pub(crate) struct TextSortKey {
 
 impl TextSortKey {
     pub(crate) fn new(text: &str) -> Self {
-        let mut base = String::with_capacity(text.len());
+        // Equivalent spellings must also sort on the same side of every
+        // third value. Use the same key for direct, prepared and indexed order.
+        let folded = wide_key(text);
+        if is_plain(&folded) {
+            return Self {
+                base: folded,
+                accents: Vec::new(),
+                hyphens: Vec::new(),
+            };
+        }
+        let mut base = String::with_capacity(folded.len());
         let mut accents = Vec::new();
         let mut hyphens = Vec::new();
-        for ch in text.chars().flat_map(char::to_lowercase).nfd() {
+        for ch in folded.nfd() {
             match ch {
                 '\'' => {}
                 '-' => hyphens.push(base.len()),
@@ -29,6 +39,24 @@ impl TextSortKey {
             accents,
             hyphens,
         }
+    }
+}
+
+/// Count non-ASCII input characters folded on this thread.
+#[cfg(test)]
+pub(crate) mod fold_test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FOLDS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn inc() {
+        FOLDS.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn reset() {
+        FOLDS.with(|c| c.set(0));
+    }
+    pub(crate) fn folds() -> usize {
+        FOLDS.with(Cell::get)
     }
 }
 
@@ -51,6 +79,10 @@ fn is_ignorable(c: char) -> bool {
 pub(crate) fn wide_key(text: &str) -> String {
     if plain_ascii(text) {
         return text.to_ascii_lowercase();
+    }
+    #[cfg(test)]
+    for _ in text.chars().filter(|ch| !ch.is_ascii()) {
+        fold_test_hooks::inc();
     }
     let mut key = String::with_capacity(text.len());
     for c in text
@@ -77,6 +109,8 @@ pub(crate) fn narrow_char(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
     }
+    #[cfg(test)]
+    fold_test_hooks::inc();
     if c.len_utf16() != 1 {
         return c;
     }
@@ -139,9 +173,6 @@ pub(crate) fn compare(a: &str, b: &str) -> Ordering {
     if is_plain(a) && is_plain(b) {
         return compare_plain(a, b);
     }
-    if wide_key(a) == wide_key(b) {
-        return Ordering::Equal;
-    }
     TextSortKey::new(a).cmp(&TextSortKey::new(b))
 }
 
@@ -162,8 +193,6 @@ fn compare_plain(a: &str, b: &str) -> Ordering {
 pub(crate) struct CompareTo<'b> {
     operand: &'b str,
     plain: bool,
-    /// `wide_key(operand)`: texts equal under it compare `Equal`.
-    wide: String,
     key: Option<TextSortKey>,
 }
 
@@ -173,7 +202,6 @@ impl<'b> CompareTo<'b> {
         Self {
             operand,
             plain,
-            wide: wide_key(operand),
             key: (!plain).then(|| TextSortKey::new(operand)),
         }
     }
@@ -182,9 +210,6 @@ impl<'b> CompareTo<'b> {
     pub(crate) fn compare(&self, text: &str) -> Ordering {
         if self.plain && is_plain(text) {
             return compare_plain(text, self.operand);
-        }
-        if wide_key(text) == self.wide {
-            return Ordering::Equal;
         }
         match &self.key {
             None => TextSortKey::new(text).cmp(&TextSortKey::new(self.operand)),
@@ -272,6 +297,21 @@ mod tests {
                 wide,
                 "order {a:?} vs {b:?}"
             );
+        }
+    }
+
+    #[test]
+    fn equivalent_text_has_the_same_order_against_other_values() {
+        for (a, b, pivot) in [
+            ("Ａ", "A", "B"),
+            ("ß", "ss", "t"),
+            ("a\u{200b}b", "ab", "ac"),
+        ] {
+            assert!(equal(a, b));
+            assert_eq!(compare(a, pivot), compare(b, pivot), "{a} vs {pivot}");
+            assert_eq!(CompareTo::new(a).compare(pivot), compare(pivot, b));
+            assert_eq!(CompareTo::new(pivot).compare(a), compare(b, pivot));
+            assert_eq!(TextSortKey::new(a), TextSortKey::new(b));
         }
     }
 

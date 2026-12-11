@@ -61,6 +61,34 @@ fn exact_lookups_over_a_column_and_a_row_fold_single_code_point_forms() {
 }
 
 #[test]
+fn countif_prepared_and_indexed_criteria_agree_with_scalar_equality() {
+    use crate::args::CriteriaPredicate;
+    use crate::builtins::utils::{CriteriaMatcher, EqualityCounts, criteria_match};
+    use crate::engine::DateSystem;
+
+    let system = DateSystem::Excel1900;
+    let cells = ["a\u{7f}b", "ab", "\u{200b}", "\u{ad}", ""].map(text);
+    let mut counts = EqualityCounts::new(system);
+    for cell in &cells {
+        counts.add(cell);
+    }
+    let counts = counts.sorted();
+    for target in &cells {
+        let pred = CriteriaPredicate::Eq(target.clone());
+        let matcher = CriteriaMatcher::new(&pred, system);
+        let expected = cells.iter().filter(|v| criteria_match(&pred, v)).count();
+        assert_eq!(counts.count(&pred), Some(expected as u64), "{target:?}");
+        for cell in &cells {
+            assert_eq!(
+                matcher.matches(cell),
+                criteria_match(&pred, cell),
+                "{cell:?} vs {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn operators_use_the_wide_comparison() {
     let got = eval(
         &[],

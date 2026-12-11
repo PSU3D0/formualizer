@@ -837,9 +837,8 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
     (next == rows).then_some(out)
 }
 
-/// Distinct lowered texts of a single-column view as the text mask reads
-/// them (`slice_lowered_text` per row chunk), or `None` if the chunks do
-/// not tile the rows.
+/// Distinct original texts as the equality mask reads them. Numeric
+/// coercion and the wide key both require the source spelling.
 fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
     let mut out = Classes {
         of_row: Vec::with_capacity(rows),
@@ -855,7 +854,7 @@ fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
         if chunk.row_start != next {
             return None;
         }
-        let slices = view.slice_lowered_text(chunk.row_start, chunk.row_len);
+        let slices = view.slice_text(chunk.row_start, chunk.row_len, false);
         if slices.is_empty() {
             return None;
         }
@@ -903,7 +902,7 @@ fn number_verdicts(classes: &Classes<f64>, pred: &P, n: f64) -> Option<(Vec<bool
     Some((bools, matches!(pred, P::Ne(_)), false))
 }
 
-/// Compare each distinct lowered text directly. Literal equality does not
+/// Compare each distinct text directly. Literal equality does not
 /// require a LIKE pattern or a compiled Unicode regular expression.
 fn text_verdicts(classes: &Classes<String>, ne: bool, text: &str) -> (Vec<bool>, bool, bool) {
     // Each distinct value's key is built once per column, the criterion's once here.

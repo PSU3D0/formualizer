@@ -2935,8 +2935,9 @@ fn fill_numeric_equality_nulls(
     ne: bool,
 ) -> Option<arrow_array::BooleanArray> {
     use arrow_array::Array as _;
-    let texts = view.slice_lowered_text(row_start, row_len);
-    let text = texts.get(col_in_view).and_then(|t| t.as_ref());
+    // Parse the source spelling. Lookup folding would turn e.g. “²” into “2”.
+    let text = view.slice_text(row_start, row_len, false);
+    let text = text.get(col_in_view)?.as_ref();
     match text {
         None => {
             if !ne {
@@ -2978,9 +2979,8 @@ fn fill_numeric_equality_nulls(
 
 /// A criterion's text as an Arrow LIKE pattern. Arrow LIKE uses backslash
 /// escapes, and `%`, `_` and `\` are literal in Excel, so they are escaped;
-/// with `wildcards`, Excel's `*` and `?` become `%` and `_`. Every criteria
-/// kernel that compares text with `ilike`/`nilike` builds its pattern here.
-fn like_pattern(text: &str, wildcards: bool) -> String {
+/// Excel's `*` and `?` become `%` and `_`.
+fn like_pattern(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -2988,8 +2988,8 @@ fn like_pattern(text: &str, wildcards: bool) -> String {
                 pattern.push('\\');
                 pattern.push(ch);
             }
-            '*' if wildcards => pattern.push('%'),
-            '?' if wildcards => pattern.push('_'),
+            '*' => pattern.push('%'),
+            '?' => pattern.push('_'),
             _ => pattern.push(ch),
         }
     }
@@ -3019,7 +3019,7 @@ fn compute_criteria_mask(
     use arrow_array::{
         Array as _, ArrayRef, BooleanArray, Float64Array, StringArray, builder::BooleanBuilder,
     };
-    use arrow_string::like::{ilike, nilike};
+    use arrow_string::like::like;
 
     // Helper: apply a numeric predicate to a single Float64Array chunk using
     // Excel's 15-significant-digit decimal-rounded comparator (-0.0 == +0.0).
@@ -3092,9 +3092,8 @@ fn compute_criteria_mask(
         }
     }
 
-    // Text equality is compared per value with the shared wide matcher (`text_equal`), not by the Arrow
-    // ilike kernel, which only knows simple case folding. A wildcard `?` is one UTF-16 unit in Excel but
-    // one code point in ilike, so those criteria over astral text use the shared scalar matcher.
+    // A wildcard `?` is one UTF-16 unit in Excel but one code point in
+    // Arrow LIKE. Use the scalar matcher for those criteria over astral text.
     if let crate::args::CriteriaPredicate::TextLike {
         pattern,
         case_insensitive: true,
@@ -3134,17 +3133,19 @@ fn compute_criteria_mask(
             }
         }
         let date_text = || {
-            view.lowered_text_slices().any(|slice| {
+            view.text_slices().any(|slice| {
                 slice.is_ok_and(|(_, _, cols)| {
-                    cols.get(col_in_view).is_some_and(|text| {
-                        text.iter().flatten().any(|t| {
-                            crate::builtins::utils::criteria_date_text_serial(
-                                t,
-                                view.sheet().date_system,
-                            )
-                            .is_some()
+                    cols.get(col_in_view)
+                        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+                        .is_some_and(|text| {
+                            text.iter().flatten().any(|t| {
+                                crate::builtins::utils::criteria_date_text_serial(
+                                    t,
+                                    view.sheet().date_system,
+                                )
+                                .is_some()
+                            })
                         })
-                    })
                 })
             })
         };
@@ -3178,7 +3179,7 @@ fn compute_criteria_mask(
         return None;
     }
 
-    // TEXT PATH: build masks per row-chunk using lowered text slices.
+    // Build masks per row chunk. Only wildcard criteria use the narrow key.
     // This avoids concatenating full-string columns just to compute a boolean mask.
     // `"="` / `"<>"`: truly blank cells only (empty text is not blank).
     if matches!(
@@ -3212,30 +3213,21 @@ fn compute_criteria_mask(
         };
     }
 
-    let (text_kind, text_pat, empty_special) = match pred {
-        crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Text(t)) => {
-            (0u8, like_pattern(&t.to_lowercase(), false), t.is_empty())
-        }
-        crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Text(t)) => {
-            (1u8, like_pattern(&t.to_lowercase(), false), false)
-        }
+    let (operand, ne, wildcard) = match pred {
+        crate::args::CriteriaPredicate::Eq(LiteralValue::Text(t)) => (t, false, false),
+        crate::args::CriteriaPredicate::Ne(LiteralValue::Text(t)) => (t, true, false),
         crate::args::CriteriaPredicate::TextLike {
             pattern,
-            case_insensitive,
-        } => {
-            let p = if *case_insensitive {
-                crate::text_collation::narrow_key(pattern)
-            } else {
-                pattern.clone()
-            };
-            (2u8, like_pattern(&p, true), false)
-        }
+            case_insensitive: true,
+        } => (pattern, false, true),
         _ => return None,
     };
-
-    let text_pat_is_empty = text_pat.is_empty();
-    let ne_matches_blank = text_kind == 1 && !text_pat_is_empty;
-    let pat = StringArray::new_scalar(text_pat);
+    let empty_special = !wildcard && operand.is_empty();
+    let ne_matches_blank = ne && !empty_special;
+    let key = (!wildcard).then(|| crate::text_collation::wide_key(operand));
+    let pat = wildcard.then(|| {
+        StringArray::new_scalar(like_pattern(&crate::text_collation::narrow_key(operand)))
+    });
     let mut bool_parts: Vec<BooleanArray> = Vec::new();
 
     let mut tag_slices = view.type_tags_slices();
@@ -3247,13 +3239,13 @@ fn compute_criteria_mask(
         #[cfg(test)]
         criteria_mask_test_hooks::inc_total();
 
-        let slices = view.slice_lowered_text(cs.row_start, cs.row_len);
+        let slices = view.slice_text(cs.row_start, cs.row_len, wildcard);
         if col_in_view >= slices.len() {
             return None;
         }
 
         let seg_opt = slices[col_in_view].as_ref().map(|a| a.as_ref());
-        if empty_special || (text_kind == 1 && text_pat_is_empty) {
+        if empty_special {
             let (tag_start, tag_len, tags) = tag_slices.next()?.ok()?;
             if tag_start != cs.row_start || tag_len != cs.row_len {
                 return None;
@@ -3268,7 +3260,7 @@ fn compute_criteria_mask(
                 let blank = tags.value(i) == crate::arrow_store::TypeTag::Empty as u8
                     || (tags.value(i) == crate::arrow_store::TypeTag::Text as u8
                         && strings.is_some_and(|s| s.is_valid(i) && s.value(i).is_empty()));
-                bb.append_value(if text_kind == 0 { blank } else { !blank });
+                bb.append_value(blank != ne);
             }
             #[cfg(test)]
             if seg_opt.is_none() {
@@ -3282,13 +3274,12 @@ fn compute_criteria_mask(
             None => {
                 #[cfg(test)]
                 criteria_mask_test_hooks::inc_all_null();
-                if (text_kind == 0 && empty_special) || ne_matches_blank {
-                    // Eq("") treats nulls (Empty) as equal.
+                if ne_matches_blank {
                     let mut bb = BooleanBuilder::with_capacity(cs.row_len);
                     bb.append_n(cs.row_len, true);
                     bool_parts.push(bb.finish());
                 } else {
-                    // For non-empty patterns, ilike/nilike return null on null inputs.
+                    // A nonempty literal or wildcard cannot match a null.
                     bool_parts.push(BooleanArray::new_null(cs.row_len));
                 }
                 continue;
@@ -3296,33 +3287,19 @@ fn compute_criteria_mask(
         };
 
         let seg_sa = seg.as_any().downcast_ref::<StringArray>()?;
-        let mut m = match pred {
-            // Arrow's ilike builds a Unicode regex for the whole segment as
-            // soon as one string is non-ASCII, even for literal equality.
-            // Compare literal criteria directly and retain Arrow's null mask.
-            crate::args::CriteriaPredicate::Eq(LiteralValue::Text(t))
-            | crate::args::CriteriaPredicate::Ne(LiteralValue::Text(t)) => {
-                // The criterion's key is built once per segment, not per cell.
-                let key = crate::text_collation::wide_key(t);
-                BooleanArray::from_unary(seg_sa, |value| {
-                    crate::text_collation::equal_to_key(t, &key, value) != (text_kind == 1)
-                })
-            }
-            _ => match text_kind {
-                0 => ilike(seg_sa, &pat).ok()?,
-                1 => nilike(seg_sa, &pat).ok()?,
-                2 => ilike(seg_sa, &pat).ok()?,
-                _ => return None,
-            },
+        let mut m = if let Some(pattern) = &pat {
+            // Both the pattern and the lane are already narrow-folded.
+            // ILIKE would fold them again, including astral case pairs.
+            like(seg_sa, pattern).ok()?
+        } else {
+            let key = key.as_ref()?;
+            BooleanArray::from_unary(seg_sa, |value| {
+                crate::text_collation::equal_to_key(operand, key, value) != ne
+            })
         };
 
-        // Only fold blank/Empty (null) cells into the mask when the segment
-        // actually contains any. The null-fill loop + or_kleene are pure
-        // overhead on blank-free chunks, so a `<>text` (or `=""`) aggregation
-        // over a column with no blanks stays fully vectorized on the ilike/
-        // nilike result.
-        if ((text_kind == 0 && empty_special) || ne_matches_blank) && seg_sa.null_count() > 0 {
-            // Treat nulls as equal to empty string
+        // A nonempty inequality also matches null cells.
+        if ne_matches_blank && seg_sa.null_count() > 0 {
             let mut bb = BooleanBuilder::with_capacity(seg_sa.len());
             for i in 0..seg_sa.len() {
                 bb.append_value(seg_sa.is_null(i));
@@ -19568,21 +19545,6 @@ where
                 probe_edges += hits.len();
             }
             for &(_, sheet, rect) in &hits {
-                // DirtyExtents: a dirty spill anchor whose extent meets this
-                // image is a demand precedent, ordered before `v` (§8.2).
-                if sheet != SYMBOL_SHEET {
-                    for anchor in self
-                        .graph
-                        .spill_anchors_in_region(sheet, rect.r0, rect.c0, rect.r1, rect.c1)
-                    {
-                        if anchor != v && self.graph.is_dirty(anchor) {
-                            vdeps.entry(v).or_default().push(anchor);
-                            if let Some(c) = self.graph.authority_cell_of_vertex(anchor) {
-                                stack.push(c, crate::engine::authority::identity::NO_VID);
-                            }
-                        }
-                    }
-                }
                 if sheet == SYMBOL_SHEET {
                     for slot in rect.r0..=rect.r1 {
                         stack.push(
@@ -19591,6 +19553,23 @@ where
                         );
                     }
                     continue;
+                }
+                // A clean anchor can itself read a child of a dirty spill.
+                // Traverse it like a clean formula, ordering dirty anchors
+                // before the reader when both are scheduled (§8.2).
+                for anchor in self
+                    .graph
+                    .spill_anchors_in_region(sheet, rect.r0, rect.c0, rect.r1, rect.c1)
+                {
+                    if anchor == v {
+                        continue;
+                    }
+                    if self.graph.is_dirty(anchor) {
+                        vdeps.entry(v).or_default().push(anchor);
+                    }
+                    if let Some(c) = self.graph.authority_cell_of_vertex(anchor) {
+                        stack.push(c, crate::engine::authority::identity::NO_VID);
+                    }
                 }
                 push_formulas(&mut stack, sheet, rect);
             }

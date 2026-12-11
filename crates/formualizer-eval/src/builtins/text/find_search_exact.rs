@@ -233,7 +233,7 @@ impl Function for SearchFn {
             let token = ctx.cancellation_token();
             char_wildcard_search(&needle, &hay, start, token.as_ref())?
         } else {
-            unit_find(&hay, &needle, start)
+            find_chars(&hay, &needle, start)
         };
         match found {
             Some(idx) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -435,14 +435,6 @@ fn char_wildcard_search<T: Copy + Eq + From<u8>>(
         }
     }
     Ok(Some(found))
-}
-
-/// Plain substring search over UTF-16 code units, 0-based from `start`.
-fn unit_find(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
-    if needle.len() > hay.len() || start > hay.len() - needle.len() {
-        return None;
-    }
-    (start..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
 }
 
 // EXACT(text1,text2)
@@ -734,6 +726,12 @@ mod tests {
         // "éz": 'z' is the 2nd CHARACTER (but starts at byte 2 because 'é' is 2 bytes).
         // Byte-based FIND returned 3; the correct Excel answer is 2.
         assert_eq!(call(&f, "z", "éz"), LiteralValue::Int(2));
+
+        // A repetitive literal takes the same linear search as FIND, but
+        // SEARCH reports a UTF-16 offset even after a surrogate pair.
+        let needle = format!("{}b", "a".repeat(1024));
+        let hay = format!("😀{}B", "a".repeat(2048));
+        assert_eq!(call(&s, &needle, &hay), LiteralValue::Int(1027));
 
         // SEARCH wildcard scan over an accented haystack. The byte-based loop sliced
         // &hay[1..] at offset 1 — inside 'é' — and panicked. Must return char position 1.

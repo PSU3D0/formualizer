@@ -2578,19 +2578,25 @@ mod tests {
         let fctx = ctx.function_context(None);
         let cells = vec![LiteralValue::Text("x".into()); 2_000];
         let criterion = format!("{}*", "é".repeat(50));
-        crate::builtins::utils::fold_test_hooks::reset();
+        crate::text_collation::fold_test_hooks::reset();
         assert_eq!(
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap(),
             LiteralValue::Number(0.0)
         );
-        let folds = crate::builtins::utils::fold_test_hooks::folds();
-        assert!(folds <= 100, "folded {folds} characters for 2,000 cells");
+        let folds = crate::text_collation::fold_test_hooks::folds();
+        assert!(
+            (50..=100).contains(&folds),
+            "folded {folds} characters for 2,000 cells"
+        );
         // Equality criteria fold their operand once too.
         for criterion in ["é".repeat(50), format!("<>{}", "é".repeat(50))] {
-            crate::builtins::utils::fold_test_hooks::reset();
+            crate::text_collation::fold_test_hooks::reset();
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap();
-            let folds = crate::builtins::utils::fold_test_hooks::folds();
-            assert!(folds <= 100, "{criterion}: folded {folds} characters");
+            let folds = crate::text_collation::fold_test_hooks::folds();
+            assert!(
+                (50..=100).contains(&folds),
+                "{criterion}: folded {folds} characters"
+            );
         }
     }
 

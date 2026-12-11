@@ -293,3 +293,40 @@ fn write_built_lazy_column_keeps_dense_prefix_and_hits_criteria_mask_cache() {
     );
     assert!(Arc::ptr_eq(&first, &second));
 }
+
+#[test]
+fn criteria_masks_use_original_values_for_numeric_coercion_and_wide_equality() {
+    let values = ["²", "2", "２", "T\u{308}"].map(|s| LiteralValue::Text(s.into()));
+    let sheet = fixture(&values);
+    let view = sheet.range_view(0, 0, values.len() - 1, 0);
+    for pred in [
+        CriteriaPredicate::Eq(LiteralValue::Number(2.0)),
+        CriteriaPredicate::Ne(LiteralValue::Number(2.0)),
+        CriteriaPredicate::Eq(values[3].clone()),
+    ] {
+        let mask = compute_criteria_mask(&view, 0, &pred).unwrap();
+        for (i, cell) in values.iter().enumerate() {
+            assert_eq!(
+                mask.value(i),
+                crate::builtins::utils::criteria_match(&pred, cell),
+                "{pred:?}, {cell:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wildcard_masks_do_not_fold_astral_letters() {
+    let values = ["𐐀", "𐐨"].map(|s| LiteralValue::Text(s.into()));
+    let sheet = fixture(&values);
+    let view = sheet.range_view(0, 0, values.len() - 1, 0);
+    let pred = parse_criteria(&LiteralValue::Text("𐐀*".into())).unwrap();
+    let mask = compute_criteria_mask(&view, 0, &pred).unwrap();
+    for (i, cell) in values.iter().enumerate() {
+        assert_eq!(
+            mask.value(i),
+            crate::builtins::utils::criteria_match(&pred, cell),
+            "{pred:?}, {cell:?}"
+        );
+    }
+}
