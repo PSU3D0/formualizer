@@ -63,6 +63,18 @@ fn reject(parts: &BTreeMap<String, String>) {
 }
 
 #[test]
+fn recalculates_first_sheet_with_case_variant_of_default_name() {
+    let mut source = single("1+1", "<v>99</v>");
+    let workbook = source.get_mut("xl/workbook.xml").unwrap();
+    *workbook = workbook.replace("Sheet1", "SHEET1");
+
+    let result = recalculate_xlsx_bytes(&pack(&source), XlsxRecalculateOptions::default()).unwrap();
+    let mut reopened = Xlsx::new(Cursor::new(result.bytes)).unwrap();
+    let sheet = reopened.worksheet_range("SHEET1").unwrap();
+    assert_eq!(sheet.get_value((0, 0)), Some(&Data::Float(2.0)));
+}
+
+#[test]
 fn source_policy_boundary_strict_does_not_consume_affected_query_budget() {
     use formualizer_workbook::{CalculationDeferredReason, IoError, SourceCalculationCoverage};
     let input = fixture("SOME_MISSING_FN(1)", "99");
