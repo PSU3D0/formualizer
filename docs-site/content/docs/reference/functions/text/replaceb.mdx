@@ -1,12 +1,17 @@
 ---
 title: "REPLACEB"
 seoTitle: "REPLACEB function: formula syntax and examples"
-description: "Replaces text using non-DBCS byte-compatible semantics. =REPLACEB(old_text, start_num, num_bytes, new_text)"
+description: "Replaces part of a text string by 1-based UTF-16 code unit position and length. =REPLACEB(old_text, start_num, num_bytes, new_text)"
 ---
 
-Replaces text using non-DBCS byte-compatible semantics.
+Replaces part of a text string by 1-based UTF-16 code unit position and length.
 
-In Formualizer's invariant locale, REPLACEB delegates to REPLACE.
+In a non-DBCS locale, `REPLACEB` indexes UTF-16 code units (measured in Excel
+ 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+ two units. If `start_num` is past the end, `new_text` is appended. If a cut
+ leaves an unpaired surrogate half in the result, it becomes `U+FFFD`; if an
+ empty insertion splits a pair and leaves both halves adjacent, the emoji is
+ preserved.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -25,7 +30,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to REPLACE. Keeps the characters before the one-based start, inserts the new text, then appends the original suffix after the removed character span. A start before one or negative removal count is invalid.
+Keeps the UTF-16 code units before the 1-based start, inserts the new text, then appends the original suffix after the removed UTF-16 span in a non-DBCS locale. A start past the end appends the new text; an unpaired surrogate half left after splicing becomes U+FFFD. A start before 1 or negative count returns `#VALUE!`.
 
 ## Examples
 
@@ -72,8 +77,8 @@ Delegates to REPLACE. Keeps the characters before the one-based start, inserts t
 
 ## FAQ
 
-### Does REPLACEB operate on raw UTF-8 bytes?
-No. In the invariant locale it delegates to REPLACE.
+### What unit does REPLACEB use in a non-DBCS locale?
+REPLACEB counts UTF-16 code units, so an emoji counts as 2. A start past the end appends new_text, and any lone surrogate half left after splicing becomes U+FFFD.
 
 ## Implementation
 

@@ -1,13 +1,15 @@
 ---
 title: "SEARCHB"
 seoTitle: "SEARCHB function: formula syntax and examples"
-description: "Searches text using non-DBCS byte-compatible semantics. =SEARCHB(find_text, within_text, [start_num])"
+description: "Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards. =SEARCHB(find_text, within_text, [start_num])"
 ---
 
-Searches text using non-DBCS byte-compatible semantics.
+Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.
 
-In Formualizer's invariant locale, SEARCHB delegates to SEARCH and supports
- the same wildcard behavior.
+In a non-DBCS locale, `SEARCHB` counts UTF-16 code units (measured in Excel
+ 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+ two units and `?` matches one UTF-16 unit. Case folding is ASCII-only,
+ matching `SEARCH`.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -25,7 +27,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to SEARCH. Returns the one-based character position of a case-insensitive match, with Excel-style wildcards, in Formualizer’s invariant locale. It returns an error if there is no match at or after the start.
+Returns the 1-based UTF-16 code unit position of an ASCII case-insensitive match with Excel-style wildcards in a non-DBCS locale, where a supplementary character occupies two units and `?` matches one UTF-16 unit. It returns `#VALUE!` if there is no match at or after the start.
 
 ## Examples
 
@@ -72,8 +74,8 @@ Delegates to SEARCH. Returns the one-based character position of a case-insensit
 
 ## FAQ
 
-### Is SEARCHB case-sensitive?
-No. It follows SEARCH behavior in the invariant locale.
+### How do positions and wildcards work in SEARCHB?
+SEARCHB is ASCII case-insensitive and counts UTF-16 code units in a non-DBCS locale: an emoji counts as two units and ? matches a single UTF-16 unit.
 
 ## Implementation
 

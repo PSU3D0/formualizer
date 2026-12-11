@@ -1916,8 +1916,8 @@
     "sha256": "45cdfab614df567664d66999a9e2f2ceff4533304cacf98e196cf7f5ac46faba"
   },
   "docs-site/content/docs/reference/functions/text/findb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "946d7f92022c53c997b584f6ca43296205d7071bf59c0df9bcbe58ef8012fd0a"
+    "date": "2026-12-11",
+    "sha256": "e4bb83ba03e1eccd8aae1c6548c68d24ef91f98de9056b64cd96151ff62cc87c"
   },
   "docs-site/content/docs/reference/functions/text/fixed.mdx": {
     "date": "2026-12-10",
@@ -1932,16 +1932,16 @@
     "sha256": "cda82620ab056845285a1130fb6382f119514e772d4c36026684ae4dd98ee026"
   },
   "docs-site/content/docs/reference/functions/text/leftb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "9ff11fa8ed70e2a7754e898baa4f5ad5dcf8353113b7bdf8f49b5ae835eab25a"
+    "date": "2026-12-11",
+    "sha256": "16535160e840462d8742b37c93fe0f57326da10e944e28badc2513f021594e82"
   },
   "docs-site/content/docs/reference/functions/text/len.mdx": {
-    "date": "2026-12-10",
-    "sha256": "e39db8efbab782670659dfd48091dec3062557b40abf5672dc4cbb4a7b6266ff"
+    "date": "2026-12-11",
+    "sha256": "66654ab957842364638dfc79cdf2614766fc24ca90d2fb3fbfc1a28f45d1cea6"
   },
   "docs-site/content/docs/reference/functions/text/lenb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "8630717dcbd17ea6bf2b33c76dbc4edf100070fe286afa57f88fef45b5f37527"
+    "date": "2026-12-11",
+    "sha256": "7e7b0deedc20107ea75af4ff5865bc1c43df79abef069e0e48c5bd0eb9e77e02"
   },
   "docs-site/content/docs/reference/functions/text/lower.mdx": {
     "date": "2026-12-10",
@@ -1952,12 +1952,12 @@
     "sha256": "209ba7395c314f78b50ea5d1bd953ad89874c081112b95500cb98b1242c0ba4e"
   },
   "docs-site/content/docs/reference/functions/text/mid.mdx": {
-    "date": "2026-12-10",
-    "sha256": "92c41327df81668a55b37426356d529dc9299a7ed14d21cb71f8d850ab53cd6b"
+    "date": "2026-12-11",
+    "sha256": "b48575e97eebea6118c304f18df2ab1293c7f1e85fb3f5c4574872d090356bfa"
   },
   "docs-site/content/docs/reference/functions/text/midb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "a1612f933ea2908a37ca88cfa1b27673deddc8b7d966a3ff830566fdc9cc7daa"
+    "date": "2026-12-11",
+    "sha256": "2bdd49990401bc4cec04a1981c191730e4c41fc7c93420cfba11da3b9c21e7da"
   },
   "docs-site/content/docs/reference/functions/text/numbervalue.mdx": {
     "date": "2026-12-10",
@@ -1968,12 +1968,12 @@
     "sha256": "93a21583eed36dfb876db18dbe8dda0aca32f9ac84960fe46f3ca2421fe52337"
   },
   "docs-site/content/docs/reference/functions/text/replace.mdx": {
-    "date": "2026-12-10",
-    "sha256": "cdd84020a61f910d51f61805aee53c487c4a150d779a894d24c4281aef863389"
+    "date": "2026-12-11",
+    "sha256": "316b1081fea3a85c7c6f191de66d882da943453de718fc95f6ab30a709a154c9"
   },
   "docs-site/content/docs/reference/functions/text/replaceb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "189d7c111851e08d597b911ea9c65bbaa5979e253e3e8c4ea3ed4c6a5fce092a"
+    "date": "2026-12-11",
+    "sha256": "9f999f197b9195156320bf88b9af682e5d3ee80a36d88abfcdc1991805ef77fd"
   },
   "docs-site/content/docs/reference/functions/text/rept.mdx": {
     "date": "2026-12-10",
@@ -1984,16 +1984,16 @@
     "sha256": "ac65c78fea18c06bf389a7bb0d53cf852f208964724c59bf312862ebd643c7e5"
   },
   "docs-site/content/docs/reference/functions/text/rightb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "1e7c8f411ed9197ad563dc282fc9d54df49b331d0f4d366b71bcbd9fbd8042b9"
+    "date": "2026-12-11",
+    "sha256": "e87ab7549a23e88d3feca46125705be36ea464ab20c1997732b7a1e765a0755c"
   },
   "docs-site/content/docs/reference/functions/text/search.mdx": {
     "date": "2026-12-10",
     "sha256": "4ea218fa16193095083c3db84a362dacbd8c0ddcfb4713d4e8669eab3b60831e"
   },
   "docs-site/content/docs/reference/functions/text/searchb.mdx": {
-    "date": "2026-12-10",
-    "sha256": "38d7a69d8499e146c9cfd807c967a00f9a570ed0b6388a024f2f1abda1b69722"
+    "date": "2026-12-11",
+    "sha256": "f0c9413f14a5520e3e7b29a0fd52f3740553d6f6d421a2334cba1e381de9b3a7"
   },
   "docs-site/content/docs/reference/functions/text/substitute.mdx": {
     "date": "2026-12-10",

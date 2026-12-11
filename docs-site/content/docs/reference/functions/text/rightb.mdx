@@ -1,12 +1,14 @@
 ---
 title: "RIGHTB"
 seoTitle: "RIGHTB function: formula syntax and examples"
-description: "Returns the rightmost characters using non-DBCS byte-compatible semantics. =RIGHTB(text, [num_bytes])"
+description: "Returns the rightmost characters in a non-DBCS locale. =RIGHTB(text, [num_bytes])"
 ---
 
-Returns the rightmost characters using non-DBCS byte-compatible semantics.
+Returns the rightmost characters in a non-DBCS locale.
 
-In Formualizer's invariant locale, RIGHTB delegates to RIGHT.
+Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `RIGHTB` counts
+ characters (Unicode code points) rather than UTF-16 code units and delegates
+ to `RIGHT`, so it never splits a supplementary character such as `😀`.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -23,7 +25,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to RIGHT. Takes up to the final n Unicode scalar characters in Formualizer’s invariant locale. At zero it returns empty text, and a negative count is invalid.
+Delegates to RIGHT. In a non-DBCS locale, takes up to the final n Unicode scalar characters (matching Excel's measured behavior), so a supplementary character occupies one position and is never split. At zero it returns empty text, and a negative count returns `#VALUE!`.
 
 ## Examples
 
@@ -70,8 +72,8 @@ Delegates to RIGHT. Takes up to the final n Unicode scalar characters in Formual
 
 ## FAQ
 
-### Does RIGHTB count DBCS bytes?
-Not currently. In the invariant locale it matches RIGHT.
+### Does RIGHTB count UTF-16 units or split emoji?
+No. In a non-DBCS locale, Excel's RIGHTB counts characters (code points) and matches RIGHT, so an emoji counts as one character and is never split.
 
 ## Implementation
 

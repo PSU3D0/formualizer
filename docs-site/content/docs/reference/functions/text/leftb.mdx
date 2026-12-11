@@ -1,12 +1,14 @@
 ---
 title: "LEFTB"
 seoTitle: "LEFTB function: formula syntax and examples"
-description: "Returns the leftmost characters using non-DBCS byte-compatible semantics. =LEFTB(text, [num_bytes])"
+description: "Returns the leftmost characters in a non-DBCS locale. =LEFTB(text, [num_bytes])"
 ---
 
-Returns the leftmost characters using non-DBCS byte-compatible semantics.
+Returns the leftmost characters in a non-DBCS locale.
 
-In Formualizer's invariant locale, LEFTB delegates to LEFT.
+Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `LEFTB` counts
+ characters (Unicode code points) rather than UTF-16 code units and delegates
+ to `LEFT`, so it never splits a supplementary character such as `😀`.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -23,7 +25,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to LEFT. Takes the first n Unicode scalar characters in Formualizer’s invariant locale, so a multibyte character occupies one position. A negative count is invalid.
+Delegates to LEFT. In a non-DBCS locale, takes the first n Unicode scalar characters (matching Excel's measured behavior), so a supplementary character occupies one position and is never split. A negative count returns `#VALUE!`.
 
 ## Examples
 
@@ -70,8 +72,8 @@ Delegates to LEFT. Takes the first n Unicode scalar characters in Formualizer’
 
 ## FAQ
 
-### Does LEFTB split UTF-8 bytes?
-No. It follows the non-DBCS behavior and delegates to LEFT.
+### Does LEFTB count UTF-16 units or split emoji?
+No. In a non-DBCS locale, Excel's LEFTB counts characters (code points) and matches LEFT, so an emoji counts as one character and is never split.
 
 ## Implementation
 

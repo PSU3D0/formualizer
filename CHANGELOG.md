@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- `LEN` counts characters (Unicode code points), as desktop Excel does (measured in Excel 16.0, en-GB): `=LEN("😀")` is 1 (it was 2 since 0.17.0). `LENB`, `MIDB`, `REPLACEB`, `FINDB` and `SEARCHB` count UTF-16 units, as Excel does in a non-DBCS locale, so an emoji counts as two (`FINDB("b","a😀b")` is 4). `LEFTB` and `RIGHTB` still count characters. A cut through an emoji gives U+FFFD. `REPLACE` and `REPLACEB` append the new text when the start is past the end. The 32,767 cell text limit still counts UTF-16 units. (#724)
+
 ## [0.17.1] - 2026-12-09
 
 Formualizer 0.17.1 is a hardening, performance, and Excel-parity patch release with no Rust public API changes. It delivers 219×–448× faster XLSX array-formula loading (#758, #765), 11× lower peak WASM memory and O(precedents) targeted evaluation for `[#This Row]` structured table columns (#719, #763), and another wave of resource-budget, deadline, and Excel compatibility fixes.
