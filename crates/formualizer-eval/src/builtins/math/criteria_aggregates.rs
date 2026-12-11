@@ -449,12 +449,12 @@ fn match_cells(
     Ok(mask.finish())
 }
 
-/// A horizontal SUMIF can compare and sum directly in reading order.
-/// Building one Arrow mask per column would allocate arrays for single cells.
-fn sum_if_row(
+/// Scan a horizontal SUMIF(S) or COUNTIF(S) in reading order, avoiding one
+/// single-cell Arrow mask per column per criterion. Counts have no target.
+fn sum_or_count_if_row(
     criteria: &crate::engine::range_view::RangeView<'_>,
-    target: &crate::engine::range_view::RangeView<'_>,
-    matches: impl Fn(&LiteralValue) -> bool,
+    target: Option<&crate::engine::range_view::RangeView<'_>>,
+    matches: impl Fn(usize, &LiteralValue) -> bool,
     date_system: crate::engine::DateSystem,
 ) -> Result<LiteralValue, ExcelError> {
     use crate::engine::{lookup_index_cache::LookupAxis, range_view::range_numeric_value};
@@ -463,7 +463,11 @@ fn sum_if_row(
     let mut total = 0.0;
     let mut matched_error = None;
     criteria.visit_axis_values(LookupAxis::RowInView(0), &mut |col, value| {
-        if matches(&value) {
+        if matches(col, &value) {
+            let Some(target) = target else {
+                total += 1.0;
+                return ControlFlow::Continue(());
+            };
             let cell = target.get_cell(0, col);
             if let LiteralValue::Error(error) = cell {
                 matched_error = Some(error);
@@ -575,31 +579,46 @@ fn eval_if_core<'a, 'b>(
         }
     }
 
-    if agg_type == AggregationType::Sum
-        && let Some((Some(criteria), _, _)) = crit_specs.first()
-        && let Some(target) = sum_view.as_ref()
-        && criteria.dims() == target.dims()
+    if let Some((Some(criteria), first, _)) = crit_specs.first()
         && criteria.dims().0 == 1
         && criteria.dims().1 > 1
-        && target.tail().is_none()
+        && match agg_type {
+            AggregationType::Sum => sum_view
+                .as_ref()
+                .is_some_and(|target| target.dims() == criteria.dims() && target.tail().is_none()),
+            // Trimmed references may include implicit blank cells, counted below.
+            AggregationType::Count => {
+                logical_count_cells.is_none_or(|n| n == criteria.dims().1 as u64)
+            }
+            AggregationType::Average => false,
+        }
         && crit_specs.iter().all(|(view, predicate, _)| {
             view.as_ref().is_some_and(|view| {
                 view.tail().is_none()
-                    && std::ptr::eq(criteria.sheet(), view.sheet())
-                    && criteria.start_row() == view.start_row()
-                    && criteria.start_col() == view.start_col()
-                    && criteria.dims() == view.dims()
+                    && view.dims() == criteria.dims()
+                    && (agg_type == AggregationType::Sum
+                        || (view.is_sheet_backed()
+                            && view.start_row() < view.sheet().nrows as usize))
             }) && crate::numeric_cmp::NumericCmpOp::from_predicate(predicate).is_some()
         })
     {
-        // Date-window SUMIFS often compares one row against both bounds.
-        // Read each criterion cell once and apply the bounds in argument order.
-        let matches = |value: &LiteralValue| {
-            crit_specs
-                .iter()
-                .all(|(_, predicate, _)| criteria_match_for(predicate, value, date_system))
+        // Test in argument order, reading additional ranges only for columns
+        // still in contention. Date-window bounds often share the first row.
+        let matches = |col, value: &LiteralValue| {
+            criteria_match_for(first, value, date_system)
+                && crit_specs[1..].iter().all(|(view, pred, _)| {
+                    let view = view.as_ref().unwrap();
+                    if std::ptr::eq(criteria.sheet(), view.sheet())
+                        && criteria.start_row() == view.start_row()
+                        && criteria.start_col() == view.start_col()
+                    {
+                        criteria_match_for(pred, value, date_system)
+                    } else {
+                        criteria_match_for(pred, &view.get_cell(0, col), date_system)
+                    }
+                })
         };
-        return sum_if_row(criteria, target, matches, date_system)
+        return sum_or_count_if_row(criteria, sum_view.as_ref(), matches, date_system)
             .map(crate::traits::CalcValue::Scalar);
     }
 
@@ -2176,6 +2195,45 @@ mod tests {
     }
 
     #[test]
+    fn sumif_row_numeric_criteria_distinguish_numeric_date_and_other_text() {
+        let wb = TestWorkbook::new();
+        let ctx = interp(&wb);
+        let range = lit(LiteralValue::Array(vec![vec![
+            LiteralValue::Text("label".into()),
+            LiteralValue::Text(String::new()),
+            LiteralValue::Text(" 3645900% ".into()),
+            LiteralValue::Text("10/26/1999".into()),
+            LiteralValue::Text("36459.00000000001".into()),
+            LiteralValue::Text("1e400".into()),
+        ]]));
+        let target = lit(LiteralValue::Array(vec![
+            (0..6).map(|i| LiteralValue::Int(1 << i)).collect(),
+        ]));
+        // Only equality reads the date text as a serial. Both predicates
+        // compare numeric text at Excel's 15 significant digits.
+        for (criterion, expected) in [("=36459", 4 + 8 + 16), ("<>36459", 1 + 2 + 8 + 32)] {
+            let crit = lit(LiteralValue::Text(criterion.into()));
+            let args = [
+                ArgumentHandle::new(&range, &ctx),
+                ArgumentHandle::new(&crit, &ctx),
+                ArgumentHandle::new(&target, &ctx),
+            ];
+            assert_eq!(
+                eval_if_family(
+                    &args,
+                    &ctx.function_context(None),
+                    AggregationType::Sum,
+                    false
+                )
+                .unwrap()
+                .into_literal(),
+                LiteralValue::Number(expected as f64),
+                "{criterion}"
+            );
+        }
+    }
+
+    #[test]
     fn sumif_mismatched_ranges_now_pad_with_empty() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumIfFn));
         let ctx = interp(&wb);
@@ -2388,6 +2446,86 @@ mod tests {
                 .unwrap()
                 .into_literal(),
             LiteralValue::Number(10.0)
+        );
+    }
+
+    #[test]
+    fn sumifs_and_countif_numeric_rows_skip_single_cell_masks() {
+        use crate::engine::eval::criteria_mask_test_hooks::take_mask_work;
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: false,
+                family_execution: false,
+                ..EvalConfig::default()
+            },
+        );
+        let mut ingest = engine.begin_bulk_ingest_arrow();
+        ingest.add_sheet("S", 8, 64);
+        ingest
+            .append_row(
+                "S",
+                &[
+                    LiteralValue::Number(5.0),
+                    LiteralValue::Text("005".into()),
+                    LiteralValue::Text("500%".into()),
+                    LiteralValue::Text("label".into()),
+                    LiteralValue::Empty,
+                    LiteralValue::Boolean(true),
+                    LiteralValue::Error(ExcelError::new_na()),
+                    LiteralValue::Number(7.0),
+                ],
+            )
+            .unwrap();
+        ingest
+            .append_row("S", &[1, 0, 3, 4, 5, 6, 7, 8].map(LiteralValue::Int))
+            .unwrap();
+        ingest.finish().unwrap();
+        let cases = [
+            ("=COUNTIF(A1:H1,5)", 3.0),
+            (r#"=COUNTIF(A1:H1,"<>5")"#, 5.0),
+            (r#"=COUNTIFS(A1:H1,5,A2:H2,">0")"#, 2.0),
+            (r#"=COUNTIFS(A1:H1,">4",A1:H1,"<7")"#, 1.0),
+            (r#"=SUMIFS(A2:H2,A1:H1,5,A2:H2,">0")"#, 4.0),
+            (r#"=SUMIFS(A1:H1,A2:H2,"<>7",A1:H1,"<>5")"#, 7.0),
+        ];
+        for (i, (formula, _)) in cases.iter().enumerate() {
+            engine
+                .set_cell_formula("S", i as u32 + 3, 1, parse(formula).unwrap())
+                .unwrap();
+        }
+        take_mask_work();
+        engine.evaluate_all().unwrap();
+        for (i, (formula, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                engine.get_cell_value("S", i as u32 + 3, 1),
+                Some(LiteralValue::Number(*expected)),
+                "{formula}"
+            );
+        }
+        assert_eq!(take_mask_work(), (0, 0));
+
+        // A selected target error propagates after an edit to the other row.
+        engine
+            .set_cell_value("S", 2, 7, LiteralValue::Int(6))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", 8, 1),
+            Some(LiteralValue::Error(ExcelError::new_na()))
+        );
+
+        // The clipped row still includes the unstored blanks for <>5.
+        engine
+            .set_cell_formula("S", 9, 1, parse(r#"=COUNTIF(1:1,"<>5")"#).unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", 9, 1),
+            Some(LiteralValue::Number(16_384.0 - 3.0))
         );
     }
 

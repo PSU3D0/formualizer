@@ -527,25 +527,19 @@ fn values_equal_invariant(a: &LiteralValue, b: &LiteralValue) -> bool {
         (LiteralValue::Empty, LiteralValue::Empty) => true,
         // An error criterion matches cells holding the same error.
         (LiteralValue::Error(x), LiteralValue::Error(y)) => x.kind == y.kind,
-        // Date/time/duration equality: compare by serial value.
-        // This matches criteria semantics (COUNTIF(S), SUMIF(S), database criteria, etc.) where
-        // date-like values participate in numeric comparisons.
-        (x, y) if criteria_number(x).is_some() && criteria_number(y).is_some() => {
-            criteria_number(x)
-                .zip(criteria_number(y))
-                .is_some_and(|(sx, sy)| crate::numeric_cmp::cmp_f64_excel_15(sx, sy).is_eq())
-        }
-        // A number equals numeric text (Excel's criteria coerce text), but never a
-        // blank cell, a boolean or an error.
-        (LiteralValue::Number(_) | LiteralValue::Int(_), LiteralValue::Text(_)) => {
-            criteria_number(a)
-                .zip(value_to_number(b).ok())
+        // A nonnumeric string is an ordinary miss. Parse directly, avoiding
+        // the formatted #VALUE! that lenient coercion would discard here.
+        (n @ (LiteralValue::Number(_) | LiteralValue::Int(_)), LiteralValue::Text(text))
+        | (LiteralValue::Text(text), n @ (LiteralValue::Number(_) | LiteralValue::Int(_))) => {
+            criteria_numeric_text(text)
+                .zip(criteria_number(n))
                 .is_some_and(|(x, y)| crate::numeric_cmp::cmp_f64_excel_15(x, y).is_eq())
         }
-        (LiteralValue::Text(_), LiteralValue::Number(_) | LiteralValue::Int(_)) => {
-            values_equal_invariant(b, a)
-        }
-        _ => false,
+        // Dates, times and durations compare by serial. Blanks, booleans
+        // and errors have no criteria number.
+        (x, y) => criteria_number(x)
+            .zip(criteria_number(y))
+            .is_some_and(|(sx, sy)| crate::numeric_cmp::cmp_f64_excel_15(sx, sy).is_eq()),
     }
 }
 
@@ -674,7 +668,7 @@ impl EqualityCounts {
                 let key = (!t.is_empty()).then(|| text_equality_key(t));
                 let same_text = self.text.get(&key).copied().unwrap_or(0);
                 let blanks = if t.is_empty() { self.blanks } else { 0 };
-                let numbers = value_to_number(target).map_or(0, |n| equal_15(&self.numbers, n));
+                let numbers = criteria_numeric_text(t).map_or(0, |n| equal_15(&self.numbers, n));
                 let dates =
                     criteria_numeric_text_target(t).map_or(0, |n| equal_15(&self.date_text, n));
                 Some(same_text + blanks + numbers + dates)
