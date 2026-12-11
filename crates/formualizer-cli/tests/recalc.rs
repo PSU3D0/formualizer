@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read, Write},
     path::Path,
-    process::Command,
 };
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -498,7 +497,7 @@ fn symlink_destination_refused_and_permissions_preserved() {
     }
 }
 #[test]
-fn built_binary_version_help_recalc_and_usage() {
+fn json_flag_leaves_help_and_version_as_plain_text() {
     for args in [
         vec!["recalc", "--json", "--help"],
         vec!["--version", "--json"],
@@ -509,6 +508,12 @@ fn built_binary_version_help_recalc_and_usage() {
         assert!(!out.starts_with('{'));
         assert!(!out.is_empty());
     }
+}
+#[cfg(feature = "signals")]
+#[test]
+fn built_binary_version_help_recalc_and_usage() {
+    use std::process::Command;
+
     let bin = env!("CARGO_BIN_EXE_formualizer");
     let version = Command::new(bin).arg("--version").output().unwrap();
     assert!(version.status.success());
