@@ -9,6 +9,7 @@ enum Factor {
     Numeric,
     Compare(BinaryOperator, LiteralValue),
     Member(Vec<String>),
+    Failed(ExcelError),
 }
 
 impl<'a> Interpreter<'a> {
@@ -40,7 +41,13 @@ impl<'a> Interpreter<'a> {
             }
             let view = self.finite_vector_view(ds, *left_id)?;
             let value = self.vector_comparison_operand(ds, reg, *right_id)?;
-            return Some((view, Factor::Compare(*operator, value)));
+            return Some((
+                view,
+                match value {
+                    Ok(value) => Factor::Compare(*operator, value),
+                    Err(error) => Factor::Failed(error),
+                },
+            ));
         }
         let [lookup] = self.builtin_args(ds, mask, "ISNUMBER")? else {
             return None;
@@ -85,7 +92,7 @@ impl<'a> Interpreter<'a> {
         args: &[AstNodeId],
         ds: &DataStore,
         reg: &SheetRegistry,
-    ) -> Option<LiteralValue> {
+    ) -> Option<Result<LiteralValue, ExcelError>> {
         self.arena_cells?;
         if self.diagnostics.is_some()
             || self.parameter_bindings.is_some()
@@ -120,6 +127,21 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
+        // An error scalar on the right of a comparison makes the whole
+        // comparison a scalar error. As in SumProductFn, resolve all arguments
+        // first, then propagate scalar errors before examining individual cells.
+        if let Some(error) = factors.iter().find_map(|(_, f)| match f {
+            Factor::Failed(e) => Some(e),
+            _ => None,
+        }) {
+            return Some(Err(error.clone()));
+        }
+        if let Some(error) = factors.iter().find_map(|(_, f)| match f {
+            Factor::Compare(_, value @ LiteralValue::Error(_)) => Some(value),
+            _ => None,
+        }) {
+            return Some(Ok(error.clone()));
+        }
         let mut products = vec![1.0; len];
         for (view, factor) in factors {
             if let Factor::Member(candidates) = &factor {
@@ -145,7 +167,9 @@ impl<'a> Interpreter<'a> {
                         _ => utils::coerce_num(&cell).unwrap_or(0.0),
                     },
                     Factor::Compare(op, rhs) => f64::from(self.compare_scalar(*op, &cell, rhs)),
-                    Factor::Member(_) => unreachable!("handled with the membership mask"),
+                    Factor::Failed(_) | Factor::Member(_) => {
+                        unreachable!("handled with the membership mask")
+                    }
                 };
                 ControlFlow::Continue(())
             })
@@ -154,8 +178,8 @@ impl<'a> Interpreter<'a> {
                 return None;
             }
         }
-        Some(utils::aggregate_result(
+        Some(Ok(utils::aggregate_result(
             products.into_iter().fold(0.0, |sum, v| sum + v),
-        ))
+        )))
     }
 }

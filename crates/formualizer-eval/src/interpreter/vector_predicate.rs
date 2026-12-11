@@ -48,22 +48,39 @@ impl<'a> Interpreter<'a> {
         ds: &DataStore,
         reg: &SheetRegistry,
         id: AstNodeId,
-    ) -> Option<LiteralValue> {
+    ) -> Option<Result<LiteralValue, ExcelError>> {
         use crate::args::ShapeKind;
         use crate::function::FnCaps;
         use crate::traits::CalcValue;
 
-        let scalar_leaf = |id| match ds.get_node(id) {
-            Some(AstNodeData::Literal(_)) => true,
-            Some(AstNodeData::UnaryOp {
-                operator: UnaryOperator::Minus,
-                expr_id,
-            }) => matches!(ds.get_node(*expr_id), Some(AstNodeData::Literal(_))),
-            Some(AstNodeData::Reference { ref_type, .. }) => {
-                matches!(ds.compact_ref(*ref_type), CompactRefType::Cell { .. })
+        // A comparison against e.g. (B1 * 12 - 1) is still scalar. Validate
+        // the expression before evaluating it so a fallback cannot replay
+        // volatile calls, arrays, user code or reference-producing operators.
+        fn scalar_operand(ds: &DataStore, id: AstNodeId, depth: usize) -> bool {
+            if depth == 0 {
+                return false;
             }
-            _ => false,
-        };
+            use BinaryOperator::*;
+            match ds.get_node(id) {
+                Some(AstNodeData::Literal(_)) => true,
+                Some(AstNodeData::Reference { ref_type, .. }) => {
+                    matches!(ds.compact_ref(*ref_type), CompactRefType::Cell { .. })
+                }
+                Some(AstNodeData::UnaryOp {
+                    operator: UnaryOperator::Minus,
+                    expr_id,
+                }) => scalar_operand(ds, *expr_id, depth - 1),
+                Some(AstNodeData::BinaryOp {
+                    operator: Add | Subtract | Multiply | Divide | Power,
+                    left_id,
+                    right_id,
+                }) => {
+                    scalar_operand(ds, *left_id, depth - 1)
+                        && scalar_operand(ds, *right_id, depth - 1)
+                }
+                _ => false,
+            }
+        }
         if let AstNodeData::Function { name_id, .. } = ds.get_node(id)? {
             // A fallback must not charge the call's work budget twice.
             if self.context.cancellation_token().is_some() {
@@ -87,21 +104,22 @@ impl<'a> Interpreter<'a> {
             if args.is_empty()
                 || !(function.min_args()..=schema.len()).contains(&args.len())
                 || !args.iter().zip(schema).all(|(&arg, spec)| {
-                    spec.shape == ShapeKind::Scalar && !spec.by_ref && scalar_leaf(arg)
+                    spec.shape == ShapeKind::Scalar && !spec.by_ref && scalar_operand(ds, arg, 8)
                 })
             {
                 return None;
             }
-        } else if !scalar_leaf(id) {
+        } else if !scalar_operand(ds, id, 8) {
             return None;
         }
-        let value = match self.evaluate_arena_ast_inner(id, ds, reg).ok()? {
-            CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
+        let value = match self.evaluate_arena_ast_inner(id, ds, reg) {
+            Ok(CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _)) => v,
+            Err(e) => return Some(Err(e)),
             _ => return None,
         };
         match value {
-            LiteralValue::Array(_) | LiteralValue::Error(_) | LiteralValue::Pending => None,
-            _ => Some(value),
+            LiteralValue::Array(_) | LiteralValue::Pending => None,
+            _ => Some(Ok(value)),
         }
     }
 

@@ -314,3 +314,60 @@ fn vector_sumproduct_accepts_pure_scalar_criteria_across_function_families() {
     engine.evaluate_all().unwrap();
     assert_eq!(engine.get_cell_value("Sheet1", 1, 4), Some(n(496.0)));
 }
+
+#[test]
+fn vector_sumproduct_scalar_expressions_and_scalar_errors() {
+    use crate::traits::RANGE_MATERIALIZED_CELLS;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: false,
+            ..EvalConfig::default()
+        },
+    );
+    for col in 1..=64 {
+        engine.set_cell_value("Sheet1", 1, col, n(2.0)).unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, col, n(col as f64))
+            .unwrap();
+    }
+    engine.set_cell_value("Sheet1", 3, 1, n(6.0)).unwrap();
+    engine
+        .set_cell_value("Sheet1", 3, 2, t("bad date"))
+        .unwrap();
+    // Only column 11 matches. Changing the scalar input recalculates the predicate.
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            4,
+            1,
+            parse("=SUMPRODUCT(A1:BL1,--(A2:BL2=A3*2-1))").unwrap(),
+        )
+        .unwrap();
+    RANGE_MATERIALIZED_CELLS.with(|count| count.set(0));
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 4, 1), Some(n(2.0)));
+    assert!(RANGE_MATERIALIZED_CELLS.with(|count| count.get()) < 64);
+    engine.set_cell_value("Sheet1", 3, 1, n(40.0)).unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 4, 1), Some(n(0.0)));
+
+    // A scalar comparison error wins even over an earlier individual cell error.
+    engine.set_cell_value("Sheet1", 1, 1, na()).unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            5,
+            1,
+            parse("=SUMPRODUCT(A1:BL1,--(A2:BL2=MONTH(B3)))").unwrap(),
+        )
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert!(
+        matches!(engine.get_cell_value("Sheet1", 5, 1), Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Value)
+    );
+    engine.set_cell_value("Sheet1", 3, 2, n(30.0)).unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 5, 1), Some(na()));
+}

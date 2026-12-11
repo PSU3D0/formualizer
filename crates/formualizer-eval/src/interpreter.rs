@@ -3064,7 +3064,7 @@ impl<'a> Interpreter<'a> {
                         && let Some(value) =
                             self.vector_sumproduct(args, data_store, sheet_registry)
                     {
-                        return Ok(crate::traits::CalcValue::Scalar(value));
+                        return value.map(crate::traits::CalcValue::Scalar);
                     }
                     if matches!(name, "SMALL" | "LARGE")
                         && fun.is_sealed_builtin()

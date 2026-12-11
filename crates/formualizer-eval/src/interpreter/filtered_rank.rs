@@ -149,7 +149,10 @@ impl<'a> Interpreter<'a> {
         predicates.push(RankPredicate {
             view,
             operator: *operator,
-            operand: self.vector_comparison_operand(ds, reg, *right_id)?,
+            operand: self
+                .vector_comparison_operand(ds, reg, *right_id)?
+                .ok()
+                .filter(|v| !matches!(v, LiteralValue::Error(_)))?,
         });
         Some(())
     }
