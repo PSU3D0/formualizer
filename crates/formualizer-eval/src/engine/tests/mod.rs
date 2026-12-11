@@ -208,6 +208,7 @@ mod indirect;
 mod info_reference_context;
 mod inspect;
 mod invariant_calls;
+mod lambda_callable_args;
 mod let_lambda;
 mod lookup_array_lookup_value;
 mod lookup_blank_results;
