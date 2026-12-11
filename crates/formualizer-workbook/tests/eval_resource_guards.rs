@@ -178,11 +178,13 @@ fn text_functions_refuse_results_past_the_limit() {
     }
 }
 
-/// The limit counts UTF-16 code units, as `LEN` does: "😀" (U+1F600) is one
-/// scalar value, two units and four bytes.
+/// The limit counts UTF-16 code units (as `LENB` does, whereas `LEN` counts
+/// Unicode code points): "😀" (U+1F600) is one scalar value, two units and four
+/// bytes.
 #[test]
 fn the_text_limit_counts_utf16_units() {
-    assert_number(&eval(r#"=LEN("😀")"#), 2.0, "LEN of one emoji");
+    assert_number(&eval(r#"=LEN("😀")"#), 1.0, "LEN of one emoji");
+    assert_number(&eval(r#"=LENB("😀")"#), 2.0, "LENB of one emoji");
     for formula in [
         r#"=LEN(REPT("😀",16384))"#,
         r#"=LEN(REPT("😀",32767))"#,
@@ -195,21 +197,25 @@ fn the_text_limit_counts_utf16_units() {
         r#"=LEN(SUBSTITUTE(REPT("a",32767),"a","😀",1))"#,
         r#"=LEN(REPLACE(REPT("a",32767),1,1,"😀"))"#,
         r#"=LEN(REPLACE(REPT("😀",16383)&"a",1,0,"b"))"#,
+        r#"=LENB(REPLACEB(REPT("😀",16383)&"a",1,0,"b"))"#,
+        r#"=LENB(REPLACEB(REPT("😀",16383)&"a",2,1,"bc"))"#,
         r#"=LEN(ARRAYTOTEXT(REPT("😀",32767)))"#,
         r#"=LEN(VALUETOTEXT(REPT("😀",16384)))"#,
     ] {
         assert_error(&eval(formula), ExcelErrorKind::Value, formula);
     }
     for formula in [
-        r#"=LEN(REPT("😀",16383)&"a")"#,
-        r#"=LEN(REPT("😀",16383)&"a"&"")"#,
-        r#"=LEN(CONCATENATE(REPT("😀",16383),"a"))"#,
-        r#"=LEN(CONCAT(REPT("😀",16383),"a"))"#,
-        r#"=LEN(TEXTJOIN("",TRUE,REPT("😀",16383),"a"))"#,
-        r#"=LEN(SUBSTITUTE(REPT("a",16383)&"z","a","😀"))"#,
-        r#"=LEN(REPLACE(REPT("😀",16383)&"a",1,1,"😀"))"#,
-        r#"=LEN(REPLACE(REPT("a",32766),1,1,"😀"))"#,
-        r#"=LEN(ARRAYTOTEXT(REPT("😀",16383)&"a"))"#,
+        r#"=LENB(REPT("😀",16383)&"a")"#,
+        r#"=LENB(REPT("😀",16383)&"a"&"")"#,
+        r#"=LENB(CONCATENATE(REPT("😀",16383),"a"))"#,
+        r#"=LENB(CONCAT(REPT("😀",16383),"a"))"#,
+        r#"=LENB(TEXTJOIN("",TRUE,REPT("😀",16383),"a"))"#,
+        r#"=LENB(SUBSTITUTE(REPT("a",16383)&"z","a","😀"))"#,
+        r#"=LENB(REPLACE(REPT("😀",16383)&"a",1,1,"😀"))"#,
+        r#"=LENB(REPLACE(REPT("a",32766),1,1,"😀"))"#,
+        r#"=LENB(REPLACEB(REPT("😀",16383),1,0,"a"))"#,
+        r#"=LENB(REPLACEB(REPT("😀",16383)&"a",1,2,"😀"))"#,
+        r#"=LENB(ARRAYTOTEXT(REPT("😀",16383)&"a"))"#,
     ] {
         assert_number(&eval(formula), CELL_TEXT_LIMIT as f64, formula);
     }

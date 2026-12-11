@@ -1,12 +1,14 @@
 ---
 title: "LENB"
 seoTitle: "LENB function: formula syntax and examples"
-description: "Returns a numeric value for the character count in a non-DBCS locale. =LENB(text)"
+description: "Returns a numeric value for the UTF-16 code unit length of text in a non-DBCS locale. =LENB(text)"
 ---
 
-Returns a numeric value for the character count in a non-DBCS locale.
+Returns a numeric value for the UTF-16 code unit length of text in a non-DBCS locale.
 
-In Formualizer's invariant locale, LENB delegates to LEN.
+Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `LENB` counts UTF-16
+ code units, so a supplementary character such as `😀` counts as two while
+ `LEN` counts it as one.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -26,7 +28,7 @@ Number
 
 ## How it works
 
-Delegates to LEN. Sums one for each Unicode scalar character in Formualizer’s invariant locale. The result can differ from a byte count in a double-byte Excel locale.
+Counts UTF-16 code units in a non-DBCS locale, so BMP characters count as 1 and supplementary characters such as emoji count as 2 (whereas LEN counts Unicode code points). The result can differ from a byte count in a double-byte Excel locale.
 
 ## Examples
 
@@ -73,8 +75,8 @@ Delegates to LEN. Sums one for each Unicode scalar character in Formualizer’s 
 
 ## FAQ
 
-### Does LENB count UTF-8 bytes?
-No. In the invariant locale it matches LEN.
+### How does LENB differ from LEN in a non-DBCS locale?
+LENB counts UTF-16 code units (an emoji counts as 2), whereas LEN counts Unicode code points (an emoji counts as 1). Both agree on BMP characters.
 
 ## Implementation
 

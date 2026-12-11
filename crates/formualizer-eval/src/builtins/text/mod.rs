@@ -27,13 +27,16 @@ mod len_left_right; // LEN, LEFT, RIGHT
 mod mid_sub_replace; // MID, SUBSTITUTE, REPLACE
 mod number_format; // Number-format rendering for TEXT
 mod trim_case_concat; // TRIM, UPPER, LOWER, PROPER, CONCAT, CONCATENATE, TEXTJOIN
+mod units;
 mod value_text; // VALUE, TEXT
 
 #[cfg(test)]
 mod text_tests; // Comprehensive test suite
 
+#[cfg(test)]
 pub use find_search_exact::*;
 pub use len_left_right::*;
+#[cfg(test)]
 pub use mid_sub_replace::*;
 #[cfg(test)]
 pub use trim_case_concat::*;
