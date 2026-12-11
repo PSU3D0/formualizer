@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- **A formula that holds no reference into a linked workbook is no longer refused because a sheet-local name of the same spelling reads one.** With a workbook-level `CurrentCase` and a linked `CurrentCase` local to another sheet, `=SUM(OFFSET(A1,,,,CurrentCase))` on a sheet that sees only the workbook-level name now loads and recalculates (it was `#REF!` on load and refused by `formualizer recalc`). The same formula on the sheet whose own `CurrentCase` reads the link, or a formula that also reads a link, stays refused. (#697)
+
 ## [0.17.1] - 2026-12-09
 
 Formualizer 0.17.1 is a hardening, performance, and Excel-parity patch release with no Rust public API changes. It delivers 219×–448× faster XLSX array-formula loading (#758, #765), 11× lower peak WASM memory and O(precedents) targeted evaluation for `[#This Row]` structured table columns (#719, #763), and another wave of resource-budget, deadline, and Excel compatibility fixes.

@@ -95,6 +95,172 @@ fn cache_parser_classifies_resource_and_cancel_errors_at_origin() {
     );
 }
 
+#[cfg(all(test, feature = "xlsx-recalc"))]
+#[test]
+fn absolute_local_leaf_classifies_definitions() {
+    for text in [
+        "Assumptions!$E$1",
+        "Assumptions!$E$1+0",
+        "0.05",
+        "{1,2}",
+        "Assumptions!$A:$A",
+    ] {
+        let ast = parse_formula(text);
+        assert!(
+            absolute_local_leaf(text, ast.as_ref()),
+            "expected leaf: {text}"
+        );
+    }
+    for text in [
+        "Assumptions!E1",
+        "Sheet1:Sheet3!$A$1",
+        "SUM(A1)",
+        "Rate*2",
+        "[1]Source!$A$1",
+        "Table1[Col]",
+        "1+",
+    ] {
+        let ast = parse_formula(text);
+        assert!(
+            !absolute_local_leaf(text, ast.as_ref()),
+            "expected non-leaf: {text}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "xlsx-recalc"))]
+#[test]
+fn proven_local_enforces_scope_calls_and_leaves() {
+    use formualizer_eval::function::Function;
+    use formualizer_eval::function_registry;
+
+    struct HostWidth697;
+    impl Function for HostWidth697 {
+        fn name(&self) -> &'static str {
+            "HostWidth697"
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [formualizer_eval::traits::ArgumentHandle<'a, 'b>],
+            _ctx: &dyn formualizer_eval::traits::FunctionContext<'b>,
+        ) -> Result<formualizer_eval::traits::CalcValue<'b>, ExcelError> {
+            Ok(formualizer_eval::traits::CalcValue::Scalar(
+                LiteralValue::Number(1.0),
+            ))
+        }
+    }
+
+    formualizer_eval::builtins::load_builtins();
+    function_registry::register_function(Arc::new(HostWidth697));
+    function_registry::register_alias("", "MyLen697", "", "LEN");
+    function_registry::register_alias("", "HostInd697", "", "INDIRECT");
+
+    let build = |defs: &[(&str, &str, Option<usize>)]| -> LocalNames {
+        let names: Vec<(String, String, Option<usize>)> = defs
+            .iter()
+            .map(|(n, t, s)| ((*n).to_owned(), (*t).to_owned(), *s))
+            .collect();
+        let parsed: Vec<Option<ASTNode>> = names.iter().map(|(_, t, _)| parse_formula(t)).collect();
+        LocalNames::new(&names, &parsed)
+    };
+    let check = |local_names: &LocalNames, formula: &str, sheet: usize| -> bool {
+        let ast = parse_formula(formula).expect("formula parses");
+        local_names.proven_local(formula, &ast, sheet)
+    };
+
+    let base = build(&[
+        ("CurrentCase", "Assumptions!$E$1", None),
+        ("CurrentCase", "[1]Source!$A$1", Some(1)),
+    ]);
+    for formula in [
+        "SUM(OFFSET(A1,,,,CurrentCase))",
+        "SUM(OFFSET(A1,,,,currentcase))",
+        "SUM(OFFSET(A1,,,,CURRENTCASE))",
+    ] {
+        assert!(check(&base, formula, 0), "Assumptions: {formula}");
+        assert!(!check(&base, formula, 1), "Other: {formula}");
+    }
+    assert!(!check(&base, "SUM(OFFSET(A1,,,,Other!CurrentCase))", 0));
+
+    let unicode_link = build(&[
+        ("CurrentCase", "Assumptions!$E$1", None),
+        ("CurrentCase", "[1]Source!$A$1", Some(1)),
+        ("Cäse", "[1]Source!$A$1", None),
+    ]);
+    assert!(!check(
+        &unicode_link,
+        "SUM(OFFSET(A1,,,,CurrentCase+CÄse))",
+        0
+    ));
+    // Positive Unicode folding: ASCII folding would find no candidate for `CÄse`.
+    let unicode_leaf = build(&[("Cäse", "Assumptions!$E$1", None)]);
+    assert!(check(&unicode_leaf, "ROW(CÄse)", 0));
+    // Negative Unicode folding: a local leaf `CÄse` beside a linked workbook `Cäse`
+    // must still fail; ASCII folding would miss the workbook definition.
+    let unicode_shadow = build(&[("CÄse", "5", Some(0)), ("Cäse", "[1]Source!$A$1", None)]);
+    assert!(!check(&unicode_shadow, "ROW(CÄse)", 0));
+    assert!(!check(
+        &base,
+        "SUM(OFFSET(A1,,,,CurrentCase))+[1]Source!A1",
+        0
+    ));
+    assert!(check(
+        &base,
+        "LET(CurrentCase,Assumptions!$C$1,SUM(OFFSET(A1,,,,CurrentCase)))",
+        0
+    ));
+    assert!(!check(
+        &base,
+        "_xlfn.LET(CurrentCase,Assumptions!$C$1,SUM(OFFSET(A1,,,,CurrentCase)))",
+        0
+    ));
+    assert!(!check(
+        &base,
+        "LET(_xlpm.w,1,SUM(OFFSET(A1,,,,CurrentCase)))",
+        0
+    ));
+
+    let with_lambda = build(&[
+        ("CurrentCase", "Assumptions!$E$1", None),
+        ("CurrentCase", "[1]Source!$A$1", Some(1)),
+        ("WidthFn", "LAMBDA(x,1)", None),
+        ("_xlfn.WidthFn", "_xlfn.LAMBDA(_xlpm.x,1)", None),
+    ]);
+    assert!(!check(&with_lambda, "OFFSET(A1,,,,WidthFn(0))", 0));
+    assert!(!check(&with_lambda, "OFFSET(A1,,,,_xlfn.WidthFn(0))", 0));
+
+    assert!(!check(&base, "OFFSET(A1,,,,HostWidth697())", 0));
+    assert!(!check(&base, "OFFSET(A1,,,,MyLen697(\"abc\"))", 0));
+    assert!(!check(&base, "ROW(HostInd697(\"A1\"))", 0));
+    assert!(!check(&base, "ROW(INDIRECT(\"A1\"))", 0));
+
+    let with_link_value = build(&[
+        ("CurrentCase", "Assumptions!$E$1", None),
+        ("CurrentCase", "[1]Source!$A$1", Some(1)),
+        ("LinkValue", "[1]Source!$A$1", None),
+    ]);
+    assert!(!check(
+        &with_link_value,
+        "OFFSET(A1,,,,_xlfn.INDIRECT(\"LinkValue\"))",
+        0
+    ));
+
+    let wb_linked_local_leaf = build(&[("Rate", "[1]Source!$A$1", None), ("Rate", "5", Some(1))]);
+    assert!(!check(&wb_linked_local_leaf, "ROW(Rate)", 1));
+
+    let rel = build(&[("Rel", "Assumptions!E1", None)]);
+    assert!(!check(&rel, "ROW(Rel)", 0));
+    assert!(!check(&base, "ROW(Missing)", 0));
+
+    let dup_leaves = build(&[("Dup", "5", None), ("Dup", "6", None)]);
+    assert!(check(&dup_leaves, "ROW(Dup)", 0));
+
+    let dup_mixed_a = build(&[("Dup", "5", None), ("Dup", "[1]Source!$A$1", None)]);
+    let dup_mixed_b = build(&[("Dup", "[1]Source!$A$1", None), ("Dup", "5", None)]);
+    assert!(!check(&dup_mixed_a, "ROW(Dup)", 0));
+    assert!(!check(&dup_mixed_b, "ROW(Dup)", 0));
+}
+
 /// Read-only values cached in an XLSX package for linked workbooks.
 /// Constructed only by workbook readers; linked files are never opened.
 pub struct CachedExternalLinkValues {
@@ -275,6 +441,7 @@ pub(crate) fn load(
     reader: impl Read + Seek,
     formulas: &[(String, u32, u32, String)],
     names: &[(String, String, Option<usize>)],
+    sheets: &[String],
     options: &CacheOptions,
     budget: &mut ConsumptionBudget,
 ) -> Result<CachedExternalLinkValues, IoError> {
@@ -291,6 +458,15 @@ pub(crate) fn load(
         .iter()
         .map(|(_, text, _)| parse_formula(text))
         .collect();
+    let local_names = LocalNames::new(names, &parsed_names);
+    let mut sheet_indices: HashMap<&str, Option<usize>> = HashMap::new();
+    for (index, name) in sheets.iter().enumerate() {
+        sheet_indices
+            .entry(name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
+    }
+    let sheet_index = |name: &str| sheet_indices.get(name).copied().flatten();
     let mut external_names = HashSet::new();
     let mut name_refs = Vec::new();
     for ((name, text, _), ast) in names.iter().zip(&parsed_names) {
@@ -370,6 +546,8 @@ pub(crate) fn load(
             if check_shape(&ast, &external_names, text)
                 .and_then(|()| serve(&ast))
                 .is_err()
+                && !sheet_index(sheet)
+                    .is_some_and(|index| local_names.proven_local(text, &ast, index))
             {
                 refused_formulas.insert((sheet.clone(), *row, *col), text.clone());
             }
@@ -425,7 +603,10 @@ pub(crate) fn load(
         if let Some(ast) = parse_formula(text) {
             let mut reads = Reads::default();
             collect(&ast, &mut reads);
-            if reads.local_names().any(|n| refused_names.contains(&n)) {
+            if reads.local_names().any(|n| refused_names.contains(&n))
+                && !sheet_index(sheet)
+                    .is_some_and(|index| local_names.proven_local(text, &ast, index))
+            {
                 refused_formulas.insert((sheet.clone(), *row, *col), text.clone());
             }
         }

@@ -12,6 +12,23 @@
 //! stores only non-empty cells. On a sheet whose last refresh failed
 //! (`refreshError`), Excel reads an omitted cell as `#REF!`; a range there
 //! that contains an omitted cell is refused.
+//!
+//! When the spelling-based check refuses a cell formula, admission drops the
+//! refusal if the whole formula is proven to hold no reference into a linked
+//! workbook (`LocalNames::proven_local`). `proven_local` only reads the global
+//! function registry. `LocalNames::new` loads the stock builtins only when the
+//! registry holds no registration; when the registry holds registrations
+//! without the stock builtins (a host registered functions before any engine
+//! was built), calls do not resolve, so the proof fails and the formula keeps
+//! today's refusal. A registration made concurrently with that first load can
+//! still be replaced, as engine construction replaces it. Trust boundary: the
+//! proof trusts the registry as it stands at admission (unprefixed stock
+//! builtins held directly as registrations, not aliases, with `trusted_builtin`
+//! set, excluding `INDIRECT`), matching today's assumption that admitted
+//! formulas execute stock builtin behaviour. If a host later displaces a
+//! builtin after the load (via `register_function` under its name or a workbook
+//! custom function with `allow_override_builtin`), waived cells are already
+//! live rather than `#REF!` and are not revalidated.
 use crate::IoError;
 #[cfg(feature = "xlsx-recalc")]
 use crate::cache_recalculate::XlsxRecalculateOptions;
@@ -654,6 +671,169 @@ pub(crate) fn is_external_name(name: &str) -> bool {
         .is_some_and(|(qualifier, _)| qualifier.trim_start_matches('\'').starts_with('['))
 }
 
+/// Whether a defined name reads only this workbook's cells at fixed places
+/// (syntactic: such a name may still fail to import). Also used by `names.rs`.
+pub(crate) fn absolute_local_leaf(text: &str, ast: Option<&ASTNode>) -> bool {
+    if text.contains('[') {
+        return false;
+    }
+    let Some(ast) = ast else {
+        return false;
+    };
+    fn walk(ast: &ASTNode) -> bool {
+        match &ast.node_type {
+            ASTNodeType::Literal(_) => true,
+            ASTNodeType::UnaryOp { expr, .. } => walk(expr),
+            ASTNodeType::BinaryOp { left, right, .. } => walk(left) && walk(right),
+            ASTNodeType::Array(rows) => rows.iter().flatten().all(walk),
+            ASTNodeType::Reference { reference, .. } => match reference {
+                ReferenceType::Cell {
+                    row_abs, col_abs, ..
+                } => *row_abs && *col_abs,
+                ReferenceType::Range {
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    start_row_abs,
+                    start_col_abs,
+                    end_row_abs,
+                    end_col_abs,
+                    ..
+                } => {
+                    (start_row.is_none() || *start_row_abs)
+                        && (start_col.is_none() || *start_col_abs)
+                        && (end_row.is_none() || *end_row_abs)
+                        && (end_col.is_none() || *end_col_abs)
+                }
+                ReferenceType::Cell3D { .. }
+                | ReferenceType::Range3D { .. }
+                | ReferenceType::External(_)
+                | ReferenceType::Table(_)
+                | ReferenceType::NamedRange(_) => false,
+            },
+            ASTNodeType::Function { .. } | ASTNodeType::Call { .. } | ASTNodeType::Omitted => false,
+        }
+    }
+    walk(ast)
+}
+
+/// Whether a function head resolves read-only in the global registry directly
+/// (not through an alias or Excel prefix) to a stock builtin other than
+/// `INDIRECT`.
+fn is_unprefixed_trusted_builtin(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    if upper.starts_with("_XLFN.") || upper.starts_with("_XLWS.") || upper.starts_with("_XLL.") {
+        return false;
+    }
+    let Some((_, resolved)) = formualizer_eval::function_registry::resolve_with_epoch("", &upper)
+    else {
+        return false;
+    };
+    resolved.namespace.is_empty()
+        && resolved.canonical_name == upper
+        && resolved.semantics.trusted_builtin
+        && resolved.canonical_name != "INDIRECT"
+}
+
+/// The workbook's defined names, folded with `to_lowercase` as the engine
+/// folds them (`formualizer_eval::engine::graph::names::normalize_name_key`),
+/// indexed once per `load` or `plan`.
+struct LocalNames {
+    /// `(localSheetId, folded name)` -> every definition there is an absolute local leaf.
+    leaves: HashMap<(Option<usize>, String), bool>,
+}
+impl LocalNames {
+    fn new(names: &[(String, String, Option<usize>)], parsed: &[Option<ASTNode>]) -> Self {
+        // Load stock builtins only when the registry holds no registration.
+        // When it holds registrations without the stock builtins (a host
+        // registered functions before any engine was built), calls do not
+        // resolve, so the proof fails and formulas keep today's refusal. A
+        // registration made concurrently with this first load can still be
+        // replaced, as engine construction replaces it; inserting only missing
+        // builtins under the registry write lock in `formualizer-eval` is a
+        // separate follow-up.
+        if formualizer_eval::function_registry::snapshot_registered().is_empty() {
+            formualizer_eval::builtins::load_builtins();
+        }
+        let mut leaves = HashMap::new();
+        for ((name, text, scope), ast) in names.iter().zip(parsed) {
+            let is_leaf = absolute_local_leaf(text, ast.as_ref());
+            leaves
+                .entry((*scope, name.to_lowercase()))
+                .and_modify(|all| *all &= is_leaf)
+                .or_insert(is_leaf);
+        }
+        Self { leaves }
+    }
+
+    fn binds_only_local_leaves(&self, name: &str, sheet: usize) -> bool {
+        if name.contains('!') {
+            return false;
+        }
+        let key = name.to_lowercase();
+        let local = self.leaves.get(&(Some(sheet), key.clone())).copied();
+        let workbook = self.leaves.get(&(None, key)).copied();
+        (local.is_some() || workbook.is_some()) && local.unwrap_or(true) && workbook.unwrap_or(true)
+    }
+
+    /// Rules 2 to 4 for a cell formula on sheet `sheet`, checked with its own
+    /// text.
+    ///
+    /// Mirrors engine name binding
+    /// (`formualizer_eval::engine::graph::names::resolve_name_entry` and
+    /// `normalize_name_key`) and call dispatch
+    /// (`formualizer_eval::interpreter::Interpreter`, which resolves registry
+    /// builtins before local callables and defined LAMBDAs). This method only
+    /// reads the global function registry; `LocalNames::new` loads the stock
+    /// builtins only when the registry holds no registration. When the
+    /// registry holds registrations without the stock builtins (a host
+    /// registered functions before any engine was built), calls do not
+    /// resolve, so the proof fails and the formula keeps today's refusal. A
+    /// registration made concurrently with that first load can still be
+    /// replaced, as engine construction replaces it.
+    ///
+    /// # Trust boundary
+    ///
+    /// This proof reads and trusts the global function registry as it stands at
+    /// admission without mutating it: every call head must resolve directly
+    /// (not via an alias or Excel prefix) to a registration with
+    /// `trusted_builtin` set, excluding `INDIRECT`. Today's stock-behaviour
+    /// link check relies on the same assumption. If a host displaces a builtin
+    /// after the load (via `register_function` under that builtin's name or a
+    /// workbook custom function with `allow_override_builtin`), waived cells
+    /// are already live instead of `#REF!` and are not revalidated.
+    fn proven_local(&self, text: &str, ast: &ASTNode, sheet: usize) -> bool {
+        if text.contains('[') {
+            return false;
+        }
+        fn walk(names: &LocalNames, ast: &ASTNode, sheet: usize) -> bool {
+            match &ast.node_type {
+                ASTNodeType::Literal(_) | ASTNodeType::Omitted => true,
+                ASTNodeType::UnaryOp { expr, .. } => walk(names, expr, sheet),
+                ASTNodeType::BinaryOp { left, right, .. } => {
+                    walk(names, left, sheet) && walk(names, right, sheet)
+                }
+                ASTNodeType::Array(rows) => rows.iter().flatten().all(|a| walk(names, a, sheet)),
+                ASTNodeType::Reference { reference, .. } => match reference {
+                    ReferenceType::Cell { .. }
+                    | ReferenceType::Range { .. }
+                    | ReferenceType::Cell3D { .. }
+                    | ReferenceType::Range3D { .. } => true,
+                    ReferenceType::NamedRange(name) => names.binds_only_local_leaves(name, sheet),
+                    ReferenceType::External(_) | ReferenceType::Table(_) => false,
+                },
+                ASTNodeType::Function { name, args } => {
+                    is_unprefixed_trusted_builtin(name)
+                        && args.iter().all(|a| walk(names, a, sheet))
+                }
+                ASTNodeType::Call { .. } => false,
+            }
+        }
+        walk(self, ast, sheet)
+    }
+}
+
 fn parse_formula(text: &str) -> Option<ASTNode> {
     formualizer_parse::parser::parse(format!(
         "={}",
@@ -1024,8 +1204,9 @@ pub(crate) fn plan(
         Ok(())
     };
 
+    let local_names = LocalNames::new(names, &parsed_names);
     let needles: Vec<&String> = external_names.iter().collect();
-    for (sheet, plan) in sheets.iter().zip(plans) {
+    for (sheet_index, (sheet, plan)) in sheets.iter().zip(plans).enumerate() {
         for (cell, text) in formula_texts(plan)? {
             checkpoint(&options.cancel)?;
             let lower = text.to_ascii_lowercase();
@@ -1038,7 +1219,13 @@ pub(crate) fn plan(
                 // An unparseable formula is refused by ingestion.
                 continue;
             };
-            check_shape(&ast, &external_names, &context)?;
+            let own_text =
+                !cell.formula_text.trim().is_empty() || matches!(text, std::borrow::Cow::Owned(_));
+            if let Err(err) = check_shape(&ast, &external_names, &context)
+                && !(own_text && local_names.proven_local(&text, &ast, sheet_index))
+            {
+                return Err(err);
+            }
             let mut reads = Reads::default();
             collect(&ast, &mut reads);
             used.extend(reads.local_names());
