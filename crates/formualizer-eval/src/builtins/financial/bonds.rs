@@ -4,8 +4,8 @@ use crate::args::ArgSchema;
 use crate::coercion::to_serial_strict;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
-use chrono::{Datelike, NaiveDate};
-use formualizer_common::{ExcelError, LiteralValue, try_serial_to_date_for};
+use chrono::Datelike;
+use formualizer_common::{DateSystem, ExcelError, LiteralValue, try_serial_to_date_for};
 use formualizer_macros::func_caps;
 
 /// Numeric coercion for bond arguments.
@@ -44,41 +44,83 @@ impl DayCountBasis {
     }
 }
 
-/// Check if a year is a leap year
+/// Check if Excel counts a year as a leap year. 1900 is one because the 1900
+/// date system has a fictitious 1900-02-29; the 1904 system starts later.
 fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    year == 1900 || (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))
 }
 
-/// Check if a date is the last day of the month
-fn is_last_day_of_month(date: &NaiveDate) -> bool {
-    let next_day = *date + chrono::Duration::days(1);
-    next_day.month() != date.month()
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// A date on Excel's calendar, which unlike `chrono`'s has a 1900-02-29
+/// (serial 60 of the 1900 date system).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExcelDate {
+    year: i32,
+    month: u32,
+    day: u32,
+}
+
+impl ExcelDate {
+    fn from_serial(system: DateSystem, serial: f64) -> Result<Self, ExcelError> {
+        let date = try_serial_to_date_for(system, serial)?;
+        let is_phantom_leap_day = system == DateSystem::Excel1900 && serial.trunc() == 60.0;
+        Ok(Self {
+            year: date.year(),
+            month: date.month(),
+            day: if is_phantom_leap_day { 29 } else { date.day() },
+        })
+    }
+
+    fn is_last_day_of_month(self) -> bool {
+        self.day == days_in_month(self.year, self.month)
+    }
+
+    /// Actual days from `start` to this date, the difference of their serials.
+    fn days_since(self, start: Self) -> i64 {
+        self.day_number() - start.day_number()
+    }
+
+    /// Days up to this date, counted from the start of year 1.
+    fn day_number(self) -> i64 {
+        let years = i64::from(self.year) - 1;
+        let leap_days = years / 4 - years / 100 + years / 400 + i64::from(self.year > 1900);
+        let month_days: u32 = (1..self.month).map(|m| days_in_month(self.year, m)).sum();
+        years * 365 + leap_days + i64::from(month_days + self.day)
+    }
 }
 
 /// Calculate days between two dates using the specified basis
-fn days_between(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> i32 {
+fn days_between(start: &ExcelDate, end: &ExcelDate, basis: DayCountBasis) -> i32 {
     match basis {
         DayCountBasis::UsNasd30360 => days_30_360_us(start, end),
         DayCountBasis::ActualActual | DayCountBasis::Actual360 | DayCountBasis::Actual365 => {
-            (*end - *start).num_days() as i32
+            end.days_since(*start) as i32
         }
         DayCountBasis::European30360 => days_30_360_eu(start, end),
     }
 }
 
 /// Calculate days using US (NASD) 30/360 method
-fn days_30_360_us(start: &NaiveDate, end: &NaiveDate) -> i32 {
-    let mut sd = start.day() as i32;
-    let sm = start.month() as i32;
-    let sy = start.year();
+fn days_30_360_us(start: &ExcelDate, end: &ExcelDate) -> i32 {
+    let mut sd = start.day as i32;
+    let sm = start.month as i32;
+    let sy = start.year;
 
-    let mut ed = end.day() as i32;
-    let em = end.month() as i32;
-    let ey = end.year();
+    let mut ed = end.day as i32;
+    let em = end.month as i32;
+    let ey = end.year;
 
     // Adjust for last day of February
-    let start_is_last_feb = sm == 2 && is_last_day_of_month(start);
-    let end_is_last_feb = em == 2 && is_last_day_of_month(end);
+    let start_is_last_feb = sm == 2 && start.is_last_day_of_month();
+    let end_is_last_feb = em == 2 && end.is_last_day_of_month();
 
     if start_is_last_feb && end_is_last_feb {
         ed = 30;
@@ -97,14 +139,14 @@ fn days_30_360_us(start: &NaiveDate, end: &NaiveDate) -> i32 {
 }
 
 /// Calculate days using European 30/360 method
-fn days_30_360_eu(start: &NaiveDate, end: &NaiveDate) -> i32 {
-    let mut sd = start.day() as i32;
-    let sm = start.month() as i32;
-    let sy = start.year();
+fn days_30_360_eu(start: &ExcelDate, end: &ExcelDate) -> i32 {
+    let mut sd = start.day as i32;
+    let sm = start.month as i32;
+    let sy = start.year;
 
-    let mut ed = end.day() as i32;
-    let em = end.month() as i32;
-    let ey = end.year();
+    let mut ed = end.day as i32;
+    let em = end.month as i32;
+    let ey = end.year;
 
     if sd == 31 {
         sd = 30;
@@ -121,7 +163,7 @@ fn days_30_360_eu(start: &NaiveDate, end: &NaiveDate) -> i32 {
 /// For Actual/Actual we mirror the prorated year-boundary behavior used by YEARFRAC
 /// rather than averaging year lengths across the entire span. This keeps bond accrual
 /// math aligned with the engine's date-part functions for cross-year ranges.
-fn year_fraction(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> f64 {
+fn year_fraction(start: &ExcelDate, end: &ExcelDate, basis: DayCountBasis) -> f64 {
     if start == end {
         return 0.0;
     }
@@ -136,23 +178,28 @@ fn year_fraction(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> f6
         DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
             days_between(s, e, basis) as f64 / 360.0
         }
-        DayCountBasis::Actual360 => ((*e - *s).num_days() as f64) / 360.0,
-        DayCountBasis::Actual365 => ((*e - *s).num_days() as f64) / 365.0,
+        DayCountBasis::Actual360 => e.days_since(*s) as f64 / 360.0,
+        DayCountBasis::Actual365 => e.days_since(*s) as f64 / 365.0,
         DayCountBasis::ActualActual => {
-            let actual_days = (*e - *s).num_days() as f64;
-            if s.year() == e.year() {
-                actual_days / if is_leap_year(s.year()) { 366.0 } else { 365.0 }
+            let actual_days = e.days_since(*s) as f64;
+            if s.year == e.year {
+                actual_days / if is_leap_year(s.year) { 366.0 } else { 365.0 }
             } else {
-                let start_year_end = NaiveDate::from_ymd_opt(s.year() + 1, 1, 1).unwrap();
-                let end_year_start = NaiveDate::from_ymd_opt(e.year(), 1, 1).unwrap();
+                let january_1 = |year| ExcelDate {
+                    year,
+                    month: 1,
+                    day: 1,
+                };
+                let start_year_end = january_1(s.year + 1);
+                let end_year_start = january_1(e.year);
 
-                let mut out = (start_year_end - *s).num_days() as f64
-                    / if is_leap_year(s.year()) { 366.0 } else { 365.0 };
-                for _year in (s.year() + 1)..e.year() {
+                let mut out = start_year_end.days_since(*s) as f64
+                    / if is_leap_year(s.year) { 366.0 } else { 365.0 };
+                for _year in (s.year + 1)..e.year {
                     out += 1.0;
                 }
-                out + (*e - end_year_start).num_days() as f64
-                    / if is_leap_year(e.year()) { 366.0 } else { 365.0 }
+                out + e.days_since(end_year_start) as f64
+                    / if is_leap_year(e.year) { 366.0 } else { 365.0 }
             }
         }
     };
@@ -163,27 +210,23 @@ fn year_fraction(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> f6
 /// Find the coupon date before settlement date
 // All coupon dates are relative to the original anchor. Stepping from a
 // previously clamped February date loses the anchor's day or end-of-month rule.
-fn coupon_date(anchor: NaiveDate, months: i32) -> NaiveDate {
-    let target_month = anchor.year() * 12 + anchor.month0() as i32 + months;
+fn coupon_date(anchor: ExcelDate, months: i32) -> ExcelDate {
+    let target_month = anchor.year * 12 + anchor.month as i32 - 1 + months;
     let year = target_month.div_euclid(12);
     let month = target_month.rem_euclid(12) as u32 + 1;
-    let next_month = NaiveDate::from_ymd_opt(year, month, 1)
-        .unwrap()
-        .checked_add_months(chrono::Months::new(1))
-        .unwrap();
-    let month_end = next_month.pred_opt().unwrap();
-    if is_last_day_of_month(&anchor) || anchor.day() >= month_end.day() {
+    let month_end = days_in_month(year, month);
+    let day = if anchor.is_last_day_of_month() {
         month_end
     } else {
-        month_end.with_day(anchor.day()).unwrap()
-    }
+        anchor.day.min(month_end)
+    };
+    ExcelDate { year, month, day }
 }
 
 // Periods from the previous coupon (on or before the date) to the anchor.
 // Negative counts allow ACCRINT to use the schedule after first interest.
-fn coupon_period_index(date: NaiveDate, anchor: NaiveDate, months: i32) -> i32 {
-    let month_difference =
-        (anchor.year() - date.year()) * 12 + anchor.month() as i32 - date.month() as i32;
+fn coupon_period_index(date: ExcelDate, anchor: ExcelDate, months: i32) -> i32 {
+    let month_difference = (anchor.year - date.year) * 12 + anchor.month as i32 - date.month as i32;
     let periods = month_difference.div_euclid(months);
     periods + i32::from(coupon_date(anchor, -periods * months) > date)
 }
@@ -309,9 +352,9 @@ impl Function for AccrintFn {
         let basis = DayCountBasis::from_int(basis_int)?;
 
         let system = ctx.date_system();
-        let issue = try_serial_to_date_for(system, issue_serial)?;
-        let first_interest = try_serial_to_date_for(system, first_interest_serial)?;
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
+        let issue = ExcelDate::from_serial(system, issue_serial)?;
+        let first_interest = ExcelDate::from_serial(system, first_interest_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
 
         // settlement must be after issue
         if settlement <= issue {
@@ -337,8 +380,8 @@ impl Function for AccrintFn {
             while period >= settlement_period {
                 crate::engine::cancel::checkpoint(token.as_ref(), 1)?;
                 let next = coupon_date(first_interest, -(period - 1) * months);
-                let accrued_days = (settlement.min(next) - start.max(previous)).num_days();
-                fraction += accrued_days as f64 / (next - previous).num_days() as f64;
+                let accrued_days = settlement.min(next).days_since(start.max(previous));
+                fraction += accrued_days as f64 / next.days_since(previous) as f64;
                 previous = next;
                 period -= 1;
             }
@@ -455,8 +498,8 @@ impl Function for AccrintmFn {
         let basis = DayCountBasis::from_int(basis_int)?;
 
         let system = ctx.date_system();
-        let issue = try_serial_to_date_for(system, issue_serial)?;
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
+        let issue = ExcelDate::from_serial(system, issue_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
 
         // settlement must be after issue
         if settlement <= issue {
@@ -588,8 +631,8 @@ impl Function for PriceFn {
         let basis = DayCountBasis::from_int(basis_int)?;
 
         let system = ctx.date_system();
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
-        let maturity = try_serial_to_date_for(system, maturity_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
+        let maturity = ExcelDate::from_serial(system, maturity_serial)?;
 
         // maturity must be after settlement
         if maturity <= settlement {
@@ -613,8 +656,8 @@ impl Function for PriceFn {
 
 /// Calculate bond price using standard bond pricing formula
 fn calculate_price(
-    settlement: &NaiveDate,
-    maturity: &NaiveDate,
+    settlement: &ExcelDate,
+    maturity: &ExcelDate,
     rate: f64,
     yld: f64,
     redemption: f64,
@@ -628,7 +671,7 @@ fn calculate_price(
     let next = coupon_date(*maturity, -(n - 1) * months);
     let elapsed = f64::from(days_between(&previous, settlement, basis));
     let period_days = match basis {
-        DayCountBasis::ActualActual => (next - previous).num_days() as f64,
+        DayCountBasis::ActualActual => next.days_since(previous) as f64,
         DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
         _ => 360.0 / f64::from(frequency),
     };
@@ -777,8 +820,8 @@ impl Function for YieldFn {
         let basis = DayCountBasis::from_int(basis_int)?;
 
         let system = ctx.date_system();
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
-        let maturity = try_serial_to_date_for(system, maturity_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
+        let maturity = ExcelDate::from_serial(system, maturity_serial)?;
 
         // maturity must be after settlement
         if maturity <= settlement {
@@ -809,8 +852,8 @@ impl Function for YieldFn {
 
 /// Calculate yield using Newton-Raphson iteration
 fn calculate_yield(
-    settlement: &NaiveDate,
-    maturity: &NaiveDate,
+    settlement: &ExcelDate,
+    maturity: &ExcelDate,
     rate: f64,
     target_price: f64,
     redemption: f64,
@@ -960,8 +1003,8 @@ impl Function for TbilleqFn {
         }
 
         let system = ctx.date_system();
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
-        let maturity = try_serial_to_date_for(system, maturity_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
+        let maturity = ExcelDate::from_serial(system, maturity_serial)?;
 
         if maturity <= settlement {
             return Ok(CalcValue::Scalar(
@@ -969,7 +1012,7 @@ impl Function for TbilleqFn {
             ));
         }
 
-        let dsm = (maturity - settlement).num_days() as f64;
+        let dsm = maturity.days_since(settlement) as f64;
         if dsm > 365.0 || dsm <= 0.0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
@@ -1076,8 +1119,8 @@ impl Function for TbillpriceFn {
         }
 
         let system = ctx.date_system();
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
-        let maturity = try_serial_to_date_for(system, maturity_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
+        let maturity = ExcelDate::from_serial(system, maturity_serial)?;
 
         if maturity <= settlement {
             return Ok(CalcValue::Scalar(
@@ -1085,7 +1128,7 @@ impl Function for TbillpriceFn {
             ));
         }
 
-        let dsm = (maturity - settlement).num_days() as f64;
+        let dsm = maturity.days_since(settlement) as f64;
         if dsm > 365.0 || dsm <= 0.0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
@@ -1176,8 +1219,8 @@ impl Function for TbillyieldFn {
         }
 
         let system = ctx.date_system();
-        let settlement = try_serial_to_date_for(system, settlement_serial)?;
-        let maturity = try_serial_to_date_for(system, maturity_serial)?;
+        let settlement = ExcelDate::from_serial(system, settlement_serial)?;
+        let maturity = ExcelDate::from_serial(system, maturity_serial)?;
 
         if maturity <= settlement {
             return Ok(CalcValue::Scalar(
@@ -1185,7 +1228,7 @@ impl Function for TbillyieldFn {
             ));
         }
 
-        let dsm = (maturity - settlement).num_days() as f64;
+        let dsm = maturity.days_since(settlement) as f64;
         if dsm > 365.0 || dsm <= 0.0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
@@ -1211,11 +1254,16 @@ pub fn register_builtins() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
+
+    fn date(year: i32, month: u32, day: u32) -> ExcelDate {
+        ExcelDate { year, month, day }
+    }
 
     #[test]
     fn year_fraction_actual_actual_prorates_cross_year_ranges() {
-        let start = NaiveDate::from_ymd_opt(2023, 12, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let start = date(2023, 12, 1);
+        let end = date(2024, 3, 1);
         let expected = 31.0 / 365.0 + 60.0 / 366.0;
         let actual = year_fraction(&start, &end, DayCountBasis::ActualActual);
         assert!(
@@ -1226,8 +1274,8 @@ mod tests {
 
     #[test]
     fn year_fraction_actual_actual_is_sign_symmetric() {
-        let start = NaiveDate::from_ymd_opt(2023, 12, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let start = date(2023, 12, 1);
+        let end = date(2024, 3, 1);
         let forward = year_fraction(&start, &end, DayCountBasis::ActualActual);
         let backward = year_fraction(&end, &start, DayCountBasis::ActualActual);
         assert!((forward + backward).abs() < 1e-12);
@@ -1239,13 +1287,13 @@ mod tests {
         use crate::test_workbook::TestWorkbook;
         use formualizer_parse::parser::parse;
 
-        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AccrintmFn));
+        crate::builtins::load_builtins();
+        let wb = TestWorkbook::new();
         let engine = Engine::new(wb, EvalConfig::default().with_date_system(system));
         let interpreter = Interpreter::new(&engine, "Sheet1");
         interpreter
             .evaluate_ast(&parse(formula).expect("formula should parse"))
-            .expect("formula should evaluate")
-            .into_literal()
+            .map_or_else(LiteralValue::Error, |value| value.into_literal())
     }
 
     /// Bond day counts depend on the calendar dates the serials denote, so the
@@ -1275,6 +1323,184 @@ mod tests {
                     "ACCRINTM under {system:?}: expected {expected}, got {n}"
                 ),
                 other => panic!("expected numeric ACCRINTM under {system:?}, got {other:?}"),
+            }
+        }
+    }
+
+    fn num(system: crate::engine::DateSystem, formula: &str) -> f64 {
+        match eval_bond_formula(system, formula) {
+            LiteralValue::Number(n) => n,
+            other => panic!("{formula} under {system:?}: expected a number, got {other:?}"),
+        }
+    }
+
+    fn assert_numbers(cases: &[(crate::engine::DateSystem, &str, f64)]) {
+        for &(system, formula, expected) in cases {
+            let actual = num(system, formula);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{formula} under {system:?}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn excel_dates_are_as_far_apart_as_their_serials() {
+        for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            let first = ExcelDate::from_serial(system, 0.0).unwrap();
+            let last = formualizer_common::max_excel_serial_for(system) as i64;
+            for serial in (0..=150_000).chain([last]) {
+                let date = ExcelDate::from_serial(system, serial as f64).unwrap();
+                assert_eq!(date.days_since(first), serial, "{date:?} under {system:?}");
+            }
+        }
+    }
+
+    /// Serials 59, 60 and 61 of the 1900 date system are 1900-02-28, the
+    /// fictitious 1900-02-29 and 1900-03-01.
+    #[test]
+    fn tbill_days_to_maturity_count_the_phantom_1900_leap_day() {
+        use crate::engine::DateSystem::{Excel1900, Excel1904};
+        assert_numbers(&[
+            (Excel1900, "=TBILLPRICE(59,60,0.09)", 99.975),
+            (Excel1900, "=TBILLPRICE(60,61,0.09)", 99.975),
+            (Excel1900, "=TBILLPRICE(59,61,0.09)", 99.95),
+            (Excel1900, "=TBILLYIELD(59,61,99)", 180.0 / 99.0),
+            (
+                Excel1900,
+                "=TBILLEQ(1,61,0.09)",
+                365.0 * 0.09 / (360.0 - 0.09 * 60.0),
+            ),
+            // Controls: spans that miss serial 60, and the 1904 date system.
+            (Excel1900, "=TBILLPRICE(58,59,0.09)", 99.975),
+            (
+                Excel1900,
+                "=TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09)",
+                98.45,
+            ),
+            (Excel1904, "=TBILLPRICE(59,61,0.09)", 99.95),
+        ]);
+        let same_day = eval_bond_formula(Excel1900, "=TBILLPRICE(60,60.5,0.09)");
+        assert!(
+            matches!(&same_day, LiteralValue::Error(e) if *e == ExcelError::new_num()),
+            "{same_day:?}"
+        );
+    }
+
+    #[test]
+    fn bond_day_counts_include_the_phantom_1900_leap_day() {
+        use crate::engine::DateSystem::{Excel1900, Excel1904};
+        assert_numbers(&[
+            (
+                Excel1900,
+                "=ACCRINTM(59,61,0.1,1000,0)",
+                100.0 * 3.0 / 360.0,
+            ),
+            (Excel1900, "=ACCRINTM(59,60,0.1,1000,0)", 100.0 / 360.0),
+            (Excel1900, "=ACCRINTM(60,61,0.1,1000,0)", 100.0 / 360.0),
+            (
+                Excel1900,
+                "=ACCRINTM(59,61,0.1,1000,1)",
+                100.0 * 2.0 / 366.0,
+            ),
+            (
+                Excel1900,
+                "=ACCRINTM(59,61,0.1,1000,2)",
+                100.0 * 2.0 / 360.0,
+            ),
+            (
+                Excel1900,
+                "=ACCRINTM(59,61,0.1,1000,3)",
+                100.0 * 2.0 / 365.0,
+            ),
+            (
+                Excel1900,
+                "=ACCRINTM(59,61,0.1,1000,4)",
+                100.0 * 3.0 / 360.0,
+            ),
+            // Coupon period 1900-02-03 (34) to 1900-08-03 (216) is 182 days.
+            (
+                Excel1900,
+                "=ACCRINT(34,216,61,0.1,1000,2,1)",
+                50.0 * 27.0 / 182.0,
+            ),
+            // Controls: spans that miss serial 60, and the 1904 date system.
+            (
+                Excel1900,
+                "=ACCRINTM(1,59,0.1,1000,3)",
+                100.0 * 58.0 / 365.0,
+            ),
+            (
+                Excel1900,
+                "=ACCRINTM(61,91,0.1,1000,3)",
+                100.0 * 30.0 / 365.0,
+            ),
+            (
+                Excel1904,
+                "=ACCRINTM(59,61,0.1,1000,3)",
+                100.0 * 2.0 / 365.0,
+            ),
+        ]);
+    }
+
+    /// With its phantom leap day, Excel's calendar for 1900 to 1907 has the
+    /// year lengths of 2024 to 2031, so a security moved by those 124 years
+    /// has the same price, yield and accrued interest.
+    #[test]
+    fn bonds_over_the_phantom_leap_day_match_the_same_bonds_in_2024() {
+        use crate::engine::DateSystem::Excel1900;
+        // DATE(2024,1,1) is 45292, the counterpart of serial 1.
+        const SHIFT: i32 = 45_291;
+        // Maturities: 1900-08-31 (its semiannual and quarterly schedules have
+        // a coupon on the last day of February), 1901-02-03 and 1902-02-28.
+        for (settlement, maturity) in [
+            (1, 244),
+            (59, 244),
+            (60, 244),
+            (61, 244),
+            (59, 400),
+            (60, 400),
+            (61, 400),
+            (40, 790),
+            (60, 790),
+        ] {
+            for basis in 0..=4 {
+                let check = |formula: &dyn Fn(i32) -> String| {
+                    let (early, late) = (formula(0), formula(SHIFT));
+                    let (a, b) = (num(Excel1900, &early), num(Excel1900, &late));
+                    assert!((a - b).abs() < 1e-9, "{early} is {a}, {late} is {b}");
+                };
+                check(&|d| {
+                    format!(
+                        "=ACCRINTM({},{},0.1,1000,{basis})",
+                        settlement + d,
+                        maturity + d
+                    )
+                });
+                for frequency in [1, 2, 4] {
+                    check(&|d| {
+                        format!(
+                            "=PRICE({},{},0.05,0.06,100,{frequency},{basis})",
+                            settlement + d,
+                            maturity + d
+                        )
+                    });
+                    check(&|d| {
+                        format!(
+                            "=YIELD({},{},0.05,98,100,{frequency},{basis})",
+                            settlement + d,
+                            maturity + d
+                        )
+                    });
+                    check(&|d| {
+                        format!(
+                            "=ACCRINT({},{},{},0.05,1000,{frequency},{basis})",
+                            settlement + d,
+                            maturity + d,
+                            maturity + d - 100
+                        )
+                    });
+                }
             }
         }
     }
