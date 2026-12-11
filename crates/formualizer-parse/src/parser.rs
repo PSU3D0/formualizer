@@ -1337,6 +1337,12 @@ impl ReferenceType {
         reason = "byte offset from ASCII delimiter search: after_first, after_second and bang index ASCII `:` or `!` bytes inside reference"
     )]
     fn extract_sheet_spec(reference: &str) -> (SheetSpec, String) {
+        // A `!` inside a structured reference's brackets is part of a column
+        // name (`Table1[[#This Row],[!0-year T.Bonds]]`), not a sheet
+        // separator.
+        if !Self::has_sheet_separator(reference) {
+            return (SheetSpec::None, reference.to_string());
+        }
         let Some((first_name, after_first, first_quoted)) = Self::read_sheet_segment(reference, 0)
         else {
             // No sheet segment recognised – fall back to looking for a bare
@@ -1410,6 +1416,28 @@ impl ReferenceType {
         // The leading segment did not terminate in `!`; treat the whole input
         // as if no sheet were present and fall through to the legacy logic.
         Self::extract_sheet_spec_fallback(reference)
+    }
+
+    /// Whether `reference` holds a `!` outside quoted sheet names and
+    /// brackets. Inside brackets `'` escapes the next character, as in
+    /// structured-reference column names.
+    fn has_sheet_separator(reference: &str) -> bool {
+        let (mut depth, mut quoted, mut escaped) = (0u32, false, false);
+        for b in reference.bytes() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\'' if depth > 0 => escaped = true,
+                b'\'' => quoted = !quoted,
+                b'[' if !quoted => depth = depth.saturating_add(1),
+                b']' if !quoted => depth = depth.saturating_sub(1),
+                b'!' if !quoted && depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn extract_sheet_spec_fallback(reference: &str) -> (SheetSpec, String) {
