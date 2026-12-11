@@ -701,7 +701,7 @@ fn visit_formula_ast_references(
         visitor,
         stopped: false,
     };
-    let result = refs::visit_tree_references(ast, &mut context, local_bindings, consume);
+    let result = refs::visit_tree_written_references(ast, &mut context, local_bindings, consume);
     if context.stopped {
         Ok(())
     } else {
