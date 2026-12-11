@@ -374,6 +374,9 @@ impl DependencyGraph {
                 return Err(ExcelError::new(ExcelErrorKind::Value)
                     .with_message(format!("Sheet '{new_name}' already exists")));
             }
+            if old_name != new_name {
+                self.sheet_reg.rename(sheet_id, new_name)?;
+            }
             return Ok(());
         }
 
