@@ -690,3 +690,42 @@ fn json_subsecond_datetime_and_time_roundtrip() {
         Some(LiteralValue::DateTime(dt_us))
     );
 }
+
+/// `read_sheet` and `read_range` return cells in coordinate order whatever
+/// the stored order, and a coordinate stored more than once reads as its last
+/// stored cell, even when that cell is blank.
+#[cfg(feature = "json")]
+#[test]
+fn json_reads_unsorted_and_duplicate_cells_as_the_last_stored() {
+    let doc = br#"{"version":1,"sheets":{"S":{"cells":[
+        {"row":3,"col":1,"value":{"type":"Int","value":30}},
+        {"row":1,"col":2,"value":{"type":"Int","value":1}},
+        {"row":1,"col":1,"value":{"type":"Int","value":7}},
+        {"row":3,"col":1,"value":{"type":"Int","value":31}},
+        {"row":2,"col":2,"value":{"type":"Text","value":"x"}},
+        {"row":1,"col":2,"value":{"type":"Int","value":2}},
+        {"row":1,"col":1,"formula":"=1","style":4},
+        {"row":3,"col":1,"value":{"type":"Int","value":32}},
+        {"row":1,"col":2}
+    ]}}}"#;
+    let mut adapter = JsonAdapter::open_bytes(doc.to_vec()).unwrap();
+    let expected = [
+        ((1, 1), None, Some("=1".to_string()), Some(4)),
+        ((1, 2), None, None, None),
+        ((2, 2), Some(LiteralValue::Text("x".into())), None, None),
+        ((3, 1), Some(LiteralValue::Int(32)), None, None),
+    ];
+    let fields = |cells: std::collections::BTreeMap<(u32, u32), CellData>| {
+        cells
+            .into_iter()
+            .map(|(coord, cell)| (coord, cell.value, cell.formula, cell.style))
+            .collect::<Vec<_>>()
+    };
+
+    let sheet = adapter.read_sheet("S").unwrap();
+    assert_eq!(fields(sheet.cells), expected);
+    let range = adapter.read_range("S", (1, 1), (3, 2)).unwrap();
+    assert_eq!(fields(range), expected);
+    let rows_2_and_3 = adapter.read_range("S", (2, 1), (3, 2)).unwrap();
+    assert_eq!(fields(rows_2_and_3), expected[2..]);
+}

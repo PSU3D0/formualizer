@@ -522,22 +522,16 @@ impl SpreadsheetReader for CsvAdapter {
         if sheet != self.sheet_name {
             return Ok(BTreeMap::new());
         }
-        let mut out: BTreeMap<(u32, u32), CellData> = BTreeMap::new();
         let (sr, sc) = start;
         let (er, ec) = end;
-        for ((r, c), v) in self.sheet.cells.iter() {
-            if *r >= sr && *r <= er && *c >= sc && *c <= ec {
-                out.insert(
-                    (*r, *c),
-                    CellData {
-                        value: Some(v.clone()),
-                        formula: None,
-                        style: None,
-                    },
-                );
-            }
-        }
-        Ok(out)
+        // Collecting sorted cells builds the map in bulk.
+        Ok(self
+            .sheet
+            .cells
+            .iter()
+            .filter(|((r, c), _)| *r >= sr && *r <= er && *c >= sc && *c <= ec)
+            .map(|(coord, v)| (*coord, CellData::from_value(v.clone())))
+            .collect())
     }
 
     fn read_sheet(&mut self, sheet: &str) -> Result<SheetData, Self::Error> {
@@ -555,17 +549,13 @@ impl SpreadsheetReader for CsvAdapter {
             });
         }
 
-        let mut cells: BTreeMap<(u32, u32), CellData> = BTreeMap::new();
-        for (k, v) in self.sheet.cells.iter() {
-            cells.insert(
-                *k,
-                CellData {
-                    value: Some(v.clone()),
-                    formula: None,
-                    style: None,
-                },
-            );
-        }
+        // Collecting sorted cells builds the map in bulk.
+        let cells = self
+            .sheet
+            .cells
+            .iter()
+            .map(|(coord, v)| (*coord, CellData::from_value(v.clone())))
+            .collect();
 
         Ok(SheetData {
             cells,

@@ -356,7 +356,7 @@ impl JsonAdapter {
         sheet_name: &str,
         opts: &JsonReadOptions,
     ) -> Result<SheetData, IoError> {
-        let mut cells: BTreeMap<(u32, u32), CellData> = BTreeMap::new();
+        let mut cells = Vec::with_capacity(js.cells.len());
         for (idx, c) in js.cells.iter().enumerate() {
             let lit = match c.value.as_ref() {
                 Some(v) => Some(json_to_literal(
@@ -366,17 +366,17 @@ impl JsonAdapter {
                 )?),
                 None => None,
             };
-            cells.insert(
+            cells.push((
                 (c.row, c.col),
                 CellData {
                     value: lit,
                     formula: c.formula.clone(),
                     style: c.style,
                 },
-            );
+            ));
         }
         Ok(SheetData {
-            cells,
+            cells: bulk_cell_map(cells),
             dimensions: js.dimensions,
             tables: js.tables.clone(),
             named_ranges: js.named_ranges.clone(),
@@ -535,7 +535,7 @@ impl SpreadsheetReader for JsonAdapter {
         end: (u32, u32),
     ) -> Result<BTreeMap<(u32, u32), CellData>, Self::Error> {
         if let Some(js) = self.data.sheets.get(sheet) {
-            let mut out = BTreeMap::new();
+            let mut out = Vec::new();
             for c in &js.cells {
                 if c.row >= start.0 && c.row <= end.0 && c.col >= start.1 && c.col <= end.1 {
                     let lit = match c.value.as_ref() {
@@ -546,17 +546,17 @@ impl SpreadsheetReader for JsonAdapter {
                         )?),
                         None => None,
                     };
-                    out.insert(
+                    out.push((
                         (c.row, c.col),
                         CellData {
                             value: lit,
                             formula: c.formula.clone(),
                             style: c.style,
                         },
-                    );
+                    ));
                 }
             }
-            Ok(out)
+            Ok(bulk_cell_map(out))
         } else {
             Ok(BTreeMap::new())
         }
@@ -696,6 +696,23 @@ impl SpreadsheetWriter for JsonAdapter {
             }
         }
     }
+}
+
+/// Build a cell map in bulk from cells in stored order.
+///
+/// A coordinate stored more than once keeps its last cell, as inserting the
+/// cells one by one would.
+fn bulk_cell_map(mut cells: Vec<((u32, u32), CellData)>) -> BTreeMap<(u32, u32), CellData> {
+    // The sort is stable, so duplicates stay in stored order.
+    cells.sort_by_key(|(coord, _)| *coord);
+    cells.dedup_by(|later, kept| {
+        let duplicate = later.0 == kept.0;
+        if duplicate {
+            std::mem::swap(later, kept);
+        }
+        duplicate
+    });
+    cells.into_iter().collect()
 }
 
 /// A table or defined-name range past the last row (1,048,576) or column
