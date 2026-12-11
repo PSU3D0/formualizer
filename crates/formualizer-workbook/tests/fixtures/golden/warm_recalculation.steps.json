@@ -1,0 +1,4219 @@
+{
+ "steps": [
+  {
+   "note": "timeline: spill grows under INDIRECT target",
+   "set": [
+    {
+     "sheet": "Timeline",
+     "cell": "A1",
+     "value": 5
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 7
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 8
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "G6"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 5
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 15
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 90
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": 5
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 90
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": -1
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "timeline: targeted volatile chain",
+   "set": [
+    {
+     "sheet": "Timeline",
+     "cell": "A1",
+     "value": 1
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    }
+   ],
+   "eval": [
+    "Timeline!C1"
+   ]
+  },
+  {
+   "note": "timeline: full recalc after targeted request, spill shrinks",
+   "set": [],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": -1
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "covenants: targeted, clean spill reader",
+   "set": [
+    {
+     "sheet": "Covenants",
+     "cell": "A1",
+     "value": 0
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    }
+   ],
+   "eval": [
+    "Covenants!E1"
+   ]
+  },
+  {
+   "note": "covenants: full, child back to #N/A",
+   "set": [
+    {
+     "sheet": "Covenants",
+     "cell": "A1",
+     "value": 1
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": -1
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "covenants: full, clean spill reader",
+   "set": [
+    {
+     "sheet": "Covenants",
+     "cell": "A1",
+     "value": 0
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "waterfall: one of three children changes",
+   "set": [
+    {
+     "sheet": "Waterfall",
+     "cell": "A1",
+     "value": 0
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": 88
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": 89
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": 178
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "waterfall: unchanged child's reader also reads an edited input",
+   "set": [
+    {
+     "sheet": "Waterfall",
+     "cell": "A1",
+     "value": 1
+    },
+    {
+     "sheet": "Inputs",
+     "cell": "B8",
+     "value": 5
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 103
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 206
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 3860
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "waterfall: one child of the scaled spill changes",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B7",
+     "value": 250
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 253
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 506
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 5
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "waterfall: targeted, two children change",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B6",
+     "value": 5
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 3
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 255
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    }
+   ],
+   "eval": [
+    "Summary!B3"
+   ]
+  },
+  {
+   "note": "waterfall: full recalc after targeted request",
+   "set": [],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 3
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 255
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 510
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 3862.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 5150.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1030.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 7725.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1002.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 311575.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "cash flow: base rent edit (time this one with --rows)",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B2",
+     "value": 1250
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 3
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 255
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 510
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1287.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 4828.125
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1287.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 6437.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1287.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 6437.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1287.5
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 9656.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 45992
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 1.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "Normal"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 389468.75
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 45992
+    }
+   ]
+  },
+  {
+   "note": "cash flow: targeted growth edit",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B3",
+     "value": 0.045
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1306.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 4898.4375
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1306.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 6531.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1306.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 6531.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1306.25
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 9796.875
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 395140.625
+    }
+   ],
+   "eval": [
+    "Summary!B4"
+   ]
+  },
+  {
+   "note": "cash flow: year, scenario and growth band",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B4",
+     "value": 2026
+    },
+    {
+     "sheet": "Inputs",
+     "cell": "B5",
+     "value": "E"
+    },
+    {
+     "sheet": "Inputs",
+     "cell": "B3",
+     "value": 0.06
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 3
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 255
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 510
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 1325.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 7950.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 1325.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 10600.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 1325.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 10600.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 1325.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 15900.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 1252.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 641300.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 46357
+    }
+   ]
+  },
+  {
+   "note": "cash flow: targeted single-row demand",
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B2",
+     "value": 900
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 954.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 7632.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 902.0
+    }
+   ],
+   "eval": [
+    "Cash Flow!D31",
+    "Cash Flow!H61"
+   ]
+  },
+  {
+   "note": "final full recalc",
+   "set": [],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "A2",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A3",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "A4",
+     "value": 4
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "D1",
+     "value": "A1"
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "B1",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "C1",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 3
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H2",
+     "value": 6
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G2",
+     "value": 1
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G3",
+     "value": 2
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G4",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G5",
+     "value": null
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "G6",
+     "value": null
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "C1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "D1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "E1",
+     "value": 0
+    },
+    {
+     "sheet": "Covenants",
+     "cell": "F1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "B1",
+     "value": 0
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C1",
+     "value": 10
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D1",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C2",
+     "value": 11
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D2",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "C3",
+     "value": 22
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "D3",
+     "value": "#N/A"
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "E2",
+     "value": 15
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F2",
+     "value": 1
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G2",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F3",
+     "value": 2
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G3",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F4",
+     "value": 3
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G4",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F5",
+     "value": 4
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G5",
+     "value": 8
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F6",
+     "value": 255
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G6",
+     "value": 510
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F7",
+     "value": 6
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G7",
+     "value": 12
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F31",
+     "value": 30
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G31",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "F61",
+     "value": 60
+    },
+    {
+     "sheet": "Waterfall",
+     "cell": "G61",
+     "value": 120
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C2",
+     "value": 954.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D2",
+     "value": 5724.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E2",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F2",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G2",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H2",
+     "value": 902.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C3",
+     "value": 954.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D3",
+     "value": 7632.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E3",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F3",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G3",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H3",
+     "value": 902.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C31",
+     "value": 954.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D31",
+     "value": 7632.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E31",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F31",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G31",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H31",
+     "value": 902.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "C61",
+     "value": 954.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "D61",
+     "value": 11448.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "E61",
+     "value": 46357
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "F61",
+     "value": 2.0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "G61",
+     "value": "High"
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "H61",
+     "value": 902.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 6
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 4160
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 461736.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": 46357
+    }
+   ]
+  }
+ ]
+}

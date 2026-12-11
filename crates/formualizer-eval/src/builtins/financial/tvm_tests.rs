@@ -46,6 +46,44 @@ fn periodic_and_dated_returns_have_distinct_convergence() {
 }
 
 #[test]
+fn xirr_preserves_scalar_errors_and_operation_failures_in_vectors() {
+    use formualizer_common::{ExcelErrorExtra, ResourceExhaustionDetail, ResourceExhaustionReason};
+
+    let workbook = TestWorkbook::new();
+    let ctx = workbook.interpreter();
+    let run = |first: LiteralValue| {
+        let nodes = [first, LiteralValue::Int(1)]
+            .map(|value| ASTNode::new(ASTNodeType::Literal(value), None));
+        let args = nodes
+            .iter()
+            .map(|n| ArgumentHandle::new(n, &ctx))
+            .collect::<Vec<_>>();
+        XirrFn
+            .eval(&args, &ctx.function_context(None))
+            .map(CalcValue::into_literal)
+    };
+    let scalar_error = LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na));
+    assert_eq!(run(scalar_error.clone()).unwrap(), scalar_error);
+
+    let resource = ExcelError::new(ExcelErrorKind::Calc).with_extra(ExcelErrorExtra::Resource {
+        detail: Box::new(ResourceExhaustionDetail {
+            reason: ResourceExhaustionReason::WorkUnits,
+            limit: 1,
+            observed: 2,
+            request_id: None,
+        }),
+    });
+    for error in [ExcelError::new(ExcelErrorKind::Cancelled), resource] {
+        let value = LiteralValue::Error(error.clone());
+        assert_eq!(run(value.clone()).unwrap_err(), error);
+        assert_eq!(
+            run(LiteralValue::Array(vec![vec![value]])).unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
 fn xirr_rounds_a_unique_solution_consistently_across_guesses() {
     let flows = [-1000.0, 250.0, 300.0, 350.0, 400.0];
     let dates = [45658.0, 45748.0, 45839.0, 45931.0, 46023.0];

@@ -732,7 +732,7 @@ pub(crate) mod fold_test_hooks {
     }
 }
 
-fn text_equal(a: &str, b: &str) -> bool {
+pub(crate) fn text_equal(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {
         return a.eq_ignore_ascii_case(b);
     }
@@ -943,7 +943,7 @@ impl<'p> CriteriaMatcher<'p> {
 }
 
 /// `text_equal(operand, cell)` with the operand's key already built.
-fn prepared_text_equal(operand: &str, operand_key: &str, cell: &str) -> bool {
+pub(crate) fn prepared_text_equal(operand: &str, operand_key: &str, cell: &str) -> bool {
     if operand.is_ascii() && cell.is_ascii() {
         return operand.eq_ignore_ascii_case(cell);
     }

@@ -80,6 +80,11 @@ pub struct FormulaFamilyGrouper {
     /// Shared-formula identity -> the certified family its first parsed
     /// formula belongs to.
     pub(crate) shared_roots: rustc_hash::FxHashMap<u64, GroupedFamily>,
+    /// Ordinary source templates tried when only some references move with the cell.
+    pub(crate) mixed_by_col: rustc_hash::FxHashMap<u32, GroupedFamily>,
+    pub(crate) mixed_last: Option<(u32, GroupedFamily)>,
+    /// Recent shared anchors proved valid throughout their declared rectangle.
+    pub(crate) source_anchors: rustc_hash::FxHashMap<u64, (super::SourceRect, GroupedFamily)>,
 }
 
 impl FormulaFamilyGrouper {

@@ -84,10 +84,13 @@ fn fill(
     work: &mut GraphWork,
     control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
 ) -> Result<(), GraphError> {
-    for _ in 0..len {
-        work.initialize += 1;
-        control.tick()?;
-        out.push(value);
+    let mut remaining = len;
+    while remaining > 0 {
+        let count = remaining.min(control.until_checkpoint() as usize);
+        out.resize(out.len() + count, value);
+        work.initialize += count as u64;
+        control.charge(count as u64)?;
+        remaining -= count;
     }
     Ok(())
 }
@@ -123,37 +126,36 @@ impl PlanGraph {
     ) -> Result<Self, GraphError> {
         let mut control = PlanControl::new(checkpoint)?;
         let offset_len = nodes.checked_add(1).ok_or(AuthorityError::Alloc)?;
-        let peak = add(
-            bytes::<usize>(offset_len)?,
-            add(bytes::<usize>(arcs.len())?, bytes::<usize>(nodes)?)?,
-        )?;
+        let peak = add(bytes::<usize>(offset_len)?, bytes::<usize>(arcs.len())?)?;
         admit(peak, scratch_limit)?;
         let mut offsets = reserve(offset_len)?;
         let mut targets = reserve(arcs.len())?;
-        let mut cursor = reserve(nodes)?;
         let mut work = GraphWork::default();
         fill(&mut offsets, offset_len, 0, &mut work, &mut control)?;
         fill(&mut targets, arcs.len(), 0, &mut work, &mut control)?;
-        fill(&mut cursor, nodes, 0, &mut work, &mut control)?;
         for &(from, to) in arcs {
             work.edges += 1;
             control.tick()?;
             if from >= nodes || to >= nodes {
                 return Err(GraphError::InvalidEndpoint);
             }
-            offsets[from + 1] += 1;
+            offsets[from] += 1;
         }
-        for (node, position) in cursor.iter_mut().enumerate() {
+        // Each end offset doubles as a write cursor. Inserting in reverse
+        // preserves arc order and leaves the final start offsets in place.
+        let mut end = 0;
+        for count in &mut offsets[..nodes] {
             work.vertices += 1;
             control.tick()?;
-            *position = offsets[node];
-            offsets[node + 1] += *position;
+            end += *count;
+            *count = end;
         }
-        for &(from, to) in arcs {
+        offsets[nodes] = end;
+        for &(from, to) in arcs.iter().rev() {
             work.edges += 1;
             control.tick()?;
-            targets[cursor[from]] = to;
-            cursor[from] += 1;
+            offsets[from] -= 1;
+            targets[offsets[from]] = to;
         }
         control.flush()?;
         Ok(Self {

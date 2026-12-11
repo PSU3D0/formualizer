@@ -68,6 +68,14 @@ pub(super) fn pure_listed_function(
     functions: &crate::interpreter::ResolvedFunctions,
     name: &str,
 ) -> bool {
+    invariant_call_allowed(functions, name, false)
+}
+
+fn invariant_call_allowed(
+    functions: &crate::interpreter::ResolvedFunctions,
+    name: &str,
+    checked_root: bool,
+) -> bool {
     use crate::function::FnCaps;
     INVARIANT_FUNCTIONS
         .iter()
@@ -77,12 +85,12 @@ pub(super) fn pure_listed_function(
                 crate::external_callbacks::metadata(fun, crate::function::FnCaps::empty, || {
                     fun.caps()
                 });
+            // Only a broadcast root checks the actual result for a scalar
+            // before reusing it. IF and IFERROR can return either shape.
             caps.contains(FnCaps::PURE)
+                && (checked_root || !caps.contains(FnCaps::MAY_SPILL))
                 && !caps.intersects(
-                    FnCaps::VOLATILE
-                        | FnCaps::DYNAMIC_DEPENDENCY
-                        | FnCaps::LOCAL_ENVIRONMENT
-                        | FnCaps::MAY_SPILL,
+                    FnCaps::VOLATILE | FnCaps::DYNAMIC_DEPENDENCY | FnCaps::LOCAL_ENVIRONMENT,
                 )
         })
 }
@@ -265,7 +273,19 @@ impl LiftProgram {
         id: AstNodeId,
         names: &dyn Fn(&str, bool) -> bool,
     ) -> bool {
-        Self::invariant_in(functions, ds, id, false, names)
+        Self::invariant_in(functions, ds, id, false, None, names)
+    }
+
+    /// Root calls can be broadcast only through sealed, context-free builtins.
+    /// A user implementation's purity flag does not certify placement independence.
+    pub(super) fn broadcast_root(
+        functions: &crate::interpreter::ResolvedFunctions,
+        ds: &DataStore,
+        id: AstNodeId,
+        names: &dyn Fn(&str, bool) -> bool,
+    ) -> bool {
+        matches!(ds.get_node(id), Some(AstNodeData::Function { .. }))
+            && Self::invariant_in(functions, ds, id, false, Some(id), names)
     }
 
     /// `as_arg`: `id` is a direct argument of a call. A range only there: as
@@ -276,6 +296,7 @@ impl LiftProgram {
         ds: &DataStore,
         id: AstNodeId,
         as_arg: bool,
+        broadcast_root: Option<AstNodeId>,
         names: &dyn Fn(&str, bool) -> bool,
     ) -> bool {
         match ds.get_node(id) {
@@ -298,21 +319,62 @@ impl LiftProgram {
                 CompactRefType::NamedRange(name) => names(ds.resolve_ast_string(*name), as_arg),
                 _ => false,
             },
-            Some(AstNodeData::UnaryOp { expr_id, .. }) => {
-                Self::invariant_in(functions, ds, *expr_id, false, names)
+            Some(AstNodeData::UnaryOp { operator, expr_id }) => {
+                (broadcast_root.is_none() || static_unary(*operator).is_some())
+                    && Self::invariant_in(functions, ds, *expr_id, false, broadcast_root, names)
             }
             Some(AstNodeData::BinaryOp {
-                left_id, right_id, ..
+                operator,
+                left_id,
+                right_id,
             }) => {
-                Self::invariant_in(functions, ds, *left_id, false, names)
-                    && Self::invariant_in(functions, ds, *right_id, false, names)
+                (broadcast_root.is_none() || static_binary(*operator).is_some())
+                    && Self::invariant_in(functions, ds, *left_id, false, broadcast_root, names)
+                    && Self::invariant_in(functions, ds, *right_id, false, broadcast_root, names)
             }
             Some(AstNodeData::Function { name_id, .. }) => {
-                pure_listed_function(functions, ds.resolve_ast_string(*name_id))
-                    && ds.get_args(id).is_some_and(|args| {
-                        args.iter()
-                            .all(|&a| Self::invariant_in(functions, ds, a, true, names))
-                    })
+                use crate::args::ShapeKind;
+                use crate::function::FnCaps;
+                use crate::function_contract::FunctionDependencyClass;
+
+                if !invariant_call_allowed(
+                    functions,
+                    ds.resolve_ast_string(*name_id),
+                    broadcast_root == Some(id),
+                ) {
+                    return false;
+                }
+                let Some(args) = ds.get_args(id) else {
+                    return false;
+                };
+                let Some(root) = broadcast_root else {
+                    return args
+                        .iter()
+                        .all(|&arg| Self::invariant_in(functions, ds, arg, true, None, names));
+                };
+                let Some(fun) = functions.get_for_optimized_call(*name_id, true) else {
+                    return false;
+                };
+                let caps = fun.caps();
+                // Standalone lookups keep their own memo and index admission.
+                // Nested lookups can share a scalar result for any fixed mode.
+                if (id == root && caps.contains(FnCaps::LOOKUP))
+                    || (id != root && caps.contains(FnCaps::RETURNS_REFERENCE))
+                {
+                    return false;
+                }
+                // A scalar argument can implicitly intersect the caller's row.
+                // Only admit ranges consumed whole by the sealed builtin.
+                let reduction = fun.dependency_contract(args.len()).is_some_and(|contract| {
+                    contract.class == FunctionDependencyClass::StaticReduction
+                });
+                let schema = fun.arg_schema();
+                args.iter().enumerate().all(|(index, &arg)| {
+                    let range_ok = reduction
+                        || crate::lift::spec_for(schema, index)
+                            .is_some_and(|spec| spec.shape == ShapeKind::Range);
+                    Self::invariant_in(functions, ds, arg, range_ok, broadcast_root, names)
+                })
             }
             _ => false,
         }
@@ -461,18 +523,15 @@ where
             row.saturating_sub(1) as usize,
             col.saturating_sub(1) as usize,
         );
+        let (value, explicit) = asheet.map_or((LiteralValue::Empty, None), |sheet| {
+            sheet.cell_value_and_format(r0, c0)
+        });
         // A coordinate off the grid has no derived format (and no value): the
         // asserting constructor must never see one.
-        let format = asheet.and_then(|a| a.format_id(r0, c0)).or_else(|| {
+        let format = explicit.or_else(|| {
             let coord = Coord::try_from_excel(row, col, true, true).ok()?;
             self.derived_formats.get(&CellRef::new(sheet_id, coord))
         });
-        let raw = asheet
-            .map(|a| a.get_cell_value(r0, c0))
-            .filter(|v| !matches!(v, LiteralValue::Empty));
-        // Formula evaluation consumes numeric serials plus a separate format
-        // annotation. Native temporal materialization belongs only at public egress.
-        let value = raw.unwrap_or(LiteralValue::Empty);
         (value, format)
     }
 
@@ -494,7 +553,8 @@ where
             crate::reference::CellRef::new(run.sheet, Coord::new(run.row0, run.col, true, true));
         let interpreter =
             crate::interpreter::Interpreter::new_with_cell(self, current_sheet, first)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
         // Each node is used once (the program is a tree): children's columns
         // are moved into their parent, and constants stay one value.
         let mut columns: Vec<Column> = Vec::with_capacity(program.nodes.len());
@@ -905,7 +965,8 @@ where
             crate::reference::CellRef::new(run.sheet, Coord::new(run.row0, run.col, true, true));
         let interpreter =
             crate::interpreter::Interpreter::new_with_cell(self, current_sheet, first)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
         let read = |sheet_id: SheetId, asheet: Option<usize>, row: u32, col: u32| -> Lifted {
             let asheet = asheet.and_then(|i| self.arrow_sheets.sheets.get(i));
             Ok(self.read_cell_formatted_in(sheet_id, asheet, row, col))

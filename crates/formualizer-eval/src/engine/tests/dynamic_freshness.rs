@@ -249,9 +249,11 @@ fn fr_dynamic_reader_of_moved_dirty_target_never_publishes_stale() {
         };
         formula(&mut e, 1, 6, "=LEN(D1)*10"); // S
         set(&mut e, 1, 1, 1.0);
-        formula(&mut e, 2, 1, "=A1+1");
+        // Distinct formulas keep the chain in separate schedule layers.
+        // A single affine family may finish before X reaches its new target.
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
         formula(&mut e, 3, 1, "=A2+1");
-        formula(&mut e, 4, 1, "=A3+1");
+        formula(&mut e, 4, 1, "=1+A3");
         formula(&mut e, 1, 4, "=IF(A1>1,\"A4\",\"A1\")");
         formula(&mut e, 1, 2, "=INDIRECT(D1)"); // X
         formula(&mut e, 1, 3, "=B1+1"); // Z
@@ -602,5 +604,418 @@ fn dynamic_reader_chain_with_per_period_dynamic_readers_converges() {
         let last = 2f64.powi(periods as i32 - 1);
         assert_eq!(num(&e, 1, periods), Some(last), "{periods} periods, chain");
         assert_eq!(num(&e, 2, periods), Some(last), "{periods} periods, reader");
+    }
+}
+
+#[test]
+fn loaded_dynamic_family_retains_template_and_reads_member_relative_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    let mut e = engine();
+    for row in 1..=3 {
+        set(&mut e, row, 2, 2.0);
+        formula(&mut e, row, 3, &format!("={row}*10"));
+        formula(&mut e, row, 4, &format!("={row}*100"));
+    }
+    let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,B1)").unwrap());
+    let formulas = vec![
+        FormulaIngestRecord::new(1, 5, template, None),
+        FormulaIngestRecord::member(2, 5, template, (0, 4)),
+        FormulaIngestRecord::member(3, 5, template, (0, 4)),
+    ];
+    e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+    let member = e
+        .graph
+        .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", 2, 5))
+        .unwrap();
+    let view = e.graph.formula_view(member).unwrap();
+    assert_eq!(
+        (view.template, view.row_delta, view.col_delta),
+        (template, 1, 0)
+    );
+    assert!(e.graph.is_dynamic(member));
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 5), Some(10.0));
+    assert_eq!(num(&e, 2, 5), Some(20.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+
+    set(&mut e, 2, 2, 3.0);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 2, 5), Some(200.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+}
+
+#[test]
+fn shared_dynamic_run_publishes_routing_for_nonstatic_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    const ROWS: u32 = 128;
+    for parallel in [false, true] {
+        let mut e = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: parallel,
+                max_threads: Some(2),
+                ..EvalConfig::default()
+            },
+        );
+        for row in 1..=ROWS {
+            set(&mut e, row, 3, f64::from(row));
+        }
+        let sheet = e.graph.sheet_id("Sheet1").unwrap();
+        let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,2)").unwrap());
+        let formulas = (1..=ROWS)
+            .map(|row| {
+                if row == 1 {
+                    FormulaIngestRecord::new(row, 5, template, None)
+                } else {
+                    FormulaIngestRecord::member(row, 5, template, (0, 4))
+                }
+            })
+            .collect();
+        e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+            .unwrap();
+        formula(&mut e, 1, 7, "=E2+1");
+        e.evaluate_all().unwrap();
+        let vertex = |row, col| {
+            e.graph
+                .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", row, col))
+                .unwrap()
+        };
+        for row in 1..=ROWS {
+            let reads = e.graph.authority_host().committed_observed(vertex(row, 5));
+            assert!(
+                reads.is_some_and(|reads| reads.contains(&(sheet, row - 1, 2, row - 1, 2))),
+                "missing installed OFFSET evidence at E{row}, parallel={parallel}: {reads:?}"
+            );
+        }
+        let reader = vertex(2, 5);
+        let downstream = vertex(1, 7);
+        // OFFSET re-dirties itself for the next request. Clear these flags
+        // to prove that C2, outside the static dependency, reaches both.
+        e.graph.clear_dirty_flags(&[reader, downstream]);
+        set(&mut e, 2, 3, 50.0);
+        assert!(e.graph.is_dirty(reader) && e.graph.is_dirty(downstream));
+        e.evaluate_all().unwrap();
+        assert_eq!((num(&e, 2, 5), num(&e, 1, 7)), (Some(50.0), Some(51.0)));
+        let plan = e.cached_static_schedule_for_test().unwrap();
+        assert!(plan.layers.iter().any(|layer| {
+            layer.runs.iter().any(|run| {
+                layer.vertices[run.start as usize..(run.start + run.len) as usize].contains(&reader)
+            })
+        }));
+
+        // Every member's observed reads now cover the repeated candidate set.
+        e.reset_recalc_reuse_probe();
+        e.evaluate_all().unwrap();
+        assert_eq!(e.recalc_reuse_probe().schedule_builds, 0);
+        assert_eq!(e.recalc_reuse_probe().schedule_cache_hits, 1);
+    }
+}
+
+#[test]
+fn loaded_offset_selector_orders_a_cold_target_without_publishing_cache_values() {
+    for saved in [Some(3.0), Some(0.0), None] {
+        let mut e = engine();
+        set(&mut e, 1, 1, 1.0);
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
+        formula(&mut e, 3, 1, "=A2+1");
+        formula(&mut e, 4, 1, "=1+A3");
+        formula(&mut e, 1, 4, "=3");
+        e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+        formula(&mut e, 1, 2, "=@(OFFSET(A1,D1,0))");
+        formula(&mut e, 1, 3, "=B1+1");
+        let sheet = e.sheet_id("Sheet1").unwrap();
+        e.seed_loaded_offset_selectors(saved.map(|n| (sheet, 1, 4, n)));
+        assert_eq!(num(&e, 1, 4), None);
+        e.evaluate_all().unwrap();
+        assert_eq!(num(&e, 1, 4), Some(3.0));
+        assert_eq!(num(&e, 1, 2), Some(4.0));
+        assert_eq!(num(&e, 1, 3), Some(5.0));
+        let (_, barriers) = e.freshness_counters_for_test();
+        assert_eq!(barriers == 0, saved == Some(3.0), "saved={saved:?}");
+        assert!(e.source_probe_hints.is_empty());
+    }
+}
+
+#[test]
+fn loaded_offset_selector_cannot_introduce_a_static_cycle() {
+    use crate::engine::{CycleConfig, CycleDetection, CyclePolicy};
+    let mut e = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig::default().with_cycle(CycleConfig {
+            detection: CycleDetection::Static,
+            policy: CyclePolicy::Error,
+        }),
+    );
+    set(&mut e, 1, 1, 4.0);
+    formula(&mut e, 1, 4, "=0");
+    e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+    formula(&mut e, 1, 2, "=OFFSET(A1,D1,0)");
+    formula(&mut e, 2, 1, "=B1+1");
+    let sheet = e.sheet_id("Sheet1").unwrap();
+    // A separate cold chain needs a good hint to avoid a freshness stop.
+    set(&mut e, 1, 6, 1.0);
+    formula(&mut e, 2, 6, "=SUM(F1,1)");
+    formula(&mut e, 3, 6, "=F2+1");
+    formula(&mut e, 4, 6, "=1+F3");
+    formula(&mut e, 1, 7, "=3");
+    e.declare_fixed_array_formula("Sheet1", 1, 7, 1, 1).unwrap();
+    formula(&mut e, 1, 8, "=OFFSET(F1,G1,0)");
+    // A stale offset of 1 would order A2 before B1, closing a false cycle.
+    e.seed_loaded_offset_selectors([(sheet, 1, 4, 1.0), (sheet, 1, 7, 3.0)]);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(4.0));
+    assert_eq!(num(&e, 2, 1), Some(5.0));
+    assert_eq!(num(&e, 1, 8), Some(4.0));
+    assert_eq!(e.recalc_reuse_probe().loaded_offset_cycle_fallbacks, 1);
+    assert_eq!(e.freshness_counters_for_test().1, 0);
+    e.seed_loaded_offset_selectors([(sheet, 1, 4, 1.0)]);
+    assert!(!e.source_probe_hints.is_empty());
+    set(&mut e, 2, 3, 7.0);
+    assert!(e.source_probe_hints.is_empty());
+}
+
+#[test]
+fn imported_offset_in_inactive_probe_branch_uses_affine_selector() {
+    let mut e = engine();
+    set(&mut e, 1, 1, 1.0);
+    formula(&mut e, 2, 1, "=SUM(A1,1)");
+    formula(&mut e, 3, 1, "=A2+1");
+    formula(&mut e, 4, 1, "=1+A3");
+    formula(&mut e, 1, 4, "=4");
+    e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+    formula(&mut e, 1, 5, "=TRUE");
+    formula(&mut e, 1, 2, "=IF(E1,MAX(OFFSET(A1,D1-1,0),0),0)");
+    e.seed_loaded_offset_selectors([(e.sheet_id("Sheet1").unwrap(), 1, 4, 4.0)]);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(4.0));
+    assert_eq!(e.freshness_counters_for_test().1, 0);
+    assert_eq!(e.recalc_reuse_probe().loaded_offset_edges, 1);
+}
+
+#[test]
+fn full_replan_reuses_an_unaffected_volatile_but_next_request_refreshes_it() {
+    use crate::engine::{CancelToken, graph::editor::change_log::ChangeLog};
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, VolatileLevel};
+    use formualizer_common::ExcelError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ReplanCounter(Arc<AtomicUsize>);
+    impl Function for ReplanCounter {
+        fn name(&self) -> &'static str {
+            "REPLAN_COUNTER"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::VOLATILE
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _: &'c [ArgumentHandle<'a, 'b>],
+            _: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            let calls = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(CalcValue::Scalar(LiteralValue::Number(calls as f64)))
+        }
+    }
+
+    for route in 0..4 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            TestWorkbook::new().with_function(Arc::new(ReplanCounter(Arc::clone(&calls))));
+        let mut engine = Engine::new(
+            provider,
+            EvalConfig {
+                enable_parallel: false,
+                enable_virtual_dep_telemetry: true,
+                volatile_level: VolatileLevel::OnRecalc,
+                ..EvalConfig::default()
+            },
+        );
+        formula(&mut engine, 1, 1, "=2+2");
+        formula(&mut engine, 1, 2, "=REPLAN_COUNTER()");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 1, 4, "=RAND()");
+        let counter = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+            .unwrap();
+        assert!(engine.graph.is_volatile(counter));
+
+        engine.force_virtual_dep_changes_for_test(1);
+        match route {
+            0 => {
+                engine.evaluate_all().unwrap();
+            }
+            1 => {
+                engine.evaluate_all_with_target_delta().unwrap();
+            }
+            2 => {
+                engine.evaluate_all_cancellable(CancelToken::new()).unwrap();
+            }
+            3 => {
+                engine.evaluate_all_logged(&mut ChangeLog::new()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "route {route}");
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+        let first_rand = num(&engine, 1, 4).unwrap();
+
+        engine
+            .evaluate_targets(&[EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 1,
+                col: 3,
+            }])
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(2.0), Some(3.0))
+        );
+        assert_eq!(num(&engine, 1, 4), Some(first_rand));
+        engine.evaluate_all().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(3.0), Some(4.0))
+        );
+        assert_ne!(num(&engine, 1, 4), Some(first_rand));
+    }
+}
+
+#[test]
+fn forced_full_replan_reuses_an_unaffected_volatile_scc() {
+    use crate::engine::CycleConfig;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_virtual_dep_telemetry: true,
+            ..EvalConfig::default().with_cycle(CycleConfig::iterate(1, 0.00001))
+        },
+    );
+    formula(&mut engine, 1, 1, "=2+2");
+    formula(&mut engine, 1, 2, "=B1+1+RAND()*0");
+    formula(&mut engine, 1, 3, "=B1+1");
+    engine.force_virtual_dep_changes_for_test(1);
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(1.0), Some(2.0))
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(2.0), Some(3.0))
+    );
+}
+
+#[test]
+fn full_replan_recomputes_a_volatile_when_a_spill_grows_under_its_new_read() {
+    for enable_parallel in [false, true] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel,
+                enable_virtual_dep_telemetry: true,
+                ..EvalConfig::default()
+            },
+        );
+        set(&mut engine, 1, 1, 1.0);
+        formula(&mut engine, 2, 1, "=SUM(A1,1)");
+        formula(&mut engine, 3, 1, "=A2+1");
+        formula(&mut engine, 4, 1, "=1+A3");
+        formula(&mut engine, 1, 4, "=IF(A1>1,\"G6\",\"A1\")");
+        formula(&mut engine, 1, 2, "=INDIRECT(D1)+RAND()*0");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 2, 7, "=SEQUENCE(IF(A4>4,5,2))");
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+
+        set(&mut engine, 1, 1, 5.0);
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, 6, 7), Some(5.0));
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(5.0), Some(6.0))
+        );
+        assert!(engine.last_virtual_dep_telemetry().replan_iterations > 0);
+    }
+}
+
+#[test]
+fn spill_dirties_clean_reader_before_its_dirty_dependent_runs() {
+    use crate::engine::inspect::Staleness;
+    use formualizer_common::CellAddress;
+
+    for parallel in [false, true] {
+        for targeted in [false, true] {
+            let mut engine = Engine::new(
+                TestWorkbook::new(),
+                EvalConfig {
+                    enable_parallel: parallel,
+                    ..EvalConfig::default()
+                },
+            );
+            set(&mut engine, 1, 1, 1.0);
+            formula(&mut engine, 1, 2, "=IF(A1,{0,#N/A},{0,0})");
+            formula(&mut engine, 1, 4, "=SUM(C1:C2)");
+            formula(&mut engine, 1, 5, "=SUM(C1:C2)+D1+0*A1+F1");
+            formula(&mut engine, 1, 6, "=RAND()*0");
+            engine.evaluate_all().unwrap();
+            let reader = CellAddress::new("Sheet1", 1, 4).unwrap();
+            let dependent = CellAddress::new("Sheet1", 1, 5).unwrap();
+            assert!(matches!(
+                engine.inspect_cell_result(&dependent).unwrap().value,
+                Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Na
+            ));
+
+            set(&mut engine, 1, 1, 0.0);
+            assert_eq!(
+                engine.inspect_cell_result(&reader).unwrap().staleness,
+                Staleness::Current
+            );
+            assert_eq!(
+                engine.inspect_cell_result(&dependent).unwrap().staleness,
+                Staleness::Dirty
+            );
+            if targeted {
+                engine
+                    .evaluate_targets(&[EvaluationTarget::Cell {
+                        sheet: "Sheet1".into(),
+                        row: 1,
+                        col: 5,
+                    }])
+                    .unwrap();
+            } else {
+                engine.evaluate_all_for_snapshot(None).unwrap();
+                assert_eq!(
+                    engine.inspect_cell_result(&dependent).unwrap().staleness,
+                    Staleness::Current
+                );
+            }
+            assert_eq!(num(&engine, 1, 3), Some(0.0));
+            assert_eq!(num(&engine, 1, 4), Some(0.0));
+            assert_eq!(
+                num(&engine, 1, 5),
+                Some(0.0),
+                "parallel={parallel}, targeted={targeted}"
+            );
+        }
     }
 }

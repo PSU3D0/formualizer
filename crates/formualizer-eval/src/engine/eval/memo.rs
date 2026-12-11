@@ -427,6 +427,10 @@ pub(super) struct SharedMemo {
     /// The run's invariant call values (computed by the first chunk that
     /// reaches a member with the template's literals).
     pub(super) invariant: std::sync::OnceLock<crate::interpreter::InvariantValues>,
+    /// Root broadcast eligibility and the template-literal result, shared by
+    /// a split run's chunks. Chunks with other literals ignore the result.
+    pub(super) broadcast_eligible: std::sync::OnceLock<bool>,
+    pub(super) broadcast_result: std::sync::OnceLock<Option<(LiteralValue, Option<FormatId>)>>,
     /// Members of the whole run the chunks were split from.
     pub(super) run_len: u32,
 }

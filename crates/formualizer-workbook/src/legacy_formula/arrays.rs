@@ -38,6 +38,9 @@ pub(crate) struct ArrayFormula {
     pub last_row: u32,
     pub last_col: u32,
     pub dynamic: bool,
+    /// Saved numeric value of a single-cell legacy anchor, for speculative
+    /// dependency discovery after admission. Zero is equivalent to a blank.
+    pub offset_selector: f64,
 }
 impl ArrayFormula {
     pub fn single(row: u32, col: u32, dynamic: bool) -> Self {
@@ -47,6 +50,7 @@ impl ArrayFormula {
             last_row: row,
             last_col: col,
             dynamic,
+            offset_selector: 0.0,
         }
     }
     pub fn from_range(row: u32, col: u32, range: &str, dynamic: bool) -> Option<Self> {
@@ -60,6 +64,7 @@ impl ArrayFormula {
             last_row: r2,
             last_col: c2,
             dynamic,
+            offset_selector: 0.0,
         })
     }
     pub fn owns_child(&self, row: u32, col: u32) -> bool {
@@ -129,6 +134,62 @@ impl ArrayFormula {
         }
         coordinates.into_iter().collect()
     }
+    /// The native loader retains saved array results until formula admission is
+    /// known. Clear those base-lane values together without replacing any
+    /// installed formula (and hence rebuilding its dependency graph).
+    #[cfg(feature = "xlsx-recalc")]
+    pub fn declare_loaded<C: EvaluationContext>(
+        engine: &mut Engine<C>,
+        arrays: &[(&str, Vec<Self>)],
+    ) -> Result<Vec<(formualizer_eval::SheetId, u32, u32, f64)>, formualizer_common::ExcelError>
+    {
+        use formualizer_eval::arrow_store::OverlayValue;
+
+        let mut selectors = Vec::new();
+        let collect_selectors = engine.evaluation_resource_budgets() == &Default::default();
+        for &(sheet, ref group) in arrays {
+            let admitted: Vec<_> = group
+                .iter()
+                .filter(|array| engine.cell_has_formula(sheet, array.row, array.col))
+                .collect();
+            let sheet_id = engine.sheet_id(sheet);
+            if let Some(arrow) = engine.sheet_store_mut().sheet_mut(sheet) {
+                let mut chunks = BTreeSet::new();
+                for array in &admitted {
+                    let col = (array.col - 1) as usize;
+                    if collect_selectors
+                        && array.offset_selector != 0.0
+                        && let Some(sheet_id) = sheet_id
+                    {
+                        selectors.push((sheet_id, array.row, array.col, array.offset_selector));
+                    }
+                    if let Some((chunk, offset)) = arrow.chunk_of_row((array.row - 1) as usize)
+                        && let Some(data) =
+                            arrow.columns.get_mut(col).and_then(|c| c.chunk_mut(chunk))
+                    {
+                        // Sparse input lanes hold source values in the overlay.
+                        data.overlay.remove(offset);
+                        if offset < data.type_tag.len()
+                            && data.type_tag.value(offset)
+                                != formualizer_eval::arrow_store::TypeTag::Empty as u8
+                        {
+                            data.overlay.set(offset, OverlayValue::Empty);
+                            chunks.insert((col, chunk));
+                        }
+                    }
+                }
+                for (col, chunk) in chunks {
+                    arrow.maybe_compact_chunk(col, chunk, 0, 1);
+                }
+            }
+            for array in admitted {
+                array.declare_admitted(engine, sheet)?;
+            }
+        }
+        Ok(selectors)
+    }
+
+    #[cfg(feature = "umya")]
     pub fn declare<C: EvaluationContext>(
         &self,
         engine: &mut Engine<C>,
@@ -139,18 +200,25 @@ impl ArrayFormula {
         let Some((Some(ast), _)) = engine.get_cell(sheet, self.row, self.col) else {
             return Ok(());
         };
-        let rows = self.last_row - self.row + 1;
-        let cols = self.last_col - self.col + 1;
-        let over_cap = !self.dynamic
-            && u64::from(rows) * u64::from(cols) > u64::from(engine.config.spill.max_spill_cells);
-        // Discard the admitted anchor's saved output through the normal edit
-        // path, then restore its formula. Cached fallback stays untouched above.
         engine.set_cell_value(
             sheet,
             self.row,
             self.col,
             formualizer_common::LiteralValue::Empty,
         )?;
+        engine.set_cell_formula(sheet, self.row, self.col, ast)?;
+        self.declare_admitted(engine, sheet)
+    }
+
+    fn declare_admitted<C: EvaluationContext>(
+        &self,
+        engine: &mut Engine<C>,
+        sheet: &str,
+    ) -> Result<(), formualizer_common::ExcelError> {
+        let rows = self.last_row - self.row + 1;
+        let cols = self.last_col - self.col + 1;
+        let over_cap = !self.dynamic
+            && u64::from(rows) * u64::from(cols) > u64::from(engine.config.spill.max_spill_cells);
         if over_cap {
             let error =
                 formualizer_common::ExcelError::new(formualizer_common::ExcelErrorKind::Spill)
@@ -167,7 +235,6 @@ impl ArrayFormula {
                 ),
             );
         }
-        engine.set_cell_formula(sheet, self.row, self.col, ast)?;
         // Clear only populated cached children, after admission. Using the
         // normal cell edit path removes source caches without leaving an Empty
         // source overlay that would hide freshly calculated spill values.
@@ -178,10 +245,7 @@ impl ArrayFormula {
             .unwrap_or_default();
         for (row, col) in children {
             // A real formula is a blocker, not a generated value cache.
-            if !engine
-                .get_cell(sheet, row, col)
-                .is_some_and(|(ast, _)| ast.is_some())
-            {
+            if !engine.cell_has_formula(sheet, row, col) {
                 engine.set_cell_value(sheet, row, col, formualizer_common::LiteralValue::Empty)?;
             }
         }

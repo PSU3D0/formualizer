@@ -1,10 +1,7 @@
-//! Calamine expands shared-formula followers by offsetting every maximal run
-//! of `[A-Za-z0-9._\\$:]` that parses as an A1 cell or range, outside
-//! `"`-delimited spans. It does not understand `'` quoting, so a sheet
-//! qualifier such as `'FY2024'!` or `'Q1 2024'!` is rewritten for every
-//! follower (silently pointing at another sheet), and a `"` inside a quoted
-//! sheet name flips its string state for the rest of the formula. Such
-//! shared formulas cannot be replayed exactly and are refused.
+//! Cache-only recalculation preserves the documented Calamine-compatible
+//! refusal for sheet qualifiers in shared formulas. The editable native
+//! reader can relocate these qualifiers safely. Its improved translator must
+//! not silently change which cache-only workbooks are admitted.
 use super::{IoError, unsupported};
 
 /// Whether Calamine's shared expansion would alter `qualifier` (the complete
@@ -13,11 +10,7 @@ use super::{IoError, unsupported};
 /// survives a one-row and a one-column step unchanged is either absolute,
 /// not a reference, or already at the grid edge, where Calamine keeps it.
 pub(in crate::xlsx) fn shifted_by_shared_expansion(qualifier: &str) -> bool {
-    qualifier.contains('"')
-        || [(1, 0), (0, 1)].into_iter().any(|end| {
-            crate::xlsx::types::expand_shared_formula(qualifier, (0, 0), end)
-                .map_or(true, |expanded| expanded != qualifier)
-        })
+    crate::xlsx::types::legacy_shared_qualifier_changes(qualifier)
 }
 
 /// Characters that end an unquoted sheet qualifier when scanning backwards
@@ -152,6 +145,7 @@ mod tests {
             "'x\"y'!",
             "'Q1:Q4'!",
             "'a1'!",
+            "'A4294967297'!", // Calamine wraps the row to 1.
         ] {
             assert!(shifted(q), "{q}");
         }

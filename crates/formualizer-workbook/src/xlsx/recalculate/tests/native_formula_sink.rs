@@ -198,6 +198,54 @@ fn permitted_pure_utilities_have_one_counted_native_surface() {
 }
 
 #[test]
+fn eager_shared_follower_skips_expansion_only_inside_proved_anchor_range() {
+    let xml = format!(
+        r#"<worksheet xmlns="{MAIN}"><sheetData>
+        <row r="1"><c r="A1"><v>5</v></c>
+        <c r="B1"><f t="shared" si="7" ref="B1:D1">A1+$A$1</f></c>
+        <c r="C1"><f t="shared" si="7"/></c><c r="D1"><f t="shared" si="7"/></c>
+        <c r="E1"><f t="shared" si="7"/></c></row>
+        <row r="2"><c r="B2"><f t="shared" si="7" ref="B2:C2">A1*2</f></c>
+        <c r="C2"><f t="shared" si="7"/></c></row></sheetData></worksheet>"#
+    );
+    for mode in [
+        formualizer_eval::engine::SourceFamilyMode::On,
+        formualizer_eval::engine::SourceFamilyMode::Oracle,
+    ] {
+        let mut engine = Engine::new(WBResolver::default(), EvalConfig::default());
+        engine.set_source_family_mode(mode);
+        take_utility_calls();
+        CalamineAdapter::open_bytes(probe(xml.as_bytes()))
+            .unwrap()
+            .stream_into_engine(&mut engine)
+            .unwrap();
+        let (expansions, _) = take_utility_calls();
+        if mode == formualizer_eval::engine::SourceFamilyMode::On {
+            assert_eq!(
+                expansions, 1,
+                "the out-of-range follower needs exact expansion"
+            );
+        } else {
+            assert_eq!(expansions, 4, "the oracle checks all expanded formulas");
+        }
+        engine.evaluate_all().unwrap();
+        for (row, col, expected) in [
+            (1, 2, 10.0),
+            (1, 3, 15.0),
+            (1, 4, 20.0),
+            (1, 5, 25.0),
+            (2, 2, 10.0),
+            (2, 3, 20.0),
+        ] {
+            assert_eq!(
+                engine.get_cell_value("Probe", row, col),
+                Some(formualizer_common::LiteralValue::Number(expected))
+            );
+        }
+    }
+}
+
+#[test]
 fn native_staging_keeps_w1_modes_and_counters() {
     let data = format!(
         "<worksheet xmlns=\"{MAIN}\"><dimension ref=\"A1:D8\"/><sheetData>\

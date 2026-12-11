@@ -1,13 +1,12 @@
-use crate::engine::graph::DependencyGraph;
-use formualizer_common::Coord as AbsCoord;
-// use crate::engine::plan::RangeKey; // no longer needed directly here
 use crate::engine::EvalConfig;
 use crate::engine::arena::AstNodeId;
+use crate::engine::graph::DependencyGraph;
 use crate::engine::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
-use crate::engine::plan::{
-    DependencyPlan, F_HAS_NAMES, F_HAS_RANGES, F_HAS_TABLES, F_VOLATILE, RangeKey,
-};
+use crate::engine::plan::DependencyPlan;
+#[cfg(any(test, feature = "legacy_oracle"))]
+use crate::engine::plan::RangeKey;
 use crate::{SheetId, engine::vertex::VertexId};
+use formualizer_common::Coord as AbsCoord;
 use formualizer_common::{CoordBuildHasher, ExcelError, PackedSheetCell};
 use formualizer_parse::parser::ASTNode;
 use rustc_hash::FxHashMap;
@@ -79,6 +78,7 @@ impl SheetStage {
     }
 }
 
+#[cfg(any(test, feature = "legacy_oracle"))]
 fn range_key_from_shared(
     range: &crate::reference::SharedRangeRef<'static>,
     sheet_reg: &crate::engine::sheet_registry::SheetRegistry,
@@ -118,12 +118,37 @@ fn range_key_from_shared(
     }
 }
 
+/// Projected members share the same flags and empty dependency lists. Keep
+/// their placements individually while storing those lists once per run.
+#[derive(Default)]
+struct BatchPlans {
+    cells: Vec<(u32, u32, usize)>,
+    dependencies: Vec<DependencyPlanRow>,
+}
+
+impl BatchPlans {
+    fn push(&mut self, row: u32, col: u32, dependencies: DependencyPlanRow) {
+        self.cells.push((row, col, self.dependencies.len()));
+        self.dependencies.push(dependencies);
+    }
+
+    fn at(&self, index: usize) -> &DependencyPlanRow {
+        &self.dependencies[self.cells[index].2]
+    }
+}
+
 fn dependency_plan_from_rows(
+    #[cfg(any(test, feature = "legacy_oracle"))]
     sheet_reg: &crate::engine::sheet_registry::SheetRegistry,
     sheet_id: SheetId,
-    rows: &[(u32, u32, DependencyPlanRow)],
+    rows: &BatchPlans,
+    projected_cells: &[crate::reference::CellRef],
+    targets_preallocated: bool,
 ) -> DependencyPlan {
     let mut plan = DependencyPlan::default();
+    #[cfg(not(any(test, feature = "legacy_oracle")))]
+    let mut seen_cells = std::collections::HashSet::with_hasher(CoordBuildHasher);
+    #[cfg(any(test, feature = "legacy_oracle"))]
     let mut cell_index: HashMap<PackedSheetCell, u32, CoordBuildHasher> =
         HashMap::with_hasher(CoordBuildHasher);
     let mut vertex_pool_index: HashMap<PackedSheetCell, u32, CoordBuildHasher> =
@@ -151,23 +176,52 @@ fn dependency_plan_from_rows(
     // formula vertices of a chunk get consecutive ids down each column
     // (a filled-down family is one id run per column: Program 2 keeps such
     // runs out of the per-cell maps). Referenced cells follow.
-    let mut targets: Vec<(u32, u32)> = rows.iter().map(|&(row, col, _)| (col, row)).collect();
-    targets.sort_unstable();
-    for (col, row) in targets {
-        ensure_vertex_pool_index(
-            &mut plan,
-            &mut vertex_pool_index,
-            (sheet_id, AbsCoord::from_excel(row, col)),
-        );
+    if !targets_preallocated {
+        let mut targets: Vec<(u32, u32)> =
+            rows.cells.iter().map(|&(row, col, _)| (col, row)).collect();
+        targets.sort_unstable();
+        for (col, row) in targets {
+            ensure_vertex_pool_index(
+                &mut plan,
+                &mut vertex_pool_index,
+                (sheet_id, AbsCoord::from_excel(row, col)),
+            );
+        }
     }
+    #[cfg(not(any(test, feature = "legacy_oracle")))]
+    if targets_preallocated {
+        // All targets already have ids, so none can add a vertexless extent.
+        // Seeding the coordinate set also avoids probing the graph for them.
+        seen_cells.reserve(rows.cells.len());
+        for &(row, col, _) in &rows.cells {
+            let packed = PackedSheetCell::try_from_excel_1based(sheet_id, row, col)
+                .expect("preallocated target has a packed coordinate");
+            seen_cells.insert(packed);
+        }
+    }
+    #[cfg(not(any(test, feature = "legacy_oracle")))]
+    for cell in projected_cells {
+        let pc = AbsCoord::new(cell.coord.row(), cell.coord.col());
+        let packed = PackedSheetCell::try_new(cell.sheet_id, pc.row(), pc.col())
+            .expect("plan dependency coordinate must fit PackedSheetCell");
+        if seen_cells.insert(packed) && !vertex_pool_index.contains_key(&packed) {
+            plan.global_cells.push((cell.sheet_id, pc));
+        }
+    }
+    #[cfg(any(test, feature = "legacy_oracle"))]
+    debug_assert!(projected_cells.is_empty());
 
-    for (row, col, row_plan) in rows {
-        let target = (sheet_id, AbsCoord::from_excel(*row, *col));
+    for &(row, col, dependency) in &rows.cells {
+        let row_plan = &rows.dependencies[dependency];
+        let target = (sheet_id, AbsCoord::from_excel(row, col));
         plan.formula_targets.push(target);
-        let target_pool_idx = ensure_vertex_pool_index(&mut plan, &mut vertex_pool_index, target);
-        plan.formula_target_pool_indices.push(target_pool_idx);
-
-        let mut per_cells = Vec::new();
+        if !targets_preallocated {
+            let target_pool_idx =
+                ensure_vertex_pool_index(&mut plan, &mut vertex_pool_index, target);
+            plan.formula_target_pool_indices.push(target_pool_idx);
+        }
+        #[cfg(any(test, feature = "legacy_oracle"))]
+        let mut per_cells = Vec::with_capacity(row_plan.direct_cell_deps.len());
         for dep in &row_plan.direct_cell_deps {
             let key = (
                 dep.sheet_id,
@@ -175,36 +229,28 @@ fn dependency_plan_from_rows(
             );
             let packed = PackedSheetCell::try_new(key.0, key.1.row(), key.1.col())
                 .expect("plan dependency coordinate must fit PackedSheetCell");
-            let idx = if let Some(&idx) = cell_index.get(&packed) {
-                idx
-            } else {
-                let idx = plan.global_cells.len() as u32;
+            #[cfg(not(any(test, feature = "legacy_oracle")))]
+            if seen_cells.insert(packed) && !vertex_pool_index.contains_key(&packed) {
+                // A target has a vertex even when its new virtual member
+                // does not become addressable until assignment below.
                 plan.global_cells.push(key);
-                cell_index.insert(packed, idx);
-                let pool_idx = ensure_vertex_pool_index(&mut plan, &mut vertex_pool_index, key);
-                plan.global_cell_pool_indices.push(pool_idx);
-                idx
-            };
-            per_cells.push(idx);
+            }
+            #[cfg(any(test, feature = "legacy_oracle"))]
+            {
+                let idx = *cell_index.entry(packed).or_insert_with(|| {
+                    let idx = plan.global_cells.len() as u32;
+                    plan.global_cells.push(key);
+                    let pool_idx = ensure_vertex_pool_index(&mut plan, &mut vertex_pool_index, key);
+                    plan.global_cell_pool_indices.push(pool_idx);
+                    idx
+                });
+                per_cells.push(idx);
+            }
         }
 
-        let flags = (if row_plan.volatile { F_VOLATILE } else { 0 })
-            | (if row_plan.range_deps.is_empty() {
-                0
-            } else {
-                F_HAS_RANGES
-            })
-            | (if row_plan.named_refs.is_empty() && row_plan.resolved_named_refs.is_empty() {
-                0
-            } else {
-                F_HAS_NAMES
-            })
-            | (if row_plan.table_refs.is_empty() {
-                0
-            } else {
-                F_HAS_TABLES
-            });
+        #[cfg(any(test, feature = "legacy_oracle"))]
         plan.per_formula_cells.push(per_cells);
+        #[cfg(any(test, feature = "legacy_oracle"))]
         plan.per_formula_ranges.push(
             row_plan
                 .range_deps
@@ -212,14 +258,6 @@ fn dependency_plan_from_rows(
                 .map(|range| range_key_from_shared(range, sheet_reg, sheet_id))
                 .collect(),
         );
-        let mut names = row_plan.resolved_named_refs.clone();
-        names.extend(row_plan.named_refs.clone());
-        names.extend(row_plan.source_refs.clone());
-        plan.per_formula_names.push(names);
-        let mut tables = row_plan.table_refs.clone();
-        tables.extend(row_plan.source_refs.clone());
-        plan.per_formula_tables.push(tables);
-        plan.per_formula_flags.push(flags);
     }
     plan
 }
@@ -442,6 +480,7 @@ impl<'g> BulkIngestBuilder<'g> {
             let mut n_globals = 0usize;
             let mut n_cell_deps = 0usize;
             let mut n_range_deps = 0usize;
+            let mut projected_readers = 0usize;
             if dbg {
                 eprintln!("[fz][ingest] sheet '{}' begin", stage.name);
             }
@@ -464,6 +503,7 @@ impl<'g> BulkIngestBuilder<'g> {
                 // formulas are one id run (identity runs are the planner's
                 // slices: chunk-sized runs fragment its plans). Load-time
                 // family members become virtual runs right away.
+                let mut preallocated = None;
                 if self.g.first_load_assume_new() {
                     let targets: Vec<(u32, u32, Option<crate::engine::graph::FormulaRef>)> = stage
                         .formulas
@@ -471,15 +511,20 @@ impl<'g> BulkIngestBuilder<'g> {
                         .map(|f| (f.row, f.col, None))
                         .chain(records.iter().map(|&(r, c, f)| (r, c, Some(f))))
                         .collect();
-                    total_vertices += self.g.preallocate_load_targets(stage.id, targets);
+                    let (created, ids) = self.g.preallocate_load_targets(stage.id, targets);
+                    total_vertices += created;
+                    if !cfg!(any(test, feature = "legacy_oracle")) && self.g.retired_id_count() == 0
+                    {
+                        preallocated = ids;
+                    }
                 }
 
                 loop {
                     let tp0 = Instant::now();
-                    let (ast_ids, row_plans): (
-                        Vec<crate::engine::graph::FormulaRef>,
-                        Vec<(u32, u32, DependencyPlanRow)>,
-                    ) = if next_formula < stage.formulas.len() {
+                    let chunk_start = next_formula + next_record;
+                    let mut projected_cells = Vec::new();
+                    let mut direct_counts = Vec::new();
+                    let (ast_ids, row_plans) = if next_formula < stage.formulas.len() {
                         let end = (next_formula + formula_batch_size).min(stage.formulas.len());
                         let chunk = &mut stage.formulas[next_formula..end];
                         next_formula = end;
@@ -553,18 +598,16 @@ impl<'g> BulkIngestBuilder<'g> {
                                 ));
                             }
                         }
-                        let prepared: Vec<(crate::engine::graph::FormulaRef, DependencyPlanRow)> =
-                            prepared
-                                .into_iter()
-                                .map(|entry| entry.expect("formula must be planned"))
-                                .collect();
-                        let ast_ids: Vec<crate::engine::graph::FormulaRef> =
-                            prepared.iter().map(|(formula, _)| *formula).collect();
-                        let row_plans: Vec<(u32, u32, DependencyPlanRow)> = chunk
-                            .iter()
-                            .zip(prepared)
-                            .map(|(formula, (_, plan))| (formula.row, formula.col, plan))
-                            .collect();
+                        let mut ast_ids = Vec::with_capacity(chunk.len());
+                        let mut row_plans = BatchPlans {
+                            cells: Vec::with_capacity(chunk.len()),
+                            dependencies: Vec::with_capacity(chunk.len()),
+                        };
+                        for (formula, entry) in chunk.iter().zip(prepared) {
+                            let (id, plan) = entry.expect("formula must be planned");
+                            ast_ids.push(id);
+                            row_plans.push(formula.row, formula.col, plan);
+                        }
                         (ast_ids, row_plans)
                     } else if next_record < records.len() {
                         let end = (next_record + formula_batch_size).min(records.len());
@@ -575,26 +618,69 @@ impl<'g> BulkIngestBuilder<'g> {
                             .ingest_pipeline(records_provider)
                             .with_memo_state(memo_state.take());
                         let mut ids = Vec::with_capacity(chunk.len());
-                        let mut row_plans = Vec::with_capacity(chunk.len());
-                        for &(row, col, formula) in chunk {
-                            let placement = crate::reference::CellRef::new(
-                                stage.id,
-                                crate::reference::Coord::from_excel(row, col, true, true),
-                            );
-                            let input = match formula {
-                                crate::engine::graph::FormulaRef::Own(id) => {
-                                    FormulaAstInput::RawArena(id)
+                        let mut row_plans = BatchPlans {
+                            cells: Vec::with_capacity(chunk.len()),
+                            dependencies: Vec::new(),
+                        };
+                        let runs = chunk.chunk_by(|left, right| {
+                            left.2 == right.2
+                                && left.0 == right.0
+                                && left.1.checked_add(1) == Some(right.1)
+                        });
+                        for run in runs {
+                            for (offset, &(row, col, formula)) in run.iter().enumerate() {
+                                let placement = crate::reference::CellRef::new(
+                                    stage.id,
+                                    crate::reference::Coord::from_excel(row, col, true, true),
+                                );
+                                // Three ordinary members warm the shape specialization.
+                                if !cfg!(any(test, feature = "legacy_oracle"))
+                                    && offset == 3
+                                    && let crate::engine::graph::FormulaRef::Member {
+                                        template,
+                                        anchor,
+                                    } = formula
+                                    && let Some(projection) = pipeline.project_horizontal_members(
+                                        template,
+                                        anchor,
+                                        placement,
+                                        run.len() - offset,
+                                    )
+                                {
+                                    projected_readers += projection.counts.len();
+                                    projected_cells.extend(projection.cells);
+                                    let dependency = row_plans.dependencies.len();
+                                    row_plans.dependencies.push(DependencyPlanRow {
+                                        volatile: projection.volatile,
+                                        dynamic: projection.dynamic,
+                                        ..Default::default()
+                                    });
+                                    for (&(r, c, f), count) in
+                                        run[offset..].iter().zip(projection.counts)
+                                    {
+                                        ids.push(f);
+                                        direct_counts.push(count);
+                                        row_plans.cells.push((r, c, dependency));
+                                    }
+                                    break;
                                 }
-                                crate::engine::graph::FormulaRef::Member { template, anchor } => {
-                                    FormulaAstInput::Member { template, anchor }
-                                }
-                            };
-                            let ingested = pipeline.ingest_formula(input, placement, None)?;
-                            ids.push(crate::engine::graph::FormulaRef::of_ingested(
-                                ingested.ast_id,
-                                ingested.member_anchor,
-                            ));
-                            row_plans.push((row, col, ingested.dep_plan));
+                                let input = match formula {
+                                    crate::engine::graph::FormulaRef::Own(id) => {
+                                        FormulaAstInput::RawArena(id)
+                                    }
+                                    crate::engine::graph::FormulaRef::Member {
+                                        template,
+                                        anchor,
+                                    } => FormulaAstInput::Member { template, anchor },
+                                };
+                                let ingested = pipeline.ingest_formula(input, placement, None)?;
+                                ids.push(crate::engine::graph::FormulaRef::of_ingested(
+                                    ingested.ast_id,
+                                    ingested.member_anchor,
+                                ));
+                                direct_counts.push(ingested.dep_plan.direct_cell_deps.len());
+                                row_plans.push(row, col, ingested.dep_plan);
+                            }
                         }
                         memo_state = Some(pipeline.take_memo_state());
                         (ids, row_plans)
@@ -608,7 +694,14 @@ impl<'g> BulkIngestBuilder<'g> {
                         "builder.phase",
                         phase = "plan"
                     );
-                    let plan = dependency_plan_from_rows(self.g.sheet_reg(), stage.id, &row_plans);
+                    let plan = dependency_plan_from_rows(
+                        #[cfg(any(test, feature = "legacy_oracle"))]
+                        self.g.sheet_reg(),
+                        stage.id,
+                        &row_plans,
+                        &projected_cells,
+                        preallocated.is_some(),
+                    );
                     #[cfg(any(test, feature = "legacy_oracle"))]
                     edges_adj.reserve(plan.formula_targets.len());
                     t_plan_ms += tp0.elapsed().as_millis();
@@ -633,7 +726,7 @@ impl<'g> BulkIngestBuilder<'g> {
                     let mut unmapped = vec![false; plan.vertex_pool_packed.len()];
                     if self.g.first_load_assume_new() && self.g.formula_compression_enabled() {
                         for (i, &pos) in plan.formula_target_pool_indices.iter().enumerate() {
-                            let rp = &row_plans[i].2;
+                            let rp = row_plans.at(i);
                             if matches!(ast_ids[i], crate::engine::graph::FormulaRef::Member { .. })
                                 && !rp.volatile
                                 && !rp.dynamic
@@ -680,6 +773,19 @@ impl<'g> BulkIngestBuilder<'g> {
                             v
                         }))
                         .collect();
+                    // Only the oracle needs each reader's vertex ids. In production,
+                    // account once for each distinct referenced coordinate without a
+                    // vertex, and retain only the reader's direct dependency count.
+                    #[cfg(not(any(test, feature = "legacy_oracle")))]
+                    for &(sid, pc) in &plan.global_cells {
+                        let addr = crate::reference::CellRef::new(
+                            sid,
+                            crate::reference::Coord::new(pc.row(), pc.col(), true, true),
+                        );
+                        if self.g.dep_vertex(&addr).is_none() {
+                            self.g.note_extent_cell(sid, pc.row(), pc.col());
+                        }
+                    }
                     total_vertices += add_batch.len();
                     #[cfg(any(test, feature = "legacy_oracle"))]
                     if !add_batch.is_empty() {
@@ -701,20 +807,31 @@ impl<'g> BulkIngestBuilder<'g> {
                     );
                     self.g.reserve_formula_metadata(plan.formula_targets.len());
 
+                    #[cfg(any(test, feature = "legacy_oracle"))]
                     let mut dep_vids: Vec<Option<VertexId>> =
                         Vec::with_capacity(plan.global_cells.len());
+                    #[cfg(any(test, feature = "legacy_oracle"))]
                     for &pos in &plan.global_cell_pool_indices {
                         dep_vids.push(all_vids[pos as usize]);
                     }
 
-                    let mut target_vids: Vec<VertexId> =
-                        Vec::with_capacity(plan.formula_targets.len());
+                    let target_vids: std::borrow::Cow<'_, [VertexId]> = match &preallocated {
+                        Some(ids) => std::borrow::Cow::Borrowed(
+                            &ids[chunk_start..chunk_start + row_plans.cells.len()],
+                        ),
+                        None => plan
+                            .formula_target_pool_indices
+                            .iter()
+                            .map(|&pos| {
+                                all_vids[pos as usize].expect("formula targets have vertices")
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    };
                     let load_fast = self.g.first_load_assume_new();
                     let mut members = Vec::new();
-                    for (i, &pos) in plan.formula_target_pool_indices.iter().enumerate() {
-                        let vid = all_vids[pos as usize].expect("formula targets have vertices");
-                        target_vids.push(vid);
-                        let row_plan = &row_plans[i].2;
+                    for (i, &vid) in target_vids.iter().enumerate() {
+                        let row_plan = row_plans.at(i);
                         if self.g.is_virtual_member(vid) {
                             // Pre-allocated as a virtual member: keep it
                             // unless it needs per-vertex state.
@@ -724,7 +841,9 @@ impl<'g> BulkIngestBuilder<'g> {
                                 row_plan.volatile,
                                 row_plan.dynamic,
                             );
-                        } else if unmapped[pos as usize] {
+                        } else if preallocated.is_none()
+                            && unmapped[plan.formula_target_pool_indices[i] as usize]
+                        {
                             self.g.assign_unmapped_member_load_fast(vid);
                             let (sheet, pc) = plan.formula_targets[i];
                             members.push((vid, sheet, pc.row(), pc.col(), ast_ids[i]));
@@ -769,6 +888,17 @@ impl<'g> BulkIngestBuilder<'g> {
                     );
                     for (fi, &tvid) in target_vids.iter().enumerate() {
                         let mut row: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+                        #[cfg(not(any(test, feature = "legacy_oracle")))]
+                        {
+                            let count = direct_counts
+                                .get(fi)
+                                .copied()
+                                .unwrap_or_else(|| row_plans.at(fi).direct_cell_deps.len());
+                            self.g.note_dep_edges(tvid, count);
+                            total_edges += count;
+                            n_cell_deps += count;
+                        }
+                        #[cfg(any(test, feature = "legacy_oracle"))]
                         if let Some(indices) = plan.per_formula_cells.get(fi) {
                             let mut dep_count = 0usize;
                             row.reserve(indices.len());
@@ -788,22 +918,30 @@ impl<'g> BulkIngestBuilder<'g> {
                             n_cell_deps += dep_count;
                         }
 
-                        let tr0 = Instant::now();
+                        let row_plan = row_plans.at(fi);
+                        let tr0 = dbg.then(Instant::now);
+                        #[cfg(not(any(test, feature = "legacy_oracle")))]
+                        if !row_plan.range_deps.is_empty() {
+                            n_range_deps += row_plan.range_deps.len();
+                            self.g.note_reads_range(tvid);
+                        }
+                        #[cfg(any(test, feature = "legacy_oracle"))]
                         if let Some(rks) = plan.per_formula_ranges.get(fi) {
                             n_range_deps += rks.len();
                             self.g.add_range_deps_from_keys(tvid, rks, stage.id);
                         }
-                        t_ranges_ms += tr0.elapsed().as_millis();
-                        if let Some(names) = plan.per_formula_names.get(fi)
-                            && !names.is_empty()
+                        if let Some(tr0) = tr0 {
+                            t_ranges_ms += tr0.elapsed().as_millis();
+                        }
                         {
                             let mut name_vertices = Vec::new();
-                            let (formula_sheet, _) = plan
-                                .formula_targets
-                                .get(fi)
-                                .copied()
-                                .unwrap_or((stage.id, AbsCoord::new(1, 1)));
-                            for name in names {
+                            let formula_sheet = stage.id;
+                            for name in row_plan
+                                .resolved_named_refs
+                                .iter()
+                                .chain(&row_plan.named_refs)
+                                .chain(&row_plan.source_refs)
+                            {
                                 if let Some(named) = self.g.resolve_name_entry(name, formula_sheet)
                                 {
                                     row.push(named.vertex.0);
@@ -822,17 +960,13 @@ impl<'g> BulkIngestBuilder<'g> {
                             }
                         }
 
-                        if let Some(tables) = plan.per_formula_tables.get(fi)
-                            && !tables.is_empty()
-                        {
-                            for table_name in tables {
-                                if let Some(table) = self.g.resolve_table_entry(table_name) {
-                                    row.push(table.vertex.0);
-                                } else if let Some(source) =
-                                    self.g.resolve_source_table_entry(table_name)
-                                {
-                                    row.push(source.vertex.0);
-                                }
+                        for table_name in row_plan.table_refs.iter().chain(&row_plan.source_refs) {
+                            if let Some(table) = self.g.resolve_table_entry(table_name) {
+                                row.push(table.vertex.0);
+                            } else if let Some(source) =
+                                self.g.resolve_source_table_entry(table_name)
+                            {
+                                row.push(source.vertex.0);
                             }
                         }
                         #[cfg(any(test, feature = "legacy_oracle"))]
@@ -856,7 +990,7 @@ impl<'g> BulkIngestBuilder<'g> {
             }
             if dbg {
                 eprintln!(
-                    "[fz][ingest] sheet '{}' done: plan={}ms ensure={}ms assign={}ms edges={}ms ranges={}ms targets={} globals={} cell_deps={} range_groups={} total={}ms",
+                    "[fz][ingest] sheet '{}' done: plan={}ms ensure={}ms assign={}ms edges={}ms ranges={}ms targets={} globals={} cell_deps={} range_groups={} projected_readers={} total={}ms",
                     stage.name,
                     t_plan_ms,
                     t_ensure_ms,
@@ -867,6 +1001,7 @@ impl<'g> BulkIngestBuilder<'g> {
                     n_globals,
                     n_cell_deps,
                     n_range_deps,
+                    projected_readers,
                     t_sheet0.elapsed().as_millis()
                 );
             }

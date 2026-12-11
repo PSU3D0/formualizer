@@ -280,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "Float index overflow")]
     fn test_scalar_arena_float_overflow() {
         // This test is theoretical since we can't actually allocate 2^31 values

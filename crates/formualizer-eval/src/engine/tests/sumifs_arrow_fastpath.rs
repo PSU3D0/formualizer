@@ -39,6 +39,95 @@ fn whole_col_ref(sheet: &str, col: u32) -> ASTNode {
 }
 
 #[test]
+fn sumif_horizontal_numeric_criteria_preserve_expansion_and_order() {
+    use formualizer_common::{ExcelErrorKind, LiteralValue as V};
+
+    let mut engine = Engine::new(TestWorkbook::new(), arrow_eval_config());
+    let mut ingest = engine.begin_bulk_ingest_arrow();
+    ingest.add_sheet("Data", 8, 8);
+    ingest
+        .append_row(
+            "Data",
+            &[
+                V::Int(1),
+                V::Int(1),
+                V::Number(1.0 + 2.0e-15),
+                V::Empty,
+                V::Boolean(true),
+                V::Int(1),
+                V::Int(1),
+                V::Text("1".into()),
+            ],
+        )
+        .unwrap();
+    ingest
+        .append_row(
+            "Data",
+            &[
+                V::Number(1.0e16),
+                V::Int(1),
+                V::Number(-1.0e16),
+                V::Int(100),
+                V::Int(100),
+                V::Boolean(true),
+                V::Empty,
+                V::Int(5),
+            ],
+        )
+        .unwrap();
+    ingest.finish().unwrap();
+
+    for (col, formula, expected) in [
+        (1, "=SUMIF(A1:H1,1,A2)", 5.0),
+        (2, "=SUMIF(A1:H1,\">0\",A2)", 0.0),
+        (3, "=SUMIF(A1:H1,\"<>1\",A2)", 200.0),
+        (4, "=SUMIFS(A2:H2,A1:H1,\">0\",A1:H1,\"<=1\")", 0.0),
+    ] {
+        engine
+            .set_cell_formula(
+                "Data",
+                3,
+                col,
+                formualizer_parse::parser::parse(formula).unwrap(),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Data", 3, col),
+            Some(V::Number(expected)),
+            "{formula}"
+        );
+    }
+    engine
+        .set_cell_value("Data", 2, 7, V::Error(ExcelErrorKind::Na.into()))
+        .unwrap();
+    for (c, formula, expected) in [
+        (1, "=SUMIF(A1:H1,1,A2)", V::Error(ExcelErrorKind::Na.into())),
+        (
+            2,
+            "=SUMIFS(A2:H2,A1:H1,1)",
+            V::Error(ExcelErrorKind::Na.into()),
+        ),
+        (3, "=SUMIFS(A2:H2,A1:H1,99)", V::Number(0.0)),
+    ] {
+        engine
+            .set_cell_formula(
+                "Data",
+                4,
+                c,
+                formualizer_parse::parser::parse(formula).unwrap(),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Data", 4, c),
+            Some(expected),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
 fn countifs_hybrid_formula_and_base_text() {
     // Ensure COUNTIFS sees both Arrow base values and graph formula values in a single column
     let mut engine = Engine::new(TestWorkbook::new(), arrow_eval_config()); // ensures overlay writeback

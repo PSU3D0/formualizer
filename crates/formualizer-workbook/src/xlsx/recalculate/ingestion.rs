@@ -135,14 +135,6 @@ pub(super) fn ingest_source_with<'a>(
     if refuse_parse_failures {
         config.formula_parse_policy = FormulaParsePolicy::CoerceToError;
     }
-    // Policy: CSE evaluation bypasses family memoization, whose admitted
-    // cached results are not declaration-sensitive. Non-CSE runs are unchanged.
-    if plans
-        .iter()
-        .any(|p| p.ownership.anchors.values().any(|a| a.binding.is_none()))
-    {
-        config.family_execution = false;
-    }
     // XLSX dates are serial caches. Native chrono materialization cannot retain
     // Excel-1900 phantom serial 60 and can discard fractional duration precision.
     config.temporal_egress = formualizer_eval::engine::TemporalEgress::Serial;
