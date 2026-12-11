@@ -1432,3 +1432,42 @@ impl<R: EvaluationContext> Engine<R> {
         vec![LiteralValue::Error(error); len]
     }
 }
+
+#[test]
+fn cheap_parallel_chunks_keep_member_order_including_the_last_partial_chunk() {
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_parse::parser::parse;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: true,
+            max_threads: Some(4),
+            ..Default::default()
+        },
+    );
+    for row in 1..=97 {
+        engine
+            .set_cell_formula("Sheet1", row, 1, parse(format!("={row}+1")).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let vertices = (1..=97)
+        .rev()
+        .map(|row| {
+            let address = engine.graph.make_cell_ref("Sheet1", row, 1);
+            engine.graph.get_vertex_id_for_address(&address).unwrap()
+        })
+        .collect();
+    let layer = Layer::new(vertices);
+    let units: Vec<_> = layer_units(&layer).collect();
+    assert!(!engine.unit_reads_compressed_range(&layer, units[0]));
+    let pool = engine.thread_pool().unwrap();
+    let evaluate = |probe| {
+        pool.install(|| engine.evaluate_units_parallel(&layer, &units, None, probe))
+            .unwrap()
+    };
+    let grouped = evaluate(Some(8));
+    assert_eq!(grouped, evaluate(Some(1)));
+    assert!(grouped.iter().map(|(v, _)| v).eq(&layer.vertices));
+}

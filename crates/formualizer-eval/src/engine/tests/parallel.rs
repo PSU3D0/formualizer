@@ -664,10 +664,10 @@ fn parallel_point_families_and_range_reductions_agree_after_an_edit() {
                 .set_cell_value("Sheet1", row, 1, LiteralValue::Int(row as i64))
                 .unwrap();
             engine
-                .set_cell_formula("Sheet1", row, 2, parse(&format!("=A{row}*2")).unwrap())
+                .set_cell_formula("Sheet1", row, 2, parse(format!("=A{row}*2")).unwrap())
                 .unwrap();
             engine
-                .set_cell_formula("Sheet1", row, 3, parse(&format!("=B{row}+1")).unwrap())
+                .set_cell_formula("Sheet1", row, 3, parse(format!("=B{row}+1")).unwrap())
                 .unwrap();
         }
         engine
