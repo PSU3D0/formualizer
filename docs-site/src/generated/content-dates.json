@@ -700,8 +700,8 @@
     "sha256": "0d85e7e0386bc8637b661bff2f46f0347dfd7b5fa4a4cc6a3983885b7aa71e2b"
   },
   "docs-site/content/docs/reference/functions/financial/xirr.mdx": {
-    "date": "2026-12-10",
-    "sha256": "bf789870c40c283bd71a6c7d5ef16be368affa5215bff66510445edfa50d89af"
+    "date": "2026-12-11",
+    "sha256": "689dd2607f5c96f7fd19e24aef267a982b548199b1f2c1f55bc762691dd121e2"
   },
   "docs-site/content/docs/reference/functions/financial/xnpv.mdx": {
     "date": "2026-12-10",
@@ -2176,8 +2176,8 @@
     "sha256": "6f4eaf3bfac4f2f6a6b45dec2f2010a61f3b5c49664a574295df01ed00d0a818"
   },
   "docs/cache-only-xlsx.md": {
-    "date": "2026-12-04",
-    "sha256": "9fb31e56152ab31e4baff29cc2913446e09e57b1eb16440ed0f08edf09f4be4d"
+    "date": "2026-12-11",
+    "sha256": "ceb09cef87711ca49dc58d7e0db85bbc860c9cce8f4c7ae9d5f63eef8a08c408"
   },
   "docs/cli.md": {
     "date": "2026-10-09",

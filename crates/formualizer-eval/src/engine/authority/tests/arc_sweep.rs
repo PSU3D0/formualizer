@@ -616,6 +616,66 @@ fn arc_topology_all_stage_allocations_and_simultaneous_peaks() {
 }
 
 #[test]
+fn plan_topology_charges_probe_selection_and_grouping_before_the_sweep() {
+    use crate::engine::authority::arc_topology::plan_topology;
+    use formualizer_common::{ExcelError, ExcelErrorKind};
+
+    let slices: Vec<_> = (0..96)
+        .map(|col| Slice {
+            sheet: 0,
+            col,
+            r0: 0,
+            r1: 0,
+        })
+        .collect();
+    let mut probes: Vec<_> = (0..96)
+        .map(|reader| Probe {
+            reader,
+            sheet: 0,
+            image: Rect::new(0, 0, 0, 15),
+        })
+        .collect();
+    let check = |probes: &[Probe]| {
+        let mut charged = 0;
+        let out = plan_topology(&slices, probes, None, None, None, |delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(charged, out.total_work());
+    };
+    check(&probes);
+    // Both entry and the first full batch occur before reserving the index.
+    let large = probes.repeat(50);
+    for stop_at in [0, 4096] {
+        let (result, usage) = measure(None, || {
+            plan_topology(&slices, &large, None, None, None, |delta| {
+                if delta == stop_at {
+                    return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+                }
+                Ok(())
+            })
+        });
+        assert_eq!(
+            result.unwrap_err().runtime().unwrap().kind,
+            ExcelErrorKind::Cancelled
+        );
+        assert_eq!(usage.allocs, 0);
+    }
+
+    // Both fallbacks still scan the probes. Unique wide images also need grouping.
+    for p in &mut probes {
+        p.image = Rect::new(p.reader as u32, 0, p.reader as u32, 15);
+    }
+    check(&probes);
+    for p in &mut probes {
+        p.image = Rect::cell(0, 0);
+    }
+    check(&probes);
+}
+
+#[test]
 fn shared_wide_ranges_preserve_reachability_and_charge_their_auxiliaries() {
     use crate::engine::authority::arc_topology::plan_topology;
     let slices: Vec<_> = (0..96)

@@ -364,3 +364,103 @@ fn fixed_extent_fits_and_readers_refresh() {
     );
     assert_eq!(e.get_cell_value("Sheet1", 4, 2), None);
 }
+
+#[test]
+fn horizontal_coordinate_ranks_follow_edited_scalar_criteria() {
+    use crate::traits::RANGE_MATERIALIZED_CELLS;
+
+    for diagnostics in [false, true] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: false,
+                ..EvalConfig::default()
+            },
+        );
+        if diagnostics {
+            engine.enable_operation_diagnostics(1);
+        }
+        for col in 1..=64 {
+            engine
+                .set_cell_value("Sheet1", 1, col, LiteralValue::Int((col % 4) as i64))
+                .unwrap();
+        }
+        for (row, formula) in [
+            (3, "=SMALL(IF(A1:BL1=ABS(B2),COLUMN(C1:BN1)),3)"),
+            (4, "=LARGE(IF(A1:BL1=B2,COLUMN(C1:BN1)),2)"),
+        ] {
+            engine
+                .set_cell_formula("Sheet1", row, 1, parse(formula).unwrap())
+                .unwrap();
+            engine
+                .declare_fixed_array_formula("Sheet1", row, 1, 1, 1)
+                .unwrap();
+        }
+        for (criterion, small, large) in [(2, 12.0, 60.0), (1, 11.0, 59.0)] {
+            engine
+                .set_cell_value("Sheet1", 2, 2, LiteralValue::Int(criterion))
+                .unwrap();
+            RANGE_MATERIALIZED_CELLS.with(|count| count.set(0));
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 3, 1),
+                Some(LiteralValue::Number(small))
+            );
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 4, 1),
+                Some(LiteralValue::Number(large))
+            );
+            if !diagnostics {
+                assert!(RANGE_MATERIALIZED_CELLS.with(|count| count.get()) < 64);
+            }
+        }
+        engine
+            .set_cell_value(
+                "Sheet1",
+                2,
+                2,
+                LiteralValue::Error(ExcelErrorKind::Ref.into()),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        for row in 3..=4 {
+            assert!(
+                matches!(engine.get_cell_value("Sheet1", row, 1), Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Ref)
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_rank_does_not_trim_a_whole_row_to_the_used_columns() {
+    // The full-row condition is wider than COLUMN's 32 positions, even
+    // when the used part of row 1 is exactly A1:AF1.
+    for diagnostics in [true, false] {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        if diagnostics {
+            engine.enable_operation_diagnostics(1);
+        }
+        for col in [1, 32] {
+            engine
+                .set_cell_value("Sheet1", 1, col, LiteralValue::Int(1))
+                .unwrap();
+        }
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                2,
+                1,
+                parse("=SMALL(IF(1:1>0,COLUMN(A1:AF1)),1)").unwrap(),
+            )
+            .unwrap();
+        engine
+            .declare_fixed_array_formula("Sheet1", 2, 1, 1, 1)
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        let value = engine.get_cell_value("Sheet1", 2, 1);
+        assert!(
+            matches!(&value, Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Value),
+            "diagnostics={diagnostics}, got {value:?}"
+        );
+    }
+}
