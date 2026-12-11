@@ -237,6 +237,7 @@ pub fn formualizer_eval::arrow_store::IngestBuilder::append_row_cells<'a>(&mut s
 pub fn formualizer_eval::arrow_store::IngestBuilder::append_row_cells_iter<'a, I>(&mut self, I) -> core::result::Result<(), formualizer_common::error::ExcelError> where I: core::iter::traits::exact_size::ExactSizeIterator<Item = formualizer_eval::arrow_store::CellIngest<'a>>
 pub fn formualizer_eval::arrow_store::IngestBuilder::finish(self) -> formualizer_eval::arrow_store::ArrowSheet
 pub fn formualizer_eval::arrow_store::IngestBuilder::new(&str, usize, usize, formualizer_common::value::DateSystem) -> Self
+pub fn formualizer_eval::arrow_store::IngestBuilder::with_row_hint(&str, usize, usize, formualizer_common::value::DateSystem, usize) -> Self
 pub struct formualizer_eval::arrow_store::Overlay
 impl formualizer_eval::arrow_store::Overlay
 pub fn formualizer_eval::arrow_store::Overlay::any_in_range(&self, core::ops::range::Range<usize>) -> bool

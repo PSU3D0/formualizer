@@ -1,6 +1,7 @@
 //! Exact verdicts only: matching and aggregate traversal remain in their original paths.
 use crate::args::CriteriaPredicate;
 use crate::engine::range_view::RangeView;
+use crate::interpreter::VectorPredicate;
 use arrow_array::{Array, ArrayRef, BooleanArray};
 use formualizer_common::LiteralValue;
 use rustc_hash::FxHashMap;
@@ -17,6 +18,7 @@ enum Operand {
     Text(String),
     Boolean(bool),
     Empty,
+    TextSet(Vec<String>),
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -27,16 +29,20 @@ struct PredicateKey {
 }
 
 impl PredicateKey {
-    fn new(pred: &CriteriaPredicate) -> Option<Self> {
-        use CriteriaPredicate::*;
-        let literal = |v: &LiteralValue| match v {
+    fn literal(v: &LiteralValue) -> Option<Operand> {
+        match v {
             LiteralValue::Number(n) => Some(Operand::Number(n.to_bits())),
             LiteralValue::Int(n) => Some(Operand::Int(*n)),
             LiteralValue::Text(s) => Some(Operand::Text(s.clone())),
             LiteralValue::Boolean(b) => Some(Operand::Boolean(*b)),
             LiteralValue::Empty => Some(Operand::Empty),
             _ => None,
-        };
+        }
+    }
+
+    fn new(pred: &CriteriaPredicate) -> Option<Self> {
+        use CriteriaPredicate::*;
+        let literal = Self::literal;
         let (kind, operand, insensitive) = match pred {
             Eq(v) => (0, literal(v)?, false),
             Ne(v) => (1, literal(v)?, false),
@@ -66,6 +72,29 @@ impl PredicateKey {
             kind,
             operand,
             insensitive,
+        })
+    }
+    fn vector(pred: VectorPredicate<'_>) -> Option<Self> {
+        use formualizer_parse::parser::BinaryOperator::*;
+        let (kind, operand) = match pred {
+            VectorPredicate::Compare(op, rhs) => (
+                match op {
+                    Equal => 17,
+                    NotEqual => 18,
+                    Greater => 19,
+                    GreaterEqual => 20,
+                    Less => 21,
+                    LessEqual => 22,
+                    _ => return None,
+                },
+                Self::literal(rhs)?,
+            ),
+            VectorPredicate::Member(values) => (23, Operand::TextSet(values.to_vec())),
+        };
+        Some(Self {
+            kind,
+            operand,
+            insensitive: false,
         })
     }
 }
@@ -105,6 +134,27 @@ impl CriteriaMaskCache {
         context: (u64, u64, u64),
         build: impl FnOnce() -> Option<Arc<BooleanArray>>,
     ) -> Option<Arc<BooleanArray>> {
+        self.cached(view, col, || PredicateKey::new(pred), context, build)
+    }
+
+    pub(super) fn vector(
+        &self,
+        view: &RangeView<'_>,
+        pred: VectorPredicate<'_>,
+        context: (u64, u64, u64),
+        build: &mut dyn FnMut() -> Option<Arc<BooleanArray>>,
+    ) -> Option<Arc<BooleanArray>> {
+        self.cached(view, 0, || PredicateKey::vector(pred), context, build)
+    }
+
+    fn cached(
+        &self,
+        view: &RangeView<'_>,
+        col: usize,
+        pred: impl FnOnce() -> Option<PredicateKey>,
+        context: (u64, u64, u64),
+        build: impl FnOnce() -> Option<Arc<BooleanArray>>,
+    ) -> Option<Arc<BooleanArray>> {
         let Some((mut key, bases, bytes)) = Self::key(view, col, pred) else {
             return build();
         };
@@ -140,7 +190,7 @@ impl CriteriaMaskCache {
     fn key(
         view: &RangeView<'_>,
         col: usize,
-        pred: &CriteriaPredicate,
+        pred: impl FnOnce() -> Option<PredicateKey>,
     ) -> Option<(Key, Vec<ArrayRef>, usize)> {
         let (rows, cols) = view.dims();
         let sheet = view.sheet();
@@ -155,12 +205,19 @@ impl CriteriaMaskCache {
             return None;
         }
         let column = sheet.columns.get(view.start_col().checked_add(col)?)?;
+        if !column.sparse_chunks.is_empty() || column.chunks.len() > sheet.chunk_starts.len() {
+            return None;
+        }
+        let starts = &sheet.chunk_starts[..column.chunks.len()];
+        let first = starts
+            .partition_point(|&start| start <= view.start_row())
+            .saturating_sub(1);
+        let end = starts.partition_point(|&start| start <= view.end_row());
         let mut bases = Vec::<ArrayRef>::new();
         let mut chunks = Vec::new();
         let mut bytes = 0usize;
-        for (index, chunk) in column.chunks.iter().enumerate() {
-            let start = *sheet.chunk_starts.get(index)?;
-            if start > view.end_row() || start.saturating_add(chunk.len()) <= view.start_row() {
+        for (&start, chunk) in starts[first..end].iter().zip(&column.chunks[first..end]) {
+            if start.saturating_add(chunk.len()) <= view.start_row() {
                 continue;
             }
             if chunks.len() >= 16 {
@@ -194,11 +251,11 @@ impl CriteriaMaskCache {
             chunks.push((start, user, computed, identities));
         }
         // Sparse/unbacked coverage has no stable ordinary chunk identity yet.
-        if chunks.is_empty() || !column.sparse_chunks.is_empty() {
+        if chunks.is_empty() {
             return None;
         }
         let key = Key {
-            predicate: PredicateKey::new(pred)?,
+            predicate: pred()?,
             sheet: sheet.name.to_string(),
             date_1904: sheet.date_system == crate::engine::DateSystem::Excel1904,
             bounds: (
@@ -225,8 +282,15 @@ impl CriteriaMaskCache {
         for (_, _, _, lanes) in &key.chunks {
             bytes = bytes.saturating_add(lanes.capacity() * std::mem::size_of::<usize>());
         }
-        if let Operand::Text(text) = &key.predicate.operand {
-            bytes = bytes.saturating_add(text.capacity());
+        match &key.predicate.operand {
+            Operand::Text(text) => bytes = bytes.saturating_add(text.capacity()),
+            Operand::TextSet(strings) => {
+                bytes = bytes.saturating_add(strings.capacity() * std::mem::size_of::<String>());
+                for text in strings {
+                    bytes = bytes.saturating_add(text.capacity());
+                }
+            }
+            _ => {}
         }
         if bytes > MAX_BYTES {
             return None;

@@ -6,8 +6,8 @@ description: "Searches text using non-DBCS byte-compatible semantics. =SEARCHB(f
 
 Searches text using non-DBCS byte-compatible semantics.
 
-In Formualizer's invariant locale, SEARCHB delegates to SEARCH and supports
- the same wildcard behavior.
+In Formualizer's invariant locale, SEARCHB counts positions and matches
+ wildcards in UTF-16 code units.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -25,7 +25,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to SEARCH. Returns the one-based character position of a case-insensitive match, with Excel-style wildcards, in Formualizer’s invariant locale. It returns an error if there is no match at or after the start.
+Returns the one-based UTF-16 code unit position of a case-insensitive match in Formualizer’s invariant locale. It supports Excel wildcards and counts the starting position in the same units.
 
 ## Examples
 
@@ -73,7 +73,7 @@ Delegates to SEARCH. Returns the one-based character position of a case-insensit
 ## FAQ
 
 ### Is SEARCHB case-sensitive?
-No. It follows SEARCH behavior in the invariant locale.
+No. SEARCHB uses the same case-insensitive comparison as SEARCH.
 
 ## Implementation
 

@@ -124,7 +124,7 @@ pub fn value_to_f64_lenient(v: &LiteralValue, date_system: DateSystem) -> Option
 
 /// Case-insensitive text equality (no wildcards).
 pub fn text_equal_ci(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    crate::text_collation::equal(a, b)
 }
 
 /// Fast bit-exact IEEE-754 numeric comparison for lookup functions (`-0.0 == +0.0`,
@@ -151,7 +151,7 @@ pub(crate) fn try_parse_f64_fast(s: &str) -> Option<f64> {
     }
 }
 
-/// Lowercase `s` into a boxed string, taking an ASCII fast path when possible.
+/// Fold `s` (case and single-code-point compatibility forms, see `text_collation::narrow_key`) into a boxed string, taking an ASCII fast path when possible.
 #[inline]
 pub(crate) fn fold_text_boxed(s: &str) -> Box<str> {
     if s.is_ascii() {
@@ -161,23 +161,7 @@ pub(crate) fn fold_text_boxed(s: &str) -> Box<str> {
             s.to_ascii_lowercase().into_boxed_str()
         }
     } else {
-        s.to_lowercase().into_boxed_str()
-    }
-}
-
-/// Lowercase `src` into a reusable UTF-8 byte buffer without per-call heap allocations.
-#[inline]
-pub(crate) fn fold_into_bytes(src: &str, dst: &mut Vec<u8>) {
-    dst.clear();
-    if src.is_ascii() {
-        dst.extend(src.bytes().map(|b| b.to_ascii_lowercase()));
-    } else {
-        for ch in src.chars() {
-            let mut utf8 = [0u8; 4];
-            for lc in ch.to_lowercase() {
-                dst.extend_from_slice(lc.encode_utf8(&mut utf8).as_bytes());
-            }
-        }
+        crate::text_collation::narrow_key(s).into_boxed_str()
     }
 }
 
@@ -215,51 +199,6 @@ pub(crate) fn binary_search_f64_slice(values: &[f64], needle: f64, mode: i32) ->
             }
         }
         if lo < values.len() && cmp_f64_lookup(values[lo], needle) == 0 {
-            Some(lo)
-        } else if lo > 0 {
-            Some(lo - 1)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Binary search over a sorted, pre-lowercased text slice for approximate lookups.
-#[inline]
-pub(crate) fn binary_search_text_slice(
-    folded: &[Box<str>],
-    needle_folded: &str,
-    mode: i32,
-) -> Option<usize> {
-    if folded.is_empty() {
-        return None;
-    }
-    if mode == 1 {
-        let mut lo = 0usize;
-        let mut hi = folded.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        if lo == 0 { None } else { Some(lo - 1) }
-    } else if mode == -1 {
-        let mut lo = 0usize;
-        let mut hi = folded.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < folded.len() && folded[lo].as_ref() == needle_folded {
             Some(lo)
         } else if lo > 0 {
             Some(lo - 1)
@@ -335,10 +274,8 @@ pub(crate) fn approximate_search_in_view(
         LiteralValue::Text(s) => {
             if try_parse_f64_fast(s).is_none() {
                 // Non-numeric text needle: only text cells are comparable.
-                let mut needle_folded = Vec::with_capacity(s.len());
-                fold_into_bytes(s, &mut needle_folded);
-                let mut prev_folded: Vec<u8> = Vec::new();
-                let mut curr_folded: Vec<u8> = Vec::new();
+                let needle_order = crate::text_collation::CompareTo::new(s);
+                let mut previous = String::new();
                 let mut has_prev = false;
                 let mut prev_num: Option<f64> = None;
                 let mut best: Option<usize> = None;
@@ -346,12 +283,11 @@ pub(crate) fn approximate_search_in_view(
                 let mut unsorted = false;
 
                 view.visit_axis_approx_text(axis, &mut |idx, text| {
-                    fold_into_bytes(text, &mut curr_folded);
                     let curr_num = try_parse_f64_fast(text);
                     if has_prev {
                         let c = match (prev_num, curr_num) {
                             (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                            _ => match prev_folded.cmp(&curr_folded) {
+                            _ => match crate::text_collation::compare(&previous, text) {
                                 std::cmp::Ordering::Less => -1,
                                 std::cmp::Ordering::Equal => 0,
                                 std::cmp::Ordering::Greater => 1,
@@ -363,11 +299,11 @@ pub(crate) fn approximate_search_in_view(
                         }
                     }
                     if mode == 1 {
-                        if curr_folded.as_slice() <= needle_folded.as_slice() {
+                        if needle_order.compare(text).is_le() {
                             best = Some(idx);
                         }
                     } else if !found_exact_desc {
-                        match curr_folded.as_slice().cmp(needle_folded.as_slice()) {
+                        match needle_order.compare(text) {
                             std::cmp::Ordering::Equal => {
                                 best = Some(idx);
                                 found_exact_desc = true;
@@ -378,7 +314,8 @@ pub(crate) fn approximate_search_in_view(
                             std::cmp::Ordering::Less => {}
                         }
                     }
-                    std::mem::swap(&mut prev_folded, &mut curr_folded);
+                    previous.clear();
+                    previous.push_str(text);
                     prev_num = curr_num;
                     has_prev = true;
                     ControlFlow::Continue(())
@@ -540,6 +477,29 @@ enum PreparedTextMatcher {
     Wildcard { compiled: CompiledWildcardPattern },
 }
 
+impl PreparedTextMatcher {
+    fn new(needle: &str, wildcard: bool) -> Self {
+        if wildcard && needle.contains(['*', '?', '~']) {
+            Self::Wildcard {
+                compiled: CompiledWildcardPattern::from_folded(
+                    &crate::text_collation::narrow_pattern(needle),
+                ),
+            }
+        } else {
+            Self::Exact {
+                folded_needle: crate::text_collation::narrow_key(needle),
+            }
+        }
+    }
+
+    fn matches_folded(&self, candidate: &str) -> bool {
+        match self {
+            Self::Exact { folded_needle } => folded_needle == candidate,
+            Self::Wildcard { compiled } => compiled.matches_folded(candidate),
+        }
+    }
+}
+
 pub(crate) struct PreparedLookupMatcher<'a> {
     needle: &'a LiteralValue,
     text: Option<PreparedTextMatcher>,
@@ -560,18 +520,7 @@ fn is_numeric_exact_value(value: &LiteralValue) -> bool {
 impl<'a> PreparedLookupMatcher<'a> {
     pub(crate) fn new(needle: &'a LiteralValue, wildcard: bool, date_system: DateSystem) -> Self {
         let text = match needle {
-            LiteralValue::Text(s) => {
-                let folded = s.to_lowercase();
-                if wildcard && (s.contains('*') || s.contains('?') || s.contains('~')) {
-                    Some(PreparedTextMatcher::Wildcard {
-                        compiled: CompiledWildcardPattern::from_folded(&folded),
-                    })
-                } else {
-                    Some(PreparedTextMatcher::Exact {
-                        folded_needle: folded,
-                    })
-                }
-            }
+            LiteralValue::Text(s) => Some(PreparedTextMatcher::new(s, wildcard)),
             _ => None,
         };
         Self {
@@ -579,6 +528,13 @@ impl<'a> PreparedLookupMatcher<'a> {
             text,
             date_system,
         }
+    }
+
+    /// Match a text candidate whose Unicode lowercase form is already available.
+    pub(crate) fn matches_folded_text(&self, candidate: &str) -> bool {
+        self.text
+            .as_ref()
+            .is_some_and(|matcher| matcher.matches_folded(candidate))
     }
 
     pub(crate) fn matches(&self, candidate: &LiteralValue) -> bool {
@@ -601,16 +557,8 @@ impl<'a> PreparedLookupMatcher<'a> {
             return matches!(candidate, LiteralValue::Boolean(found) if found == needle);
         }
         match (&self.text, candidate) {
-            (
-                Some(PreparedTextMatcher::Exact { folded_needle }),
-                LiteralValue::Text(candidate_text),
-            ) => candidate_text.to_lowercase() == *folded_needle,
-            (
-                Some(PreparedTextMatcher::Wildcard { compiled }),
-                LiteralValue::Text(candidate_text),
-            ) => {
-                let folded_candidate = candidate_text.to_lowercase();
-                compiled.matches_folded(&folded_candidate)
+            (Some(matcher), LiteralValue::Text(text)) => {
+                matcher.matches_folded(&crate::text_collation::narrow_key(text))
             }
             // Excel exact lookups never match a text needle against a
             // non-text candidate: "20" does not find the number 20.
@@ -810,7 +758,7 @@ pub fn guard_sorted_ascending(
 enum WildcardToken {
     AnySeq,
     AnyChar,
-    Lit(Box<[char]>),
+    Lit(Box<[u16]>),
 }
 
 #[derive(Clone, Debug)]
@@ -835,7 +783,7 @@ impl CompiledWildcardPattern {
                 '*' => {
                     if !lit.is_empty() {
                         tokens.push(WildcardToken::Lit(
-                            lit.chars().collect::<Vec<_>>().into_boxed_slice(),
+                            lit.encode_utf16().collect::<Vec<_>>().into_boxed_slice(),
                         ));
                         lit.clear();
                     }
@@ -844,7 +792,7 @@ impl CompiledWildcardPattern {
                 '?' => {
                     if !lit.is_empty() {
                         tokens.push(WildcardToken::Lit(
-                            lit.chars().collect::<Vec<_>>().into_boxed_slice(),
+                            lit.encode_utf16().collect::<Vec<_>>().into_boxed_slice(),
                         ));
                         lit.clear();
                     }
@@ -855,7 +803,7 @@ impl CompiledWildcardPattern {
         }
         if !lit.is_empty() {
             tokens.push(WildcardToken::Lit(
-                lit.chars().collect::<Vec<_>>().into_boxed_slice(),
+                lit.encode_utf16().collect::<Vec<_>>().into_boxed_slice(),
             ));
         }
 
@@ -875,11 +823,11 @@ impl CompiledWildcardPattern {
     }
 
     fn matches_folded(&self, text: &str) -> bool {
-        let text_chars: Vec<char> = text.chars().collect();
-        self.matches_folded_chars(&text_chars)
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.matches_folded_chars(&units)
     }
 
-    fn matches_folded_chars(&self, text: &[char]) -> bool {
+    fn matches_folded_chars(&self, text: &[u16]) -> bool {
         let mut ti = 0usize;
         let mut si = 0usize;
         let mut star_retry: Option<(usize, usize)> = None;
@@ -927,8 +875,8 @@ impl CompiledWildcardPattern {
 
 /// Excel-style wildcard pattern matcher with escape (~) supporting *, ? and literal escaping of ~ * ?
 pub fn wildcard_pattern_match(pattern: &str, text: &str) -> bool {
-    let pattern_folded = pattern.to_lowercase();
-    let text_folded = text.to_lowercase();
+    let pattern_folded = crate::text_collation::narrow_pattern(pattern);
+    let text_folded = crate::text_collation::narrow_key(text);
     let compiled = CompiledWildcardPattern::from_folded(&pattern_folded);
     compiled.matches_folded(&text_folded)
 }
@@ -992,25 +940,15 @@ fn find_exact_number_in_view(
     n: f64,
     vertical: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    if vertical {
-        for res in view.numbers_slices() {
-            let (row_start, _row_len, cols) = res?;
-            if !cols.is_empty() {
-                let arr = &cols[0];
-                for i in 0..arr.len() {
-                    if !arr.is_null(i) && arr.value(i) == n {
-                        return Ok(Some(row_start + i));
-                    }
-                }
-            }
-        }
-    } else {
-        // Horizontal: check columns in the first row segment
-        for res in view.numbers_slices() {
-            let (_row_start, _row_len, cols) = res?;
-            for (c, arr) in cols.iter().enumerate() {
-                if !arr.is_null(0) && arr.value(0) == n {
-                    return Ok(Some(c));
+    if !vertical {
+        return view.find_exact_number_in_row(n);
+    }
+    for res in view.numbers_slices() {
+        let (row_start, _row_len, cols) = res?;
+        if let Some(arr) = cols.first() {
+            for i in 0..arr.len() {
+                if !arr.is_null(i) && arr.value(i) == n {
+                    return Ok(Some(row_start + i));
                 }
             }
         }
@@ -1028,9 +966,7 @@ fn find_exact_text_in_view(
     wildcard: bool,
     vertical: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    let needle_folded = s.to_lowercase();
-    let compiled_wildcard = (wildcard && (s.contains('*') || s.contains('?') || s.contains('~')))
-        .then(|| CompiledWildcardPattern::from_folded(&needle_folded));
+    let matcher = PreparedTextMatcher::new(s, wildcard);
 
     // The lowered-text lane can carry text renderings of non-text cells
     // (some load paths materialize them), so a lane hit is only a match
@@ -1044,11 +980,7 @@ fn find_exact_text_in_view(
                 for i in 0..arr.len() {
                     if !arr.is_null(i) {
                         let val = arr.value(i);
-                        let hit = if let Some(pattern) = &compiled_wildcard {
-                            pattern.matches_folded(val)
-                        } else {
-                            val == needle_folded
-                        };
+                        let hit = matcher.matches_folded(val);
                         if hit && matches!(view.get_cell(row_start + i, 0), LiteralValue::Text(_)) {
                             return Ok(Some(row_start + i));
                         }
@@ -1062,11 +994,7 @@ fn find_exact_text_in_view(
             for (c, arr) in cols.iter().enumerate() {
                 if !arr.is_null(0) {
                     let val = arr.value(0);
-                    let hit = if let Some(pattern) = &compiled_wildcard {
-                        pattern.matches_folded(val)
-                    } else {
-                        val == needle_folded
-                    };
+                    let hit = matcher.matches_folded(val);
                     if hit && matches!(view.get_cell(0, c), LiteralValue::Text(_)) {
                         return Ok(Some(c));
                     }
@@ -1159,7 +1087,7 @@ mod tests {
         wildcard: bool,
         vertical: bool,
     ) -> Result<Option<usize>, ExcelError> {
-        let needle_folded = s.to_lowercase();
+        let needle_folded = crate::text_collation::narrow_key(s);
         let compiled_wildcard = (wildcard
             && (s.contains('*') || s.contains('?') || s.contains('~')))
         .then(|| CompiledWildcardPattern::from_folded(&needle_folded));
@@ -1333,6 +1261,52 @@ mod tests {
     }
 
     #[test]
+    fn exact_numeric_row_search_respects_overlay_precedence_and_subrange() {
+        let mut engine = build_horizontal_text_engine(
+            &[
+                LiteralValue::Number(9.0),
+                LiteralValue::Number(9.0),
+                LiteralValue::Empty,
+                LiteralValue::Number(9.0),
+            ],
+            8,
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("9".into()))
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                3,
+                formualizer_parse::parser::parse("=4+5").unwrap(),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        let range = ReferenceType::range(Some("Sheet1".into()), Some(1), Some(2), Some(1), Some(5));
+        let position = |engine: &Engine<TestWorkbook>| {
+            let view = engine.resolve_range_view(&range, "Sheet1").unwrap();
+            find_exact_index_in_view(
+                &view,
+                &LiteralValue::Number(9.0),
+                false,
+                DateSystem::Excel1900,
+            )
+            .unwrap()
+        };
+        crate::engine::range_view::range_work::begin();
+        assert_eq!(position(&engine), Some(1));
+        assert_eq!(
+            crate::engine::range_view::range_work::take().provider_requests[0],
+            0
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 3, LiteralValue::Boolean(true))
+            .unwrap();
+        assert_eq!(position(&engine), Some(2));
+    }
+
+    #[test]
     fn zero_needles_only_find_real_zero_in_both_orientations() {
         let values = vec![
             LiteralValue::Empty,
@@ -1419,10 +1393,12 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_pattern_match_treats_unicode_scalar_as_single_char() {
-        assert!(wildcard_pattern_match("?", "😀"));
-        assert!(wildcard_pattern_match("??", "😀x"));
-        assert!(!wildcard_pattern_match("?", "😀x"));
+    fn wildcard_pattern_match_counts_utf16_units_like_excel() {
+        // observed in Excel: `?` is one UTF-16 code unit, so an astral character needs `??`
+        assert!(!wildcard_pattern_match("?", "😀"));
+        assert!(wildcard_pattern_match("??", "😀"));
+        assert!(wildcard_pattern_match("?", "²"));
+        assert!(!wildcard_pattern_match("??", "😀x"));
     }
 
     #[test]

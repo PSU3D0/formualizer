@@ -449,6 +449,42 @@ fn match_cells(
     Ok(mask.finish())
 }
 
+/// Scan a horizontal SUMIF(S) or COUNTIF(S) in reading order, avoiding one
+/// single-cell Arrow mask per column per criterion. Counts have no target.
+fn sum_or_count_if_row(
+    criteria: &crate::engine::range_view::RangeView<'_>,
+    target: Option<&crate::engine::range_view::RangeView<'_>>,
+    matches: impl Fn(usize, &LiteralValue) -> bool,
+    date_system: crate::engine::DateSystem,
+) -> Result<LiteralValue, ExcelError> {
+    use crate::engine::{lookup_index_cache::LookupAxis, range_view::range_numeric_value};
+    use std::ops::ControlFlow;
+
+    let mut total = 0.0;
+    let mut matched_error = None;
+    criteria.visit_axis_values(LookupAxis::RowInView(0), &mut |col, value| {
+        if matches(col, &value) {
+            let Some(target) = target else {
+                total += 1.0;
+                return ControlFlow::Continue(());
+            };
+            let cell = target.get_cell(0, col);
+            if let LiteralValue::Error(error) = cell {
+                matched_error = Some(error);
+                return ControlFlow::Break(());
+            }
+            if let Some(number) = range_numeric_value(&cell, date_system) {
+                total += number;
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(matched_error.map_or_else(
+        || super::super::utils::aggregate_result(total),
+        LiteralValue::Error,
+    ))
+}
+
 /// One aggregate for one predicate per criteria pair (`preds`, in argument
 /// order; a criterion's parse error is reported where the walk reaches it).
 fn eval_if_core<'a, 'b>(
@@ -543,6 +579,49 @@ fn eval_if_core<'a, 'b>(
         }
     }
 
+    if let Some((Some(criteria), first, _)) = crit_specs.first()
+        && criteria.dims().0 == 1
+        && criteria.dims().1 > 1
+        && match agg_type {
+            AggregationType::Sum => sum_view
+                .as_ref()
+                .is_some_and(|target| target.dims() == criteria.dims() && target.tail().is_none()),
+            // Trimmed references may include implicit blank cells, counted below.
+            AggregationType::Count => {
+                logical_count_cells.is_none_or(|n| n == criteria.dims().1 as u64)
+            }
+            AggregationType::Average => false,
+        }
+        && crit_specs.iter().all(|(view, predicate, _)| {
+            view.as_ref().is_some_and(|view| {
+                view.tail().is_none()
+                    && view.dims() == criteria.dims()
+                    && (agg_type == AggregationType::Sum
+                        || (view.is_sheet_backed()
+                            && view.start_row() < view.sheet().nrows as usize))
+            }) && crate::numeric_cmp::NumericCmpOp::from_predicate(predicate).is_some()
+        })
+    {
+        // Test in argument order, reading additional ranges only for columns
+        // still in contention. Date-window bounds often share the first row.
+        let matches = |col, value: &LiteralValue| {
+            criteria_match_for(first, value, date_system)
+                && crit_specs[1..].iter().all(|(view, pred, _)| {
+                    let view = view.as_ref().unwrap();
+                    if std::ptr::eq(criteria.sheet(), view.sheet())
+                        && criteria.start_row() == view.start_row()
+                        && criteria.start_col() == view.start_col()
+                    {
+                        criteria_match_for(pred, value, date_system)
+                    } else {
+                        criteria_match_for(pred, &view.get_cell(0, col), date_system)
+                    }
+                })
+        };
+        return sum_or_count_if_row(criteria, sum_view.as_ref(), matches, date_system)
+            .map(crate::traits::CalcValue::Scalar);
+    }
+
     // Determine union dimensions
     let mut dims = (1usize, 1usize);
     if let Some(ref sv) = sum_view {
@@ -610,10 +689,8 @@ fn eval_if_core<'a, 'b>(
             .collect();
         let mut poll = WorkPoll::new(ctx.cancellation_token());
         let mut visited_rows = 0usize;
-        for res in driver.iter_row_chunks() {
-            let cs = res?;
-            let row_start = cs.row_start;
-            let row_len = cs.row_len;
+        for bounds in driver.iter_row_chunk_bounds() {
+            let (row_start, row_len) = bounds?;
             visited_rows = visited_rows.max(row_start + row_len);
             if row_len == 0 {
                 continue;
@@ -635,6 +712,7 @@ fn eval_if_core<'a, 'b>(
                 let empty = std::sync::Arc::new(Float64Array::new_null(row_len));
                 vec![empty; dims.1]
             };
+            let mut first_error: Option<(usize, ExcelError)> = None;
             for c in 0..dims.1 {
                 let mut mask_opt: Option<BooleanArray> = None;
                 let mut impossible = false;
@@ -791,22 +869,53 @@ fn eval_if_core<'a, 'b>(
                     continue;
                 }
 
+                // The numeric lane represents both text and errors as null.
+                // Inspect only selected non-numeric cells, preserving reading
+                // order across columns when more than one contains an error.
+                let target_col = sum_slices
+                    .as_ref()
+                    .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
+                let selected = |i| {
+                    mask_opt
+                        .as_ref()
+                        .is_none_or(|m| m.is_valid(i) && m.value(i))
+                };
+                if let Some(target) = &sum_view {
+                    if target_col.is_none_or(|lane| lane.null_count() > 0) {
+                        let limit = first_error.as_ref().map_or(row_len, |(row, _)| *row);
+                        for i in 0..limit {
+                            if selected(i)
+                                && target_col.is_none_or(|lane| i >= lane.len() || lane.is_null(i))
+                                && let LiteralValue::Error(e) = target.get_cell(row_start + i, c)
+                            {
+                                first_error = Some((i, e));
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(LiteralValue::Error(error)) = &sum_scalar
+                    && (0..row_len).any(selected)
+                {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        error.clone(),
+                    )));
+                }
+
                 match mask_opt {
                     Some(mask) => {
                         if agg_type == AggregationType::Count {
-                            total_count += (0..mask.len())
-                                .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                .count() as i64;
+                            total_count += mask.true_count() as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
                             if let Some(tc) = target_col {
-                                let selected = Float64Array::from_iter(tc.iter().enumerate().map(
-                                    |(i, value)| {
-                                        value.filter(|_| mask.is_valid(i) && mask.value(i))
-                                    },
-                                ));
+                                // Filtering only changes validity. Keep the target's
+                                // numeric buffer, including its original row positions.
+                                let matches = arrow_buffer::NullBuffer::new(mask.values().clone());
+                                let valid = arrow_buffer::NullBuffer::union_many([
+                                    Some(&matches),
+                                    mask.nulls(),
+                                    tc.nulls(),
+                                ]);
+                                let selected = Float64Array::new(tc.values().clone(), valid);
                                 total_count += (selected.len() - selected.null_count()) as i64;
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = std::sync::Arc::new(selected);
@@ -814,9 +923,7 @@ fn eval_if_core<'a, 'b>(
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
-                                let count = (0..mask.len())
-                                    .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                    .count() as i64;
+                                let count = mask.true_count() as i64;
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = std::sync::Arc::new(Float64Array::from_iter(
                                         (0..row_len).map(|i| {
@@ -833,9 +940,6 @@ fn eval_if_core<'a, 'b>(
                         if agg_type == AggregationType::Count {
                             total_count += row_len as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
                             if let Some(tc) = target_col {
                                 if let Some(slot) = contributions.get_mut(c) {
                                     *slot = tc.clone();
@@ -853,6 +957,9 @@ fn eval_if_core<'a, 'b>(
                         }
                     }
                 }
+            }
+            if let Some((_, error)) = first_error {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             }
             super::aggregate::add_number_columns(&mut total_sum, &contributions);
         }
@@ -879,6 +986,8 @@ fn eval_if_core<'a, 'b>(
         if all_match {
             if agg_type == AggregationType::Count {
                 total_count = (dims.0 * dims.1) as i64;
+            } else if let Some(LiteralValue::Error(error)) = sum_scalar {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             } else if let Some(ref s) = sum_scalar
                 && let Ok(n) = coerce_num(s)
             {
@@ -2086,6 +2195,45 @@ mod tests {
     }
 
     #[test]
+    fn sumif_row_numeric_criteria_distinguish_numeric_date_and_other_text() {
+        let wb = TestWorkbook::new();
+        let ctx = interp(&wb);
+        let range = lit(LiteralValue::Array(vec![vec![
+            LiteralValue::Text("label".into()),
+            LiteralValue::Text(String::new()),
+            LiteralValue::Text(" 3645900% ".into()),
+            LiteralValue::Text("10/26/1999".into()),
+            LiteralValue::Text("36459.00000000001".into()),
+            LiteralValue::Text("1e400".into()),
+        ]]));
+        let target = lit(LiteralValue::Array(vec![
+            (0..6).map(|i| LiteralValue::Int(1 << i)).collect(),
+        ]));
+        // Only equality reads the date text as a serial. Both predicates
+        // compare numeric text at Excel's 15 significant digits.
+        for (criterion, expected) in [("=36459", 4 + 8 + 16), ("<>36459", 1 + 2 + 8 + 32)] {
+            let crit = lit(LiteralValue::Text(criterion.into()));
+            let args = [
+                ArgumentHandle::new(&range, &ctx),
+                ArgumentHandle::new(&crit, &ctx),
+                ArgumentHandle::new(&target, &ctx),
+            ];
+            assert_eq!(
+                eval_if_family(
+                    &args,
+                    &ctx.function_context(None),
+                    AggregationType::Sum,
+                    false
+                )
+                .unwrap()
+                .into_literal(),
+                LiteralValue::Number(expected as f64),
+                "{criterion}"
+            );
+        }
+    }
+
+    #[test]
     fn sumif_mismatched_ranges_now_pad_with_empty() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumIfFn));
         let ctx = interp(&wb);
@@ -2302,6 +2450,86 @@ mod tests {
     }
 
     #[test]
+    fn sumifs_and_countif_numeric_rows_skip_single_cell_masks() {
+        use crate::engine::eval::criteria_mask_test_hooks::take_mask_work;
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: false,
+                family_execution: false,
+                ..EvalConfig::default()
+            },
+        );
+        let mut ingest = engine.begin_bulk_ingest_arrow();
+        ingest.add_sheet("S", 8, 64);
+        ingest
+            .append_row(
+                "S",
+                &[
+                    LiteralValue::Number(5.0),
+                    LiteralValue::Text("005".into()),
+                    LiteralValue::Text("500%".into()),
+                    LiteralValue::Text("label".into()),
+                    LiteralValue::Empty,
+                    LiteralValue::Boolean(true),
+                    LiteralValue::Error(ExcelError::new_na()),
+                    LiteralValue::Number(7.0),
+                ],
+            )
+            .unwrap();
+        ingest
+            .append_row("S", &[1, 0, 3, 4, 5, 6, 7, 8].map(LiteralValue::Int))
+            .unwrap();
+        ingest.finish().unwrap();
+        let cases = [
+            ("=COUNTIF(A1:H1,5)", 3.0),
+            (r#"=COUNTIF(A1:H1,"<>5")"#, 5.0),
+            (r#"=COUNTIFS(A1:H1,5,A2:H2,">0")"#, 2.0),
+            (r#"=COUNTIFS(A1:H1,">4",A1:H1,"<7")"#, 1.0),
+            (r#"=SUMIFS(A2:H2,A1:H1,5,A2:H2,">0")"#, 4.0),
+            (r#"=SUMIFS(A1:H1,A2:H2,"<>7",A1:H1,"<>5")"#, 7.0),
+        ];
+        for (i, (formula, _)) in cases.iter().enumerate() {
+            engine
+                .set_cell_formula("S", i as u32 + 3, 1, parse(formula).unwrap())
+                .unwrap();
+        }
+        take_mask_work();
+        engine.evaluate_all().unwrap();
+        for (i, (formula, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                engine.get_cell_value("S", i as u32 + 3, 1),
+                Some(LiteralValue::Number(*expected)),
+                "{formula}"
+            );
+        }
+        assert_eq!(take_mask_work(), (0, 0));
+
+        // A selected target error propagates after an edit to the other row.
+        engine
+            .set_cell_value("S", 2, 7, LiteralValue::Int(6))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", 8, 1),
+            Some(LiteralValue::Error(ExcelError::new_na()))
+        );
+
+        // The clipped row still includes the unstored blanks for <>5.
+        engine
+            .set_cell_formula("S", 9, 1, parse(r#"=COUNTIF(1:1,"<>5")"#).unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", 9, 1),
+            Some(LiteralValue::Number(16_384.0 - 3.0))
+        );
+    }
+
+    #[test]
     fn countifs_broadcasts_1x1_criteria_over_row() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(CountIfsFn));
         let ctx = interp(&wb);
@@ -2488,19 +2716,25 @@ mod tests {
         let fctx = ctx.function_context(None);
         let cells = vec![LiteralValue::Text("x".into()); 2_000];
         let criterion = format!("{}*", "é".repeat(50));
-        crate::builtins::utils::fold_test_hooks::reset();
+        crate::text_collation::fold_test_hooks::reset();
         assert_eq!(
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap(),
             LiteralValue::Number(0.0)
         );
-        let folds = crate::builtins::utils::fold_test_hooks::folds();
-        assert!(folds <= 100, "folded {folds} characters for 2,000 cells");
+        let folds = crate::text_collation::fold_test_hooks::folds();
+        assert!(
+            (50..=100).contains(&folds),
+            "folded {folds} characters for 2,000 cells"
+        );
         // Equality criteria fold their operand once too.
         for criterion in ["é".repeat(50), format!("<>{}", "é".repeat(50))] {
-            crate::builtins::utils::fold_test_hooks::reset();
+            crate::text_collation::fold_test_hooks::reset();
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap();
-            let folds = crate::builtins::utils::fold_test_hooks::folds();
-            assert!(folds <= 100, "{criterion}: folded {folds} characters");
+            let folds = crate::text_collation::fold_test_hooks::folds();
+            assert!(
+                (50..=100).contains(&folds),
+                "{criterion}: folded {folds} characters"
+            );
         }
     }
 
@@ -2598,26 +2832,8 @@ mod tests {
             LiteralValue::Text(t) => t.as_str(),
             _ => return false,
         };
-        // `simple_case_key`: ASCII uppercase, else lowercase and fold.
-        let key = |text: &str| -> String {
-            if text.is_ascii() {
-                return text.to_ascii_uppercase();
-            }
-            text.to_lowercase()
-                .chars()
-                .map(|ch| {
-                    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
-                    if ch.is_ascii() {
-                        return ch.to_ascii_uppercase();
-                    }
-                    let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
-                    match class.try_case_fold_simple() {
-                        Ok(()) => class.ranges().first().map_or(ch, |range| range.start()),
-                        Err(_) => ch,
-                    }
-                })
-                .collect()
-        };
+        // Excel's narrow fold, and `?` is one UTF-16 code unit.
+        let key = crate::text_collation::narrow_key;
         let (pat, text) = if !case_insensitive {
             (pattern.to_string(), s.to_string())
         } else if pattern.is_ascii() && s.is_ascii() {
@@ -2642,8 +2858,8 @@ mod tests {
         if pat.is_ascii() && text.is_ascii() {
             wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
         } else {
-            let pat: Vec<char> = pat.chars().collect();
-            let text: Vec<char> = text.chars().collect();
+            let pat: Vec<u16> = pat.encode_utf16().collect();
+            let text: Vec<u16> = text.encode_utf16().collect();
             wildcard_match_units(&pat, &text, false)
         }
     }

@@ -122,3 +122,29 @@ fn packed_load_mappings_reuse_existing_vertices_within_first_load() {
     assert_eq!(graph.get_vertex_for_cell(&addr_existing), Some(vids1[1]));
     assert_eq!(graph.get_vertex_for_cell(&addr_new), Some(vids2[1]));
 }
+
+#[test]
+fn preallocated_ids_follow_input_order_and_duplicate_targets() {
+    let mut graph = DependencyGraph::new_with_config(EvalConfig::default());
+    let sheet = graph.sheet_id_mut("Sheet1");
+    graph.set_first_load_assume_new(true);
+    let targets = [(8, 3), (2, 1), (4, 2), (2, 1), (7, 3)];
+    let (created, ids) = graph.preallocate_load_targets(
+        sheet,
+        targets
+            .into_iter()
+            .map(|(row, col)| (row, col, None))
+            .collect(),
+    );
+    let ids = ids.unwrap();
+    assert_eq!(created, 4);
+    assert_eq!(ids[1], ids[3]);
+    assert!(ids[1] < ids[2] && ids[2] < ids[4] && ids[4] < ids[0]);
+    graph.set_first_load_assume_new(false);
+    for ((row, col), id) in targets.into_iter().zip(ids) {
+        assert_eq!(
+            graph.get_vertex_for_cell(&abs_cell_ref(sheet, row, col)),
+            Some(id)
+        );
+    }
+}

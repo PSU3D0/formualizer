@@ -144,6 +144,8 @@ fn guarded_pair_99_evaluates_to_values_under_runtime() {
     assert_eq!(t.circ_cells_stamped, 0);
     // A2 is ordered first and A3 reads it fresh: exactly one pass.
     assert_eq!(t.settle_passes_total, 1);
+    assert_eq!(t.members_evaluated, 2);
+    assert_eq!(t.member_evaluations, 2);
 }
 
 #[test]
@@ -1139,4 +1141,21 @@ fn evaluate_all_logged_handles_runtime_cycles_directly() {
     assert!(is_circ(&engine, "Sheet1", 1, 2));
     assert!(is_circ(&engine, "Sheet1", 2, 2));
     assert_eq!(res.cycle_errors, 1);
+}
+
+#[test]
+fn acyclic_sweep_propagates_through_forward_readers_in_one_settle() {
+    // All cells are in one static ring. Only the first reads a cell that
+    // has yet to run, but its correction must reach every subsequent reader.
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=A64+1");
+    for row in 2..64 {
+        set_formula(&mut engine, "Sheet1", row, 1, &format!("=A{}+1", row - 1));
+    }
+    set_formula(&mut engine, "Sheet1", 64, 1, "=IF(TRUE,1,A63)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 63, 1), 64.0);
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.phantom_sccs, 1);
+    assert_eq!(t.max_passes_single_scc, 2);
 }

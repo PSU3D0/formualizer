@@ -8,6 +8,7 @@ use super::store::AuthorityError;
 use crate::engine::scheduler::{Layer, LayerRun, Schedule, ScheduleUnit};
 use crate::engine::vertex::VertexId;
 use formualizer_common::ExcelError;
+use std::borrow::Cow;
 
 #[derive(Debug)]
 pub(crate) enum ScheduleError {
@@ -58,11 +59,6 @@ impl Entry {
             u64::from(self.cell.cycle.is_some()) | (u64::from(self.cell.chain) << 1),
             self.cell.layer,
         ]
-    }
-    /// Byte `pass` of the LSD key (pass 8k + b is byte b of key k).
-    #[inline]
-    fn digit(self, pass: usize) -> usize {
-        ((self.keys()[pass / 8] >> ((pass % 8) * 8)) & 255) as usize
     }
 }
 
@@ -191,29 +187,45 @@ fn radix_sort<C: FnMut(u64) -> Result<(), ExcelError>>(
                 differs[k] |= keys[k] ^ first[k];
             }
         }
-        for pass in 0..32 {
-            if (differs[pass / 8] >> ((pass % 8) * 8)) & 255 == 0 {
-                continue;
-            }
-            // Two bucket passes and two element passes, charged in batches.
-            work.charge(512 + 2 * n as u64)?;
-            let mut hist = [0usize; 256];
-            for entry in entries.iter() {
-                hist[entry.digit(pass)] += 1;
-            }
-            let mut start = 0;
-            for count in &mut hist {
-                let n = *count;
-                *count = start;
-                start += n;
-            }
-            for entry in entries.iter() {
-                let digit = entry.digit(pass);
-                temp[hist[digit]] = *entry;
-                hist[digit] += 1;
-            }
-            std::mem::swap(entries, &mut temp);
+        radix_passes::<0>(entries, &mut temp, differs[0], work)?;
+        radix_passes::<1>(entries, &mut temp, differs[1], work)?;
+        radix_passes::<2>(entries, &mut temp, differs[2], work)?;
+        radix_passes::<3>(entries, &mut temp, differs[3], work)?;
+    }
+    Ok(())
+}
+
+// Keep the key index constant for both loops. A runtime index would
+// compute the entire four-word key on each visit, even for the layer byte.
+fn radix_passes<const K: usize>(
+    entries: &mut Vec<Entry>,
+    temp: &mut Vec<Entry>,
+    differs: u64,
+    work: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
+) -> Result<(), ScheduleError> {
+    for shift in (0..64).step_by(8) {
+        if (differs >> shift) & 255 == 0 {
+            continue;
         }
+        // Two bucket passes and two element passes.
+        work.charge(512 + 2 * entries.len() as u64)?;
+        let digit = |e: &Entry| ((e.keys()[K] >> shift) & 255) as usize;
+        let mut hist = [0usize; 256];
+        for entry in entries.iter() {
+            hist[digit(entry)] += 1;
+        }
+        let mut start = 0;
+        for count in &mut hist {
+            let n = *count;
+            *count = start;
+            start += n;
+        }
+        for entry in entries.iter() {
+            let d = digit(entry);
+            temp[hist[d]] = *entry;
+            hist[d] += 1;
+        }
+        std::mem::swap(entries, temp);
     }
     Ok(())
 }
@@ -288,16 +300,25 @@ fn run_sorted<C: FnMut(u64) -> Result<(), ExcelError>>(
 /// and cancellation, including a zero-work entry checkpoint and a final flush.
 /// The borrowed `cells` and other still-live planner capacities must be included
 /// in `held_bytes`; `limit` is the simultaneous total budget, not an output cap.
-/// Translation must be read-only. No executor-visible output escapes on error.
-pub(crate) fn schedule(
-    cells: &[OrderedCell],
+/// Owned cells are charged here and released before sorting. Translation must
+/// be read-only. No executor-visible output escapes on error.
+pub(crate) fn schedule<'a>(
+    cells: impl Into<Cow<'a, [OrderedCell]>>,
     held_bytes: u64,
     limit: Option<u64>,
     mut translate: impl FnMut(&OrderedCell) -> Result<VertexId, ExcelError>,
     checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<ExecutablePlan, ScheduleError> {
     let mut work = PlanControl::new(checkpoint)?;
+    let cells = cells.into();
     let n = cells.len();
+    let translating = match &cells {
+        Cow::Borrowed(_) => 0, // already included in held_bytes
+        Cow::Owned(v) => sum(
+            held_bytes,
+            sum(bytes::<OrderedCell>(v.capacity())?, bytes::<Entry>(n)?)?,
+        )?,
+    };
     let sorting = sum(
         held_bytes,
         sum(
@@ -310,15 +331,16 @@ pub(crate) fn schedule(
             },
         )?,
     )?;
-    admit(limit, sorting)?;
+    admit(limit, translating.max(sorting))?;
     let mut entries: Vec<Entry> = reserve(n)?;
-    for cell in cells {
+    for cell in cells.iter() {
         work.tick()?;
         entries.push(Entry {
             cell: *cell,
             vertex: translate(cell)?,
         });
     }
+    drop(cells);
     // A planner emits a family slice's cells at one layer as one run of
     // consecutive rows: sort those runs, not the cells, when that pays.
     match run_sorted(&entries, &mut work)? {
@@ -430,6 +452,6 @@ pub(crate) fn schedule(
         schedule,
         entries,
         work: work.total(),
-        peak_heap_bytes: sorting.max(simultaneous),
+        peak_heap_bytes: translating.max(sorting).max(simultaneous),
     })
 }

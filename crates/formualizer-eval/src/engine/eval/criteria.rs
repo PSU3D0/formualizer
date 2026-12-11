@@ -12,13 +12,12 @@
 //!   numeric text, which `=`/`<>` a number compare by value, declines, and
 //!   so does `=` a number over a column with date text, which it matches by
 //!   serial);
-//! - `=`/`<>` a non-empty text: Arrow `ilike`/`nilike` of the row's
+//! - `=`/`<>` a non-empty text: literal case-insensitive comparison of the row's
 //!   lowered-text lane against the lowered operand; a non-text row is null
 //!   for `=` and true for `<>`.
 //!
 //! The index groups each column's rows by distinct lane value, and a member
-//! evaluates its predicate once per distinct value with the same Arrow
-//! kernel, so every row gets the mask's own verdict. It then walks the
+//! evaluates its predicate once per distinct value, so every row gets the mask's own verdict. It then walks the
 //! matching rows of its most selective criterion in row order, checks the
 //! others by class, and reduces as the builtin does: a count, or per driver
 //! row chunk sequential addition into the same running accumulator,
@@ -36,13 +35,12 @@
 //! evaluation fails, and `COUNTIF` whose criterion matches an empty cell
 //! (it counts logical cells past the data).
 
-use super::exact::{LaneSlice, add_f64};
 use super::*;
 use crate::args::CriteriaPredicate as P;
 use crate::engine::arena::{AstNodeData, CompactRefType, DataStore};
 use crate::engine::range_view::RangeView;
 use crate::function::FamilyKernel;
-use arrow_array::{Array as _, BooleanArray, StringArray};
+use arrow_array::Array as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Agg {
@@ -201,6 +199,20 @@ struct Classes<K> {
     values: Vec<K>,
     rows: Vec<Vec<u32>>,
     null_rows: Vec<u32>,
+    /// Folded comparison keys of `values`, built once for the column rather
+    /// than once per criterion (text columns only).
+    keys: std::sync::OnceLock<Vec<String>>,
+}
+
+impl Classes<String> {
+    fn folded_keys(&self) -> &[String] {
+        self.keys.get_or_init(|| {
+            self.values
+                .iter()
+                .map(|value| crate::text_collation::wide_key(value))
+                .collect()
+        })
+    }
 }
 
 impl<K> Classes<K> {
@@ -323,6 +335,7 @@ type ComboEntry = (Vec<bool>, Option<std::sync::Arc<Combos>>);
 struct Combos {
     classes: Vec<smallvec::SmallVec<[u32; 4]>>,
     rows: Vec<Vec<u32>>,
+    results: Vec<std::sync::OnceLock<Option<LiteralValue>>>,
 }
 
 /// More distinct class tuples than this: members walk their driver's rows.
@@ -460,6 +473,7 @@ where
         let mut combos = Combos {
             classes: Vec::new(),
             rows: Vec::new(),
+            results: Vec::new(),
         };
         let mut fits = true;
         for row in 0..index.rows {
@@ -473,6 +487,7 @@ where
                     }
                     combos.classes.push(tuple.clone());
                     combos.rows.push(Vec::new());
+                    combos.results.push(Default::default());
                     let id = (combos.classes.len() - 1) as u32;
                     by_tuple.insert(tuple, id);
                     id
@@ -513,6 +528,16 @@ where
                         }
                         Some(_) => return None,
                     }
+                }
+                // Numeric nulls include errors. The scalar evaluator checks
+                // whether each error's row actually matches the criteria.
+                if valid.contains(&false)
+                    && v.try_for_each_error_piece(4096, &mut |lane| {
+                        Ok(lane.null_count() < lane.len())
+                    })
+                    .ok()?
+                {
+                    return None;
                 }
                 Some((values, valid))
             })
@@ -593,7 +618,7 @@ where
                         column.texts(self, ds, sheet, rows)?,
                         matches!(pred, P::Ne(_)),
                         t,
-                    )?
+                    )
                 }
                 _ => return None,
             };
@@ -607,7 +632,7 @@ where
         } else {
             None
         };
-        let exact_rows = grouped.map(|combos| {
+        let exact_rows = if let Some(combos) = grouped {
             let admitted = |classes: &[u32]| {
                 classes
                     .iter()
@@ -623,18 +648,30 @@ where
             let hits: smallvec::SmallVec<[usize; 4]> = (0..combos.classes.len())
                 .filter(|&k| admitted(&combos.classes[k]))
                 .collect();
-            match hits.as_slice() {
-                [only] => combos.rows[*only].clone(),
-                _ => {
-                    let mut rows: Vec<u32> = hits
-                        .iter()
-                        .flat_map(|&k| combos.rows[k].iter().copied())
-                        .collect();
-                    rows.sort_unstable();
-                    rows
-                }
+            if let [only] = hits.as_slice() {
+                // A run has one aggregate and one immutable target. Predicates
+                // admitting the same class tuple select exactly the same rows.
+                return combos.results[*only]
+                    .get_or_init(|| {
+                        self.reduce_criteria_rows(
+                            plan,
+                            index,
+                            ds,
+                            sheet,
+                            combos.rows[*only].iter().copied(),
+                        )
+                    })
+                    .clone();
             }
-        });
+            let mut rows: Vec<u32> = hits
+                .iter()
+                .flat_map(|&k| combos.rows[k].iter().copied())
+                .collect();
+            rows.sort_unstable();
+            Some(rows)
+        } else {
+            None
+        };
         // The most selective criterion drives (fewest matching rows).
         let matching = |j: usize| -> usize {
             let (per_class, null_match, is_text) = &verdicts[j];
@@ -727,60 +764,40 @@ where
                         }
                     })
         };
-        match plan.agg {
-            Agg::Count => {
-                let count = rows.iter().filter(|&&r| passes(r)).count();
-                Some(LiteralValue::Number(count as f64))
-            }
-            Agg::Sum | Agg::Average => {
-                let (values, valid) = self.target_lane(index, ds, sheet)?;
-                let mut total_sum = 0.0f64;
-                let mut total_count = 0i64;
-                let mut it = rows.iter().copied().filter(|&r| passes(r)).peekable();
-                let mut buf: Vec<f64> = Vec::new();
-                let mut bits: Vec<u8> = Vec::new();
-                for &(start, len) in &index.chunks {
-                    buf.clear();
-                    bits.clear();
-                    let end = (start + len) as u32;
-                    let mut nulls = 0usize;
-                    while let Some(&r) = it.peek() {
-                        if r >= end {
-                            break;
-                        }
-                        it.next();
-                        let k = buf.len();
-                        if k.is_multiple_of(8) {
-                            bits.push(0);
-                        }
-                        if valid[r as usize] {
-                            bits[k / 8] |= 1 << (k % 8);
-                            buf.push(values[r as usize]);
-                        } else {
-                            nulls += 1;
-                            buf.push(0.0);
-                        }
-                    }
-                    if buf.is_empty() {
-                        // `filter` of a chunk with no match: an empty
-                        // array, whose sum is `None`.
-                        continue;
-                    }
-                    let slice = LaneSlice {
-                        values: &buf,
-                        validity: (nulls > 0).then_some((&bits[..], 0)),
-                    };
-                    add_f64(&mut total_sum, slice);
-                    total_count += (buf.len() - nulls) as i64;
-                }
-                debug_assert!(it.next().is_none(), "matched rows past the last chunk");
-                Some(match plan.agg {
-                    Agg::Sum => crate::builtins::utils::aggregate_result(total_sum),
-                    _ if total_count == 0 => LiteralValue::Error(ExcelError::new_div()),
-                    _ => crate::builtins::utils::aggregate_result(total_sum / total_count as f64),
-                })
-            }
+        self.reduce_criteria_rows(
+            plan,
+            index,
+            ds,
+            sheet,
+            rows.into_iter().filter(|&r| passes(r)),
+        )
+    }
+
+    fn reduce_criteria_rows(
+        &self,
+        plan: &CriteriaPlan,
+        index: &CriteriaIndex,
+        ds: &DataStore,
+        sheet: &str,
+        rows: impl Iterator<Item = u32>,
+    ) -> Option<LiteralValue> {
+        if plan.agg == Agg::Count {
+            return Some(LiteralValue::Number(rows.count() as f64));
         }
+        let (values, valid) = self.target_lane(index, ds, sheet)?;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        // The target lane stores +0 for each invalid number. This is the
+        // scalar builtin's sequential addition order across chunk boundaries.
+        for row in rows {
+            sum += values[row as usize];
+            count += usize::from(valid[row as usize]);
+        }
+        Some(match plan.agg {
+            Agg::Sum => crate::builtins::utils::aggregate_result(sum),
+            _ if count == 0 => LiteralValue::Error(ExcelError::new_div()),
+            _ => crate::builtins::utils::aggregate_result(sum / count as f64),
+        })
     }
 }
 
@@ -793,6 +810,7 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
         values: Vec::new(),
         rows: Vec::new(),
         null_rows: Vec::new(),
+        keys: Default::default(),
     };
     let mut by_bits: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
     let mut next = 0usize;
@@ -819,15 +837,15 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
     (next == rows).then_some(out)
 }
 
-/// Distinct lowered texts of a single-column view as the text mask reads
-/// them (`slice_lowered_text` per row chunk), or `None` if the chunks do
-/// not tile the rows.
+/// Distinct original texts as the equality mask reads them. Numeric
+/// coercion and the wide key both require the source spelling.
 fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
     let mut out = Classes {
         of_row: Vec::with_capacity(rows),
         values: Vec::new(),
         rows: Vec::new(),
         null_rows: Vec::new(),
+        keys: Default::default(),
     };
     let mut by_text: rustc_hash::FxHashMap<String, u32> = rustc_hash::FxHashMap::default();
     let mut next = 0usize;
@@ -836,7 +854,7 @@ fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
         if chunk.row_start != next {
             return None;
         }
-        let slices = view.slice_lowered_text(chunk.row_start, chunk.row_len);
+        let slices = view.slice_text(chunk.row_start, chunk.row_len, false);
         if slices.is_empty() {
             return None;
         }
@@ -884,32 +902,20 @@ fn number_verdicts(classes: &Classes<f64>, pred: &P, n: f64) -> Option<(Vec<bool
     Some((bools, matches!(pred, P::Ne(_)), false))
 }
 
-/// A text `=`/`<>` verdict per lowered-text class with Arrow's
-/// `ilike`/`nilike` (the text mask's kernels); a non-text row is null for
-/// `=` (no match) and true for `<>`.
-fn text_verdicts(
-    classes: &Classes<String>,
-    ne: bool,
-    text: &str,
-) -> Option<(Vec<bool>, bool, bool)> {
-    use arrow_string::like::{ilike, nilike};
-    let values = StringArray::from(classes.values.clone());
-    // Escaped as the mask escapes it, so `_` and `%` stay literal.
-    let pattern = StringArray::new_scalar(like_pattern(&text.to_lowercase(), false));
-    let mask = if ne {
-        nilike(&values, &pattern)
-    } else {
-        ilike(&values, &pattern)
-    }
-    .ok()?;
-    Some((mask_bools(&mask), ne, true))
-}
-
-/// Non-null true per element.
-fn mask_bools(mask: &BooleanArray) -> Vec<bool> {
-    (0..mask.len())
-        .map(|i| mask.is_valid(i) && mask.value(i))
-        .collect()
+/// Compare each distinct text directly. Literal equality does not
+/// require a LIKE pattern or a compiled Unicode regular expression.
+fn text_verdicts(classes: &Classes<String>, ne: bool, text: &str) -> (Vec<bool>, bool, bool) {
+    // Each distinct value's key is built once per column, the criterion's once here.
+    let key = crate::text_collation::wide_key(text);
+    let verdicts = classes
+        .values
+        .iter()
+        .zip(classes.folded_keys())
+        .map(|(value, value_key)| {
+            crate::text_collation::equal_keyed(text, &key, value, value_key) != ne
+        })
+        .collect();
+    (verdicts, ne, true)
 }
 
 #[cfg(test)]
@@ -920,11 +926,11 @@ mod literal_text_tests {
     use formualizer_parse::parser::parse;
 
     /// `_` and `%` in an `=` text criterion are literal, as in Excel: the
-    /// kernel's `ilike` pattern is escaped as the mask's is, so `"a_c"` does
+    /// literal matcher compares punctuation directly, so `"a_c"` does
     /// not meet `abc` and `"50%"` does not meet `50x`.
     #[test]
     fn family_text_equality_keeps_like_punctuation_literal() {
-        let texts = ["abc", "a_c", "50%", "50x", "x", "y"];
+        let texts = ["abc", "a_c", "50%", "50x", "x", "Straße"];
         let rows = 40u32;
         for mode in [
             FormulaPlaneMode::Off,
@@ -941,7 +947,11 @@ mod literal_text_tests {
                 );
                 for row in 1..=rows {
                     let text = texts[(row as usize - 1) % texts.len()];
-                    let criterion = if row % 2 == 1 { "a_c" } else { "50%" };
+                    let criterion = match row % 3 {
+                        0 => "STRASSE",
+                        1 => "a_c",
+                        _ => "50%",
+                    };
                     engine
                         .set_cell_value("Sheet1", row, 1, LiteralValue::Text(text.into()))
                         .unwrap();
@@ -954,11 +964,11 @@ mod literal_text_tests {
                         .unwrap();
                 }
                 engine.evaluate_all().unwrap();
-                // Each criterion's own text is in 7 of the 40 rows.
+                // Punctuation matches 7 rows and STRASSE matches 6.
                 for row in 1..=rows {
                     assert_eq!(
                         engine.get_cell_value("Sheet1", row, 4),
-                        Some(LiteralValue::Number(7.0)),
+                        Some(LiteralValue::Number(if row % 3 == 0 { 6.0 } else { 7.0 })),
                         "mode={mode:?} family={family} row={row}"
                     );
                 }

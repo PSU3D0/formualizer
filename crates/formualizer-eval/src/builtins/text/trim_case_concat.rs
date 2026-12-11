@@ -205,6 +205,22 @@ fn single_case_mapping(original: char, mut mapping: impl Iterator<Item = char>) 
     }
 }
 
+/// Excel's UPPER leaves `ſ`, `µ` and the small roman numerals alone (their uppercase does not map back).
+fn excel_upper(ch: char) -> char {
+    if matches!(ch, 'ſ' | '\u{B5}' | '\u{2170}'..='\u{217F}') {
+        return ch;
+    }
+    single_case_mapping(ch, ch.to_uppercase())
+}
+
+/// Excel's LOWER maps `İ` to a plain `i`, where Unicode lowercase is two code points.
+fn excel_lower(ch: char) -> char {
+    if ch == 'İ' {
+        return 'i';
+    }
+    single_case_mapping(ch, ch.to_lowercase())
+}
+
 #[derive(Debug)]
 pub struct UpperFn;
 /// Converts text to uppercase.
@@ -264,10 +280,7 @@ impl Function for UpperFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?
-                .chars()
-                .map(|ch| single_case_mapping(ch, ch.to_uppercase()))
-                .collect(),
+            to_text(&args[0])?.chars().map(excel_upper).collect(),
         )))
     }
 }
@@ -330,10 +343,7 @@ impl Function for LowerFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?
-                .chars()
-                .map(|ch| single_case_mapping(ch, ch.to_lowercase()))
-                .collect(),
+            to_text(&args[0])?.chars().map(excel_lower).collect(),
         )))
     }
 }
@@ -754,6 +764,31 @@ mod tests {
             .unwrap();
         assert_eq!(out, LiteralValue::Text("a b".into()));
     }
+
+    #[test]
+    fn upper_and_lower_preserve_fullwidth_and_mathematical_digits() {
+        use formualizer_parse::parser::parse;
+
+        let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(UpperFn))
+            .with_function(std::sync::Arc::new(LowerFn))
+            .with_cell("Sheet1", 1, 1, LiteralValue::Text("a１𝟏B".into()));
+        let ctx = wb.interpreter();
+        for (formula, expected) in [
+            (r#"=LOWER("１𝟏")"#, "１𝟏"),
+            (r#"=UPPER("１𝟏")"#, "１𝟏"),
+            ("=UPPER(A1)", "A１𝟏B"),
+            ("=LOWER(A1)", "a１𝟏b"),
+        ] {
+            let result = ctx.evaluate_ast(&parse(formula).unwrap()).unwrap();
+            assert_eq!(
+                result.into_literal(),
+                LiteralValue::Text(expected.into()),
+                "{formula}"
+            );
+        }
+    }
+
     #[test]
     fn concat_variants() {
         let wb = TestWorkbook::new()

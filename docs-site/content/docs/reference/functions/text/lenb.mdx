@@ -6,7 +6,7 @@ description: "Returns a numeric value for the character count in a non-DBCS loca
 
 Returns a numeric value for the character count in a non-DBCS locale.
 
-In Formualizer's invariant locale, LENB delegates to LEN.
+In Formualizer's invariant locale, LENB counts UTF-16 code units.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -26,7 +26,7 @@ Number
 
 ## How it works
 
-Delegates to LEN. Sums one for each Unicode scalar character in Formualizer’s invariant locale. The result can differ from a byte count in a double-byte Excel locale.
+Counts UTF-16 code units in Formualizer’s invariant locale. A supplementary character counts as two units. The result can differ from a byte count in a double-byte Excel locale.
 
 ## Examples
 
@@ -74,7 +74,7 @@ Delegates to LEN. Sums one for each Unicode scalar character in Formualizer’s 
 ## FAQ
 
 ### Does LENB count UTF-8 bytes?
-No. In the invariant locale it matches LEN.
+No. In the invariant locale, a supplementary character counts as two UTF-16 code units.
 
 ## Implementation
 

@@ -1,0 +1,56 @@
+{
+ "steps": [
+  {
+   "set": [
+    {
+     "sheet": "Timeline",
+     "cell": "C2",
+     "value": 2
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "AA2",
+     "value": 1665195.7919664723
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AA97",
+     "value": 1856664.740803779
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AB2",
+     "value": 2344
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 156589191.1111628
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "C2",
+     "value": 1000
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "AA2",
+     "value": 1666967.7919664723
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B1",
+     "value": 156590963.1111628
+    }
+   ]
+  }
+ ]
+}

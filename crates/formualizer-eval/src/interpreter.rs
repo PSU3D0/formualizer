@@ -1,6 +1,11 @@
+mod filtered_rank;
+mod sumproduct;
+mod vector_predicate;
+pub(crate) use vector_predicate::VectorPredicate;
+
 use crate::{
     CellRef,
-    broadcast::{broadcast_shape, project_index},
+    broadcast::broadcast_shape,
     coercion,
     traits::{ArgumentHandle, DefaultFunctionContext, EvaluationContext},
 };
@@ -186,6 +191,13 @@ pub(crate) type InvariantValues =
 
 /// Internal fast path; recording contexts deliberately retain their read hooks.
 pub(crate) trait ArenaCellResolver {
+    fn cached_vector_mask(
+        &self,
+        view: &crate::engine::range_view::RangeView<'_>,
+        pred: VectorPredicate<'_>,
+        build: &mut dyn FnMut() -> Option<std::sync::Arc<arrow_array::BooleanArray>>,
+    ) -> Option<std::sync::Arc<arrow_array::BooleanArray>>;
+
     fn three_dimensional_areas(
         &self,
         reference: &ReferenceType,
@@ -295,9 +307,9 @@ impl ResolvedFunctions {
         epoch == crate::function_registry::semantic_epoch_lock_free()
             && provider.planning_semantic_revision() == Some(provider_revision)
             && store.resolution_revision() == arena_revision
-            && store
-                .function_names()
-                .all(|id| self.slots.contains_key(&id))
+            // Names only append within a revision. The table contains every
+            // name present at refresh, so equal counts exclude any new ones.
+            && store.function_names().len() == self.slots.len()
     }
 
     pub(crate) fn refresh_ast_functions<'n>(
@@ -429,6 +441,17 @@ impl ResolvedFunctions {
     ) -> Option<(&dyn crate::function::Function, ProviderReporting)> {
         let slot = *self.slots.get(&id)?;
         Some((self.functions.get(slot)?.as_deref()?, self.reporting[slot]))
+    }
+
+    pub(crate) fn pure_builtin_capabilities(
+        &self,
+        id: crate::engine::arena::StringId,
+    ) -> Option<crate::function::FnCaps> {
+        let slot = *self.slots.get(&id)?;
+        let caps = self.capabilities.get(slot).copied().flatten()?;
+        (self.reporting.get(slot) == Some(&ProviderReporting::SealedBuiltin)
+            && caps.contains(crate::function::FnCaps::PURE))
+        .then_some(caps)
     }
 }
 
@@ -2363,6 +2386,190 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// A comparison discards both operands' formats. Keep scalar point reads
+    /// on the recording context so dynamic formulas retain their dependencies.
+    fn arena_comparison_operand(
+        &self,
+        id: AstNodeId,
+        ds: &DataStore,
+        reg: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        use crate::traits::CalcValue;
+        match ds.get_node(id) {
+            Some(AstNodeData::Literal(v)) if self.parameter_bindings.is_none() => {
+                return Ok(CalcValue::Scalar(ds.retrieve_value(*v)));
+            }
+            Some(AstNodeData::Reference { ref_type, .. }) if self.local_env.is_empty() => {
+                if let CompactRefType::Cell {
+                    sheet,
+                    row,
+                    col,
+                    row_abs,
+                    col_abs,
+                } = ds.compact_ref(*ref_type)
+                    && *row > 0
+                    && *col > 0
+                    && let Some(sheet_id) = match sheet {
+                        None => self.current_cell.map(|cell| cell.sheet_id),
+                        Some(SheetKey::Id(id)) => Some(*id),
+                        _ => None,
+                    }
+                {
+                    let row = shift_axis_for_offset(*row, self.reference_row_delta, *row_abs)?;
+                    let col = shift_axis_for_offset(*col, self.reference_col_delta, *col_abs)?;
+                    if let Some(value) = self.context.resolve_bound_cell_literal(sheet_id, row, col)
+                    {
+                        return Ok(CalcValue::Scalar(value));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.evaluate_arena_ast_inner(id, ds, reg)
+    }
+
+    fn arena_comparison(
+        &self,
+        op: BinaryOperator,
+        left: AstNodeId,
+        right: AstNodeId,
+        ds: &DataStore,
+        reg: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        use crate::traits::CalcValue;
+        let left = self.arena_comparison_operand(left, ds, reg)?;
+        let right = self.arena_comparison_operand(right, ds, reg)?;
+        match (left, right) {
+            (CalcValue::Scalar(left), CalcValue::Scalar(right)) => {
+                self.compare(op, left, right).map(CalcValue::Scalar)
+            }
+            (left, right) => self.apply_binary_op_calc(op, left, right),
+        }
+    }
+
+    /// Avoid the argument preparation and repeated reference conversion for a
+    /// scalar exact MATCH against a worksheet range. Recording and parameterized
+    /// evaluations preserve their normal reference and literal resolution.
+    fn arena_exact_match(
+        &self,
+        args: &[AstNodeId],
+        ds: &DataStore,
+        reg: &SheetRegistry,
+    ) -> Option<Result<crate::traits::CalcValue<'a>, ExcelError>> {
+        use crate::traits::CalcValue;
+        let [needle, table, mode] = args else {
+            return None;
+        };
+        self.arena_cells?;
+        if self.parameter_bindings.is_some()
+            || !self.local_env.is_empty()
+            || !matches!(
+                self.arena_literal(ds, *mode)?,
+                LiteralValue::Int(0) | LiteralValue::Number(0.0) | LiteralValue::Boolean(false)
+            )
+        {
+            return None;
+        }
+        let direct_scalar = match ds.get_node(*needle)? {
+            AstNodeData::Literal(_) => true,
+            AstNodeData::Reference { ref_type, .. } => {
+                matches!(ds.compact_ref(*ref_type), CompactRefType::Cell { .. })
+            }
+            _ => false,
+        };
+        if !direct_scalar {
+            return None;
+        }
+        let needle = match self.evaluate_arena_ast_inner(*needle, ds, reg) {
+            Ok(CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _)) => v,
+            Ok(_) => return None,
+            Err(error) => return Some(Err(error)),
+        };
+        if matches!(needle, LiteralValue::Array(_)) {
+            return None;
+        }
+        if matches!(needle, LiteralValue::Error(_)) {
+            return Some(Ok(CalcValue::Scalar(needle)));
+        }
+        let view = match self.resolve_arena_argument_range(*table, ds)? {
+            Ok(view) => view
+                .with_cancel_token(self.context.cancellation_token())
+                .with_cell_budget(self.context.materialized_array_cells()),
+            Err(error) => return Some(Ok(CalcValue::Scalar(LiteralValue::Error(error)))),
+        };
+        let ctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
+        Some(
+            crate::builtins::lookup::exact_position_in_view(&view, &needle, &ctx)
+                .map(CalcValue::Scalar),
+        )
+    }
+
+    /// Scalar IF reads its condition and selected branch once. Construct the
+    /// full argument handles only for an array condition that needs them.
+    fn arena_if_value(
+        &self,
+        args: &[AstNodeId],
+        ds: &DataStore,
+        reg: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        use crate::builtins::logical::{
+            eval_array_if, report_if_selected_function_reference, select_if_value,
+        };
+        let condition = self.evaluate_arena_ast_inner(args[0], ds, reg)?;
+        let ctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
+        select_if_value(
+            condition,
+            args.len(),
+            |condition| {
+                let handles: smallvec::SmallVec<[ArgumentHandle; 3]> = args
+                    .iter()
+                    .map(|&id| ArgumentHandle::new_arena(id, self, ds, reg))
+                    .collect();
+                eval_array_if(&handles, &ctx, condition)
+            },
+            |index| {
+                let id = args[index];
+                if let Some(AstNodeData::Reference { ref_type, .. }) = ds.get_node(id)
+                    && matches!(ds.compact_ref(*ref_type), CompactRefType::NamedRange(_))
+                {
+                    let handle = ArgumentHandle::new_arena(id, self, ds, reg);
+                    report_if_selected_function_reference(&handle, &ctx);
+                }
+                self.evaluate_arena_ast_inner(id, ds, reg)
+            },
+        )
+    }
+
+    fn builtin_args<'s>(
+        &self,
+        ds: &'s DataStore,
+        id: AstNodeId,
+        name: &str,
+    ) -> Option<&'s [AstNodeId]> {
+        let AstNodeData::Function { name_id, .. } = ds.get_node(id)? else {
+            return None;
+        };
+        (ds.resolve_ast_string(*name_id) == name
+            && self.arena_function(*name_id, ds)?.is_sealed_builtin())
+        .then(|| ds.get_args(id))
+        .flatten()
+    }
+
+    fn arena_literal(&self, ds: &DataStore, id: AstNodeId) -> Option<LiteralValue> {
+        let AstNodeData::Literal(v) = ds.get_node(id)? else {
+            return None;
+        };
+        Some(ds.retrieve_value(*v))
+    }
+
     /// Resolve only a direct compact range, retaining local/recording fallbacks.
     /// The argument caller attaches its context's cancellation and cell budget.
     pub(crate) fn resolve_arena_argument_range(
@@ -2546,6 +2753,17 @@ impl<'a> Interpreter<'a> {
                             resolver.resolve_arena_cell(*sheet, cell.sheet_id, row, col)?;
                         return Ok(Self::annotated(value, format));
                     }
+                    let bound_sheet = match sheet {
+                        Some(SheetKey::Id(id)) => Some(*id),
+                        None => self.current_cell.map(|cell| cell.sheet_id),
+                        Some(SheetKey::Name(_)) => None,
+                    };
+                    if let Some((value, format)) = bound_sheet.and_then(|id| {
+                        self.context
+                            .resolve_bound_cell_reference_value(id, row, col)
+                    }) {
+                        return Ok(Self::annotated(value, format));
+                    }
                     let sheet_name = match sheet {
                         Some(SheetKey::Id(id)) => Some(sheet_registry.name(*id)),
                         Some(SheetKey::Name(name_id)) => {
@@ -2636,6 +2854,16 @@ impl<'a> Interpreter<'a> {
                     };
                 }
 
+                if is_comparison(op) {
+                    return self.arena_comparison(
+                        op,
+                        *left_id,
+                        *right_id,
+                        data_store,
+                        sheet_registry,
+                    );
+                }
+
                 let left_calc =
                     self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
                 let right_calc =
@@ -2702,6 +2930,149 @@ impl<'a> Interpreter<'a> {
                 }
 
                 if let Some(fun) = function {
+                    if name == "IF"
+                        && (2..=3).contains(&args.len())
+                        && self.diagnostics.is_none()
+                        && fun.is_sealed_builtin()
+                    {
+                        return self.diagnostic_dispatch(
+                            name,
+                            &*fun,
+                            fun.reports_known_limitations(),
+                            || self.arena_if_value(args, data_store, sheet_registry),
+                            crate::operation_diagnostics::is_unimplemented,
+                        );
+                    }
+                    if matches!(name, "IFERROR" | "IFNA")
+                        && args.len() == 2
+                        && self.diagnostics.is_none()
+                        && fun.is_sealed_builtin()
+                    {
+                        return self.diagnostic_dispatch(
+                            name,
+                            &*fun,
+                            fun.reports_known_limitations(),
+                            || {
+                                use crate::builtins::logical_ext::{ErrorGuard, error_guard};
+                                let ctx = DefaultFunctionContext::new_with_sheet(
+                                    self.context,
+                                    self.current_cell,
+                                    self.current_sheet,
+                                );
+                                let guard = if name == "IFNA" {
+                                    ErrorGuard::NaOnly
+                                } else {
+                                    ErrorGuard::AnyError
+                                };
+                                error_guard(
+                                    self.evaluate_arena_ast_inner(
+                                        args[0],
+                                        data_store,
+                                        sheet_registry,
+                                    ),
+                                    &mut || {
+                                        self.evaluate_arena_ast_inner(
+                                            args[1],
+                                            data_store,
+                                            sheet_registry,
+                                        )
+                                    },
+                                    &ctx,
+                                    guard,
+                                )
+                            },
+                            crate::operation_diagnostics::is_unimplemented,
+                        );
+                    }
+                    // AND and OR consume every argument once in written order.
+                    // Stream those reads through the normal logical reducer so
+                    // scalar comparisons need neither a handle vector nor memos.
+                    if matches!(name, "AND" | "OR")
+                        && !args.is_empty()
+                        && self.diagnostics.is_none()
+                        && fun.is_sealed_builtin()
+                    {
+                        return self.diagnostic_dispatch(
+                            name,
+                            &*fun,
+                            fun.reports_known_limitations(),
+                            || {
+                                let inputs = args.iter().map(|&id| {
+                                    if let Some(AstNodeData::BinaryOp {
+                                        operator,
+                                        left_id,
+                                        right_id,
+                                    }) = data_store.get_node(id)
+                                        && is_comparison(*operator)
+                                    {
+                                        let value = self.arena_comparison(
+                                            *operator,
+                                            *left_id,
+                                            *right_id,
+                                            data_store,
+                                            sheet_registry,
+                                        )?;
+                                        if matches!(
+                                            &value,
+                                            crate::traits::CalcValue::Scalar(
+                                                LiteralValue::Boolean(_) | LiteralValue::Error(_)
+                                            )
+                                        ) {
+                                            return Ok(crate::traits::ResolvedArgument::Value(
+                                                value,
+                                            ));
+                                        }
+                                        return ArgumentHandle::new_arena(
+                                            id,
+                                            self,
+                                            data_store,
+                                            sheet_registry,
+                                        )
+                                        .resolve_calc_value(value);
+                                    }
+                                    ArgumentHandle::new_arena(id, self, data_store, sheet_registry)
+                                        .resolve_for_single_use()
+                                });
+                                let is_or = name == "OR";
+                                let mut value = !is_or;
+                                let error = crate::builtins::logical::scan_logical_values(
+                                    inputs,
+                                    if is_or { "OR" } else { "AND" },
+                                    |b, _| {
+                                        if b == is_or {
+                                            value = is_or;
+                                        }
+                                    },
+                                )?;
+                                Ok(crate::traits::CalcValue::Scalar(
+                                    error.unwrap_or(LiteralValue::Boolean(value)),
+                                ))
+                            },
+                            crate::operation_diagnostics::is_unimplemented,
+                        );
+                    }
+                    if name == "MATCH"
+                        && self.diagnostics.is_none()
+                        && fun.is_sealed_builtin()
+                        && let Some(result) =
+                            self.arena_exact_match(args, data_store, sheet_registry)
+                    {
+                        return result;
+                    }
+                    if name == "SUMPRODUCT"
+                        && fun.is_sealed_builtin()
+                        && let Some(value) =
+                            self.vector_sumproduct(args, data_store, sheet_registry)
+                    {
+                        return value.map(crate::traits::CalcValue::Scalar);
+                    }
+                    if matches!(name, "SMALL" | "LARGE")
+                        && fun.is_sealed_builtin()
+                        && let Some(value) =
+                            self.filtered_coordinate_rank(name, args, data_store, sheet_registry)
+                    {
+                        return Ok(crate::traits::CalcValue::Scalar(value));
+                    }
                     let handles: smallvec::SmallVec<[ArgumentHandle; 4]> = args
                         .iter()
                         .copied()
@@ -3585,27 +3956,25 @@ impl<'a> Interpreter<'a> {
         )
     }
 
-    fn map_array<F>(&self, arr: Vec<Vec<LiteralValue>>, f: F) -> Result<LiteralValue, ExcelError>
+    fn map_array<F>(
+        &self,
+        mut arr: Vec<Vec<LiteralValue>>,
+        f: F,
+    ) -> Result<LiteralValue, ExcelError>
     where
         F: Fn(LiteralValue) -> Result<LiteralValue, ExcelError> + Copy,
     {
         let mut text = self.array_text_meter();
-        let mut out = Vec::with_capacity(arr.len());
-        for row in arr {
-            let mut new_row = Vec::with_capacity(row.len());
+        for row in &mut arr {
             for cell in row {
-                let value = match f(cell) {
-                    Ok(v) => v,
-                    Err(e) => LiteralValue::Error(e),
-                };
-                if let Err(error) = text.charge(&value) {
+                let value = std::mem::replace(cell, LiteralValue::Empty);
+                *cell = f(value).unwrap_or_else(LiteralValue::Error);
+                if let Err(error) = text.charge(cell) {
                     return Ok(LiteralValue::Error(error));
                 }
-                new_row.push(value);
             }
-            out.push(new_row);
         }
-        Ok(LiteralValue::Array(out))
+        Ok(LiteralValue::Array(arr))
     }
 
     fn combine_arrays<F>(
@@ -3633,6 +4002,26 @@ impl<'a> Interpreter<'a> {
         }
 
         let mut text = self.array_text_meter();
+        // Equal shapes consume both inputs exactly once. Reuse the left
+        // rows for the result and move the right cells directly into the
+        // operation. Keep the existing Empty padding for ragged rows.
+        if l_shape == target && r_shape == target {
+            let mut out = l;
+            for (left_row, right_row) in out.iter_mut().zip(r) {
+                left_row.resize(target.1, LiteralValue::Empty);
+                let mut right_cells = right_row.into_iter();
+                for cell in left_row {
+                    let left = std::mem::replace(cell, LiteralValue::Empty);
+                    let right = right_cells.next().unwrap_or(LiteralValue::Empty);
+                    *cell = f(left, right).unwrap_or_else(LiteralValue::Error);
+                    if let Err(error) = text.charge(cell) {
+                        return Ok(LiteralValue::Error(error));
+                    }
+                }
+            }
+            return Ok(LiteralValue::Array(out));
+        }
+
         let mut out = Vec::with_capacity(target.0);
         for i in 0..target.0 {
             let mut row = Vec::with_capacity(target.1);
@@ -3678,70 +4067,24 @@ impl<'a> Interpreter<'a> {
         F: Fn(LiteralValue, LiteralValue) -> Result<LiteralValue, ExcelError> + Copy,
     {
         use LiteralValue::*;
+
+        // The array already owns every cell and has the output shape for a
+        // scalar broadcast. Reuse its rows, including their allocations.
+        fn rectangularize(mut rows: Vec<Vec<LiteralValue>>) -> Vec<Vec<LiteralValue>> {
+            let width = rows.first().map_or(1, |row| row.len().max(1));
+            if rows.is_empty() {
+                rows.push(Vec::new());
+            }
+            for row in &mut rows {
+                row.resize(width, LiteralValue::Empty);
+            }
+            rows
+        }
+
         match (left, right) {
             (Array(l), Array(r)) => self.combine_arrays(l, r, f),
-            (Array(arr), v) => {
-                let shape_l = (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0));
-                let shape_r = (1usize, 1usize);
-                let target = match broadcast_shape(&[shape_l, shape_r]) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(LiteralValue::Error(e)),
-                };
-                let mut text = self.array_text_meter();
-                let mut out = Vec::with_capacity(target.0);
-                for i in 0..target.0 {
-                    let mut row = Vec::with_capacity(target.1);
-                    for j in 0..target.1 {
-                        let (li, lj) = project_index((i, j), shape_l);
-                        let lv = arr
-                            .get(li)
-                            .and_then(|r| r.get(lj))
-                            .cloned()
-                            .unwrap_or(LiteralValue::Empty);
-                        let value = match f(lv, v.clone()) {
-                            Ok(vv) => vv,
-                            Err(e) => LiteralValue::Error(e),
-                        };
-                        if let Err(error) = text.charge(&value) {
-                            return Ok(LiteralValue::Error(error));
-                        }
-                        row.push(value);
-                    }
-                    out.push(row);
-                }
-                Ok(LiteralValue::Array(out))
-            }
-            (v, Array(arr)) => {
-                let shape_l = (1usize, 1usize);
-                let shape_r = (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0));
-                let target = match broadcast_shape(&[shape_l, shape_r]) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(LiteralValue::Error(e)),
-                };
-                let mut text = self.array_text_meter();
-                let mut out = Vec::with_capacity(target.0);
-                for i in 0..target.0 {
-                    let mut row = Vec::with_capacity(target.1);
-                    for j in 0..target.1 {
-                        let (ri, rj) = project_index((i, j), shape_r);
-                        let rv = arr
-                            .get(ri)
-                            .and_then(|r| r.get(rj))
-                            .cloned()
-                            .unwrap_or(LiteralValue::Empty);
-                        let value = match f(v.clone(), rv) {
-                            Ok(vv) => vv,
-                            Err(e) => LiteralValue::Error(e),
-                        };
-                        if let Err(error) = text.charge(&value) {
-                            return Ok(LiteralValue::Error(error));
-                        }
-                        row.push(value);
-                    }
-                    out.push(row);
-                }
-                Ok(LiteralValue::Array(out))
-            }
+            (Array(arr), v) => self.map_array(rectangularize(arr), |cell| f(cell, v.clone())),
+            (v, Array(arr)) => self.map_array(rectangularize(arr), |cell| f(v.clone(), cell)),
             (l, r) => f(l, r),
         }
     }
@@ -3775,22 +4118,24 @@ impl<'a> Interpreter<'a> {
             (Array(l), Array(r)) => self.combine_arrays(l, r, |a, b| self.compare(op, a, b)),
             (Array(arr), v) => self.broadcast_apply(Array(arr), v, |a, b| self.compare(op, a, b)),
             (v, Array(arr)) => self.broadcast_apply(v, Array(arr), |a, b| self.compare(op, a, b)),
-            (l, r) => {
-                let res = match (l, r) {
-                    // Same-rank fast paths. These agree with `cmp_ranked` below
-                    // and exist only to avoid the rank/`Empty` dance.
-                    (Number(a), Number(b)) => self.cmp_f64(a, b, op),
-                    (Int(a), Int(b)) => self.cmp_f64(a as f64, b as f64, op),
-                    (Int(a), Number(b)) => self.cmp_f64(a as f64, b, op),
-                    (Number(a), Int(b)) => self.cmp_f64(a, b as f64, op),
-                    (Boolean(a), Boolean(b)) => {
-                        self.cmp_f64(if a { 1.0 } else { 0.0 }, if b { 1.0 } else { 0.0 }, op)
-                    }
-                    (Text(a), Text(b)) => self.cmp_text(&a, &b, op),
-                    (a, b) => self.cmp_ranked(a, b, op),
-                };
-                Ok(LiteralValue::Boolean(res))
+            (l, r) => Ok(Boolean(self.compare_scalar(op, &l, &r))),
+        }
+    }
+
+    /// Compare non-error scalars, borrowing both operands for repeated comparisons.
+    fn compare_scalar(&self, op: BinaryOperator, l: &LiteralValue, r: &LiteralValue) -> bool {
+        use LiteralValue::*;
+        match (l, r) {
+            // Same-rank fast paths preserve the ranked comparison below.
+            (Number(a), Number(b)) => self.cmp_f64(*a, *b, op),
+            (Int(a), Int(b)) => self.cmp_f64(*a as f64, *b as f64, op),
+            (Int(a), Number(b)) => self.cmp_f64(*a as f64, *b, op),
+            (Number(a), Int(b)) => self.cmp_f64(*a, *b as f64, op),
+            (Boolean(a), Boolean(b)) => {
+                self.cmp_f64(if *a { 1.0 } else { 0.0 }, if *b { 1.0 } else { 0.0 }, op)
             }
+            (Text(a), Text(b)) => self.cmp_text(a, b, op),
+            (a, b) => self.cmp_ranked(a, b, op),
         }
     }
 
@@ -3809,37 +4154,41 @@ impl<'a> Interpreter<'a> {
     /// `"TRUE"=TRUE` is FALSE, and `"Z"<FALSE` is TRUE.
     ///
     /// Errors never reach here: `compare` short-circuits them above.
-    fn cmp_ranked(&self, l: LiteralValue, r: LiteralValue, op: BinaryOperator) -> bool {
+    fn cmp_ranked(&self, l: &LiteralValue, r: &LiteralValue, op: BinaryOperator) -> bool {
         use LiteralValue::*;
 
         // A never-written cell is polymorphic rather than ranked: it adopts the
         // other operand's type and behaves as that type's zero value, so
         // `Z1=0`, `Z1=""`, `Z1=FALSE` and `Z1<TRUE` are all TRUE.
+        let zero;
         let (l, r) = match (l, r) {
-            (Empty, Empty) => (Number(0.0), Number(0.0)),
-            (Empty, r) => (empty_as_zero_of(&r), r),
+            (Empty, Empty) => return self.cmp_f64(0.0, 0.0, op),
+            (Empty, r) => {
+                zero = empty_as_zero_of(r);
+                (&zero, r)
+            }
             (l, Empty) => {
-                let e = empty_as_zero_of(&l);
-                (l, e)
+                zero = empty_as_zero_of(l);
+                (l, &zero)
             }
             (l, r) => (l, r),
         };
 
-        let (lr, rr) = (excel_type_rank(&l), excel_type_rank(&r));
+        let (lr, rr) = (excel_type_rank(l), excel_type_rank(r));
         if lr != rr {
             return self.cmp_f64(lr as f64, rr as f64, op);
         }
 
         match (l, r) {
-            (Text(a), Text(b)) => self.cmp_text(&a, &b, op),
+            (Text(a), Text(b)) => self.cmp_text(a, b, op),
             (Boolean(a), Boolean(b)) => {
-                self.cmp_f64(if a { 1.0 } else { 0.0 }, if b { 1.0 } else { 0.0 }, op)
+                self.cmp_f64(if *a { 1.0 } else { 0.0 }, if *b { 1.0 } else { 0.0 }, op)
             }
             // Same rank, number class: Int/Number and the date/time/duration
             // serial-bearing variants. Text is never parsed here.
             (a, b) => {
-                let an = crate::coercion::to_number_strict(&a).ok();
-                let bn = crate::coercion::to_number_strict(&b).ok();
+                let an = crate::coercion::to_number_strict(a).ok();
+                let bn = crate::coercion::to_number_strict(b).ok();
                 if let (Some(a), Some(b)) = (an, bn) {
                     self.cmp_f64(a, b, op)
                 } else {
@@ -3847,8 +4196,8 @@ impl<'a> Interpreter<'a> {
                     // non-boolean variant) lands here; keep the legacy text
                     // fallback so those pairs behave as before.
                     self.cmp_text(
-                        &crate::coercion::to_text_invariant(&a),
-                        &crate::coercion::to_text_invariant(&b),
+                        &crate::coercion::to_text_invariant(a),
+                        &crate::coercion::to_text_invariant(b),
                         op,
                     )
                 }
@@ -3861,11 +4210,24 @@ impl<'a> Interpreter<'a> {
     }
     fn cmp_text(&self, a: &str, b: &str, op: BinaryOperator) -> bool {
         match op {
-            BinaryOperator::Equal => a.to_lowercase() == b.to_lowercase(),
-            BinaryOperator::NotEqual => a.to_lowercase() != b.to_lowercase(),
+            BinaryOperator::Equal => crate::text_collation::equal(a, b),
+            BinaryOperator::NotEqual => !crate::text_collation::equal(a, b),
             _ => self.cmp_f64(crate::text_collation::compare(a, b) as i32 as f64, 0.0, op),
         }
     }
+}
+
+#[inline]
+fn is_comparison(op: BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual
+    )
 }
 
 /// A numeric comparison operator on two numbers (shared by the walk and
@@ -4289,18 +4651,27 @@ mod format_algebra_tests {
         for qualified in [false, true] {
             for open_rows in [false, true] {
                 for open_cols in [false, true] {
-                    for absolute in [false, true] {
+                    // Cover reversed rows and columns independently; a copied
+                    // relative endpoint can also cross an absolute endpoint.
+                    for (sr, sc, er, ec, start_abs, end_abs) in [
+                        (1, 1, 3, 3, false, false),
+                        (1, 1, 3, 3, true, true),
+                        (3, 1, 1, 3, true, true),
+                        (1, 3, 3, 1, true, true),
+                        (3, 3, 1, 1, true, true),
+                        (2, 2, 3, 3, false, true),
+                    ] {
                         for delta in [-2, 0, 2] {
                             let reference = ReferenceType::Range {
                                 sheet: qualified.then(|| "Other".to_string()),
-                                start_row: (!open_rows).then_some(1),
-                                start_col: (!open_cols).then_some(1),
-                                end_row: (!open_rows).then_some(3),
-                                end_col: (!open_cols).then_some(3),
-                                start_row_abs: absolute,
-                                start_col_abs: absolute,
-                                end_row_abs: absolute,
-                                end_col_abs: absolute,
+                                start_row: (!open_rows).then_some(sr),
+                                start_col: (!open_cols).then_some(sc),
+                                end_row: (!open_rows).then_some(er),
+                                end_col: (!open_cols).then_some(ec),
+                                start_row_abs: start_abs,
+                                start_col_abs: start_abs,
+                                end_row_abs: end_abs,
+                                end_col_abs: end_abs,
                             };
                             let mut ast = template.clone();
                             ast.node_type = ASTNodeType::Reference {

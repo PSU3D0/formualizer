@@ -306,7 +306,7 @@ fn arc_sweep_counted_sparse_scaling_and_invalid_order() {
             })
             .collect();
         let topo = topology(&slices, &probes, None, None, None).unwrap();
-        assert_eq!(topo.total_work(), 8198 + 156 * n as u64);
+        assert_eq!(topo.total_work(), 8198 + 155 * n as u64);
         assert_eq!(topo.components.len(), n);
         println!(
             "ARC_TOPOLOGY_SPARSE n={n} work={} peak={}",
@@ -342,6 +342,70 @@ fn arc_sweep_counted_sparse_scaling_and_invalid_order() {
         sweep(&bad, &[], None, None).unwrap_err(),
         SweepError::InvalidInput
     );
+}
+
+#[test]
+fn arc_sweep_wide_queries_keep_exact_row_bounds_without_event_buffers() {
+    use crate::engine::authority::arc_sweep::sweep_controlled;
+
+    let slices: Vec<_> = (0..64)
+        .flat_map(|col| {
+            (0..6).map(move |row| Slice {
+                sheet: 0,
+                col,
+                r0: row * 4 + 2,
+                r1: row * 4 + 3,
+            })
+        })
+        .collect();
+    let probes: Vec<_> = (0..64)
+        .map(|reader| {
+            let (r0, r1) = [(0, 0), (0, 25), (3, 10), (4, 5), (22, 23), (25, 30)][reader % 6];
+            Probe {
+                reader,
+                sheet: 0,
+                image: Rect::new(r0, 0, r1, 63),
+            }
+        })
+        .collect();
+    let mut charged = 0;
+    let (result, measured) = measure(None, || {
+        sweep_controlled(&slices, &probes, None, Some(4_096), |delta| {
+            charged += delta;
+            Ok(())
+        })
+    });
+    let out = result.unwrap();
+    assert_eq!(measured.allocs, 6);
+    assert_eq!(out.peak_heap_bytes, measured.peak as u64);
+    assert_eq!(out.work.total(), charged);
+    assert_eq!(out.discoveries, 4_096);
+    let nonempty = probes
+        .iter()
+        .filter(|q| {
+            slices[0..6]
+                .iter()
+                .any(|s| s.r0 <= q.image.r1 && s.r1 >= q.image.r0)
+        })
+        .count()
+        * 64;
+    assert_eq!(out.hits.len(), nonempty);
+    assert_eq!(out.probes.len(), nonempty);
+    for (hit, &probe) in out.hits.iter().zip(&out.probes) {
+        assert!(hit.start < hit.end);
+        let col = &out.columns[hit.column];
+        let image = probes[probe].image;
+        let rows = &slices[col.start..col.end];
+        assert_eq!(hit.reader, probes[probe].reader);
+        assert_eq!(
+            hit.start,
+            col.start + rows.iter().filter(|s| s.r1 < image.r0).count()
+        );
+        assert_eq!(
+            hit.end,
+            col.start + rows.iter().filter(|s| s.r0 <= image.r1).count()
+        );
+    }
 }
 
 #[test]
@@ -389,7 +453,8 @@ fn arc_sweep_discovery_cap_precedes_quadratic_allocation_even_without_hits() {
         if n == 64 {
             let exact = n as u64 * n as u64;
             let out = topology(&slices, &probes, None, Some(0), Some(exact)).unwrap();
-            assert_eq!(out.sweep.hits.len() as u64, exact);
+            assert_eq!(out.sweep.discoveries, exact);
+            assert!(out.sweep.hits.is_empty());
             assert_eq!(out.sweep.work.pairs, 2 * exact);
             assert_eq!(out.emission.charged, 0);
             for budget in [0, exact - 1] {
@@ -499,7 +564,7 @@ fn arc_topology_all_stage_allocations_and_simultaneous_peaks() {
     });
     let (result, m) = measure(None, || topology(&slices, &probes, None, None, None));
     let out = result.unwrap();
-    assert_eq!(m.allocs, 23); // sweep 8, emission 4, CSR 3, Tarjan 8
+    assert_eq!(m.allocs, 22); // sweep 8, emission 4, CSR 2, Tarjan 8
     assert_eq!(m.peak as u64, out.peak_heap_bytes);
     assert_eq!(m.net as u64, out.heap_bytes());
     assert_eq!(out.components.len(), 1);
@@ -532,7 +597,7 @@ fn arc_topology_all_stage_allocations_and_simultaneous_peaks() {
         &probes,
         Some(out.peak_heap_bytes),
         Some(out.emission.charged),
-        Some(out.sweep.hits.len() as u64),
+        Some(out.sweep.discoveries),
     )
     .unwrap();
     let (result, failed) = measure(None, || topology(&slices, &probes, None, Some(0), None));
@@ -547,5 +612,219 @@ fn arc_topology_all_stage_allocations_and_simultaneous_peaks() {
         m.peak,
         m.net,
         out.total_work()
+    );
+}
+
+#[test]
+fn plan_topology_charges_probe_selection_and_grouping_before_the_sweep() {
+    use crate::engine::authority::arc_topology::plan_topology;
+    use formualizer_common::{ExcelError, ExcelErrorKind};
+
+    let slices: Vec<_> = (0..96)
+        .map(|col| Slice {
+            sheet: 0,
+            col,
+            r0: 0,
+            r1: 0,
+        })
+        .collect();
+    let mut probes: Vec<_> = (0..96)
+        .map(|reader| Probe {
+            reader,
+            sheet: 0,
+            image: Rect::new(0, 0, 0, 15),
+        })
+        .collect();
+    let check = |probes: &[Probe]| {
+        let mut charged = 0;
+        let out = plan_topology(&slices, probes, None, None, None, |delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(charged, out.total_work());
+    };
+    check(&probes);
+    // Both entry and the first full batch occur before reserving the index.
+    let large = probes.repeat(50);
+    for stop_at in [0, 4096] {
+        let (result, usage) = measure(None, || {
+            plan_topology(&slices, &large, None, None, None, |delta| {
+                if delta == stop_at {
+                    return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+                }
+                Ok(())
+            })
+        });
+        assert_eq!(
+            result.unwrap_err().runtime().unwrap().kind,
+            ExcelErrorKind::Cancelled
+        );
+        assert_eq!(usage.allocs, 0);
+    }
+
+    // Both fallbacks still scan the probes. Unique wide images also need grouping.
+    for p in &mut probes {
+        p.image = Rect::new(p.reader as u32, 0, p.reader as u32, 15);
+    }
+    check(&probes);
+    for p in &mut probes {
+        p.image = Rect::cell(0, 0);
+    }
+    check(&probes);
+}
+
+#[test]
+fn shared_wide_ranges_preserve_reachability_and_charge_their_auxiliaries() {
+    use crate::engine::authority::arc_topology::plan_topology;
+    let slices: Vec<_> = (0..96)
+        .map(|col| Slice {
+            sheet: 0,
+            col,
+            r0: 0,
+            r1: 0,
+        })
+        .collect();
+    let mut probes: Vec<_> = (0..96)
+        .flat_map(|reader| {
+            // Several precedents, one precedent at the grid edge, and none.
+            [
+                Rect::new(0, 0, 0, 15),
+                Rect::new(0, 95, 0, 110),
+                Rect::new(2, 0, 2, 15),
+            ]
+            .map(|image| Probe {
+                reader,
+                sheet: 0,
+                image,
+            })
+        })
+        .collect();
+    // Complete a cycle through the shared range.
+    probes.push(Probe {
+        reader: 0,
+        sheet: 0,
+        image: Rect::cell(0, 80),
+    });
+    let ordinary = topology(&slices, &probes, None, None, None).unwrap();
+    let plan = |scratch, arcs| plan_topology(&slices, &probes, scratch, arcs, None, |_| Ok(()));
+    let (result, usage) = measure(None, || plan(None, None));
+    let factored = result.unwrap();
+    assert_eq!(factored.heap_bytes(), usage.net as u64);
+    assert_eq!(factored.peak_heap_bytes, usage.peak as u64);
+    assert_eq!(
+        &factored.emission.selfdep[..slices.len()],
+        &ordinary.emission.selfdep
+    );
+    assert_eq!(
+        factored.emission.pairwise_equivalent_hits,
+        ordinary.emission.pairwise_equivalent_hits
+    );
+    assert_eq!(
+        factored.emission.charged,
+        (0..factored.graph.node_count())
+            .map(|node| factored.graph.successors(node).len() as u64)
+            .sum::<u64>()
+            + factored.emission.aux_nodes
+    );
+    for root in 0..slices.len() {
+        let reachable = |topo: &crate::engine::authority::arc_topology::Topology| {
+            let mut seen = vec![false; topo.graph.node_count()];
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if !seen[node] {
+                    seen[node] = true;
+                    stack.extend(topo.graph.successors(node));
+                }
+            }
+            seen.truncate(slices.len());
+            seen
+        };
+        assert_eq!(reachable(&factored), reachable(&ordinary));
+    }
+    for nth in 0..usage.allocs {
+        let (result, failed) = measure(Some(nth), || plan(None, None));
+        assert!(failed.failed && result.is_err(), "allocation {nth}");
+        assert_eq!(failed.net, 0);
+    }
+    assert!(plan(Some(factored.peak_heap_bytes - 1), None).is_err());
+    assert!(plan(None, Some(factored.emission.charged - 1)).is_err());
+    plan(
+        Some(factored.peak_heap_bytes),
+        Some(factored.emission.charged),
+    )
+    .unwrap();
+}
+
+#[test]
+fn production_topology_releases_consumed_buffers_without_changing_csr_or_scc_order() {
+    use crate::engine::authority::arc_topology::plan_topology;
+
+    let slices: Vec<_> = (0..96)
+        .map(|row| Slice {
+            sheet: 0,
+            col: 0,
+            r0: row,
+            r1: row,
+        })
+        .collect();
+    let probes: Vec<_> = (0..96)
+        .map(|reader| Probe {
+            reader,
+            sheet: 0,
+            image: Rect::new(0, 0, reader as u32, 0),
+        })
+        .collect();
+    let ordinary = topology(&slices, &probes, None, None, None).unwrap();
+    let (result, usage) = measure(None, || {
+        plan_topology(&slices, &probes, None, None, None, |_| Ok(()))
+    });
+    let compact = result.unwrap();
+    assert_eq!(compact.heap_bytes(), usage.net as u64);
+    assert_eq!(compact.peak_heap_bytes, usage.peak as u64);
+    assert_eq!(compact.sweep.heap_bytes(), 0);
+    assert_eq!(compact.emission.arcs.capacity(), 0);
+    assert_eq!(compact.emission.selfdep, ordinary.emission.selfdep);
+    assert_eq!(compact.sweep.discoveries, ordinary.sweep.discoveries);
+    assert_eq!(compact.emission.charged, ordinary.emission.charged);
+    assert_eq!(compact.graph.node_count(), ordinary.graph.node_count());
+    for node in 0..compact.graph.node_count() {
+        assert_eq!(
+            compact.graph.successors(node),
+            ordinary.graph.successors(node)
+        );
+    }
+    assert_eq!(
+        compact.components.component_of,
+        ordinary.components.component_of
+    );
+    assert_eq!(compact.components.len(), ordinary.components.len());
+    for component in 0..compact.components.len() {
+        assert_eq!(
+            compact.components.members(component),
+            ordinary.components.members(component)
+        );
+    }
+    assert!(compact.peak_heap_bytes < ordinary.peak_heap_bytes);
+    plan_topology(
+        &slices,
+        &probes,
+        Some(compact.peak_heap_bytes),
+        None,
+        None,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        plan_topology(
+            &slices,
+            &probes,
+            Some(compact.peak_heap_bytes - 1),
+            None,
+            None,
+            |_| Ok(())
+        )
+        .is_err()
     );
 }

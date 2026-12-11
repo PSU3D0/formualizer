@@ -797,3 +797,81 @@ fn issue_597_cse_sparse_sheet_over_cap_preservation_and_reader_cache() {
         assert!(wb.engine().formula_parse_diagnostics().is_empty());
     }
 }
+
+#[test]
+fn native_cse_selector_cache_orders_offset_without_publishing_cached_values() {
+    for (saved, expected_replans) in [(3, 0), (4, 1), (0, 1)] {
+        let rows = format!(
+            r#"
+            <row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>OFFSET(A1,D1,0)</f><v>99</v></c>
+            <c r="D1"><f t="array" ref="D1">3</f><v>{saved}</v></c></row>
+            <row r="2"><c r="A2"><f>SUM(A1,1)</f></c></row>
+            <row r="3"><c r="A3"><f>A2+1</f></c></row>
+            <row r="4"><c r="A4"><f>1+A3</f></c></row>"#
+        );
+        let mut config = WorkbookConfig::ephemeral();
+        config.eval.enable_virtual_dep_telemetry = true;
+        let mut workbook = load_config(package(&rows, false), 0, config);
+        assert_eq!(workbook.get_value("Probe", 1, 4), None);
+        workbook.evaluate_all().unwrap();
+        assert_eq!(workbook.get_value("Probe", 1, 4), Some(number(3.0)));
+        assert_eq!(workbook.get_value("Probe", 1, 2), Some(number(4.0)));
+        assert_eq!(
+            workbook
+                .engine()
+                .last_virtual_dep_telemetry()
+                .replan_iterations,
+            expected_replans,
+            "saved selector {saved}"
+        );
+    }
+}
+
+#[test]
+fn explicit_dynamic_anchor_preserves_formula_and_tracks_on_off() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>On</t></is></c><c r="B1"><f t="array" ref="B1">IF(A1="On",E2:E3,"")</f><v>99</v></c><c r="C1"><f t="array" ref="C1">E2:E3</f><v>99</v></c></row><row r="2"><c r="E2"><v>7</v></c></row><row r="3"><c r="E3"><v>9</v></c></row>"#;
+    for deferred in [false, true] {
+        let mut config = WorkbookConfig::ephemeral();
+        config.eval.defer_graph_building = deferred;
+        let reader = NativeXlsxAdapter::open_bytes(package(rows, false))
+            .unwrap()
+            .with_dynamic_array_anchors(&[("Probe", 1, 2)]);
+        let mut wb = Workbook::from_reader(reader, LoadStrategy::EagerAll, config).unwrap();
+        let original = wb.get_formula("Probe", 1, 2).unwrap();
+        assert_eq!(
+            original.trim_start_matches('='),
+            r#"IF(A1 = "On", E2:E3, "")"#
+        );
+        for on in [true, false, true] {
+            wb.set_value(
+                "Probe",
+                1,
+                1,
+                LiteralValue::Text(if on { "On" } else { "Off" }.into()),
+            )
+            .unwrap();
+            wb.evaluate_all().unwrap();
+            assert_eq!(wb.get_formula("Probe", 1, 2).as_ref(), Some(&original));
+            assert_eq!(wb.get_formula("Probe", 2, 2), None);
+            if on {
+                assert_eq!(wb.get_value("Probe", 1, 2), Some(number(7.0)));
+                assert_eq!(wb.get_value("Probe", 2, 2), Some(number(9.0)));
+            } else {
+                assert_eq!(
+                    wb.get_value("Probe", 1, 2),
+                    Some(LiteralValue::Text(String::new()))
+                );
+                assert!(matches!(
+                    wb.get_value("Probe", 2, 2),
+                    None | Some(LiteralValue::Empty)
+                ));
+            }
+            // The neighboring unlisted one-cell array keeps its fixed extent.
+            assert_eq!(wb.get_value("Probe", 1, 3), Some(number(7.0)));
+            assert!(matches!(
+                wb.get_value("Probe", 2, 3),
+                None | Some(LiteralValue::Empty)
+            ));
+        }
+    }
+}

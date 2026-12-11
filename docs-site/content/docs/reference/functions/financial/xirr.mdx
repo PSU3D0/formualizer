@@ -31,7 +31,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Error cases
 
- - Non-numeric entries in value/date arrays are ignored; callable inputs return `#CALC!`.
+ - Text entries in value/date arrays are ignored. An error in either array or range returns `#VALUE!`.
+ - Callable inputs return `#CALC!`.
  - Returns `#NUM!` for mismatched lengths, insufficient valid points, missing sign change, derivative failure, or non-convergence.
 
 ## Examples

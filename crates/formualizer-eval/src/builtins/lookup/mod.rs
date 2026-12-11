@@ -9,6 +9,7 @@ mod address;
 mod array_shape;
 mod choose;
 mod core;
+pub(crate) use core::exact_position_in_view;
 mod dynamic;
 mod legacy; // classic LOOKUP function (vector & array forms)
 pub(crate) mod lookup_utils; // shared helper utilities for lookup family

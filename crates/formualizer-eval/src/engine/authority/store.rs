@@ -27,7 +27,7 @@
 use super::avl::AvlMap;
 use super::canon::{self, CanonWork};
 use super::dir::{DirPlan, Directory};
-use super::geom::{Cell, Cover, Rect, SYMBOL_SHEET, sheet_slot};
+use super::geom::{Cell, Cover, Rect, SYMBOL_SHEET, TraversalCover, sheet_slot};
 pub use super::groups::Group;
 use super::groups::{
     GroupKey, GroupPlan, GroupTable, Members, l_hash, members_cap_after, members_heap,
@@ -1364,20 +1364,122 @@ impl Store {
         }
     }
 
+    /// Coalesce adjacent/overlapping seed rects on grid sheets into fewer
+    /// rectangles so multi-source closures over runs/ranges issue O(runs)
+    /// store queries instead of O(cells) queries.
+    fn coalesce_rects(merged: &mut Vec<(u16, Rect)>) {
+        // Pass 1: merge vertically adjacent/overlapping rects sharing (sheet, c0, c1).
+        merged.sort_unstable_by_key(|&(s, r)| (s, r.c0, r.c1, r.r0, r.r1));
+        let mut write = 0usize;
+        for read in 0..merged.len() {
+            let cur = merged[read];
+            if write > 0 {
+                let prev = &mut merged[write - 1];
+                if prev.0 == cur.0 && prev.1 == cur.1 {
+                    continue;
+                }
+                if prev.0 != SYMBOL_SHEET
+                    && prev.0 == cur.0
+                    && prev.1.c0 == cur.1.c0
+                    && prev.1.c1 == cur.1.c1
+                    && cur.1.r0 <= prev.1.r1.saturating_add(1)
+                {
+                    prev.1.r1 = prev.1.r1.max(cur.1.r1);
+                    continue;
+                }
+            }
+            merged[write] = cur;
+            write += 1;
+        }
+        merged.truncate(write);
+
+        // Pass 2: merge horizontally adjacent/overlapping rects sharing (sheet, r0, r1).
+        merged.sort_unstable_by_key(|&(s, r)| (s, r.r0, r.r1, r.c0, r.c1));
+        let mut write = 0usize;
+        for read in 0..merged.len() {
+            let cur = merged[read];
+            if write > 0 {
+                let prev = &mut merged[write - 1];
+                if prev.0 == cur.0 && prev.1 == cur.1 {
+                    continue;
+                }
+                if prev.0 != SYMBOL_SHEET
+                    && prev.0 == cur.0
+                    && prev.1.r0 == cur.1.r0
+                    && prev.1.r1 == cur.1.r1
+                    && cur.1.c0 <= prev.1.c1.saturating_add(1)
+                {
+                    prev.1.c1 = prev.1.c1.max(cur.1.c1);
+                    continue;
+                }
+            }
+            merged[write] = cur;
+            write += 1;
+        }
+        merged.truncate(write);
+    }
+
     /// Transitive dependents (positive length) of `seeds`, by the
     /// coverage-difference traversal (§5.2): each popped piece is queried
     /// once and only uncovered parts of its answer are pushed.
     pub fn dependents(&self, seeds: &[(u16, Rect)], filter: TagFilter) -> (Cover, u64) {
-        let mut cover = Cover::new();
+        let (cover, work) = self.dependents_with(seeds, filter, |_, _, _| {});
+        (cover.into_cover(), work)
+    }
+
+    /// The static relation and the additional runtime routes share one exact
+    /// cover. Coalescing each broad frontier lets an entire newly reached
+    /// run query both indexes once, even when separate readers produced it.
+    pub(crate) fn dependents_with(
+        &self,
+        seeds: &[(u16, Rect)],
+        filter: TagFilter,
+        mut additional: impl FnMut(u16, &Rect, &mut Vec<(u16, Rect)>),
+    ) -> (TraversalCover, u64) {
+        let mut cover = TraversalCover::default();
+        // A wide rectangle can be reported by thousands of distinct edges.
+        // Keep the covered row interval for recently seen column spans so a
+        // repeated hit need not visit every band when narrow references
+        // have already split the original wide rectangle.
+        let mut wide_spans: [Option<(u16, Rect)>; 64] = [None; 64];
+        let mut missing = Vec::new();
         let mut work = 0;
-        let mut frontier: Vec<(u16, Rect)> = seeds.to_vec();
+        let mut frontier = seeds.to_vec();
+        let mut next = Vec::new();
         let mut hits = Vec::new();
-        while let Some((s, q)) = frontier.pop() {
-            hits.clear();
-            work += self.direct_dependents(s, &q, filter, &mut hits);
-            for &(ds, d) in &hits {
-                cover.insert_rect_fresh(ds, &d, &mut frontier);
+        while !frontier.is_empty() {
+            if frontier.len() >= 8 {
+                Self::coalesce_rects(&mut frontier);
             }
+            for (s, q) in frontier.drain(..) {
+                hits.clear();
+                work += self.direct_dependents(s, &q, filter, &mut hits);
+                additional(s, &q, &mut hits);
+                for &(ds, d) in &hits {
+                    if d.width() >= 8 {
+                        use std::hash::BuildHasher;
+                        let hash = rustc_hash::FxBuildHasher.hash_one((ds, d.c0, d.c1));
+                        let slot = &mut wide_spans[hash as usize % 64];
+                        if let Some((sheet, previous)) = slot
+                            && *sheet == ds
+                            && previous.c0 == d.c0
+                            && previous.c1 == d.c1
+                            && previous.r0 <= d.r1.saturating_add(1)
+                            && d.r0 <= previous.r1.saturating_add(1)
+                        {
+                            if previous.r0 <= d.r0 && d.r1 <= previous.r1 {
+                                continue;
+                            }
+                            previous.r0 = previous.r0.min(d.r0);
+                            previous.r1 = previous.r1.max(d.r1);
+                        } else {
+                            *slot = Some((ds, d));
+                        }
+                    }
+                    cover.insert_rect_fresh(ds, &d, &mut next, &mut missing);
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next);
         }
         (cover, work)
     }

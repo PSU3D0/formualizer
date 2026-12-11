@@ -62,19 +62,20 @@ struct LiteralPlan {
 }
 
 impl LiteralPlan {
-    fn new(ds: &crate::engine::arena::DataStore, template: AstNodeId, anchor: (u32, u32)) -> Self {
-        let facts =
-            crate::engine::authority::template::template_facts(ds, template, anchor.0, anchor.1);
-        let nodes = crate::engine::authority::template::template_literal_nodes(ds, template);
+    fn new(ds: &crate::engine::arena::DataStore, template: AstNodeId) -> Self {
+        let mut template_literals = smallvec::SmallVec::new();
         let mut map = FxHashMap::default();
-        let mut distinct = nodes.len() == facts.literals.len();
-        for (i, &n) in nodes.iter().enumerate() {
-            if map.insert(n, LiteralSlotId(i as u16)).is_some() || i > u16::MAX as usize {
-                distinct = false;
+        let mut distinct = true;
+        crate::engine::authority::template::visit_literal_nodes(ds, template, |node, value| {
+            let index = template_literals.len();
+            template_literals.push(value);
+            if distinct {
+                distinct = u16::try_from(index)
+                    .is_ok_and(|i| map.insert(node, LiteralSlotId(i)).is_none());
             }
-        }
+        });
         Self {
-            template_literals: facts.literals,
+            template_literals,
             slots_by_node: distinct.then_some(map),
         }
     }
@@ -141,7 +142,7 @@ where
         layer: &Layer,
         units: &[LayerUnit],
         cancel_flag: Option<&AtomicBool>,
-        min_chunk: u32,
+        probed_min_chunk: Option<u32>,
     ) -> Result<Vec<(VertexId, LiteralValue)>, ExcelError> {
         use rayon::prelude::*;
         // Enough tasks to balance the pool (a run of expensive members, e.g.
@@ -154,10 +155,23 @@ where
             })
             .sum();
         let threads = rayon::current_num_threads().max(1);
+        // A cheap probe can precede expensive range reductions in the
+        // same layer. Only coarsen the phase without compressed ranges.
+        // Both splitting and regrouping use the same target so a medium
+        // layer does not wake the entire pool for a few cells per task.
+        const CHEAP_CELLS_PER_TASK: usize = 48;
+        let mut tasks = threads * 8;
+        if probed_min_chunk.is_some_and(|minimum| minimum > 1)
+            && let Some(&first) = units.first()
+            && !self.unit_reads_compressed_range(layer, first)
+        {
+            tasks = tasks.min(total.div_ceil(CHEAP_CELLS_PER_TASK).max(1));
+        }
+        let min_chunk = probed_min_chunk.unwrap_or(8);
         // At least `min_chunk` members per task: for cheap members a
         // one-member chunk loses the run (literal plan, lift, memo) for
         // nothing; expensive members pass 1.
-        let run_chunk = ((total / (threads * 8)) as u32).clamp(min_chunk.max(1), 256);
+        let run_chunk = ((total / tasks) as u32).clamp(min_chunk.max(1), 256);
         // A split run's chunks share one memo (see `memo.rs`).
         let mut memos: Vec<super::memo::SharedMemo> = Vec::new();
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
@@ -186,19 +200,46 @@ where
                 other => split.push((other, None)),
             }
         }
+        // The layer is immutable for this entire phase. Adjacent singleton
+        // formulas can share a worker callback scope and output buffer while
+        // retaining an independent interpreter and read log per formula.
+        let chunk_size = split.len().div_ceil(tasks).clamp(1, 16);
         let chunks: Result<Vec<_>, ExcelError> = split
-            .par_iter()
-            .map(|&(unit, memo)| {
+            .par_chunks(chunk_size)
+            .map(|units| {
                 let _callbacks = crate::external_callbacks::enter(self.resolver.callbacks.clone());
-                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(ExcelError::new(ExcelErrorKind::Cancelled).with_message(
-                        "Parallel evaluation cancelled during execution".to_string(),
-                    ));
+                let mut out = Vec::with_capacity(units.len());
+                let mut guards = super::guarded::GuardBatch::default();
+                for &(unit, memo) in units {
+                    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(ExcelError::new(ExcelErrorKind::Cancelled).with_message(
+                            "Parallel evaluation cancelled during execution".to_string(),
+                        ));
+                    }
+                    match unit {
+                        LayerUnit::Cell(i) => {
+                            let vertex = layer.vertices[i];
+                            let value = self
+                                .evaluate_vertex_immutable_in_batch(vertex, Some(&mut guards))
+                                .unwrap_or_else(LiteralValue::Error);
+                            out.push((vertex, value));
+                        }
+                        LayerUnit::Run(run) => {
+                            let members = unit_members(layer, LayerUnit::Run(run));
+                            let values =
+                                self.evaluate_run_immutable(run, members, memo.map(|k| &memos[k]));
+                            out.extend(members.iter().copied().zip(values));
+                        }
+                    }
                 }
-                Ok(self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k])))
+                Ok(out)
             })
             .collect();
-        Ok(chunks?.into_iter().flatten().collect())
+        let mut results = Vec::with_capacity(total);
+        for chunk in chunks? {
+            results.extend(chunk);
+        }
+        Ok(results)
     }
 
     /// Whether a unit reads a compressed range (the per-cell flush rule,
@@ -212,13 +253,22 @@ where
     }
 
     fn evaluate_members_per_cell(&self, members: &[VertexId]) -> Vec<LiteralValue> {
+        let mut guards = super::guarded::GuardBatch::default();
         members
             .iter()
             .map(|&v| {
-                self.evaluate_vertex_immutable(v)
+                self.evaluate_vertex_immutable_in_batch(v, Some(&mut guards))
                     .unwrap_or_else(LiteralValue::Error)
             })
             .collect()
+    }
+
+    // Fixed array declarations can give copies of a template different
+    // output shapes. Fit these members individually before publication.
+    fn per_cell_family_member(&self, vertex: VertexId) -> bool {
+        self.graph.is_dynamic(vertex)
+            || self.graph.fixed_single_arrays.contains(&vertex)
+            || self.graph.fixed_array_shapes.contains_key(&vertex)
     }
 
     /// Evaluate the members of a family run (tier 1): one template, one
@@ -235,7 +285,7 @@ where
         let Ok(store) = self.graph.authority_plan_store() else {
             return self.evaluate_members_per_cell(members);
         };
-        if members.iter().any(|&v| self.graph.is_dynamic(v)) {
+        if members.iter().any(|&v| self.per_cell_family_member(v)) {
             return self.evaluate_members_per_cell(members);
         }
         let (template, anchor) = store.owner_template(run.owner);
@@ -244,7 +294,18 @@ where
         if let Some(values) = self.try_run_kernel(run, members, ds, template, anchor) {
             return values;
         }
-        let literals = LiteralPlan::new(ds, template, anchor);
+        let literals = LiteralPlan::new(ds, template);
+        if let Some(values) = self.try_run_broadcast(
+            run,
+            members,
+            store,
+            template,
+            anchor,
+            &literals,
+            shared_memo,
+        ) {
+            return values;
+        }
         if let Some(values) =
             self.try_run_lift(run, members, store, ds, template, anchor, &literals)
         {
@@ -351,7 +412,8 @@ where
             };
             let row_delta = i64::from(row) - i64::from(anchor.0);
             let interpreter = Interpreter::new_with_cell(self, sheet_name, cell_ref)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
             let compute =
                 || self.run_invariant_values(&interpreter, &invariant_nodes, row_delta, col_delta);
             let invariant_values: Option<&crate::interpreter::InvariantValues> =
@@ -566,6 +628,122 @@ where
         out
     }
 
+    /// Evaluate a placement-independent root call once for the run, using the
+    /// root interpreter so rounding, blank finalization, and formats agree
+    /// with the normal walk. Each member still publishes its own result.
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_broadcast(
+        &self,
+        run: LayerRun,
+        members: &[VertexId],
+        store: &Store,
+        template: AstNodeId,
+        anchor: (u32, u32),
+        literals: &LiteralPlan,
+        shared: Option<&super::memo::SharedMemo>,
+    ) -> Option<Vec<LiteralValue>> {
+        // A probe that cannot publish its result falls back to the full walk.
+        // In a short run that extra lookup can cross the index admission
+        // threshold that its normal evaluations would stay below.
+        let run_len = shared.map_or(run.len, |memo| memo.run_len);
+        if !self.config.family_kernels
+            || run_len < 4
+            || self.active_cancel_flag.is_some()
+            || self.active_evaluation_deadline.is_some()
+            || self
+                .active_resource_ledger
+                .as_ref()
+                .is_some_and(|ledger| ledger.limits_time_or_work())
+        {
+            return None;
+        }
+        let ds = self.graph.data_store();
+        let check = || {
+            use crate::engine::named_range::NamedDefinition as D;
+            let names = |name: &str, as_arg: bool| {
+                self.graph
+                    .resolve_name_entry(name, run.sheet)
+                    .is_some_and(|entry| match &entry.definition {
+                        D::Cell(_) | D::Literal(_) => true,
+                        D::Range(_) => as_arg,
+                        D::Formula { .. } => false,
+                    })
+            };
+            super::lift::LiftProgram::broadcast_root(&self.resolved_functions, ds, template, &names)
+        };
+        if !shared.map_or_else(check, |memo| *memo.broadcast_eligible.get_or_init(check)) {
+            return None;
+        }
+        let mut slot_page = None;
+        for &vertex in members {
+            if self.graph.is_volatile(vertex) {
+                return None;
+            }
+            if !literals.template_literals.is_empty() {
+                let row = store.slots().get_cached(vertex.0, &mut slot_page)?;
+                if row != literals.template_literals.as_slice()
+                    && !crate::engine::graph::authority_host::literal_rows_equal(
+                        ds,
+                        row,
+                        &literals.template_literals,
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+        let cell = self.graph.get_cell_ref(*members.first()?)?;
+        let compute = || {
+            let probe = self
+                .operation_diagnostic_collector
+                .as_ref()
+                .map(|collector| collector.scope(crate::operation_diagnostics::Mode::Speculative));
+            #[cfg(test)]
+            self.broadcast_roots_for_test
+                .fetch_add(1, Ordering::Relaxed);
+            let value = Interpreter::new_with_cell(self, self.graph.sheet_name(run.sheet), cell)
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self)
+                .evaluate_arena_ast_root_with_offset(
+                    template,
+                    i64::from(run.row0) - i64::from(anchor.0),
+                    i64::from(run.col) - i64::from(anchor.1),
+                    ds,
+                    self.graph.sheet_reg(),
+                )
+                .ok()?;
+            if probe.as_ref().is_some_and(|probe| probe.encountered())
+                || value.as_scalar().is_none_or(|value| {
+                    matches!(
+                        value,
+                        LiteralValue::Array(_) | LiteralValue::Error(_) | LiteralValue::Pending
+                    )
+                })
+            {
+                return None;
+            }
+            let (value, format) = value.into_scalar_parts();
+            Some((
+                crate::engine::result_finalization::finalize_formula_result(value),
+                format,
+            ))
+        };
+        let local;
+        let (value, format) = if let Some(shared) = shared {
+            shared.broadcast_result.get_or_init(compute).as_ref()?
+        } else {
+            local = compute()?;
+            &local
+        };
+        for &vertex in members {
+            self.record_derived_format(vertex, *format);
+        }
+        #[cfg(test)]
+        self.family_members_for_test
+            .fetch_add(members.len() as u64, Ordering::Relaxed);
+        Some(vec![value.clone(); members.len()])
+    }
+
     /// P2-M3: the elementwise lift for the whole run, when the template is
     /// operators over cell references and literals and every member has
     /// the template's literals.
@@ -637,6 +815,7 @@ where
                     let row_delta = i64::from(run.row0 + i as u32) - i64::from(anchor.0);
                     Interpreter::new_with_cell(self, sheet_name, cell)
                         .with_resolved_functions(&self.resolved_functions)
+                        .with_arena_cells(self)
                         .evaluate_arena_ast_root_with_offset(
                             template, row_delta, col_delta, ds, reg,
                         )
@@ -696,13 +875,13 @@ where
         let store = self.graph.authority_plan_store().ok()?;
         if members
             .iter()
-            .any(|&v| self.graph.is_dynamic(v) || self.graph.is_volatile(v))
+            .any(|&v| self.per_cell_family_member(v) || self.graph.is_volatile(v))
         {
             return None;
         }
         let (template, anchor) = store.owner_template(run.owner);
         let ds = self.graph.data_store();
-        let literals = LiteralPlan::new(ds, template, anchor);
+        let literals = LiteralPlan::new(ds, template);
         let names =
             |name: &str, as_arg: bool| self.lift_name_is_run_constant(run.sheet, name, as_arg);
         let program = super::lift::LiftProgram::compile(
@@ -941,6 +1120,10 @@ impl<R> Engine<R>
 where
     R: EvaluationContext,
 {
+    pub(crate) fn broadcast_root_evaluations_for_test(&self) -> u64 {
+        self.broadcast_roots_for_test.load(Ordering::Relaxed)
+    }
+
     /// Family members walked with run-invariant calls bound so far.
     pub(crate) fn invariant_bound_members_for_test(&self) -> u64 {
         self.invariant_bound_members_for_test
@@ -1146,6 +1329,9 @@ where
             || values
                 .iter()
                 .any(|(_, v)| matches!(v, LiteralValue::Array(_)))
+            // A dynamic member's recorded reads must be bound to its own
+            // installed write. The scalar block write carries no such proof.
+            || (self.freshness_armed() && members.iter().any(|&v| self.graph.is_dynamic(v)))
             || !self.freshness_group_commit_ok()
             || (self.graph.has_spill_anchors()
                 && members.iter().any(|&v| self.graph.is_spill_anchor(v)))
@@ -1245,4 +1431,43 @@ impl<R: EvaluationContext> Engine<R> {
         }
         vec![LiteralValue::Error(error); len]
     }
+}
+
+#[test]
+fn cheap_parallel_chunks_keep_member_order_including_the_last_partial_chunk() {
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_parse::parser::parse;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: true,
+            max_threads: Some(4),
+            ..Default::default()
+        },
+    );
+    for row in 1..=97 {
+        engine
+            .set_cell_formula("Sheet1", row, 1, parse(format!("={row}+1")).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let vertices = (1..=97)
+        .rev()
+        .map(|row| {
+            let address = engine.graph.make_cell_ref("Sheet1", row, 1);
+            engine.graph.get_vertex_id_for_address(&address).unwrap()
+        })
+        .collect();
+    let layer = Layer::new(vertices);
+    let units: Vec<_> = layer_units(&layer).collect();
+    assert!(!engine.unit_reads_compressed_range(&layer, units[0]));
+    let pool = engine.thread_pool().unwrap();
+    let evaluate = |probe| {
+        pool.install(|| engine.evaluate_units_parallel(&layer, &units, None, probe))
+            .unwrap()
+    };
+    let grouped = evaluate(Some(8));
+    assert_eq!(grouped, evaluate(Some(1)));
+    assert!(grouped.iter().map(|(v, _)| v).eq(&layer.vertices));
 }

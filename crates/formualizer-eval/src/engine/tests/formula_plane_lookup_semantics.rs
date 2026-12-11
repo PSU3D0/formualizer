@@ -1005,6 +1005,8 @@ fn blank_zero_lookup_matrix_engine(
     let mut engine = engine_with_config(EvalConfig {
         formula_plane_mode: FormulaPlaneMode::Off,
         lookup_index_cache_max_bytes: cache_max_bytes,
+        // Keep the lift under test. Run memo hits would bypass the lookup index.
+        family_kernels: false,
         max_threads,
         ..EvalConfig::default()
     });
@@ -1814,7 +1816,8 @@ fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
         n(20.0),
         n(40.0),
         n(20.0),
-        Some(LiteralValue::Text("none".into())),
+        // Excel's narrow fold equates final and medial sigma.
+        n(2.0),
     ];
     let (uncached, report) = run(0);
     assert_eq!(report.builds, 0, "{report:?}");

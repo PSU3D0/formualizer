@@ -281,7 +281,12 @@ impl Function for IfErrorFn {
                 ExcelError::new_value(),
             )));
         }
-        error_guard(args, ctx, ErrorGuard::AnyError)
+        error_guard(
+            args[0].value(),
+            &mut || args[1].value(),
+            ctx,
+            ErrorGuard::AnyError,
+        )
     }
 }
 
@@ -371,7 +376,12 @@ impl Function for IfNaFn {
                 ExcelError::new_value(),
             )));
         }
-        error_guard(args, ctx, ErrorGuard::NaOnly)
+        error_guard(
+            args[0].value(),
+            &mut || args[1].value(),
+            ctx,
+            ErrorGuard::NaOnly,
+        )
     }
 }
 
@@ -400,7 +410,7 @@ impl Function for IfNaFn {
  */
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ErrorGuard {
+pub(crate) enum ErrorGuard {
     /// IFERROR: every error kind selects the fallback.
     AnyError,
     /// IFNA: only `#N/A` selects the fallback.
@@ -428,17 +438,18 @@ pub(super) fn is_live_fault(error: &ExcelError) -> bool {
         || matches!(error.extra(), ExcelErrorExtra::Resource { .. })
 }
 
-fn error_guard<'a, 'b, 'c>(
-    args: &'c [ArgumentHandle<'a, 'b>],
+pub(crate) fn error_guard<'b>(
+    value: Result<CalcValue<'b>, ExcelError>,
+    fallback: &mut dyn FnMut() -> Result<CalcValue<'b>, ExcelError>,
     ctx: &dyn FunctionContext<'b>,
     guard: ErrorGuard,
 ) -> Result<CalcValue<'b>, ExcelError> {
-    let value = match args[0].value() {
+    let value = match value {
         Ok(value) => value,
         Err(error) if is_live_fault(&error) => return Err(error),
         // IFERROR has always caught evaluation failures of its value; IFNA
         // has always propagated them.
-        Err(_) if guard == ErrorGuard::AnyError => return args[1].value(),
+        Err(_) if guard == ErrorGuard::AnyError => return fallback(),
         Err(error) => return Err(error),
     };
 
@@ -450,7 +461,7 @@ fn error_guard<'a, 'b, 'c>(
         | CalcValue::AnnotatedScalar(LiteralValue::Error(ref e), _)
             if guard.matches_kind(e.kind) =>
         {
-            return args[1].value();
+            return fallback();
         }
         // Host functions may return an annotated array; the annotation is kept
         // on the clean passthrough and dropped from a rebuilt array, like
@@ -480,7 +491,7 @@ fn error_guard<'a, 'b, 'c>(
         other => return Ok(other),
     };
 
-    let fallback = match args[1].value() {
+    let fallback = match fallback() {
         Ok(fallback) => fallback,
         Err(error) if is_live_fault(&error) => return Err(error),
         Err(error) => CalcValue::Scalar(LiteralValue::Error(error)),

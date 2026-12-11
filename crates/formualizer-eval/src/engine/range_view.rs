@@ -205,7 +205,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
     range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Text(t)) => {
-            let lowered = t.to_lowercase();
+            let lowered = crate::text_collation::narrow_key(t);
             Arc::new(arrow_array::StringArray::from(vec![lowered.as_str(); len]))
         }
         TailValues::Constant(_) => Arc::new(arrow_array::StringArray::new_null(len)),
@@ -213,7 +213,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
             let mut b = arrow_array::builder::StringBuilder::with_capacity(len, len * 4);
             for i in 0..len {
                 match s.get(i).unwrap_or(&LiteralValue::Empty) {
-                    LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                    LiteralValue::Text(t) => b.append_value(crate::text_collation::narrow_key(t)),
                     _ => b.append_null(),
                 }
             }
@@ -830,12 +830,14 @@ impl<'a> RangeView<'a> {
         if let Some(tail) = &self.tail {
             if tail_cols > 0 {
                 for r in 0..ar {
+                    self.poll_axis_cancelled(r)?;
                     let v = tail.right_tail.get(r).unwrap_or(&LiteralValue::Empty);
                     f(v, tail_cols)?;
                 }
             }
             if tail_rows > 0 {
                 for c in 0..ac {
+                    self.poll_axis_cancelled(c)?;
                     let v = tail.bottom_tail.get(c).unwrap_or(&LiteralValue::Empty);
                     f(v, tail_rows)?;
                 }
@@ -1020,8 +1022,50 @@ impl<'a> RangeView<'a> {
         // chunk per column, so a fixed chunk made a 1 x N array cost ~16 KB
         // per column whatever its height (#621).
         let chunk_rows = nrows.clamp(1, 32 * 1024);
+        // Horizontal numeric array expressions often feed reductions. Keep
+        // their one-cell columns in the existing compact tail representation.
+        if let [row] = rows.as_slice()
+            && row.len() >= 16
+            && row
+                .iter()
+                .all(|v| matches!(v, LiteralValue::Number(_) | LiteralValue::Int(_)))
+        {
+            if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(ExcelError::new(
+                    formualizer_common::ExcelErrorKind::Cancelled,
+                ));
+            }
+            // Every column has exactly one value. A bottom tail with zero
+            // core rows stores those values directly, each with multiplicity
+            // one, without allocating an Arrow column and chunk per value.
+            let mut numbers = rows.into_iter().next().unwrap();
+            for value in &mut numbers {
+                if let LiteralValue::Int(i) = value {
+                    *value = LiteralValue::Number(*i as f64);
+                }
+            }
+            let core = Arc::new(arrow_store::ArrowSheet {
+                name: "__tmp".into(),
+                date_system,
+                columns: Vec::new(),
+                nrows: 0,
+                chunk_starts: Vec::new(),
+                chunk_rows: 1,
+            });
+            return Ok(Self::from_core_and_tail(
+                1,
+                ncols,
+                0,
+                ncols,
+                core,
+                Vec::new(),
+                numbers,
+                LiteralValue::Empty,
+                cancel_token,
+                DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            ));
+        }
         let mut ib = IngestBuilder::new("__tmp", ncols, chunk_rows, date_system);
-
         for mut r in rows {
             if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
                 return Err(ExcelError::new(
@@ -1031,8 +1075,8 @@ impl<'a> RangeView<'a> {
             r.resize(ncols, LiteralValue::Empty);
             ib.append_row(&r).expect("append_row for RangeView");
         }
-
-        let sheet = Arc::new(ib.finish());
+        let sheet = ib.finish();
+        let sheet = Arc::new(sheet);
 
         if nrows == 0 || ncols == 0 {
             return Ok(RangeView {
@@ -1152,7 +1196,8 @@ impl<'a> RangeView<'a> {
             let new_ar = if row_tail_non_empty { r_ov } else { ar };
             let new_ac = if col_tail_non_empty { c_ov } else { ac };
             let date_system = self.sheet().date_system;
-            let mut ib = IngestBuilder::new("__tmp", new_ac, 32 * 1024, date_system);
+            let mut ib =
+                IngestBuilder::new("__tmp", new_ac, new_ar.clamp(1, 32 * 1024), date_system);
             if new_ar > 0 && new_ac > 0 {
                 let mut row_buf = Vec::with_capacity(new_ac);
                 for r in 0..new_ar {
@@ -1507,6 +1552,14 @@ impl<'a> RangeView<'a> {
         }
     }
 
+    /// Iterate relative row offsets and lengths without slicing any column arrays.
+    pub(crate) fn iter_row_chunk_bounds(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize), ExcelError>> + '_ {
+        self.iter_row_segments()
+            .map(|segment| segment.map(|segment| (segment.row_start, segment.row_len)))
+    }
+
     fn iter_row_segments(&self) -> RowSegmentIterator<'_> {
         #[cfg(test)]
         range_work::record(|w| w.iterators += 1);
@@ -1559,6 +1612,63 @@ impl<'a> RangeView<'a> {
             },
             arrow_store::TypeTag::Pending => LiteralValue::Pending,
         }
+    }
+
+    /// Stream a backing row or column's numeric and error lanes without building
+    /// two Arrow slices for each column. Overlay values replace both base lanes.
+    pub(crate) fn visit_sum_axis(
+        &self,
+        mut visit: impl FnMut(Option<f64>),
+    ) -> Result<Option<ExcelError>, ExcelError> {
+        debug_assert!((self.rows == 1 || self.cols == 1) && self.tail.is_none());
+        for segment in self.iter_row_segments() {
+            let segment = segment?;
+            let SegmentKind::Backing {
+                chunk_idx,
+                chunk_offset,
+            } = segment.kind
+            else {
+                unreachable!("a backing-only axis has no tail");
+            };
+            for col in 0..self.cols {
+                self.poll_axis_cancelled(col)?;
+                let Some(chunk) = self
+                    .sheet()
+                    .columns
+                    .get(self.sc + col)
+                    .and_then(|column| column.chunk(chunk_idx))
+                else {
+                    for _ in 0..segment.row_len {
+                        visit(None);
+                    }
+                    continue;
+                };
+                let cascade =
+                    arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+                for offset in chunk_offset..chunk_offset + segment.row_len {
+                    let (number, error) = if let Some(value) = cascade.get_scalar(offset) {
+                        (value.numeric_lane_value(), value.error_lane_value())
+                    } else {
+                        let number = chunk
+                            .numbers
+                            .as_ref()
+                            .filter(|a| a.is_valid(offset))
+                            .map(|a| a.value(offset));
+                        let error = chunk
+                            .errors
+                            .as_ref()
+                            .filter(|a| a.is_valid(offset))
+                            .map(|a| a.value(offset));
+                        (number, error)
+                    };
+                    if let Some(code) = error {
+                        return Ok(Some(ExcelError::new(arrow_store::unmap_error_code(code))));
+                    }
+                    visit(number);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Visit every cell along a 1D lookup axis chunk-by-chunk, avoiding per-cell
@@ -1838,6 +1948,64 @@ impl<'a> RangeView<'a> {
                 Ok(false)
             }
         }
+    }
+
+    /// Scan the numeric lane of a single backing row without allocating a
+    /// one-element Arrow array for every column. Overlay blanks and errors
+    /// mask the base lane, just as they do in `numbers_slices`.
+    pub(crate) fn find_exact_number_in_row(
+        &self,
+        needle: f64,
+    ) -> Result<Option<usize>, ExcelError> {
+        debug_assert_eq!(self.rows, 1);
+        if self.tail.is_some() {
+            for segment in self.numbers_slices() {
+                let (_, _, columns) = segment?;
+                if let Some(position) = columns
+                    .iter()
+                    .position(|lane| lane.is_valid(0) && lane.value(0) == needle)
+                {
+                    return Ok(Some(position));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(segment) = self.iter_row_segments().next().transpose()? else {
+            return Ok(None);
+        };
+        let SegmentKind::Backing {
+            chunk_idx,
+            chunk_offset,
+        } = segment.kind
+        else {
+            return Ok(None);
+        };
+        let sheet = self.sheet();
+        for (index, column) in sheet
+            .columns
+            .iter()
+            .skip(self.sc)
+            .take(self.cols)
+            .enumerate()
+        {
+            self.poll_axis_cancelled(index)?;
+            let Some(chunk) = column.chunk(chunk_idx) else {
+                continue;
+            };
+            let overlays =
+                arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+            let value = match overlays.get_scalar(chunk_offset) {
+                Some(overlay) => overlay.numeric_lane_value(),
+                None => chunk.numbers.as_ref().and_then(|base| {
+                    base.is_valid(chunk_offset)
+                        .then(|| base.value(chunk_offset))
+                }),
+            };
+            if value == Some(needle) {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 
     /// Stream approximate-searchable numeric values (as `f64`, excluding blanks and
@@ -3123,7 +3291,9 @@ impl<'a> RangeView<'a> {
                 );
                 for r in 0..self.rows {
                     match self.get_cell(r, c) {
-                        LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                        LiteralValue::Text(t) => {
+                            b.append_value(crate::text_collation::narrow_key(&t))
+                        }
                         _ => b.append_null(),
                     }
                 }
@@ -3368,6 +3538,17 @@ impl<'a> RangeView<'a> {
         rel_start: usize,
         len: usize,
     ) -> Vec<Option<Arc<arrow_array::StringArray>>> {
+        self.slice_text(rel_start, len, true)
+    }
+
+    /// Keep original text for number parsing and wide comparisons. The
+    /// cached narrow form is only for lookup and wildcard matching.
+    pub(crate) fn slice_text(
+        &self,
+        rel_start: usize,
+        len: usize,
+        narrow: bool,
+    ) -> Vec<Option<Arc<arrow_array::StringArray>>> {
         if self.tail.is_some() {
             let mut out_cols = Vec::with_capacity(self.cols);
             for c in 0..self.cols {
@@ -3376,7 +3557,11 @@ impl<'a> RangeView<'a> {
                 for offset in 0..len {
                     match self.get_cell(rel_start + offset, c) {
                         LiteralValue::Text(t) => {
-                            b.append_value(t.to_lowercase());
+                            if narrow {
+                                b.append_value(crate::text_collation::narrow_key(&t));
+                            } else {
+                                b.append_value(&t);
+                            }
                             has_any = true;
                         }
                         _ => b.append_null(),
@@ -3435,24 +3620,31 @@ impl<'a> RangeView<'a> {
                     let rel_off_in_chunk = overlap_start - ch_start;
 
                     if let Some(ch) = col.chunk(ch_idx) {
-                        let base_lowered = ch.text_lower_or_null();
+                        let base = if narrow {
+                            ch.text_lower_or_null()
+                        } else {
+                            ch.text_or_null()
+                        };
+                        let base = base.slice(rel_off_in_chunk, seg_len);
+                        let base = base
+                            .as_any()
+                            .downcast_ref::<arrow_array::StringArray>()
+                            .unwrap();
                         let seg_range = rel_off_in_chunk..(rel_off_in_chunk + seg_len);
                         let cascade =
                             arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
 
-                        let final_arr = if cascade.has_any_in_range(seg_range.clone()) {
-                            let base_slice = base_lowered.slice(rel_off_in_chunk, seg_len);
-                            let base_sa = base_slice
-                                .as_any()
-                                .downcast_ref::<arrow_array::StringArray>()
-                                .unwrap();
+                        let final_arr = if !cascade.has_any_in_range(seg_range.clone()) {
+                            base.clone()
+                        } else if narrow {
                             cascade
-                                .select_lowered_text(seg_range, base_sa)
+                                .select_lowered_text(seg_range, base)
                                 .as_ref()
                                 .clone()
                         } else {
-                            let sl = base_lowered.slice(rel_off_in_chunk, seg_len);
-                            sl.as_any()
+                            cascade
+                                .select_text(seg_range, base)
+                                .as_any()
                                 .downcast_ref::<arrow_array::StringArray>()
                                 .unwrap()
                                 .clone()
@@ -3808,7 +4000,14 @@ pub(crate) fn build_tailed_range_view(
         text.charge(&value)?;
         Ok(value)
     };
-    let mut ib = IngestBuilder::new("__tmp", active_cols, 32 * 1024, date_system);
+    // Only the core is materialized. A full-size chunk for each column
+    // of a short, wide result can cost far more than the values themselves.
+    let mut ib = IngestBuilder::new(
+        "__tmp",
+        active_cols,
+        active_rows.clamp(1, 32 * 1024),
+        date_system,
+    );
     let mut since_poll = 4096usize;
     let check_cancel = |since_poll: &mut usize| -> Result<(), ExcelError> {
         if *since_poll >= 4096 {
@@ -3928,6 +4127,96 @@ mod tests {
         })
         .unwrap();
         assert!((sum - 7.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn owned_numeric_row_uses_compact_columns_and_preserves_projections() {
+        let values: Vec<_> = (0..64).map(|i| LiteralValue::Int(i - 32)).collect();
+        for date_system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            let view = RangeView::from_owned_rows(vec![values.clone()], date_system);
+            assert_eq!(view.dims(), (1, 64));
+            assert!(view.sheet().columns.is_empty());
+            let slice = view.sub_view(0, 7, 1, 20);
+            let mut cells = Vec::new();
+            slice
+                .visit_axis_values(
+                    crate::engine::lookup_index_cache::LookupAxis::RowInView(0),
+                    &mut |_, value| {
+                        cells.push(value);
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                cells,
+                (7..27)
+                    .map(|i| LiteralValue::Number((i - 32) as f64))
+                    .collect::<Vec<_>>()
+            );
+            let numbers: Vec<_> = slice.numbers_slices().collect();
+            let (_, rows, columns) = numbers[0].as_ref().unwrap();
+            assert_eq!(*rows, 1);
+            assert_eq!(columns.len(), 20);
+            for (i, column) in columns.iter().enumerate() {
+                assert_eq!(column.value(0), (i as f64) - 25.0);
+            }
+            let (_, _, tags) = slice.type_tags_slices().next().unwrap().unwrap();
+            assert_eq!(tags.len(), 20);
+            assert!(
+                tags.iter()
+                    .all(|col| col.value(0) == arrow_store::TypeTag::Number as u8)
+            );
+            let (_, _, booleans) = slice.booleans_slices().next().unwrap().unwrap();
+            let (_, _, errors) = slice.errors_slices().next().unwrap().unwrap();
+            let (_, _, texts) = slice.text_slices().next().unwrap().unwrap();
+            assert_eq!((booleans.len(), errors.len(), texts.len()), (20, 20, 20));
+            assert!(booleans.iter().all(|col| col.is_null(0)));
+            assert!(errors.iter().all(|col| col.is_null(0)));
+            assert!(texts.iter().all(|col| col.is_null(0)));
+        }
+        let token = CancelToken::new();
+        let view = RangeView::from_owned_rows(vec![values.clone()], DateSystem::Excel1900)
+            .with_cancel_token(Some(token.clone()));
+        token.cancel();
+        let error = view.for_each_tail_entry(|_, _| Ok(())).unwrap_err();
+        assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
+        assert_eq!(
+            view.with_cell_budget(32)
+                .cell_materialization_error()
+                .unwrap()
+                .kind,
+            formualizer_common::ExcelErrorKind::Num
+        );
+        let error =
+            RangeView::try_from_owned_rows(vec![values], DateSystem::Excel1900, Some(token))
+                .unwrap_err();
+        assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn short_array_cores_size_chunks_to_materialized_rows() {
+        let view = build_tailed_range_view(
+            (10, 64),
+            (2, 64),
+            DateSystem::Excel1900,
+            None,
+            DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            NO_TAIL_TEXT_BUDGET,
+            |pos| {
+                Ok(LiteralValue::Number(match pos {
+                    TailPos::Core(r, _) => r as f64,
+                    TailPos::Bottom(c) => c as f64,
+                    _ => unreachable!(),
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(view.sheet().chunk_rows, 2);
+        let expanded = view.expand_to(15, 64);
+        assert_eq!(expanded.sheet().chunk_rows, 10);
+        assert_eq!(expanded.get_cell(1, 45), LiteralValue::Number(1.0));
+        assert_eq!(expanded.get_cell(9, 45), LiteralValue::Number(45.0));
+        assert_eq!(expanded.get_cell(10, 45), LiteralValue::Empty);
     }
 
     #[test]
@@ -4415,6 +4704,45 @@ mod bounded_projection_tests {
             numeric.next().unwrap().err().unwrap().kind,
             ExcelErrorKind::Cancelled
         );
+    }
+
+    #[test]
+    fn sum_row_respects_overlay_lane_replacement_and_error_order() {
+        let mut ingest = IngestBuilder::new("S", 4, 4, DateSystem::Excel1900);
+        ingest
+            .append_row(&[
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+                LiteralValue::Number(3.0),
+                LiteralValue::Number(4.0),
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref)),
+            ])
+            .unwrap();
+        let mut sheet = ingest.finish();
+        sheet
+            .ensure_column_chunk_mut(0, 0)
+            .unwrap()
+            .computed_overlay
+            .set(0, OverlayValue::DateTime(45000.123456789));
+        sheet
+            .ensure_column_chunk_mut(1, 0)
+            .unwrap()
+            .overlay
+            .set(0, OverlayValue::Boolean(true));
+        sheet
+            .ensure_column_chunk_mut(2, 0)
+            .unwrap()
+            .computed_overlay
+            .set(
+                0,
+                OverlayValue::Error(arrow_store::map_error_code(ExcelErrorKind::Div)),
+            );
+        let mut numbers = Vec::new();
+        let first = sheet
+            .range_view(0, 0, 0, 3)
+            .visit_sum_axis(|n| numbers.push(n))
+            .unwrap();
+        assert_eq!(numbers, [Some(45000.123456789), None]);
+        assert_eq!(first.unwrap().kind, ExcelErrorKind::Div);
     }
 
     #[test]

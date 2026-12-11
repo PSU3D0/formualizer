@@ -88,6 +88,42 @@ fn schedule_adapter_sparse_layers_cycles_ids_and_side_table() {
 }
 
 #[test]
+fn owned_cell_order_is_released_before_sorting_and_its_capacity_is_charged() {
+    for spare in [0, 1000] {
+        let (result, usage) = measure(None, || {
+            let mut input = fixture(127);
+            input.reserve_exact(spare);
+            schedule(input, 0, None, translate, |_| Ok(()))
+        });
+        let owned = result.unwrap();
+        assert_eq!(owned.peak_heap_bytes, usage.peak as u64);
+        assert_eq!(owned.heap_bytes(), usage.net as u64);
+        let mut input = fixture(127);
+        input.reserve_exact(spare);
+        let held = (input.capacity() * size_of::<OrderedCell>()) as u64;
+        let borrowed = schedule(&input, held, None, translate, |_| Ok(())).unwrap();
+        assert!(owned.peak_heap_bytes < borrowed.peak_heap_bytes);
+        assert!(
+            owned
+                .entries
+                .iter()
+                .map(|e| e.vertex)
+                .eq(borrowed.entries.iter().map(|e| e.vertex))
+        );
+        assert!(matches!(
+            schedule(
+                input,
+                0,
+                Some(owned.peak_heap_bytes - 1),
+                translate,
+                |_| Ok(())
+            ),
+            Err(ScheduleError::Authority(AuthorityError::Admission { .. }))
+        ));
+    }
+}
+
+#[test]
 fn schedule_adapter_fail_every_allocation_and_simultaneous_admission() {
     let input = fixture(127);
     let held = 12345;
@@ -392,4 +428,39 @@ fn schedule_adapter_sorts_input_runs_like_cells() {
     let layered: usize = out.schedule.layers.iter().map(|l| l.vertices.len()).sum();
     let cycled: usize = out.schedule.cycles.iter().map(|c| c.len()).sum();
     assert_eq!(layered + cycled, n);
+}
+
+#[test]
+fn radix_order_preserves_all_key_bytes_and_stable_ties() {
+    let mut input: Vec<_> = (0..256)
+        .map(|i| {
+            let v = u64::from(i).wrapping_mul(0x9e3779b97f4a7c15);
+            OrderedCell {
+                sheet: v as u16,
+                row: v as u32 & 0x00ff_ffff,
+                col: (v >> 16) as u32 & 0x000f_ffff,
+                id: i,
+                owner: i,
+                layer: (v % 7).wrapping_mul(0x0101010101010101),
+                cycle: (i % 3 == 0).then_some(v),
+                chain: i % 3 == 1,
+            }
+        })
+        .collect();
+    // Two entries with the same position key must retain input order.
+    input.push(OrderedCell {
+        id: 256,
+        ..input[2]
+    });
+    let runtime_id = |c: &OrderedCell| VertexId::new(c.id.wrapping_mul(0x9e3779b9));
+    let out = schedule(&input, 0, None, |c| Ok(runtime_id(c)), |_| Ok(())).unwrap();
+    input.sort_by_key(|c| {
+        let member = if c.cycle.is_some() {
+            u64::from(runtime_id(c).0)
+        } else {
+            (u64::from(c.sheet) << 44) | (u64::from(c.col) << 24) | u64::from(c.row)
+        };
+        (c.layer, c.chain, c.cycle, member)
+    });
+    assert!(out.entries.iter().map(|e| e.cell).eq(input));
 }

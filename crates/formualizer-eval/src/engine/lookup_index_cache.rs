@@ -8,8 +8,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::builtins::lookup::lookup_utils::{
-    binary_search_f64_slice, binary_search_text_slice, cmp_f64_lookup, cmp_for_lookup,
-    fold_text_boxed, is_searchable_for_approximate, try_parse_f64_fast, value_to_f64_lenient,
+    binary_search_f64_slice, cmp_f64_lookup, cmp_for_lookup, fold_text_boxed,
+    is_searchable_for_approximate, try_parse_f64_fast, value_to_f64_lenient,
 };
 use crate::engine::{DateSystem, range_view::RangeView};
 
@@ -458,12 +458,10 @@ impl ApproxNumericProjection {
     }
 }
 
-/// Cached sortedness verdict and pre-lowercased text projection for approximate lookups
-/// with non-numeric text needles.
+/// Sortedness and text positions for approximate lookups. The index
+/// already retains the original strings used by Excel's ordering.
 struct ApproxTextProjection {
-    folded: Box<[Box<str>]>,
-    /// Original indices into the lookup axis, or `None` when every cell was text (1:1).
-    positions: Option<Box<[usize]>>,
+    positions: Box<[usize]>,
     sorted_asc: bool,
     sorted_desc: bool,
     lex_sorted_asc: bool,
@@ -473,22 +471,18 @@ struct ApproxTextProjection {
 
 impl ApproxTextProjection {
     fn build(cell_values: &[LiteralValue]) -> Self {
-        let mut folded: Vec<Box<str>> = Vec::new();
-        let mut positions: Option<Vec<usize>> = None;
+        let mut positions = Vec::new();
+        let mut previous = None;
         let mut sorted_asc = true;
         let mut sorted_desc = true;
         let mut lex_sorted_asc = true;
         let mut lex_sorted_desc = true;
         let mut prev_num: Option<f64> = None;
-        let mut text_bytes = 0usize;
-
         for (idx, cell) in cell_values.iter().enumerate() {
             if let LiteralValue::Text(s) = cell {
-                let curr_folded = fold_text_boxed(s);
-                text_bytes = text_bytes.saturating_add(curr_folded.len());
                 let curr_num = try_parse_f64_fast(s);
-                if let Some(prev_folded) = folded.last() {
-                    let lex_ord = prev_folded.as_ref().cmp(curr_folded.as_ref());
+                if let Some(prev) = previous {
+                    let lex_ord = crate::text_collation::compare(prev, s);
                     if lex_ord == std::cmp::Ordering::Greater {
                         lex_sorted_asc = false;
                     }
@@ -511,30 +505,14 @@ impl ApproxTextProjection {
                     }
                 }
                 prev_num = curr_num;
-                if let Some(pos) = positions.as_mut() {
-                    pos.push(idx);
-                }
-                folded.push(curr_folded);
-            } else if positions.is_none() {
-                let mut pos = Vec::with_capacity(cell_values.len().saturating_sub(1));
-                pos.extend(0..idx);
-                positions = Some(pos);
+                previous = Some(s.as_str());
+                positions.push(idx);
             }
         }
 
-        let folded = folded.into_boxed_slice();
-        let positions = positions.map(Vec::into_boxed_slice);
-        let bytes = folded
-            .len()
-            .saturating_mul(std::mem::size_of::<Box<str>>())
-            .saturating_add(text_bytes)
-            .saturating_add(
-                positions
-                    .as_ref()
-                    .map_or(0, |p| p.len().saturating_mul(std::mem::size_of::<usize>())),
-            );
+        let positions = positions.into_boxed_slice();
+        let bytes = std::mem::size_of_val(positions.as_ref());
         Self {
-            folded,
             positions,
             sorted_asc,
             sorted_desc,
@@ -544,16 +522,7 @@ impl ApproxTextProjection {
         }
     }
 
-    #[inline]
-    fn original_position(&self, index: usize) -> usize {
-        match &self.positions {
-            Some(pos) => pos[index],
-            None => index,
-        }
-    }
-
-    #[inline]
-    fn search(&self, needle_str: &str, mode: i32) -> Option<usize> {
+    fn search(&self, cells: &[LiteralValue], needle: &str, mode: i32) -> Option<usize> {
         let (is_sorted, is_lex_sorted) = match mode {
             1 => (self.sorted_asc, self.lex_sorted_asc),
             -1 => (self.sorted_desc, self.lex_sorted_desc),
@@ -562,28 +531,44 @@ impl ApproxTextProjection {
         if !is_sorted {
             return None;
         }
-        let needle_folded = fold_text_boxed(needle_str);
+        let order = crate::text_collation::CompareTo::new(needle);
+        let compare = |idx: usize| {
+            let LiteralValue::Text(text) = &cells[idx] else {
+                unreachable!("only text positions are indexed");
+            };
+            order.compare(text)
+        };
         if is_lex_sorted {
-            return binary_search_text_slice(&self.folded, &needle_folded, mode)
-                .map(|i| self.original_position(i));
+            let split = self.positions.partition_point(|&idx| {
+                if mode == 1 {
+                    compare(idx).is_le()
+                } else {
+                    compare(idx).is_gt()
+                }
+            });
+            // Descending mode takes the first equal entry. Otherwise the
+            // last entry before the split is the requested approximation.
+            if mode == -1
+                && let Some(&idx) = self.positions.get(split)
+                && compare(idx).is_eq()
+            {
+                return Some(idx);
+            }
+            return split.checked_sub(1).map(|i| self.positions[i]);
         }
-        // Mixed numeric-text + non-numeric-text ranges can satisfy numeric
-        // sortedness (`"2" < "10"`) while breaking lexicographic order
-        // (`"10" < "1a" < "2"`). Match `approximate_search_in_view` linearly.
-        let needle_ref = needle_folded.as_ref();
+        // Numeric text can be in numeric order but out of text order
+        // ("2" < "10"). Match the streaming search in that case.
         if mode == 1 {
-            self.folded
+            self.positions
                 .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, item)| item.as_ref() <= needle_ref)
-                .map(|(i, _)| self.original_position(i))
+                .copied()
+                .rfind(|&idx| compare(idx).is_le())
         } else {
-            let mut best: Option<usize> = None;
-            for (i, item) in self.folded.iter().enumerate() {
-                match item.as_ref().cmp(needle_ref) {
-                    std::cmp::Ordering::Equal => return Some(self.original_position(i)),
-                    std::cmp::Ordering::Greater => best = Some(self.original_position(i)),
+            let mut best = None;
+            for &idx in &self.positions {
+                match compare(idx) {
+                    std::cmp::Ordering::Equal => return Some(idx),
+                    std::cmp::Ordering::Greater => best = Some(idx),
                     std::cmp::Ordering::Less => {}
                 }
             }
@@ -700,14 +685,8 @@ impl LookupIndex {
     /// Whether the cell at `idx`, found under `needle`'s key in the exact
     /// table, is an exact match for it.
     ///
-    /// Text is decided by the key alone. The table keys text by the fold
-    /// exact matching compares (`PreparedLookupMatcher`: the whole string
-    /// lowercased), so a cell under the needle's key equals it. Checking it
-    /// again with the ordering comparison is wrong, not just redundant: that
-    /// comparison folds one character at a time, as sorting needs, and the
-    /// two folds differ where lowercasing depends on position. `ΑΣ` is `ας`
-    /// as a whole string and `ασ` by character, so `MATCH("ας", ..)` found
-    /// the cell `ΑΣ` by a scan and lost it once the index was built (#715).
+    /// Text is decided by the narrow exact-match key alone. The ordering
+    /// comparison also folds e.g. ligatures, which exact lookup keeps distinct.
     #[inline]
     fn exact_candidate_matches(&self, needle: &LiteralValue, idx: usize) -> bool {
         let candidate = &self.cell_values[idx];
@@ -835,90 +814,42 @@ impl LookupIndex {
                         })
                         .as_ref();
                     if let Some(proj) = proj_opt {
-                        proj.search(s, mode)
-                    } else {
-                        // Tight-budget fallback: single-pass over cell_values matching
-                        // `approximate_search_in_view` without allocating a projection.
-                        let needle_folded = fold_text_boxed(s);
-                        let mut prev_folded: Option<Box<str>> = None;
-                        let mut prev_num: Option<f64> = None;
-                        let mut best: Option<usize> = None;
-                        let mut found_exact_desc = false;
-                        for (idx, cell) in self.cell_values.iter().enumerate() {
-                            let LiteralValue::Text(cell_str) = cell else {
-                                continue;
-                            };
-                            let curr_folded = fold_text_boxed(cell_str);
-                            let curr_num = try_parse_f64_fast(cell_str);
-                            if let Some(pf) = prev_folded.as_ref() {
-                                let c = match (prev_num, curr_num) {
-                                    (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                                    _ => match pf.as_ref().cmp(curr_folded.as_ref()) {
-                                        std::cmp::Ordering::Less => -1,
-                                        std::cmp::Ordering::Equal => 0,
-                                        std::cmp::Ordering::Greater => 1,
-                                    },
-                                };
-                                if (mode == 1 && c > 0) || (mode == -1 && c < 0) {
-                                    return None;
-                                }
-                            }
-                            if mode == 1 {
-                                if curr_folded.as_ref() <= needle_folded.as_ref() {
-                                    best = Some(idx);
-                                }
-                            } else if !found_exact_desc {
-                                match curr_folded.as_ref().cmp(needle_folded.as_ref()) {
-                                    std::cmp::Ordering::Equal => {
-                                        best = Some(idx);
-                                        found_exact_desc = true;
-                                    }
-                                    std::cmp::Ordering::Greater => {
-                                        best = Some(idx);
-                                    }
-                                    std::cmp::Ordering::Less => {}
-                                }
-                            }
-                            prev_folded = Some(curr_folded);
-                            prev_num = curr_num;
-                        }
-                        best
+                        return proj.search(&self.cell_values, s, mode);
                     }
-                } else {
-                    // Rare numeric-text needle compares with both numbers and text;
-                    // match `approximate_search_in_view` in one pass without allocation.
-                    let mut prev: Option<&LiteralValue> = None;
-                    let mut best: Option<usize> = None;
-                    let mut found_exact_desc = false;
-                    for (idx, val) in self.cell_values.iter().enumerate() {
-                        if !is_searchable_for_approximate(val, needle, self.date_system) {
-                            continue;
-                        }
-                        if let Some(p) = prev {
-                            let ok = cmp_for_lookup(p, val, self.date_system)
-                                .is_some_and(|c| if mode == 1 { c <= 0 } else { c >= 0 });
-                            if !ok {
-                                return None;
-                            }
-                        }
-                        if let Some(c) = cmp_for_lookup(val, needle, self.date_system) {
-                            if mode == 1 {
-                                if c <= 0 {
-                                    best = Some(idx);
-                                }
-                            } else if !found_exact_desc {
-                                if c == 0 {
-                                    best = Some(idx);
-                                    found_exact_desc = true;
-                                } else if c > 0 {
-                                    best = Some(idx);
-                                }
-                            }
-                        }
-                        prev = Some(val);
-                    }
-                    best
                 }
+                // Numeric text needles and projections beyond the cache
+                // budget use the same ordering as array literals.
+                let mut prev: Option<&LiteralValue> = None;
+                let mut best: Option<usize> = None;
+                let mut found_exact_desc = false;
+                for (idx, val) in self.cell_values.iter().enumerate() {
+                    if !is_searchable_for_approximate(val, needle, self.date_system) {
+                        continue;
+                    }
+                    if let Some(p) = prev {
+                        let ok = cmp_for_lookup(p, val, self.date_system)
+                            .is_some_and(|c| if mode == 1 { c <= 0 } else { c >= 0 });
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    if let Some(c) = cmp_for_lookup(val, needle, self.date_system) {
+                        if mode == 1 {
+                            if c <= 0 {
+                                best = Some(idx);
+                            }
+                        } else if !found_exact_desc {
+                            if c == 0 {
+                                best = Some(idx);
+                                found_exact_desc = true;
+                            } else if c > 0 {
+                                best = Some(idx);
+                            }
+                        }
+                    }
+                    prev = Some(val);
+                }
+                best
             }
             _ => None,
         }
@@ -1359,11 +1290,15 @@ mod tests {
             "\u{212b}",
             "å",
             "Å",
-            // Combining marks, apostrophes and hyphens, which ordering treats
-            // specially and equality does not.
+            // Combining marks and punctuation with non-ASCII sort order.
             "é",
             "e\u{301}",
             "É",
+            "è",
+            "＊",
+            "*",
+            "？",
+            "?",
             "it's",
             "its",
             "IT'S",
@@ -1811,6 +1746,55 @@ mod tests {
             .unwrap(),
             Some(5)
         );
+    }
+
+    #[test]
+    fn approximate_text_lookups_use_sort_order_while_exact_lookups_keep_narrow_keys() {
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+
+        let axis = LookupAxis::ColumnInView(0);
+        let system = DateSystem::Excel1900;
+        let check = |needle: &str, mode, values: [&str; 3], expected| {
+            let needle = LiteralValue::Text(needle.into());
+            let view = RangeView::from_owned_rows(
+                values
+                    .into_iter()
+                    .map(|s| vec![LiteralValue::Text(s.into())])
+                    .collect(),
+                system,
+            );
+            let build = || {
+                let BuildOutcome::Built(index) = LookupIndex::build(&view, axis, system).unwrap()
+                else {
+                    panic!("expected built index");
+                };
+                index
+            };
+            let indexed = build();
+            let base = build();
+            let cache = LookupIndexCache::new(base.bytes);
+            let fallback = cache.insert_if_room(key(0), base).unwrap();
+            let streamed = approximate_search_in_view(&view, axis, &needle, mode, system).unwrap();
+            assert_eq!(streamed, expected, "{values:?}, mode {mode}");
+            for index in [&indexed, fallback.as_ref()] {
+                assert_eq!(
+                    index.find_approximate(&needle, mode),
+                    expected,
+                    "{values:?}, mode {mode}"
+                );
+                assert_eq!(index.find_first_exact(&needle), None);
+            }
+            assert!(indexed.approx_text.get().unwrap().is_some());
+            assert!(fallback.approx_text.get().unwrap().is_none());
+        };
+        for (spelling, needle) in [("ﬁx", "fix"), ("ß", "ss"), ("e\u{301}", "é")] {
+            check(needle, 1, [spelling, spelling, "z"], Some(1));
+            check(needle, -1, ["z", spelling, spelling], Some(1));
+            check(needle, 1, ["z", spelling, spelling], None);
+            check(needle, -1, [spelling, spelling, "z"], None);
+        }
+        check("a1", 1, ["a?", "a~*", "a²"], Some(1));
+        check("è", 1, ["e", "é", "ê"], Some(1));
     }
 
     #[test]

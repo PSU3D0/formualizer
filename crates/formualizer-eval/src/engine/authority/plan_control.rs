@@ -22,6 +22,10 @@ impl<F: FnMut(u64) -> Result<(), ExcelError>> PlanControl<F> {
         Ok(control)
     }
 
+    pub fn until_checkpoint(&self) -> u64 {
+        4096 - self.pending
+    }
+
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -39,7 +43,7 @@ impl<F: FnMut(u64) -> Result<(), ExcelError>> PlanControl<F> {
     /// Split even a crossing batch so no callback delta can exceed 4096.
     pub fn charge(&mut self, mut units: u64) -> Result<(), ExcelError> {
         while units != 0 {
-            let batch = units.min(4096 - self.pending);
+            let batch = units.min(self.until_checkpoint());
             self.total += batch;
             self.pending += batch;
             units -= batch;

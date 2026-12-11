@@ -8,7 +8,7 @@ use crate::args::ArgSchema;
 use crate::coercion::to_serial_strict;
 use crate::engine::cancel::{CancelToken, checkpoint};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, is_spreadsheet_error};
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -1231,42 +1231,68 @@ fn cash_flow_signs(values: &[f64], token: Option<&CancelToken>) -> Result<bool, 
     Ok(false)
 }
 
-fn extend_cash_flows(
-    rows: &[Vec<LiteralValue>],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CashFlowSeries {
+    Periodic,
+    Dated,
+}
+
+fn collect_cash_flows(
+    argument: CalcValue<'_>,
     date_system: DateSystem,
     token: Option<&CancelToken>,
-    values: &mut Vec<f64>,
-) -> Result<(), ExcelError> {
-    for row in rows {
+    series: CashFlowSeries,
+) -> Result<Vec<f64>, ExcelError> {
+    let mut values = Vec::new();
+    let mut append = |row: &[LiteralValue]| {
         for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
             checkpoint(token, chunk.len() as u64)?;
-            values.extend(
-                chunk
-                    .iter()
-                    .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
+            for cell in chunk {
+                // In XIRR a worksheet error invalidates the input vector.
+                // Dropping it would move later flows to different dates or
+                // incorrectly report a length mismatch (#NUM!).
+                if series == CashFlowSeries::Dated
+                    && let LiteralValue::Error(error) = cell
+                {
+                    return Err(if is_spreadsheet_error(error) {
+                        ExcelError::new_value()
+                    } else {
+                        error.clone()
+                    });
+                }
+                if let Ok(value) = to_serial_strict(cell, date_system) {
+                    values.push(value);
+                }
+            }
+        }
+        Ok(())
+    };
+    match argument {
+        CalcValue::Scalar(LiteralValue::Array(rows))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+            for row in &rows {
+                append(row)?;
+            }
+        }
+        CalcValue::Range(range) => {
+            if let Some(error) = range.cell_materialization_error() {
+                return Err(error);
+            }
+            range.for_each_row(&mut append)?;
+        }
+        CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => {
+            if series == CashFlowSeries::Periodic {
+                return Err(ExcelError::new_value());
+            }
+            values.push(to_serial_strict(&lit, date_system)?);
+        }
+        CalcValue::Callable(_) => {
+            return Err(
+                ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked")
             );
         }
     }
-    Ok(())
-}
-
-fn range_cash_flows(
-    range: &crate::engine::range_view::RangeView<'_>,
-    date_system: DateSystem,
-    token: Option<&CancelToken>,
-    values: &mut Vec<f64>,
-) -> Result<(), ExcelError> {
-    if let Some(error) = range.cell_materialization_error() {
-        return Err(error);
-    }
-    range.for_each_row(&mut |row| {
-        checkpoint(token, row.len() as u64)?;
-        values.extend(
-            row.iter()
-                .filter_map(|cell| to_serial_strict(cell, date_system).ok()),
-        );
-        Ok(())
-    })
+    Ok(values)
 }
 
 /// Solve the periodic NPV equation from the user's guess. Excel returns
@@ -1392,22 +1418,12 @@ impl Function for IrrFn {
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
         let token = ctx.cancellation_token();
-        let mut cashflows = Vec::new();
-        match args[0].value()? {
-            CalcValue::Scalar(LiteralValue::Array(rows))
-            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
-                extend_cash_flows(&rows, date_system, token.as_ref(), &mut cashflows)?;
-            }
-            CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut cashflows)?;
-            }
-            CalcValue::Callable(_) => {
-                return Err(ExcelError::new(ExcelErrorKind::Calc)
-                    .with_message("LAMBDA value must be invoked"));
-            }
-            _ => return Err(ExcelError::new_value()),
-        }
-
+        let cashflows = collect_cash_flows(
+            args[0].value()?,
+            date_system,
+            token.as_ref(),
+            CashFlowSeries::Periodic,
+        )?;
         if cashflows.len() < 2 || !cash_flow_signs(&cashflows, token.as_ref())? {
             return Err(ExcelError::new_num());
         }
@@ -2190,7 +2206,8 @@ fn xirr_solve(
 /// - Output is an annualized rate.
 /// - Cash-flow sign convention requires at least one negative and one positive value.
 /// - `guess` defaults to `0.1` and can materially affect convergence.
-/// - Non-numeric entries in value/date arrays are ignored; callable inputs return `#CALC!`.
+/// - Text entries in value/date arrays are ignored. An error in either array or range returns `#VALUE!`.
+/// - Callable inputs return `#CALC!`.
 /// - Returns `#NUM!` for mismatched lengths, insufficient valid points, missing sign change, derivative failure, or non-convergence.
 ///
 /// # Examples
@@ -2254,50 +2271,34 @@ impl Function for XirrFn {
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
         let token = ctx.cancellation_token();
-        // Collect values
-        let mut values = Vec::new();
-        let val = args[0].value()?;
-        match val {
-            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(rows) => {
-                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut values)?;
+        let mut inputs = [Vec::new(), Vec::new()];
+        for (series, arg) in inputs.iter_mut().zip(args) {
+            let input = arg.value()?;
+            match input {
+                CalcValue::Scalar(LiteralValue::Error(error))
+                | CalcValue::AnnotatedScalar(LiteralValue::Error(error), _) => {
+                    if !is_spreadsheet_error(&error) {
+                        return Err(error);
+                    }
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
                 }
-                other => values.push(to_serial_strict(&other, date_system)?),
-            },
-            CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut values)?;
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
+                CalcValue::Callable(_) => {
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new(ExcelErrorKind::Calc)
+                            .with_message("LAMBDA value must be invoked"),
+                    )));
+                }
+                _ => {
+                    *series = collect_cash_flows(
+                        input,
+                        date_system,
+                        token.as_ref(),
+                        CashFlowSeries::Dated,
+                    )?
+                }
             }
         }
-
-        // Collect dates
-        let mut dates = Vec::new();
-        let date_val = args[1].value()?;
-        match date_val {
-            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(rows) => {
-                    extend_cash_flows(&rows, date_system, token.as_ref(), &mut dates)?;
-                }
-                other => dates.push(to_serial_strict(&other, date_system)?),
-            },
-            CalcValue::Range(range) => {
-                range_cash_flows(&range, date_system, token.as_ref(), &mut dates)?;
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
-
+        let [values, mut dates] = inputs;
         truncate_date_serials(&mut dates);
 
         // Validate

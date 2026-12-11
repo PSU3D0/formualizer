@@ -3,11 +3,12 @@
 //! one scratch budget. Runtime Schedule adaptation/resources remain separate.
 
 use super::arc_sweep::{Probe, Slice};
-use super::arc_topology::{Topology, TopologyError, topology_controlled};
+use super::arc_topology::{Topology, TopologyError, plan_topology};
 use super::candidates::discover;
 use super::geom::Cover;
 use super::plan_control::PlanControl;
-use super::store::{AuthorityError, EdgeKey, Store};
+use super::proj::RefProj;
+use super::store::{AuthorityError, Store};
 use formualizer_common::ExcelError;
 
 /// The planner's request-local checkpoint: called with bounded work deltas
@@ -31,9 +32,9 @@ pub(crate) struct PlanningInput {
     pub slices: Vec<Slice>,
     pub identities: Vec<PieceIdentity>,
     pub probes: Vec<Probe>,
-    /// Parallel to probes. Sweep probe IDs and emission pair witnesses retain
-    /// the original projection for displacement proofs (including self hits).
-    pub edges: Vec<EdgeKey>,
+    /// Parallel to probes. After refinement, only the projection is needed
+    /// for displacement proofs and exact fallback, not the store key.
+    pub edges: Vec<RefProj>,
     pub cells: u64,
     /// R = sum of reference incidences over candidate cells, counted once.
     pub references: u64,
@@ -45,7 +46,7 @@ impl PlanningInput {
         (self.slices.capacity() * size_of::<Slice>()
             + self.identities.capacity() * size_of::<PieceIdentity>()
             + self.probes.capacity() * size_of::<Probe>()
-            + self.edges.capacity() * size_of::<EdgeKey>()) as u64
+            + self.edges.capacity() * size_of::<RefProj>()) as u64
     }
 }
 
@@ -162,7 +163,7 @@ fn input_controlled(
     }
     let aggregate = add(
         add(bytes::<Slice>(pieces)?, bytes::<PieceIdentity>(pieces)?)?,
-        add(bytes::<Probe>(probes)?, bytes::<EdgeKey>(probes)?)?,
+        add(bytes::<Probe>(probes)?, bytes::<RefProj>(probes)?)?,
     )?;
     let live = add(live, aggregate)?;
     remaining(scratch_limit, live)?;
@@ -205,7 +206,7 @@ fn input_controlled(
                         sheet: edge.proj.sheet,
                         image,
                     });
-                    out.edges.push(edge);
+                    out.edges.push(edge.proj);
                 }
             }
             out.identities[reader].probe_end = out.probes.len();
@@ -260,7 +261,7 @@ fn prepare_input(
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<PreparedPlan, TopologyError> {
     let held = input.heap_bytes();
-    let topology = topology_controlled(
+    let topology = plan_topology(
         &input.slices,
         &input.probes,
         remaining(scratch_limit, held)?,
@@ -374,7 +375,7 @@ fn axis_displacement(
     Some((min, max))
 }
 
-/// Classify the assembled topology, with one global witness bucketing pass.
+/// Classify the assembled topology using just the candidate SCCs' witnesses.
 /// There is no whole-graph rescan per SCC, per-SCC allocation, or estimated BF
 /// work. Candidate-affine SCCs have at most 64 real members and no auxiliaries.
 /// Every relaxation, initialization, direction, member and witness is counted.
@@ -385,13 +386,9 @@ fn classify(
 ) -> Result<Classification, TopologyError> {
     let count = topo.components.len();
     let real = input.slices.len();
-    let witnesses = topo.emission.pair_witnesses.len();
     let peak = add(
         add(bytes::<ComponentClass>(count)?, bytes::<i64>(real)?)?,
-        add(
-            add(bytes::<usize>(real)?, bytes::<usize>(count)?)?,
-            bytes::<Displacement>(witnesses)?,
-        )?,
+        bytes::<usize>(count)?,
     )?;
     remaining(scratch_limit, peak)?;
     let mut out = Classification {
@@ -402,12 +399,9 @@ fn classify(
         reused_cell_sccs: 0,
         peak_heap_bytes: peak,
     };
-    let mut local: Vec<usize> = reserve(real)?;
     let mut heads: Vec<usize> = reserve(count)?;
-    let mut boxes: Vec<Displacement> = reserve(witnesses)?;
     for _ in 0..real {
         out.work += 1;
-        local.push(NONE);
         out.sigma.push(0);
     }
     for cid in 0..count {
@@ -426,7 +420,6 @@ fn classify(
                 c.aux = true;
                 continue;
             }
-            local[v] = c.real;
             c.real += 1;
             c.singletons &= input.slices[v].r0 == input.slices[v].r1;
             selfdep |= topo.emission.selfdep[v] != 0;
@@ -445,45 +438,80 @@ fn classify(
         };
         out.components.push(c);
     }
-    for witness in &topo.emission.pair_witnesses {
-        out.work += 1;
-        let q = topo.sweep.probes[witness.hit];
-        let probe = &input.probes[q];
-        let from = witness.precedent;
-        let to = probe.reader;
-        let cid = topo.components.component_of[to];
-        let c = out.components[cid];
-        if topo.components.component_of[from] != cid
-            || c.aux
-            || c.real > 64
-            || c.class != Class::Refine
-        {
-            continue;
-        }
-        let (reader, precedent) = (&input.slices[to], &input.slices[from]);
-        let proj = &input.edges[q].proj;
-        let rows = axis_displacement(
-            &proj.rows,
-            (reader.r0, reader.r1),
-            (precedent.r0, precedent.r1),
-            super::geom::MAX_ROW,
-        )
-        .ok_or(TopologyError::InvalidWitness)?;
-        let cols = axis_displacement(
-            &proj.cols,
-            (reader.col, reader.col),
-            (precedent.col, precedent.col),
-            super::geom::MAX_COL,
-        )
-        .ok_or(TopologyError::InvalidWitness)?;
-        boxes.push(Displacement {
-            next: heads[cid],
-            from: local[from],
-            to: local[to],
-            rows,
-            cols,
-        });
-        heads[cid] = boxes.len() - 1;
+    // A hit between members of a non-auxiliary SCC must be pairwise:
+    // any auxiliary on its path would itself belong to the SCC. Enumerate
+    // the (at most 64) members against just this SCC's reader projections.
+    let visit_witnesses =
+        |work: &mut u64,
+         visit: &mut dyn FnMut(usize, usize, usize, usize) -> Result<(), TopologyError>|
+         -> Result<(), TopologyError> {
+            for (cid, c) in out.components.iter().enumerate() {
+                *work += 1;
+                if c.class != Class::Refine || c.aux || c.real > 64 {
+                    continue;
+                }
+                let members = topo.components.members(cid);
+                for (to, &reader) in members.iter().enumerate() {
+                    *work += 1;
+                    let id = input.identities[reader];
+                    for q in id.probe_start..id.probe_end {
+                        *work += 1;
+                        let p = input.probes[q];
+                        for (from, &precedent) in members.iter().enumerate() {
+                            *work += 1;
+                            let s = input.slices[precedent];
+                            if s.sheet == p.sheet
+                                && s.col >= p.image.c0
+                                && s.col <= p.image.c1
+                                && s.r0 <= p.image.r1
+                                && p.image.r0 <= s.r1
+                            {
+                                visit(cid, from, to, q)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+    let mut candidates = 0usize;
+    visit_witnesses(&mut out.work, &mut |_, _, _, _| {
+        candidates = candidates.checked_add(1).ok_or(AuthorityError::Alloc)?;
+        Ok(())
+    })?;
+    let peak = add(peak, bytes::<Displacement>(candidates)?)?;
+    remaining(scratch_limit, peak)?;
+    out.peak_heap_bytes = peak;
+    let mut boxes: Vec<Displacement> = reserve(candidates)?;
+    if candidates != 0 {
+        visit_witnesses(&mut out.work, &mut |cid, from, to, q| {
+            let members = topo.components.members(cid);
+            let (reader, precedent) = (&input.slices[members[to]], &input.slices[members[from]]);
+            let proj = &input.edges[q];
+            let rows = axis_displacement(
+                &proj.rows,
+                (reader.r0, reader.r1),
+                (precedent.r0, precedent.r1),
+                super::geom::MAX_ROW,
+            )
+            .ok_or(TopologyError::InvalidWitness)?;
+            let cols = axis_displacement(
+                &proj.cols,
+                (reader.col, reader.col),
+                (precedent.col, precedent.col),
+                super::geom::MAX_COL,
+            )
+            .ok_or(TopologyError::InvalidWitness)?;
+            boxes.push(Displacement {
+                next: heads[cid],
+                from,
+                to,
+                rows,
+                cols,
+            });
+            heads[cid] = boxes.len() - 1;
+            Ok(())
+        })?;
     }
     for (cid, &head) in heads.iter().enumerate() {
         out.work += 1;
@@ -520,10 +548,10 @@ fn classify(
                 if !changed {
                     let mut min = i64::MAX;
                     let mut max = i64::MIN;
-                    for &v in topo.components.members(cid) {
+                    for (member, &v) in topo.components.members(cid).iter().enumerate() {
                         out.affine_work += 1;
                         let s = &input.slices[v];
-                        let offset = sigma[local[v]];
+                        let offset = sigma[member];
                         out.sigma[v] = offset;
                         let at = |row: u32| {
                             k * (direction.0 * i64::from(row) + direction.1 * i64::from(s.col))
@@ -647,7 +675,7 @@ fn expand_component(
     }
     let aggregate = add(
         add(bytes::<Slice>(cells)?, bytes::<PieceIdentity>(cells)?)?,
-        add(bytes::<Probe>(refs)?, bytes::<EdgeKey>(refs)?)?,
+        bytes::<Probe>(refs)?,
     )?;
     let peak = add(sorting, aggregate)?;
     remaining(limit, peak)?;
@@ -655,7 +683,9 @@ fn expand_component(
         slices: reserve(cells)?,
         identities: reserve(cells)?,
         probes: reserve(refs)?,
-        edges: reserve(refs)?,
+        // All fallback slices are single cells. Their topology needs exact
+        // images but never another affine displacement proof.
+        edges: Vec::new(),
         cells: cells as u64,
         references: refs as u64,
         work: 0,
@@ -676,13 +706,12 @@ fn expand_component(
             let start = out.probes.len();
             for &edge in &top.input.edges[id.probe_start..id.probe_end] {
                 work += 1;
-                if let Some(image) = edge.proj.instantiate(row, s.col) {
+                if let Some(image) = edge.instantiate(row, s.col) {
                     out.probes.push(Probe {
                         reader,
-                        sheet: edge.proj.sheet,
+                        sheet: edge.sheet,
                         image,
                     });
-                    out.edges.push(edge);
                 }
             }
             out.identities.push(PieceIdentity {
@@ -948,12 +977,181 @@ pub(crate) fn plan_small(store: &Store, cells: &[(u16, u32, u32)]) -> Option<Vec
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlanHint {
     pub reader: (u16, u32, u32),
-    pub edge: EdgeKey,
+    // Dynamic reads are absolute. Keep the rectangle, and build the full
+    // projection only for reads not already covered by a static edge.
+    pub sheet: u16,
+    pub target: super::geom::Rect,
 }
 
-/// Hint-bearing requests refine the static pieces to cells before adding
-/// absolute point hints. Thus a hint never becomes a dependency of neighboring
-/// cells in a family, and the existing ARC SCC/affine machinery stays exact.
+/// Infer the projection for one edge from the first two rows of a run.
+/// Every endpoint can stay fixed or advance by exactly one per reader row.
+fn hint_run_edge(first: RefProj, next: RefProj, row: u32) -> Option<RefProj> {
+    use super::proj::{AxisMap, Bound};
+    if first.sheet != next.sheet || first.cols != next.cols {
+        return None;
+    }
+    let endpoint = |a, b| match (a, b) {
+        (Bound::Abs(a), Bound::Abs(b)) if a == b => Some(Bound::Abs(a)),
+        (Bound::Abs(a), Bound::Abs(b)) if a.checked_add(1) == Some(b) => {
+            i32::try_from(i64::from(a) - i64::from(row))
+                .ok()
+                .map(Bound::Rel)
+        }
+        _ => None,
+    };
+    let rows = AxisMap {
+        lo: endpoint(first.rows.lo, next.rows.lo)?,
+        hi: endpoint(first.rows.hi, next.rows.hi)?,
+    };
+    Some(RefProj { rows, ..first })
+}
+
+/// Visit the static pieces split only where their hint projections change.
+/// A run never crosses a static piece or a row without its full hint set.
+fn visit_hinted_pieces(
+    source: &PlanningInput,
+    hints: &[PlanHint],
+    buffers: &mut [Vec<RefProj>; 2],
+    work: &mut u64,
+    mut visit: impl FnMut(Slice, u32, PieceIdentity, &[RefProj]) -> Result<(), AuthorityError>,
+) -> Result<(), AuthorityError> {
+    use super::geom::{MAX_COL, MAX_ROW, Rect};
+    use super::proj::AxisMap;
+    let grid = Rect::new(0, 0, MAX_ROW, MAX_COL);
+    let [previous, current] = buffers;
+    let mut hint = 0;
+    for (&slice, &identity) in source.slices.iter().zip(&source.identities) {
+        *work += 1;
+        let first = (slice.sheet, slice.col, slice.r0);
+        let last = (slice.sheet, slice.col, slice.r1);
+        let static_edges = &source.edges[identity.probe_start..identity.probe_end];
+        while hint < hints.len() && hints[hint].reader < first {
+            *work += 1;
+            hint += 1;
+        }
+        let mut row = slice.r0;
+        let mut run_start = slice.r0;
+        let mut run_end = slice.r0;
+        previous.clear();
+        while hint < hints.len() && hints[hint].reader <= last {
+            let reader = hints[hint].reader;
+            current.clear();
+            while hint < hints.len() && hints[hint].reader == reader {
+                *work += 1;
+                let read = hints[hint];
+                hint += 1;
+                // Compare this hint's exact row image with the static reads.
+                // Guards often repeat a static read alongside a new target.
+                let Some(target) = read.target.intersect(&grid) else {
+                    continue;
+                };
+                if static_edges.iter().any(|e| {
+                    *work += 1;
+                    e.sheet == read.sheet
+                        && e.instantiate(reader.2, reader.1)
+                            .is_some_and(|image| image.contains_rect(&target))
+                }) {
+                    continue;
+                }
+                current.push(RefProj {
+                    sheet: read.sheet,
+                    rows: AxisMap::fixed(target.r0, target.r1),
+                    cols: AxisMap::fixed(target.c0, target.c1),
+                });
+            }
+            if current.is_empty() {
+                continue;
+            }
+            let key = |e: &RefProj| (e.sheet, e.cols, e.rows);
+            current.sort_unstable_by(|a, b| {
+                *work += 1;
+                key(a).cmp(&key(b))
+            });
+            *work += current.len() as u64;
+            current.dedup();
+            if run_end + 1 == reader.2 && previous.len() == current.len() {
+                let starts_run = run_start == run_end;
+                let matches = previous.iter().zip(current.iter()).all(|(&a, &b)| {
+                    *work += 1;
+                    if starts_run {
+                        hint_run_edge(a, b, run_start).is_some()
+                    } else {
+                        let (r0, r1) = a.rows.window(reader.2, MAX_ROW);
+                        let Ok(r0) = u32::try_from(r0) else {
+                            return false;
+                        };
+                        let Ok(r1) = u32::try_from(r1) else {
+                            return false;
+                        };
+                        let projected = RefProj {
+                            rows: AxisMap::fixed(r0, r1),
+                            ..a
+                        };
+                        projected == b
+                    }
+                });
+                if matches {
+                    if starts_run {
+                        for (a, &b) in previous.iter_mut().zip(current.iter()) {
+                            *work += 1;
+                            *a = hint_run_edge(*a, b, run_start).expect("verified row pair");
+                        }
+                    }
+                    run_end = reader.2;
+                    continue;
+                }
+            }
+            if !previous.is_empty() {
+                visit(
+                    Slice {
+                        r0: run_start,
+                        r1: run_end,
+                        ..slice
+                    },
+                    slice.r0,
+                    identity,
+                    previous,
+                )?;
+                row = run_end + 1;
+            }
+            if row < reader.2 {
+                visit(
+                    Slice {
+                        r0: row,
+                        r1: reader.2 - 1,
+                        ..slice
+                    },
+                    slice.r0,
+                    identity,
+                    &[],
+                )?;
+            }
+            std::mem::swap(previous, current);
+            run_start = reader.2;
+            run_end = reader.2;
+        }
+        if !previous.is_empty() {
+            visit(
+                Slice {
+                    r0: run_start,
+                    r1: run_end,
+                    ..slice
+                },
+                slice.r0,
+                identity,
+                previous,
+            )?;
+            row = run_end + 1;
+        }
+        if row <= slice.r1 {
+            visit(Slice { r0: row, ..slice }, slice.r0, identity, &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply each residual hint only where its projection exactly matches the
+/// supplied cell hints. Consecutive rows may share a projection.
 pub(crate) fn plan_with_hints(
     store: &Store,
     cover: &Cover,
@@ -980,102 +1178,185 @@ pub(crate) fn plan_with_hints(
 pub(crate) fn plan_with_hints_controlled(
     store: &Store,
     cover: &Cover,
-    hints: &[PlanHint],
+    hints: impl AsRef<[PlanHint]>,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
+    let input = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
+    plan_input_with_hints_controlled(
+        input,
+        hints,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
+}
+
+/// Static refinement is independent of request-local reads. A caller may
+/// prepare it while discovering the hints, then join the two here.
+pub(crate) fn plan_input_with_hints_controlled(
+    mut source: PlanningInput,
+    hint_source: impl AsRef<[PlanHint]>,
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<OrderedPlan, TopologyError> {
+    // Requests own their hint vector. Once the source or split input is
+    // complete, topology and ordering no longer need that allocation.
+    let hints = hint_source.as_ref();
     if hints.is_empty() {
-        return plan_controlled(
-            store,
-            cover,
+        drop(hint_source);
+        let prepared = prepare_input(
+            source,
+            scratch_limit,
+            arc_limit,
+            discovery_limit,
+            &mut *checkpoint,
+        )?;
+        return plan_prepared(
+            prepared,
             scratch_limit,
             arc_limit,
             discovery_limit,
             checkpoint,
         );
     }
-    let source = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
-    let n = usize::try_from(source.cells).map_err(|_| AuthorityError::Alloc)?;
-    let mut probes = hints.len();
+    let mut pieces = 0usize;
+    let mut probes = 0usize;
     let mut work = source.work;
-    for (slice, id) in source.slices.iter().zip(&source.identities) {
+    let mut previous_reader = None;
+    let mut per_reader = 0usize;
+    let mut max_per_reader = 0usize;
+    for h in hints {
         work += 1;
-        probes = probes
-            .checked_add((slice.r1 - slice.r0 + 1) as usize * (id.probe_end - id.probe_start))
-            .ok_or(AuthorityError::Alloc)?;
+        if previous_reader != Some(h.reader) {
+            previous_reader = Some(h.reader);
+            per_reader = 0;
+        }
+        per_reader += 1;
+        max_per_reader = max_per_reader.max(per_reader);
+    }
+    let buffers_bytes = add(
+        bytes::<RefProj>(max_per_reader)?,
+        bytes::<RefProj>(max_per_reader)?,
+    )?;
+    let source_and_buffers = add(source.heap_bytes(), buffers_bytes)?;
+    remaining(scratch_limit, source_and_buffers)?;
+    let mut buffers = [reserve(max_per_reader)?, reserve(max_per_reader)?];
+    let mut references = source.references;
+    visit_hinted_pieces(
+        &source,
+        hints,
+        &mut buffers,
+        &mut work,
+        |slice, _, id, attached| {
+            pieces = pieces.checked_add(1).ok_or(AuthorityError::Alloc)?;
+            probes = probes
+                .checked_add(id.probe_end - id.probe_start)
+                .and_then(|n| n.checked_add(attached.len()))
+                .ok_or(AuthorityError::Alloc)?;
+            references = add(
+                references,
+                attached.len() as u64 * u64::from(slice.r1 - slice.r0 + 1),
+            )?;
+            Ok(())
+        },
+    )?;
+    if references == source.references {
+        source.work = work;
+        source.peak_heap_bytes = source.peak_heap_bytes.max(source_and_buffers);
+        drop(buffers);
+        drop(hint_source);
+        checkpoint(0).map_err(TopologyError::Runtime)?;
+        let prepared = prepare_input(
+            source,
+            scratch_limit,
+            arc_limit,
+            discovery_limit,
+            &mut *checkpoint,
+        )?;
+        return plan_prepared(
+            prepared,
+            scratch_limit,
+            arc_limit,
+            discovery_limit,
+            checkpoint,
+        );
     }
     let aggregate = add(
-        add(bytes::<Slice>(n)?, bytes::<PieceIdentity>(n)?)?,
-        add(bytes::<Probe>(probes)?, bytes::<EdgeKey>(probes)?)?,
+        add(bytes::<Slice>(pieces)?, bytes::<PieceIdentity>(pieces)?)?,
+        add(bytes::<Probe>(probes)?, bytes::<RefProj>(probes)?)?,
     )?;
-    let live = add(source.heap_bytes(), aggregate)?;
+    let live = add(source_and_buffers, aggregate)?;
     remaining(scratch_limit, live)?;
-    let mut expanded = PlanningInput {
-        slices: reserve(n)?,
-        identities: reserve(n)?,
+    let mut split = PlanningInput {
+        slices: reserve(pieces)?,
+        identities: reserve(pieces)?,
         probes: reserve(probes)?,
         edges: reserve(probes)?,
         cells: source.cells,
-        references: add(source.references, hints.len() as u64)?,
+        references,
         work: 0,
         peak_heap_bytes: source.peak_heap_bytes.max(live),
     };
-    let mut hint = 0;
-    for (slice, id) in source.slices.iter().zip(&source.identities) {
-        for row in slice.r0..=slice.r1 {
-            work += 1;
-            let reader = expanded.slices.len();
-            expanded.slices.push(Slice {
-                r0: row,
-                r1: row,
-                ..*slice
-            });
-            let start = expanded.probes.len();
-            let domain = super::geom::Rect::cell(row, slice.col);
-            for &edge in &source.edges[id.probe_start..id.probe_end] {
-                work += 1;
-                if let Some(image) = edge.proj.forward(&domain) {
-                    expanded.probes.push(Probe {
-                        reader,
-                        sheet: edge.proj.sheet,
-                        image,
-                    });
-                    expanded.edges.push(edge);
+    let mut image_work = 0;
+    visit_hinted_pieces(
+        &source,
+        hints,
+        &mut buffers,
+        &mut work,
+        |slice, original_row, id, attached| {
+            let reader = split.slices.len();
+            split.slices.push(slice);
+            let start = split.probes.len();
+            let domain = super::geom::Rect::new(slice.r0, slice.col, slice.r1, slice.col);
+            let static_range = id.probe_start..id.probe_end;
+            let static_probes = &source.probes[static_range.clone()];
+            let mut static_edges = &source.edges[static_range];
+            if let Some(first) = static_probes.first() {
+                let original = source.slices[first.reader];
+                if slice.r0 == original.r0 && slice.r1 == original.r1 {
+                    // Hints often leave a whole static slice intact. Its
+                    // projected images are already in the source plan.
+                    image_work += static_edges.len() as u64;
+                    split
+                        .probes
+                        .extend(static_probes.iter().map(|p| Probe { reader, ..*p }));
+                    split.edges.extend_from_slice(static_edges);
+                    static_edges = &[];
                 }
             }
-            let key = (slice.sheet, slice.col, row);
-            while hint < hints.len() && hints[hint].reader < key {
-                work += 1;
-                hint += 1;
-            }
-            while hint < hints.len() && hints[hint].reader == key {
-                work += 1;
-                let edge = hints[hint].edge;
-                if let Some(image) = edge.proj.forward(&domain) {
-                    expanded.probes.push(Probe {
+            for &edge in static_edges.iter().chain(attached) {
+                image_work += 1;
+                if let Some(image) = edge.forward(&domain) {
+                    split.probes.push(Probe {
                         reader,
-                        sheet: edge.proj.sheet,
+                        sheet: edge.sheet,
                         image,
                     });
-                    expanded.edges.push(edge);
+                    split.edges.push(edge);
                 }
-                hint += 1;
             }
-            expanded.identities.push(PieceIdentity {
+            split.identities.push(PieceIdentity {
                 owner: id.owner,
-                first_id: id.first_id + row - slice.r0,
+                first_id: id.first_id + (slice.r0 - original_row),
                 probe_start: start,
-                probe_end: expanded.probes.len(),
+                probe_end: split.probes.len(),
             });
-        }
-    }
-    expanded.work = work;
+            Ok(())
+        },
+    )?;
+    split.work = work + image_work;
+    drop(buffers);
     drop(source);
+    drop(hint_source);
     checkpoint(0).map_err(TopologyError::Runtime)?;
     let prepared = prepare_input(
-        expanded,
+        split,
         scratch_limit,
         arc_limit,
         discovery_limit,
@@ -1091,13 +1372,16 @@ pub(crate) fn plan_with_hints_controlled(
 }
 
 fn plan_prepared(
-    prepared: PreparedPlan,
+    mut prepared: PreparedPlan,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
     checkpoint(0).map_err(TopologyError::Runtime)?;
+    // Classification consumed the probe images. Exact fallback only
+    // needs the projections and the per-slice offsets into them.
+    prepared.input.probes = Vec::new();
     let count = usize::try_from(prepared.input.cells).map_err(|_| AuthorityError::Alloc)?;
     let output_bytes = bytes::<OrderedCell>(count)?;
     let starts_bytes = bytes::<u64>(prepared.topology.components.len())?;
@@ -1113,7 +1397,7 @@ fn plan_prepared(
         fallback_structural: 0,
         fallback_references: 0,
         charged: prepared.topology.emission.charged,
-        discoveries: prepared.topology.sweep.hits.len() as u64,
+        discoveries: prepared.topology.sweep.discoveries,
         prepared,
         cells: reserve(count)?,
     };
@@ -1134,7 +1418,7 @@ fn plan_prepared(
             // Existing top charges never exceed these limits (prepare checked).
             let arcs_left = arc_limit.map(|n| n - out.charged);
             let discovery_left = discovery_limit.map(|n| n - out.discoveries);
-            let topo = topology_controlled(
+            let topo = plan_topology(
                 &sub.slices,
                 &sub.probes,
                 remaining(scratch_limit, subheld)?,
@@ -1144,7 +1428,7 @@ fn plan_prepared(
             )?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(add(subheld, topo.peak_heap_bytes)?);
             out.charged = add(out.charged, topo.emission.charged)?;
-            out.discoveries = add(out.discoveries, topo.sweep.hits.len() as u64)?;
+            out.discoveries = add(out.discoveries, topo.sweep.discoveries)?;
             out.fallback_components += 1;
             out.fallback_hits = add(out.fallback_hits, topo.emission.pairwise_equivalent_hits)?;
             out.fallback_reader_arcs = add(out.fallback_reader_arcs, topo.emission.reader_arcs)?;
