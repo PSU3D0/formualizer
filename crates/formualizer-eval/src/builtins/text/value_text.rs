@@ -2,7 +2,11 @@ use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+use chrono::{Datelike, NaiveTime};
+use formualizer_common::{
+    DateSystem, ExcelError, ExcelErrorKind, LiteralValue, parse_excel_date_text,
+    parse_excel_datetime_text, parse_excel_datetime_text_to_serial_for, time_to_fraction,
+};
 use formualizer_macros::func_caps;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
@@ -32,6 +36,28 @@ fn to_text<'a, 'b>(a: &ArgumentHandle<'a, 'b>) -> Result<String, ExcelError> {
         LiteralValue::Error(e) => return Err(e),
         other => other.to_string(),
     })
+}
+
+/// Serial of date text naming the fictitious 1900-02-29 of the 1900 date
+/// system (serial 60), with an optional time.
+///
+/// The shared parsers only know real dates, so the text is read again with
+/// its year replaced by the leap year 1904: it names the phantom day exactly
+/// when that gives 1904-02-29.
+fn phantom_leap_day_serial(system: DateSystem, text: &str) -> Option<f64> {
+    if system != DateSystem::Excel1900 {
+        return None;
+    }
+    let (before, after) = text.split_once("1900")?;
+    let is_digit = |c: char| c.is_ascii_digit();
+    if before.ends_with(is_digit) || after.starts_with(is_digit) {
+        return None;
+    }
+    let leap_text = format!("{before}1904{after}");
+    let datetime = parse_excel_datetime_text(&leap_text)
+        .or_else(|| Some(parse_excel_date_text(&leap_text)?.and_time(NaiveTime::MIN)))?;
+    ((datetime.year(), datetime.month(), datetime.day()) == (1904, 2, 29))
+        .then(|| 60.0 + time_to_fraction(&datetime.time()))
 }
 
 // VALUE(text) - parse number
@@ -103,9 +129,13 @@ impl Function for ValueFn {
         let s = to_text(&args[0])?;
         // Text in a date or time format is a number too (`VALUE("12/31/00")`
         // is 36891).
-        let Some(n) = ctx.locale().parse_formatted_number(&s).or_else(|| {
-            formualizer_common::parse_excel_datetime_text_to_serial_for(ctx.date_system(), &s)
-        }) else {
+        let system = ctx.date_system();
+        let Some(n) = ctx
+            .locale()
+            .parse_formatted_number(&s)
+            .or_else(|| parse_excel_datetime_text_to_serial_for(system, &s))
+            .or_else(|| phantom_leap_day_serial(system, &s))
+        else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));

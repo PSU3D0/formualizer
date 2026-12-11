@@ -1,9 +1,11 @@
 //! Date and time component extraction functions
 
+use super::excel_day::{ExcelDay, is_leap_year};
+use super::weekday_workday::iso_week_from_serial;
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use chrono::{Datelike, NaiveDate, Timelike};
+use chrono::{NaiveDate, Timelike};
 use formualizer_common::{
     DateSystem, ExcelError, ExcelErrorKind, LiteralValue, try_serial_to_date_for,
     try_serial_to_datetime_for, try_serial_to_display_date_parts_for,
@@ -25,16 +27,12 @@ fn coerce_to_date(arg: &ArgumentHandle, system: DateSystem) -> Result<NaiveDate,
     try_serial_to_date_for(system, serial)
 }
 
-fn days_in_year(year: i32) -> f64 {
-    if NaiveDate::from_ymd_opt(year, 2, 29).is_some() {
-        366.0
-    } else {
-        365.0
-    }
+fn coerce_to_excel_day(arg: &ArgumentHandle, system: DateSystem) -> Result<ExcelDay, ExcelError> {
+    ExcelDay::from_serial(system, coerce_to_serial(arg, system)?)
 }
 
-fn is_last_day_of_month(d: NaiveDate) -> bool {
-    d.succ_opt().is_none_or(|next| next.month() != d.month())
+fn days_in_year(year: i32) -> f64 {
+    if is_leap_year(year) { 366.0 } else { 365.0 }
 }
 
 fn next_month(year: i32, month: u32) -> (i32, u32) {
@@ -51,11 +49,11 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
 /// becomes 30 when the start day is 30 or 31, and February month-ends are
 /// adjusted only on the start date, or on both dates when both are the last
 /// day of February.
-fn yearfrac_us_30_360_days(start: NaiveDate, end: NaiveDate) -> i64 {
-    let mut sd = start.day();
-    let mut ed = end.day();
-    let start_last_feb = start.month() == 2 && is_last_day_of_month(start);
-    let end_last_feb = end.month() == 2 && is_last_day_of_month(end);
+fn yearfrac_us_30_360_days(start: ExcelDay, end: ExcelDay) -> i64 {
+    let mut sd = start.day;
+    let mut ed = end.day;
+    let start_last_feb = start.is_last_of_february();
+    let end_last_feb = end.is_last_of_february();
     if sd == 31 && ed == 31 {
         sd = 30;
         ed = 30;
@@ -69,8 +67,8 @@ fn yearfrac_us_30_360_days(start: NaiveDate, end: NaiveDate) -> i64 {
     } else if start_last_feb {
         sd = 30;
     }
-    360 * i64::from(end.year() - start.year())
-        + 30 * i64::from(end.month() as i32 - start.month() as i32)
+    360 * i64::from(end.year - start.year)
+        + 30 * i64::from(end.month as i32 - start.month as i32)
         + i64::from(ed as i32 - sd as i32)
 }
 
@@ -80,16 +78,17 @@ fn yearfrac_us_30_360_days(start: NaiveDate, end: NaiveDate) -> i64 {
 /// start's month and day), the year has 366 days when the period is inside a
 /// leap year or covers a February 29, else 365. Longer periods use the
 /// average length of every calendar year they touch.
-fn actual_actual_year_length(start: NaiveDate, end: NaiveDate) -> f64 {
-    let (sy, ey) = (start.year(), end.year());
+fn actual_actual_year_length(start: ExcelDay, end: ExcelDay) -> f64 {
+    let (sy, ey) = (start.year, end.year);
     let within_a_year =
-        sy == ey || (ey == sy + 1 && (start.month(), start.day()) >= (end.month(), end.day()));
+        sy == ey || (ey == sy + 1 && (start.month, start.day) >= (end.month, end.day));
     if within_a_year {
         let covers_feb_29 = |year: i32| {
-            NaiveDate::from_ymd_opt(year, 2, 29)
-                .is_some_and(|leap_day| start <= leap_day && leap_day <= end)
+            is_leap_year(year)
+                && (sy, start.month, start.day) <= (year, 2, 29)
+                && (year, 2, 29) <= (ey, end.month, end.day)
         };
-        if (sy == ey && days_in_year(sy) == 366.0) || covers_feb_29(sy) || covers_feb_29(ey) {
+        if (sy == ey && is_leap_year(sy)) || covers_feb_29(sy) || covers_feb_29(ey) {
             366.0
         } else {
             365.0
@@ -101,14 +100,14 @@ fn actual_actual_year_length(start: NaiveDate, end: NaiveDate) -> f64 {
     }
 }
 
-fn days_360_between(start: NaiveDate, end: NaiveDate, european: bool) -> i64 {
-    let sy = start.year();
-    let sm = start.month();
-    let mut sd = start.day();
+fn days_360_between(start: ExcelDay, end: ExcelDay, european: bool) -> i64 {
+    let sy = start.year;
+    let sm = start.month;
+    let mut sd = start.day;
 
-    let mut ey = end.year();
-    let mut em = end.month();
-    let mut ed = end.day();
+    let mut ey = end.year;
+    let mut em = end.month;
+    let mut ed = end.day;
 
     if european {
         if sd == 31 {
@@ -123,7 +122,7 @@ fn days_360_between(start: NaiveDate, end: NaiveDate, european: bool) -> i64 {
         // the 31st moves, to the 1st of the next month when the start day is
         // before the 30th and to the 30th otherwise. An end date on the 30th
         // or on February 28/29 stays.
-        if sd == 31 || is_last_day_of_month(start) {
+        if sd == 31 || start.is_last_of_month() {
             sd = 30;
         }
 
@@ -307,8 +306,8 @@ impl Function for Days360Fn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let system = ctx.date_system();
-        let start = coerce_to_date(&args[0], system)?;
-        let end = coerce_to_date(&args[1], system)?;
+        let start = coerce_to_excel_day(&args[0], system)?;
+        let end = coerce_to_excel_day(&args[1], system)?;
 
         let european = if args.len() >= 3 {
             match args[2].value()?.into_literal() {
@@ -419,8 +418,8 @@ impl Function for YearFracFn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let system = ctx.date_system();
-        let start = coerce_to_date(&args[0], system)?;
-        let end = coerce_to_date(&args[1], system)?;
+        let start = coerce_to_excel_day(&args[0], system)?;
+        let end = coerce_to_excel_day(&args[1], system)?;
 
         let basis = if args.len() >= 3 {
             match args[2].value()?.into_literal() {
@@ -453,18 +452,18 @@ impl Function for YearFracFn {
             )));
         }
 
-        if start == end {
+        if start.serial == end.serial {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
 
         // Excel orders the dates first, so the result is never negative.
-        let (s, e) = if start <= end {
+        let (s, e) = if start.serial <= end.serial {
             (start, end)
         } else {
             (end, start)
         };
 
-        let actual_days = (e - s).num_days() as f64;
+        let actual_days = (e.serial - s.serial) as f64;
         let frac = match basis {
             0 => yearfrac_us_30_360_days(s, e) as f64 / 360.0,
             1 => actual_days / actual_actual_year_length(s, e),
@@ -475,9 +474,9 @@ impl Function for YearFracFn {
                 // Excel's 1904 YEARFRAC adjusts February month-ends to day
                 // 30. The 1900 variant and DAYS360 keep their usual rule.
                 if system == DateSystem::Excel1904 {
-                    let adjustment = |date: NaiveDate| {
-                        if date.month() == 2 && is_last_day_of_month(date) {
-                            i64::from(30 - date.day())
+                    let adjustment = |date: ExcelDay| {
+                        if date.is_last_of_february() {
+                            i64::from(30 - date.day)
                         } else {
                             0
                         }
@@ -560,9 +559,10 @@ impl Function for IsoWeekNumFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let d = coerce_to_date(&args[0], ctx.date_system())?;
+        let system = ctx.date_system();
+        let day = coerce_to_excel_day(&args[0], system)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
-            d.iso_week().week() as i64,
+            iso_week_from_serial(system, day.serial)?,
         )))
     }
 }
