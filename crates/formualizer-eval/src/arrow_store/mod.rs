@@ -2176,7 +2176,8 @@ impl OverlayFragmentPayload {
 #[derive(Debug, Clone)]
 pub(crate) enum OverlayFragment {
     SparseOffsets {
-        offsets: Vec<u32>,
+        /// Strictly ascending; shared between the pieces of a split.
+        offsets: arrow_buffer::ScalarBuffer<u32>,
         payload: OverlayFragmentPayload,
     },
     DenseRange {
@@ -2256,6 +2257,8 @@ impl RunEnds {
 
 impl OverlayFragment {
     const MAX_SPLIT_SEGMENTS_BEFORE_SPARSE_FALLBACK: usize = 128;
+    /// A sparse fragment left with more pieces than this is copied into one.
+    const MAX_SPARSE_SPLIT_SEGMENTS: usize = 4;
 
     pub(crate) fn sparse_offsets(items: Vec<(usize, OverlayValue)>) -> Option<Self> {
         let mut by_offset: BTreeMap<usize, OverlayValue> = BTreeMap::new();
@@ -2274,7 +2277,7 @@ impl OverlayFragment {
         }
 
         Some(Self::SparseOffsets {
-            offsets,
+            offsets: offsets.into(),
             payload: OverlayFragmentPayload::from_values(values),
         })
     }
@@ -2416,7 +2419,7 @@ impl OverlayFragment {
 
     fn sparse_offsets_slice(&self) -> Option<&[u32]> {
         match self {
-            OverlayFragment::SparseOffsets { offsets, .. } => Some(offsets.as_slice()),
+            OverlayFragment::SparseOffsets { offsets, .. } => Some(offsets),
             _ => None,
         }
     }
@@ -2488,16 +2491,34 @@ impl OverlayFragment {
     }
 
     fn sorted_offsets_intersect(a: &[u32], b: &[u32]) -> bool {
-        let mut ai = 0usize;
-        let mut bi = 0usize;
-        while ai < a.len() && bi < b.len() {
-            match a[ai].cmp(&b[bi]) {
-                core::cmp::Ordering::Equal => return true,
-                core::cmp::Ordering::Less => ai += 1,
-                core::cmp::Ordering::Greater => bi += 1,
+        Self::sorted_offset_matches(a, b).next().is_some()
+    }
+
+    /// Positions in `offsets` of the values also in `others`; both are strictly
+    /// ascending. Walks the shorter list and gallops through the longer one, so
+    /// finding one offset among many is a binary search.
+    fn sorted_offset_matches<'a>(
+        offsets: &'a [u32],
+        others: &'a [u32],
+    ) -> impl Iterator<Item = usize> + 'a {
+        let walk_others = others.len() < offsets.len();
+        let (short, long) = if walk_others {
+            (others, offsets)
+        } else {
+            (offsets, others)
+        };
+        let mut next = 0usize;
+        short.iter().enumerate().filter_map(move |(idx, off)| {
+            let mut probe = next;
+            let mut step = 1usize;
+            while long.get(probe).is_some_and(|candidate| candidate < off) {
+                next = probe + 1;
+                probe += step;
+                step *= 2;
             }
-        }
-        false
+            next += long[next..probe.min(long.len())].partition_point(|candidate| candidate < off);
+            (long.get(next) == Some(off)).then_some(if walk_others { next } else { idx })
+        })
     }
 
     fn covers_offset(&self, off: usize) -> bool {
@@ -2645,17 +2666,10 @@ impl OverlayFragment {
         }
 
         match self {
-            OverlayFragment::SparseOffsets { offsets, payload } => {
-                let cells: Vec<_> = offsets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, off)| {
-                        let off_usize = *off as usize;
-                        (!replacement.contains(&off_usize))
-                            .then(|| payload.overlay_value(idx).map(|value| (off_usize, value)))?
-                    })
-                    .collect();
-                OverlayFragment::sparse_offsets(cells).into_iter().collect()
+            OverlayFragment::SparseOffsets { offsets, .. } => {
+                let lo = offsets.partition_point(|off| (*off as usize) < replacement.start);
+                let hi = offsets.partition_point(|off| (*off as usize) < replacement.end);
+                self.sparse_segments(&[0..lo, hi..offsets.len()])
             }
             OverlayFragment::DenseRange { .. } => {
                 let Some(own) = self.interval_coverage() else {
@@ -2711,19 +2725,15 @@ impl OverlayFragment {
         }
 
         match self {
-            OverlayFragment::SparseOffsets { offsets, payload } => {
-                let cells: Vec<_> = offsets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, off)| {
-                        replacement_offsets.binary_search(off).is_err().then(|| {
-                            payload
-                                .overlay_value(idx)
-                                .map(|value| (*off as usize, value))
-                        })?
-                    })
-                    .collect();
-                OverlayFragment::sparse_offsets(cells).into_iter().collect()
+            OverlayFragment::SparseOffsets { offsets, .. } => {
+                let mut kept = Vec::new();
+                let mut start = 0usize;
+                for hole in Self::sorted_offset_matches(offsets, replacement_offsets) {
+                    kept.push(start..hole);
+                    start = hole + 1;
+                }
+                kept.push(start..offsets.len());
+                self.sparse_segments(&kept)
             }
             OverlayFragment::DenseRange { .. } => {
                 self.subtract_sparse_offsets_from_dense(replacement_offsets)
@@ -2732,6 +2742,35 @@ impl OverlayFragment {
                 self.subtract_sparse_offsets_from_run(replacement_offsets)
             }
         }
+    }
+
+    /// The entries of a sparse fragment at the ascending index ranges `kept`.
+    /// A few ranges become zero-copy pieces (see `OverlayFragmentPayload::slice`);
+    /// many are copied into one fragment.
+    fn sparse_segments(&self, kept: &[core::ops::Range<usize>]) -> Vec<OverlayFragment> {
+        let OverlayFragment::SparseOffsets { offsets, payload } = self else {
+            return vec![self.clone()];
+        };
+        let kept = kept.iter().filter(|range| !range.is_empty()).cloned();
+        if kept.clone().count() > Self::MAX_SPARSE_SPLIT_SEGMENTS {
+            let (offsets, values): (Vec<u32>, Vec<_>) = kept
+                .flatten()
+                .filter_map(|idx| Some((offsets[idx], payload.overlay_value(idx)?)))
+                .unzip();
+            return vec![OverlayFragment::SparseOffsets {
+                offsets: offsets.into(),
+                payload: OverlayFragmentPayload::from_values(values),
+            }];
+        }
+        kept.map(|range| OverlayFragment::SparseOffsets {
+            offsets: if OverlayFragmentPayload::shares(payload.root_len, range.len()) {
+                offsets.slice(range.start, range.len())
+            } else {
+                offsets[range.clone()].to_vec().into()
+            },
+            payload: payload.slice(range.start, range.len()),
+        })
+        .collect()
     }
 
     fn sparse_holes_in_interval(offsets: &[u32], range: core::ops::Range<usize>) -> Vec<usize> {
@@ -3110,9 +3149,9 @@ impl Overlay {
 
     /// Set one offset. Points are read before fragments and applied after
     /// them, so the point shadows any fragment covering `off`: the fragment is
-    /// left as it is (a split would copy it, O(fragment) per point write, and
-    /// add a fragment per write). Its shadowed value stays counted in
-    /// `estimated_bytes` until a fragment write or removal covers it.
+    /// left as it is (a split would add a fragment per write). Its shadowed
+    /// value stays counted in `estimated_bytes` until a fragment write or
+    /// removal covers it.
     #[inline]
     pub(crate) fn set_scalar(&mut self, off: usize, v: OverlayValue) -> isize {
         self.epoch = next_overlay_epoch();
@@ -3192,9 +3231,9 @@ impl Overlay {
     pub(crate) fn apply_fragment(&mut self, fragment: OverlayFragment) -> isize {
         self.epoch = next_overlay_epoch();
         // A write that is small next to the existing fragments goes in as
-        // points: carving it out of them would cost O(fragments) scans and
-        // O(fragment) sparse rewrites per write, and add fragments that every
-        // later read scans. The points fold back in at the shadow threshold.
+        // points: carving it out of them would scan every fragment and split
+        // them into more pieces that every later read scans. The points fold
+        // back in at the shadow threshold.
         if fragment
             .coverage_len()
             .saturating_mul(Self::SHADOW_FOLD_DEN)
@@ -3292,6 +3331,38 @@ impl Overlay {
         self.fragments = fragments;
         self.refresh_fragment_coverage();
         self.adjust_estimated_bytes(delta);
+        delta.saturating_add(self.compact_sparse_fragments())
+    }
+
+    /// Reads scan every fragment, so hole-punching may not leave an unbounded
+    /// number of sparse pieces: once more than this many sparse fragments
+    /// accumulate, they are merged back into one. `remove`/`remove_range` add
+    /// at most one piece per cut fragment, while a sparse replacement can add
+    /// more and `apply_fragment` pushes its new fragment after compacting (so
+    /// up to `MAX_SPARSE_FRAGMENTS + 1` sparse fragments may coexist).
+    const MAX_SPARSE_FRAGMENTS: usize = 16;
+
+    /// Merge the sparse fragments once there are too many. Returns the
+    /// estimated-bytes delta.
+    fn compact_sparse_fragments(&mut self) -> isize {
+        let is_sparse = |f: &OverlayFragment| f.sparse_offsets_slice().is_some();
+        if self.fragments.iter().filter(|f| is_sparse(f)).count() <= Self::MAX_SPARSE_FRAGMENTS {
+            return 0;
+        }
+        let mut delta = 0isize;
+        let mut cells = Vec::new();
+        self.fragments.retain(|fragment| {
+            if is_sparse(fragment) {
+                delta = delta.saturating_sub(fragment.estimated_bytes() as isize);
+                cells.extend(fragment.cells());
+            }
+            !is_sparse(fragment)
+        });
+        if let Some(merged) = OverlayFragment::sparse_offsets(cells) {
+            delta = delta.saturating_add(merged.estimated_bytes() as isize);
+            self.fragments.push(merged);
+        }
+        self.adjust_estimated_bytes(delta);
         delta
     }
 
@@ -3333,7 +3404,9 @@ impl Overlay {
             self.fragments = fragments;
             self.refresh_fragment_coverage();
             self.adjust_estimated_bytes(fragment_delta);
-            delta = delta.saturating_add(fragment_delta);
+            delta = delta
+                .saturating_add(fragment_delta)
+                .saturating_add(self.compact_sparse_fragments());
         }
 
         delta
@@ -3376,7 +3449,9 @@ impl Overlay {
             self.fragments = fragments;
             self.refresh_fragment_coverage();
             self.adjust_estimated_bytes(fragment_delta);
-            delta = delta.saturating_add(fragment_delta);
+            delta = delta
+                .saturating_add(fragment_delta)
+                .saturating_add(self.compact_sparse_fragments());
         }
 
         delta
@@ -7712,6 +7787,171 @@ mod tests {
                 pieces[1..].iter().all(|(_, r)| *r == root),
                 "{run} {pieces:?}"
             );
+        }
+    }
+
+    /// A value of every lane type, distinguishable by `i`.
+    fn mixed_overlay_value(i: usize) -> OverlayValue {
+        match i % 5 {
+            0 => OverlayValue::Text(Arc::from(format!("text {i}"))),
+            1 => OverlayValue::Boolean(i.is_multiple_of(2)),
+            2 => OverlayValue::Error(map_error_code(ExcelErrorKind::Na)),
+            3 => OverlayValue::Empty,
+            _ => OverlayValue::Number(i as f64),
+        }
+    }
+
+    /// `len` entries at every third offset, with their reference map.
+    fn sparse_overlay(len: usize) -> (Overlay, BTreeMap<usize, OverlayValue>) {
+        let cells: BTreeMap<_, _> = (0..len).map(|i| (i * 3, mixed_overlay_value(i))).collect();
+        let mut overlay = Overlay::new();
+        overlay.apply_fragment(
+            OverlayFragment::sparse_offsets(cells.clone().into_iter().collect()).unwrap(),
+        );
+        (overlay, cells)
+    }
+
+    #[track_caller]
+    fn assert_overlay_matches(overlay: &Overlay, expected: &BTreeMap<usize, OverlayValue>) {
+        assert!(overlay.debug_is_normalized());
+        assert_eq!(overlay.len(), expected.len());
+        assert!(overlay.iter().eq(expected.clone()));
+        assert_eq!(
+            overlay.estimated_bytes(),
+            overlay.debug_recomputed_estimated_bytes()
+        );
+    }
+
+    /// Entries in the buffers each sparse fragment keeps alive, next to its own
+    /// entry count.
+    fn sparse_fragment_sizes(overlay: &Overlay) -> Vec<(usize, usize)> {
+        overlay
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                OverlayFragment::SparseOffsets { offsets, payload } => {
+                    assert_eq!(offsets.len(), payload.len());
+                    Some((payload.root_len, offsets.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlay_sparse_removal_splits_zero_copy() {
+        let len = 3_000;
+        // First, last and middle entry, and an offset between two entries.
+        for (off, pieces) in [
+            (0, vec![(len, len - 1)]),
+            ((len - 1) * 3, vec![(len, len - 1)]),
+            (1_500 * 3, vec![(len, 1_500), (len, 1_499)]),
+            (1_500 * 3 + 1, vec![(len, len)]),
+        ] {
+            let (mut overlay, mut expected) = sparse_overlay(len);
+            let before = overlay.estimated_bytes();
+            let delta = overlay.remove(off);
+            expected.remove(&off);
+            assert_eq!(sparse_fragment_sizes(&overlay), pieces, "offset {off}");
+            assert_overlay_matches(&overlay, &expected);
+            // Pieces divide the estimate of the shared buffers between them.
+            assert!(overlay.estimated_bytes() <= before + OVERLAY_FRAGMENT_BASE_BYTES);
+            assert_eq!(overlay.estimated_bytes() as isize - before as isize, delta);
+        }
+    }
+
+    #[test]
+    fn overlay_sparse_range_removal_copies_only_small_remainders() {
+        let len = 3_000;
+        let (mut overlay, mut expected) = sparse_overlay(len);
+        // Neither end of the range is a stored offset.
+        overlay.remove_range(1_000 * 3 - 1..1_100 * 3 - 1);
+        expected.retain(|off, _| !(2_999..3_299).contains(off));
+        assert_eq!(
+            sparse_fragment_sizes(&overlay),
+            vec![(len, 1_000), (len, 1_900)]
+        );
+        assert_overlay_matches(&overlay, &expected);
+
+        // Ten remaining entries must not keep 3000 alive.
+        overlay.remove_range(30..usize::MAX);
+        expected.retain(|off, _| *off < 30);
+        assert_eq!(sparse_fragment_sizes(&overlay), vec![(10, 10)]);
+        assert_overlay_matches(&overlay, &expected);
+
+        overlay.remove_range(0..30);
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn overlay_sparse_fragment_splits_at_a_few_holes_and_compacts_many() {
+        let len = 4_000;
+        let source = {
+            let cells = (0..len).map(|i| (i * 3, mixed_overlay_value(i))).collect();
+            OverlayFragment::sparse_offsets(cells).unwrap()
+        };
+        let hole_at = |entries: &[usize]| -> Vec<u32> {
+            // Also ask for an offset that the fragment does not hold.
+            let mut offsets: Vec<u32> = entries.iter().map(|i| *i as u32 * 3).collect();
+            offsets.push(len as u32 * 3 + 1);
+            offsets
+        };
+        let cases: [(Vec<usize>, usize); 4] = [
+            (vec![], 1),
+            (vec![0, 1, len - 1], 1),
+            (vec![1_000, 2_000, 3_000], 4),
+            ((0..len).step_by(100).collect(), 1),
+        ];
+        for (holes, pieces) in cases {
+            let split = source.subtract_sparse_offsets(&hole_at(&holes));
+            assert_eq!(split.len(), pieces, "holes {holes:?}");
+            let kept: Vec<_> = split.iter().flat_map(OverlayFragment::cells).collect();
+            let expected: Vec<_> = (0..len)
+                .filter(|i| holes.binary_search(i).is_err())
+                .map(|i| (i * 3, mixed_overlay_value(i)))
+                .collect();
+            assert_eq!(kept, expected, "holes {holes:?}");
+        }
+        let all: Vec<usize> = (0..len).collect();
+        assert!(source.subtract_sparse_offsets(&hole_at(&all)).is_empty());
+    }
+
+    #[test]
+    fn overlay_scattered_sparse_removals_keep_few_fragments() {
+        let len = 2_000;
+        let (mut overlay, mut expected) = sparse_overlay(len);
+        for i in 0..1_500 {
+            let off = (i * 7 % len) * 3;
+            overlay.remove(off);
+            expected.remove(&off);
+            assert!(overlay.debug_stats().sparse_fragments <= Overlay::MAX_SPARSE_FRAGMENTS);
+            if i % 50 == 0 {
+                assert_overlay_matches(&overlay, &expected);
+            }
+        }
+        assert_overlay_matches(&overlay, &expected);
+    }
+
+    #[test]
+    fn sorted_offset_matches_agrees_with_a_set_lookup() {
+        let multiples = |step: usize, len: u32| -> Vec<u32> { (0..len).step_by(step).collect() };
+        let lists = [
+            vec![],
+            vec![0],
+            vec![299],
+            vec![1_000],
+            multiples(1, 300),
+            multiples(2, 300),
+            multiples(7, 300),
+            multiples(97, 2_000),
+        ];
+        for a in &lists {
+            for b in &lists {
+                let expected: Vec<usize> = (0..a.len()).filter(|i| b.contains(&a[*i])).collect();
+                let got: Vec<usize> = OverlayFragment::sorted_offset_matches(a, b).collect();
+                assert_eq!(got, expected, "{a:?} in {b:?}");
+            }
         }
     }
 
