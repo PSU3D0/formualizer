@@ -3404,6 +3404,18 @@ fn reads_workbook_identity(ast: &ASTNode) -> bool {
     }
 }
 
+/// The default-sized pool shared by every engine that enables parallelism
+/// without setting `max_threads`. A failed build is not cached, so a later
+/// engine retries.
+fn shared_default_thread_pool() -> Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError> {
+    static POOL: std::sync::OnceLock<Arc<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = Arc::new(ThreadPoolBuilder::new().build()?);
+    Ok(Arc::clone(POOL.get_or_init(|| pool)))
+}
+
 impl<R> Engine<R>
 where
     R: EvaluationContext,
@@ -3455,20 +3467,19 @@ where
             }
         });
 
-        // Initialize thread pool based on config
+        // An explicit `max_threads` gets a dedicated pool of that size; every
+        // other parallel engine shares one process-wide default-sized pool
+        // instead of spawning and tearing down OS threads per engine.
         let thread_pool = if config.enable_parallel {
-            let mut builder = ThreadPoolBuilder::new();
-            if let Some(max_threads) = config.max_threads {
-                builder = builder.num_threads(max_threads);
-            }
-
-            match builder.build() {
-                Ok(pool) => Some(Arc::new(pool)),
-                Err(_) => {
-                    // Fall back to sequential evaluation if thread pool creation fails
-                    None
-                }
-            }
+            let pool = match config.max_threads {
+                Some(max_threads) => ThreadPoolBuilder::new()
+                    .num_threads(max_threads)
+                    .build()
+                    .map(Arc::new),
+                None => shared_default_thread_pool(),
+            };
+            // Fall back to sequential evaluation if thread pool creation fails
+            pool.ok()
         } else {
             None
         };
@@ -12687,11 +12698,19 @@ where
     }
 
     fn observe_function_semantic_epoch(&mut self) -> Result<bool, ExcelError> {
+        // Every cell write lands here. Compare the epoch counters before
+        // collecting change keys, which walks and clones the registry's
+        // retained change log.
+        let provider_revision = self.resolver.planning_semantic_revision();
+        let provider_changed = provider_revision != self.function_provider_revision_seen;
+        if !provider_changed
+            && crate::function_registry::semantic_epoch() == self.function_semantic_epoch_seen
+        {
+            return Ok(false);
+        }
         let changes =
             crate::function_registry::semantic_changes_since(self.function_semantic_epoch_seen);
         let global_changed = changes.epoch != self.function_semantic_epoch_seen;
-        let provider_revision = self.resolver.planning_semantic_revision();
-        let provider_changed = provider_revision != self.function_provider_revision_seen;
         if !global_changed && !provider_changed {
             return Ok(false);
         }
