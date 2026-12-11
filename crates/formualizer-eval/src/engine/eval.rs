@@ -24890,8 +24890,8 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
-                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, min_chunk));
+            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> = thread_pool
+                .install(|| self.evaluate_units_parallel(layer, units, None, Some(min_chunk)));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).
@@ -24946,7 +24946,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
             let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
-                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, 8));
+                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, None));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).
@@ -25007,7 +25007,7 @@ where
             let mut computed_writes = ComputedWriteBuffer::default();
 
             let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> = thread_pool
-                .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), 8));
+                .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), None));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).

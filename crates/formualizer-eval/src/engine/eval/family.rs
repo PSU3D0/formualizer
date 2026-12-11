@@ -142,7 +142,7 @@ where
         layer: &Layer,
         units: &[LayerUnit],
         cancel_flag: Option<&AtomicBool>,
-        min_chunk: u32,
+        probed_min_chunk: Option<u32>,
     ) -> Result<Vec<(VertexId, LiteralValue)>, ExcelError> {
         use rayon::prelude::*;
         // Enough tasks to balance the pool (a run of expensive members, e.g.
@@ -155,10 +155,23 @@ where
             })
             .sum();
         let threads = rayon::current_num_threads().max(1);
+        // A cheap probe can precede expensive range reductions in the
+        // same layer. Only coarsen the phase without compressed ranges.
+        // Both splitting and regrouping use the same target so a medium
+        // layer does not wake the entire pool for a few cells per task.
+        const CHEAP_CELLS_PER_TASK: usize = 48;
+        let mut tasks = threads * 8;
+        if probed_min_chunk.is_some_and(|minimum| minimum > 1)
+            && let Some(&first) = units.first()
+            && !self.unit_reads_compressed_range(layer, first)
+        {
+            tasks = tasks.min(total.div_ceil(CHEAP_CELLS_PER_TASK).max(1));
+        }
+        let min_chunk = probed_min_chunk.unwrap_or(8);
         // At least `min_chunk` members per task: for cheap members a
         // one-member chunk loses the run (literal plan, lift, memo) for
         // nothing; expensive members pass 1.
-        let run_chunk = ((total / (threads * 8)) as u32).clamp(min_chunk.max(1), 256);
+        let run_chunk = ((total / tasks) as u32).clamp(min_chunk.max(1), 256);
         // A split run's chunks share one memo (see `memo.rs`).
         let mut memos: Vec<super::memo::SharedMemo> = Vec::new();
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
@@ -190,7 +203,7 @@ where
         // The layer is immutable for this entire phase. Adjacent singleton
         // formulas can share a worker callback scope and output buffer while
         // retaining an independent interpreter and read log per formula.
-        let chunk_size = split.len().div_ceil(threads * 8).clamp(1, 16);
+        let chunk_size = split.len().div_ceil(tasks).clamp(1, 16);
         let chunks: Result<Vec<_>, ExcelError> = split
             .par_chunks(chunk_size)
             .map(|units| {
