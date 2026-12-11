@@ -2002,13 +2002,30 @@ impl Function for HarmeanFn {
                 ExcelError::new_num(),
             )));
         }
-        // Harmonic mean = n / sum(1/x)
-        let sum_reciprocals: f64 = nums.iter().map(|x| 1.0 / x).sum();
-        let result = nums.len() as f64 / sum_reciprocals;
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(harmonic_mean(&nums)))
     }
+}
+
+/// `n / sum(1/x)` for positive values.
+///
+/// The reciprocal of a value outside `2^-1022..=2^1022` overflows or loses
+/// digits, so such data is summed relative to its smallest value instead:
+/// every `min / x` lies in `0..=1`.
+fn harmonic_mean(xs: &[f64]) -> f64 {
+    const RECIPROCAL_IS_NORMAL: std::ops::RangeInclusive<f64> =
+        f64::MIN_POSITIVE..=1.0 / f64::MIN_POSITIVE;
+    let n = xs.len() as f64;
+    if xs.iter().all(|x| RECIPROCAL_IS_NORMAL.contains(x)) {
+        let sum_reciprocals: f64 = xs.iter().map(|x| 1.0 / x).sum();
+        if sum_reciprocals.is_finite() {
+            return n / sum_reciprocals;
+        }
+    }
+    let min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = xs.iter().copied().fold(0.0, f64::max);
+    let mean = min * (n / xs.iter().map(|x| min / x).sum::<f64>());
+    // Rounding can carry the mean of values next to `f64::MAX` past the largest.
+    if mean > max { max } else { mean }
 }
 
 /// Returns the average of absolute deviations from the mean.
@@ -3266,6 +3283,26 @@ impl Function for NormSInvFn {
     }
 }
 
+/// `(x - mean) / std_dev`, computed on halves when `x - mean` overflows.
+fn standard_score(x: f64, mean: f64, std_dev: f64) -> f64 {
+    let deviation = x - mean;
+    if deviation.is_finite() {
+        deviation / std_dev
+    } else {
+        (x / 2.0 - mean / 2.0) / std_dev * 2.0
+    }
+}
+
+/// `mean + z * std_dev`, computed on halves when `z * std_dev` overflows.
+fn from_standard_score(z: f64, mean: f64, std_dev: f64) -> f64 {
+    let deviation = z * std_dev;
+    if deviation.is_finite() {
+        mean + deviation
+    } else {
+        2.0 * (mean / 2.0 + z * (std_dev / 2.0))
+    }
+}
+
 /// Returns the normal-distribution probability at `x` for a given mean and standard deviation.
 ///
 /// Use `NORM.DIST` for either cumulative probabilities or point density under a non-standard
@@ -3342,16 +3379,14 @@ impl Function for NormDistFn {
             )));
         }
 
-        let z = (x - mean) / std_dev;
+        let z = standard_score(x, mean, std_dev);
 
         let result = if cumulative {
             std_norm_cdf(z)
         } else {
             std_norm_pdf(z) / std_dev
         };
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -3429,9 +3464,7 @@ impl Function for NormInvFn {
         }
 
         match std_norm_inv(p) {
-            Some(z) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                mean + z * std_dev,
-            ))),
+            Some(z) => Ok(finite_number_or_num(from_standard_score(z, mean, std_dev))),
             None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             ))),
@@ -4628,9 +4661,7 @@ impl Function for StandardizeFn {
             )));
         }
 
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            (x - mean) / std_dev,
-        )))
+        Ok(finite_number_or_num(standard_score(x, mean, std_dev)))
     }
 }
 
@@ -5208,6 +5239,27 @@ impl Function for WeibullDistFn {
     }
 }
 
+/// `(x - lo) / (hi - lo)`, computed on halves when `hi - lo` overflows.
+fn interval_fraction(x: f64, lo: f64, hi: f64) -> f64 {
+    let width = hi - lo;
+    if width.is_finite() {
+        (x - lo) / width
+    } else {
+        (x / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0)
+    }
+}
+
+/// The point at `fraction` (in `0..=1`) of `lo..=hi`. When `hi - lo` overflows
+/// the bounds have opposite signs, so their weighted sum cannot.
+fn interval_point(fraction: f64, lo: f64, hi: f64) -> f64 {
+    let width = hi - lo;
+    if width.is_finite() {
+        lo + fraction * width
+    } else {
+        lo * (1.0 - fraction) + hi * fraction
+    }
+}
+
 /// Returns the beta-distribution probability for `x`, with optional lower/upper bounds.
 ///
 /// `BETA.DIST` can evaluate either the cumulative probability or density on `[A, B]` (default
@@ -5305,7 +5357,7 @@ impl Function for BetaDistFn {
         }
 
         // Transform x to standard [0,1] interval
-        let x_std = (x - a) / (b - a);
+        let x_std = interval_fraction(x, a, b);
 
         let result = if cumulative {
             // CDF: I_x(alpha, beta) - regularized incomplete beta function
@@ -5313,27 +5365,34 @@ impl Function for BetaDistFn {
         } else {
             // PDF: (x-A)^(alpha-1) * (B-x)^(beta-1) / ((B-A)^(alpha+beta-1) * B(alpha, beta))
             let ln_beta = ln_gamma(alpha) + ln_gamma(beta_param) - ln_gamma(alpha + beta_param);
-            let scale = b - a;
-            if (x_std == 0.0 && alpha < 1.0) || (x_std == 1.0 && beta_param < 1.0) {
+            let standard_density = if (x_std == 0.0 && alpha < 1.0)
+                || (x_std == 1.0 && beta_param < 1.0)
+            {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_num(),
                 )));
             } else if x_std == 0.0 {
                 if alpha == 1.0 {
-                    (1.0 - x_std).powf(beta_param - 1.0) / (scale * ln_beta.exp())
+                    (1.0 - x_std).powf(beta_param - 1.0) / ln_beta.exp()
                 } else {
                     0.0
                 }
             } else if x_std == 1.0 {
                 if beta_param == 1.0 {
-                    x_std.powf(alpha - 1.0) / (scale * ln_beta.exp())
+                    x_std.powf(alpha - 1.0) / ln_beta.exp()
                 } else {
                     0.0
                 }
             } else {
                 let ln_pdf =
                     (alpha - 1.0) * x_std.ln() + (beta_param - 1.0) * (1.0 - x_std).ln() - ln_beta;
-                ln_pdf.exp() / scale
+                ln_pdf.exp()
+            };
+            let width = b - a;
+            if width.is_finite() {
+                standard_density / width
+            } else {
+                standard_density / 2.0 / (b / 2.0 - a / 2.0)
             }
         };
 
@@ -6609,9 +6668,10 @@ impl Function for ConfidenceNormFn {
             )));
         }
 
-        // z_crit = NORM.S.INV(1 - alpha/2)
-        let z_crit = match std_norm_inv(1.0 - alpha / 2.0) {
-            Some(z) => z,
+        // z_crit = NORM.S.INV(1 - alpha/2) = -NORM.S.INV(alpha/2); the latter
+        // keeps the digits of a small alpha that `1 - alpha/2` rounds away.
+        let z_crit = match std_norm_inv(alpha / 2.0) {
+            Some(z) => -z,
             None => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_num(),
@@ -6619,10 +6679,9 @@ impl Function for ConfidenceNormFn {
             }
         };
 
-        let result = z_crit * std_dev / size.sqrt();
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        // Divide first: `z_crit * std_dev` can overflow when the half-width does not.
+        let result = z_crit * (std_dev / size.sqrt());
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -6721,10 +6780,9 @@ impl Function for ConfidenceTFn {
             }
         };
 
-        let result = t_crit * std_dev / size.sqrt();
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        // Divide first: `t_crit * std_dev` can overflow when the half-width does not.
+        let result = t_crit * (std_dev / size.sqrt());
+        Ok(finite_number_or_num(result))
     }
 }
 
@@ -7172,7 +7230,7 @@ impl Function for PercentRankIncFn {
                     break;
                 } else if nums[i] < x && x < nums[i + 1] {
                     // Interpolate between positions i and i+1
-                    let frac = (x - nums[i]) / (nums[i + 1] - nums[i]);
+                    let frac = interval_fraction(x, nums[i], nums[i + 1]);
                     rank_val = ((i as f64) + frac) / ((n - 1) as f64);
                     break;
                 } else if i == n - 2 && (nums[n - 1] - x).abs() < 1e-12 {
@@ -7183,9 +7241,16 @@ impl Function for PercentRankIncFn {
             rank_val
         };
 
-        // Truncate to significance decimal places
+        // Truncate to significance decimal places. If 10^significance overflows
+        // f64, rank already has fewer decimal digits than requested; computing
+        // `(rank * inf).trunc() / inf` would produce NaN.
         let multiplier = 10_f64.powi(significance as i32);
-        let truncated = (rank * multiplier).trunc() / multiplier;
+        let scaled = rank * multiplier;
+        let truncated = if multiplier.is_finite() && scaled.is_finite() {
+            scaled.trunc() / multiplier
+        } else {
+            rank
+        };
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             truncated,
@@ -7310,7 +7375,7 @@ impl Function for PercentRankExcFn {
                     break;
                 } else if i < n - 1 && nums[i] < x && x < nums[i + 1] {
                     // Interpolate between positions i and i+1 (1-based: i+1 and i+2)
-                    let frac = (x - nums[i]) / (nums[i + 1] - nums[i]);
+                    let frac = interval_fraction(x, nums[i], nums[i + 1]);
                     let position = ((i + 1) as f64) + frac;
                     rank_val = position / ((n + 1) as f64);
                     break;
@@ -7319,9 +7384,16 @@ impl Function for PercentRankExcFn {
             rank_val
         };
 
-        // Truncate to significance decimal places
+        // Truncate to significance decimal places. If 10^significance overflows
+        // f64, rank already has fewer decimal digits than requested; computing
+        // `(rank * inf).trunc() / inf` would produce NaN.
         let multiplier = 10_f64.powi(significance as i32);
-        let truncated = (rank * multiplier).trunc() / multiplier;
+        let scaled = rank * multiplier;
+        let truncated = if multiplier.is_finite() && scaled.is_finite() {
+            scaled.trunc() / multiplier
+        } else {
+            rank
+        };
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             truncated,
@@ -9206,12 +9278,9 @@ impl Function for BetaInvFn {
         }
 
         match beta_inv_helper(p, alpha, beta_param) {
-            Some(x_std) => {
-                let result = a_bound + x_std * (b_bound - a_bound);
-                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                    result,
-                )))
-            }
+            Some(x_std) => Ok(finite_number_or_num(interval_point(
+                x_std, a_bound, b_bound,
+            ))),
             None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             ))),
@@ -11228,5 +11297,168 @@ mod tests_selection_vs_sort_oracle {
             new_t < old_t,
             "quickselect should beat a full sort on 100k values"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_extreme_magnitudes {
+    //! Finite results whose intermediate steps overflow `f64`. References are
+    //! exact, or 40-digit values rounded to the nearest `f64`.
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_common::{ExcelErrorKind, LiteralValue};
+
+    fn eval(formula: &str) -> LiteralValue {
+        crate::builtins::load_builtins();
+        let ast = formualizer_parse::parser::parse(formula).unwrap();
+        match TestWorkbook::new().interpreter().evaluate_ast(&ast) {
+            Ok(value) => value.into_literal(),
+            Err(error) => LiteralValue::Error(error),
+        }
+    }
+
+    #[track_caller]
+    fn assert_close(cases: &[(&str, f64)], tolerance: f64) {
+        for &(formula, expected) in cases {
+            let LiteralValue::Number(got) = eval(formula) else {
+                panic!("{formula}: expected {expected:e}, got {:?}", eval(formula));
+            };
+            let error = if expected == 0.0 {
+                got.abs()
+            } else {
+                ((got - expected) / expected).abs()
+            };
+            assert!(error <= tolerance, "{formula}: {got:e} != {expected:e}");
+        }
+    }
+
+    #[track_caller]
+    fn assert_num(formulas: &[&str]) {
+        for formula in formulas {
+            match eval(formula) {
+                LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Num, "{formula}"),
+                other => panic!("{formula}: expected #NUM!, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn harmean_of_values_with_overflowing_reciprocals() {
+        assert_close(
+            &[
+                ("=HARMEAN(1E-308,1E-308)", 1e-308),
+                ("=HARMEAN(1E-310,1E-310,1E-310)", 1e-310),
+                ("=HARMEAN(1E-310,1)", 2e-310),
+                ("=HARMEAN(1.7E308,1.7E308)", 1.7e308),
+                ("=HARMEAN(1,2,4)", 12.0 / 7.0),
+            ],
+            1e-15,
+        );
+        // Rounding must not carry a mean next to f64::MAX past the largest value.
+        assert_close(
+            &[(
+                "=HARMEAN(1.7976931348623157E308,1.7976931348623155E308,1.7976931348623155E308,1.7976931348623157E308,1.7976931348623151E308)",
+                1.7976931348623155e308,
+            )],
+            1e-15,
+        );
+    }
+
+    #[test]
+    fn percentrank_across_a_gap_wider_than_f64_max() {
+        assert_close(
+            &[
+                ("=PERCENTRANK.INC({-1E308,1E308},0)", 0.5),
+                ("=PERCENTRANK.INC({-1E308,1E308},5E307,5)", 0.75),
+                ("=PERCENTRANK({-1E308,1E308},-5E307,5)", 0.25),
+                ("=PERCENTRANK.EXC({-1E308,1E308},5E307)", 0.583),
+                ("=PERCENTRANK.EXC({-1E308,1E308},-5E307)", 0.416),
+                ("=PERCENTRANK.INC({1,2,3,4,5},2.5)", 0.375),
+                ("=PERCENTRANK.EXC({1,2,3,4,5},2.5)", 0.416),
+                ("=PERCENTRANK.INC({1,2,3},2,400)", 0.5),
+                ("=PERCENTRANK.EXC({1,2,3},2,400)", 0.5),
+            ],
+            1e-15,
+        );
+    }
+
+    #[test]
+    fn confidence_with_a_huge_deviation_or_a_tiny_alpha() {
+        assert_close(
+            &[
+                ("=CONFIDENCE.NORM(0.05,1E308,4)", 9.79981992270027e307),
+                ("=CONFIDENCE.NORM(1E-10,1,1)", 6.466951087240516),
+                ("=CONFIDENCE(1E-20,1,1)", 9.33604484923406),
+                ("=CONFIDENCE.NORM(0.05,1,1)", 1.959963984540054),
+            ],
+            2e-15,
+        );
+        assert_close(
+            &[
+                ("=CONFIDENCE.T(0.05,1E308,4)", 1.591223152641855e308),
+                ("=CONFIDENCE.T(0.05,2,25)", 0.8255594246512),
+            ],
+            1e-12,
+        );
+        assert_num(&[
+            "=CONFIDENCE.NORM(0.05,1.7E308,1)",
+            "=CONFIDENCE.T(0.05,1.7E308,2)",
+        ]);
+    }
+
+    #[test]
+    fn beta_with_bounds_further_apart_than_f64_max() {
+        assert_close(
+            &[
+                ("=BETA.DIST(5E307,1,1,TRUE,-1E308,1E308)", 0.75),
+                ("=BETA.DIST(0,2,2,TRUE,-1E308,1E308)", 0.5),
+                ("=BETADIST(-5E307,1,1,-1E308,1E308)", 0.25),
+                ("=BETA.DIST(1E307,1,1,FALSE,-1E308,1E308)", 5e-309),
+                ("=BETA.DIST(-1E308,1,1,FALSE,-1E308,1E308)", 5e-309),
+                ("=BETA.DIST(1E308,1,1,FALSE,-1E308,1E308)", 5e-309),
+                ("=BETA.DIST(3,1,1,TRUE,2,6)", 0.25),
+                ("=BETA.DIST(3,1,1,FALSE,2,6)", 0.25),
+                ("=BETA.INV(0.25,1,1,-1E308,1E308)", -5e307),
+                ("=BETA.INV(0.75,1,1,-1E308,1E308)", 5e307),
+                ("=BETAINV(0.75,1,1,-1E308,1E308)", 5e307),
+                ("=BETA.INV(0.25,1,1,2,6)", 3.0),
+            ],
+            1e-13,
+        );
+        // The bounds themselves are returned exactly.
+        for (formula, bound) in [
+            ("=BETA.INV(1,1,1,-1E308,1.7976931348623157E308)", f64::MAX),
+            (
+                "=BETA.INV(0,1,1,-1.7976931348623157E308,1.7E308)",
+                -f64::MAX,
+            ),
+            ("=BETA.INV(1,1,1,-1.7976931348623157E308,1.7E308)", 1.7e308),
+        ] {
+            assert_eq!(eval(formula), LiteralValue::Number(bound), "{formula}");
+        }
+    }
+
+    #[test]
+    fn normal_with_a_huge_mean_and_deviation() {
+        assert_close(
+            &[
+                ("=NORM.DIST(1E308,-1E308,1E308,TRUE)", 0.9772498680518208),
+                ("=NORMDIST(-1E308,1E308,1E308,TRUE)", 0.02275013194817921),
+                ("=NORM.INV(0.9,-1E308,1.5E308)", 9.223273483169007e307),
+                ("=NORMINV(0.1,1E308,1.5E308)", -9.223273483169007e307),
+                ("=NORM.DIST(50,50,10,TRUE)", 0.5),
+                ("=NORM.INV(0.5,10,2)", 10.0),
+                ("=STANDARDIZE(1E308,-1E308,1E308)", 2.0),
+            ],
+            2e-15,
+        );
+        // This density is subnormal, so it keeps fewer digits.
+        assert_close(
+            &[("=NORM.DIST(1E308,-1E308,1E308,FALSE)", 5.3990966513188e-310)],
+            1e-9,
+        );
+        assert_num(&[
+            "=NORM.INV(0.99,1E308,1.5E308)",
+            "=STANDARDIZE(1E308,-1E308,1E-10)",
+        ]);
     }
 }
