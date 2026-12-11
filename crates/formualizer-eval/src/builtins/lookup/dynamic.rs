@@ -3338,7 +3338,7 @@ impl Function for FilterFn {
                 let mut ib = crate::arrow_store::IngestBuilder::new(
                     "__tmp",
                     array_cols,
-                    32 * 1024,
+                    matched_core_rows.clamp(1, 32 * 1024),
                     _ctx.date_system(),
                 );
                 for row in result {

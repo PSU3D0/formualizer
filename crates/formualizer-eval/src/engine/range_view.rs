@@ -4160,6 +4160,19 @@ mod tests {
             for (i, column) in columns.iter().enumerate() {
                 assert_eq!(column.value(0), (i as f64) - 25.0);
             }
+            let (_, _, tags) = slice.type_tags_slices().next().unwrap().unwrap();
+            assert_eq!(tags.len(), 20);
+            assert!(
+                tags.iter()
+                    .all(|col| col.value(0) == arrow_store::TypeTag::Number as u8)
+            );
+            let (_, _, booleans) = slice.booleans_slices().next().unwrap().unwrap();
+            let (_, _, errors) = slice.errors_slices().next().unwrap().unwrap();
+            let (_, _, texts) = slice.text_slices().next().unwrap().unwrap();
+            assert_eq!((booleans.len(), errors.len(), texts.len()), (20, 20, 20));
+            assert!(booleans.iter().all(|col| col.is_null(0)));
+            assert!(errors.iter().all(|col| col.is_null(0)));
+            assert!(texts.iter().all(|col| col.is_null(0)));
         }
         let token = CancelToken::new();
         let view = RangeView::from_owned_rows(vec![values.clone()], DateSystem::Excel1900)
