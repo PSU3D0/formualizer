@@ -349,3 +349,47 @@ fn schedule_cache_shared_handles_do_not_expand_dynamic_or_range_eligibility() {
         }
     }
 }
+
+struct ScheduleEpochProbeFn;
+
+impl crate::function::Function for ScheduleEpochProbeFn {
+    fn caps(&self) -> crate::function::FnCaps {
+        crate::function::FnCaps::PURE
+    }
+
+    fn name(&self) -> &'static str {
+        "SCHEDULE_EPOCH_PROBE"
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+        _ctx: &dyn crate::traits::FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(42.0)))
+    }
+}
+
+/// A write observes a function registered after the schedule was cached and
+/// drops the cached schedule; the next recalculation rebuilds it.
+#[test]
+fn function_registration_is_observed_by_the_next_write() {
+    use std::sync::Arc;
+    let mut engine = additive_chains(4, 1);
+    engine.evaluate_all().unwrap();
+    let first = engine.cached_static_schedule_for_test().unwrap();
+
+    crate::function_registry::register_function(Arc::new(ScheduleEpochProbeFn));
+    engine
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(5))
+        .unwrap();
+    assert!(engine.cached_static_schedule_for_test().is_none());
+
+    engine.evaluate_all().unwrap();
+    let rebuilt = engine.cached_static_schedule_for_test().unwrap();
+    assert!(!Arc::ptr_eq(&first, &rebuilt));
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 4, 2),
+        Some(LiteralValue::Number(9.0))
+    );
+}

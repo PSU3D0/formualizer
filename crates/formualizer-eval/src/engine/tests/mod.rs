@@ -59,6 +59,7 @@ mod schedule_cache;
 mod schedule_integration;
 mod schedule_units;
 mod sheet_index_integration;
+mod thread_pool_sharing;
 //mod streaming_evaluation;
 mod bulk_ingest;
 mod bulk_set_formulas_dirty;
