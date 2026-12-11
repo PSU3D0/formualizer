@@ -352,26 +352,22 @@ struct RowSegmentIterator<'a> {
     view: &'a RangeView<'a>,
     chunks: Option<core::ops::Range<usize>>,
     next_bottom_row: usize,
+    /// End (exclusive) of the bottom-tail rows not yet visited from the back.
+    bottom_end: usize,
 }
 
-impl Iterator for RowSegmentIterator<'_> {
-    type Item = Result<RowSegment, ExcelError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self
-            .view
+impl RowSegmentIterator<'_> {
+    fn cancelled(&self) -> bool {
+        self.view
             .cancel_token
             .as_ref()
             .is_some_and(CancelToken::is_cancelled)
-        {
-            return Some(Err(ExcelError::new(
-                formualizer_common::ExcelErrorKind::Cancelled,
-            )));
-        }
-        let sheet = self.view.sheet();
-        let starts = &sheet.chunk_starts;
-        let sheet_rows = sheet.nrows as usize;
-        let backing_end = match &self.view.tail {
+    }
+
+    /// The last view row (absolute) backed by the sheet's chunks, if any.
+    fn backing_end(&self) -> Option<usize> {
+        let sheet_rows = self.view.sheet().nrows as usize;
+        match &self.view.tail {
             Some(tail) if tail.active_rows == 0 => None,
             Some(tail) => {
                 let active_er = self.view.sr + tail.active_rows - 1;
@@ -382,20 +378,27 @@ impl Iterator for RowSegmentIterator<'_> {
                 )
             }
             None => (sheet_rows > 0).then(|| self.view.er.min(sheet_rows.saturating_sub(1))),
-        };
-        let chunks = self.chunks.get_or_insert_with(|| {
+        }
+    }
+
+    /// The not-yet-visited chunk indices overlapping the backed rows.
+    fn chunk_range(&mut self, backing_end: Option<usize>) -> &mut core::ops::Range<usize> {
+        let view = self.view;
+        self.chunks.get_or_insert_with(|| {
+            let sheet = view.sheet();
+            let starts = &sheet.chunk_starts;
             // Match row coverage independently of logical column/zero-sized subview dimensions.
             let Some(row_end) = backing_end else {
                 return 0..0;
             };
-            if sheet_rows == 0 || starts.is_empty() || self.view.sr > row_end {
+            if sheet.nrows == 0 || starts.is_empty() || view.sr > row_end {
                 return 0..0;
             }
             let first = starts
                 .partition_point(|&start| {
                     #[cfg(test)]
                     range_work::record(|w| w.search_probes += 1);
-                    start <= self.view.sr
+                    start <= view.sr
                 })
                 .saturating_sub(1);
             let end = starts.partition_point(|&start| {
@@ -404,54 +407,113 @@ impl Iterator for RowSegmentIterator<'_> {
                 start <= row_end
             });
             first..end
+        })
+    }
+
+    /// The part of the view inside chunk `ci`, if any.
+    fn backing_segment(&self, ci: usize, row_end: usize) -> Option<RowSegment> {
+        #[cfg(test)]
+        range_work::record(|w| w.candidates += 1);
+        let sheet = self.view.sheet();
+        let starts = &sheet.chunk_starts;
+        let start = *starts.get(ci)?;
+        let end = starts.get(ci + 1).copied().unwrap_or(sheet.nrows as usize);
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return None;
+        }
+        let lo = start.max(self.view.sr);
+        let hi = (start + len - 1).min(row_end);
+        if lo > hi {
+            return None;
+        }
+        let row_len = hi - lo + 1;
+        #[cfg(test)]
+        range_work::record(|w| {
+            w.segments += 1;
+            w.segment_rows += row_len;
         });
-        if let Some(row_end) = backing_end {
-            for ci in chunks.by_ref() {
-                #[cfg(test)]
-                range_work::record(|w| w.candidates += 1);
-                let start = starts[ci];
-                let end = starts.get(ci + 1).copied().unwrap_or(sheet_rows);
-                let len = end.saturating_sub(start);
-                if len == 0 {
-                    continue;
-                }
-                let lo = start.max(self.view.sr);
-                let hi = (start + len - 1).min(row_end);
-                if lo > hi {
-                    continue;
-                }
-                let row_len = hi - lo + 1;
-                #[cfg(test)]
-                range_work::record(|w| {
-                    w.segments += 1;
-                    w.segment_rows += row_len;
-                });
-                return Some(Ok(RowSegment {
-                    kind: SegmentKind::Backing {
-                        chunk_idx: ci,
-                        chunk_offset: lo - start,
-                    },
-                    row_start: lo - self.view.sr,
-                    row_len,
-                }));
+        Some(RowSegment {
+            kind: SegmentKind::Backing {
+                chunk_idx: ci,
+                chunk_offset: lo - start,
+            },
+            row_start: lo - self.view.sr,
+            row_len,
+        })
+    }
+
+    /// The next backed segment from the front, or with `back` from the end.
+    fn next_backing(&mut self, back: bool) -> Option<RowSegment> {
+        let row_end = self.backing_end();
+        loop {
+            let chunks = self.chunk_range(row_end);
+            let ci = if back {
+                chunks.next_back()
+            } else {
+                chunks.next()
+            }?;
+            if let Some(segment) = self.backing_segment(ci, row_end?) {
+                return Some(segment);
             }
         }
-        if let Some(tail) = &self.view.tail {
-            if self.next_bottom_row < tail.active_rows {
-                self.next_bottom_row = tail.active_rows;
-            }
-            if self.next_bottom_row < self.view.rows {
-                let row_start = self.next_bottom_row;
-                let row_len = (self.view.rows - row_start).min(SYNTHETIC_TAIL_CHUNK_ROWS);
-                self.next_bottom_row += row_len;
-                return Some(Ok(RowSegment {
-                    kind: SegmentKind::BottomTail,
-                    row_start,
-                    row_len,
-                }));
-            }
+    }
+
+    /// The not-yet-visited rows of the view's uniform bottom tail.
+    fn bottom_rows(&self) -> Option<core::ops::Range<usize>> {
+        let tail = self.view.tail.as_ref()?;
+        let start = self.next_bottom_row.max(tail.active_rows);
+        (start < self.bottom_end).then_some(start..self.bottom_end)
+    }
+
+    fn bottom_segment(row_start: usize, row_len: usize) -> RowSegment {
+        RowSegment {
+            kind: SegmentKind::BottomTail,
+            row_start,
+            row_len,
         }
-        None
+    }
+}
+
+impl Iterator for RowSegmentIterator<'_> {
+    type Item = Result<RowSegment, ExcelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cancelled() {
+            return Some(Err(ExcelError::new(
+                formualizer_common::ExcelErrorKind::Cancelled,
+            )));
+        }
+        if let Some(segment) = self.next_backing(false) {
+            return Some(Ok(segment));
+        }
+        let rows = self.bottom_rows()?;
+        let row_len = rows.len().min(SYNTHETIC_TAIL_CHUNK_ROWS);
+        self.next_bottom_row = rows.start + row_len;
+        Some(Ok(Self::bottom_segment(rows.start, row_len)))
+    }
+}
+
+/// Walks the segments from the end of the view without building the earlier
+/// ones, so a reverse search stops at the last segment holding a match. The
+/// segments are those of a forward walk, in reverse order.
+impl DoubleEndedIterator for RowSegmentIterator<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.cancelled() {
+            return Some(Err(ExcelError::new(
+                formualizer_common::ExcelErrorKind::Cancelled,
+            )));
+        }
+        if let (Some(rows), Some(tail)) = (self.bottom_rows(), self.view.tail.as_ref()) {
+            // Bottom-tail segments start every SYNTHETIC_TAIL_CHUNK_ROWS rows
+            // from the tail's first row, as the forward walk cuts them.
+            let last = rows.end - 1;
+            let aligned = last - (last - tail.active_rows) % SYNTHETIC_TAIL_CHUNK_ROWS;
+            let row_start = aligned.max(rows.start);
+            self.bottom_end = row_start;
+            return Some(Ok(Self::bottom_segment(row_start, rows.end - row_start)));
+        }
+        self.next_backing(true).map(Ok)
     }
 }
 
@@ -463,11 +525,15 @@ impl Iterator for RowChunkIterator<'_> {
     type Item = Result<ChunkSlice, ExcelError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let segment = match self.segments.next()? {
-            Ok(segment) => segment,
-            Err(error) => return Some(Err(error)),
-        };
-        let view = self.segments.view;
+        let segment = self.segments.next()?;
+        Some(segment.map(|segment| self.segments.view.chunk_slice(segment)))
+    }
+}
+
+impl RangeView<'_> {
+    /// Build the per-column lanes of one row segment.
+    fn chunk_slice(&self, segment: RowSegment) -> ChunkSlice {
+        let view = self;
         let sheet = view.sheet();
         let seg_len = segment.row_len;
         let mut cols = Vec::with_capacity(view.cols);
@@ -591,11 +657,11 @@ impl Iterator for RowChunkIterator<'_> {
                 }
             }
         }
-        Some(Ok(ChunkSlice {
+        ChunkSlice {
             row_start: segment.row_start,
             row_len: seg_len,
             cols,
-        }))
+        }
     }
 }
 
@@ -1514,6 +1580,7 @@ impl<'a> RangeView<'a> {
             view: self,
             chunks: None,
             next_bottom_row: 0,
+            bottom_end: self.rows,
         }
     }
 
@@ -2606,74 +2673,89 @@ impl<'a> RangeView<'a> {
         &self,
     ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::Float64Array>>), ExcelError>> + '_
     {
-        self.iter_row_segments().map(move |res| {
-            let segment = res?;
-            let mut out_cols = Vec::with_capacity(self.cols);
-            let sheet = self.sheet();
-            match segment.kind {
-                SegmentKind::BottomTail => {
-                    let tail = self.tail.as_deref().expect("BottomTail requires tail");
-                    for local_c in 0..self.cols {
-                        let val = if local_c < tail.active_cols {
-                            tail.bottom_tail
-                                .get(local_c)
-                                .unwrap_or(&LiteralValue::Empty)
-                        } else {
-                            &tail.corner_tail
-                        };
+        self.iter_row_segments()
+            .map(move |res| res.map(|segment| self.numbers_slice(segment)))
+    }
+
+    /// [`Self::numbers_slices`] from the last row segment to the first.
+    pub(crate) fn numbers_slices_rev(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::Float64Array>>), ExcelError>> + '_
+    {
+        self.iter_row_segments()
+            .rev()
+            .map(move |res| res.map(|segment| self.numbers_slice(segment)))
+    }
+
+    fn numbers_slice(
+        &self,
+        segment: RowSegment,
+    ) -> (usize, usize, Vec<Arc<arrow_array::Float64Array>>) {
+        let mut out_cols = Vec::with_capacity(self.cols);
+        let sheet = self.sheet();
+        match segment.kind {
+            SegmentKind::BottomTail => {
+                let tail = self.tail.as_deref().expect("BottomTail requires tail");
+                for local_c in 0..self.cols {
+                    let val = if local_c < tail.active_cols {
+                        tail.bottom_tail
+                            .get(local_c)
+                            .unwrap_or(&LiteralValue::Empty)
+                    } else {
+                        &tail.corner_tail
+                    };
+                    out_cols.push(tail_numbers_array(
+                        TailValues::Constant(val),
+                        segment.row_len,
+                        sheet.date_system,
+                    ));
+                }
+            }
+            SegmentKind::Backing {
+                chunk_idx,
+                chunk_offset,
+            } => {
+                for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
+                    if let Some(tail) = &self.tail
+                        && local_c >= tail.active_cols
+                    {
+                        let slice = tail.right_tail_slice(segment.row_start, segment.row_len);
                         out_cols.push(tail_numbers_array(
-                            TailValues::Constant(val),
+                            TailValues::Slice(slice),
                             segment.row_len,
                             sheet.date_system,
                         ));
+                        continue;
                     }
-                }
-                SegmentKind::Backing {
-                    chunk_idx,
-                    chunk_offset,
-                } => {
-                    for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-                        if let Some(tail) = &self.tail
-                            && local_c >= tail.active_cols
-                        {
-                            let slice = tail.right_tail_slice(segment.row_start, segment.row_len);
-                            out_cols.push(tail_numbers_array(
-                                TailValues::Slice(slice),
-                                segment.row_len,
-                                sheet.date_system,
-                            ));
-                            continue;
-                        }
-                        let Some(ch) = sheet
-                            .columns
-                            .get(col_idx)
-                            .and_then(|col| col.chunk(chunk_idx))
-                        else {
-                            #[cfg(test)]
-                            range_work::record(|w| {
-                                w.null_arrays += 1;
-                                w.null_slots += segment.row_len;
-                            });
-                            out_cols.push(Arc::new(arrow_array::Float64Array::new_null(
-                                segment.row_len,
-                            )));
-                            continue;
-                        };
-                        let base = ch.numbers_or_null().slice(chunk_offset, segment.row_len);
-                        let range = chunk_offset..chunk_offset + segment.row_len;
-                        let cascade =
-                            arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
-                        out_cols.push(if cascade.has_any_in_range(range.clone()) {
-                            ch.merged_numbers(range.clone())
-                                .unwrap_or_else(|| cascade.select_numbers(range, &base))
-                        } else {
-                            Arc::new(base)
+                    let Some(ch) = sheet
+                        .columns
+                        .get(col_idx)
+                        .and_then(|col| col.chunk(chunk_idx))
+                    else {
+                        #[cfg(test)]
+                        range_work::record(|w| {
+                            w.null_arrays += 1;
+                            w.null_slots += segment.row_len;
                         });
-                    }
+                        out_cols.push(Arc::new(arrow_array::Float64Array::new_null(
+                            segment.row_len,
+                        )));
+                        continue;
+                    };
+                    let base = ch.numbers_or_null().slice(chunk_offset, segment.row_len);
+                    let range = chunk_offset..chunk_offset + segment.row_len;
+                    let cascade =
+                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    out_cols.push(if cascade.has_any_in_range(range.clone()) {
+                        ch.merged_numbers(range.clone())
+                            .unwrap_or_else(|| cascade.select_numbers(range, &base))
+                    } else {
+                        Arc::new(base)
+                    });
                 }
             }
-            Ok((segment.row_start, segment.row_len, out_cols))
-        })
+        }
+        (segment.row_start, segment.row_len, out_cols)
     }
 
     /// Typed boolean slices per row-segment, overlay-aware via zip.
@@ -2681,64 +2763,78 @@ impl<'a> RangeView<'a> {
         &self,
     ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::BooleanArray>>), ExcelError>> + '_
     {
-        self.iter_row_chunks().map(move |res| {
-            let cs = res?;
-            let mut out_cols: Vec<Arc<arrow_array::BooleanArray>> =
-                Vec::with_capacity(cs.cols.len());
-            let sheet = self.sheet();
-            let chunk_starts = &sheet.chunk_starts;
+        self.iter_row_chunks()
+            .map(move |res| res.map(|cs| self.booleans_slice(cs)))
+    }
 
-            for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-                let base = cs.cols[local_c]
-                    .booleans
-                    .as_ref()
-                    .expect("booleans lane exists")
-                    .clone();
+    /// [`Self::booleans_slices`] from the last row segment to the first.
+    pub(crate) fn booleans_slices_rev(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::BooleanArray>>), ExcelError>> + '_
+    {
+        self.iter_row_segments()
+            .rev()
+            .map(move |res| res.map(|segment| self.booleans_slice(self.chunk_slice(segment))))
+    }
+
+    fn booleans_slice(
+        &self,
+        cs: ChunkSlice,
+    ) -> (usize, usize, Vec<Arc<arrow_array::BooleanArray>>) {
+        let mut out_cols: Vec<Arc<arrow_array::BooleanArray>> = Vec::with_capacity(cs.cols.len());
+        let sheet = self.sheet();
+        let chunk_starts = &sheet.chunk_starts;
+
+        for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
+            let base = cs.cols[local_c]
+                .booleans
+                .as_ref()
+                .expect("booleans lane exists")
+                .clone();
+            let base_ba = base
+                .as_any()
+                .downcast_ref::<arrow_array::BooleanArray>()
+                .unwrap()
+                .clone();
+            let base_arc = Arc::new(base_ba);
+
+            if let Some(tail) = &self.tail
+                && (cs.row_start >= tail.active_rows || local_c >= tail.active_cols)
+            {
+                out_cols.push(base_arc);
+                continue;
+            }
+
+            // Identify chunk and overlay segment
+            let abs_seg_start = self.sr + cs.row_start;
+            let ch_idx = match chunk_starts.binary_search(&abs_seg_start) {
+                Ok(i) => i,
+                Err(0) => 0,
+                Err(i) => i - 1,
+            };
+            if col_idx >= sheet.columns.len() {
+                out_cols.push(base_arc);
+                continue;
+            }
+            let col = &sheet.columns[col_idx];
+            let Some(ch) = col.chunk(ch_idx) else {
+                out_cols.push(base_arc);
+                continue;
+            };
+            let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
+            let seg_range = rel_off..(rel_off + cs.row_len);
+            let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+            if cascade.has_any_in_range(seg_range.clone()) {
                 let base_ba = base
                     .as_any()
                     .downcast_ref::<arrow_array::BooleanArray>()
-                    .unwrap()
-                    .clone();
-                let base_arc = Arc::new(base_ba);
-
-                if let Some(tail) = &self.tail
-                    && (cs.row_start >= tail.active_rows || local_c >= tail.active_cols)
-                {
-                    out_cols.push(base_arc);
-                    continue;
-                }
-
-                // Identify chunk and overlay segment
-                let abs_seg_start = self.sr + cs.row_start;
-                let ch_idx = match chunk_starts.binary_search(&abs_seg_start) {
-                    Ok(i) => i,
-                    Err(0) => 0,
-                    Err(i) => i - 1,
-                };
-                if col_idx >= sheet.columns.len() {
-                    out_cols.push(base_arc);
-                    continue;
-                }
-                let col = &sheet.columns[col_idx];
-                let Some(ch) = col.chunk(ch_idx) else {
-                    out_cols.push(base_arc);
-                    continue;
-                };
-                let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
-                let seg_range = rel_off..(rel_off + cs.row_len);
-                let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
-                if cascade.has_any_in_range(seg_range.clone()) {
-                    let base_ba = base
-                        .as_any()
-                        .downcast_ref::<arrow_array::BooleanArray>()
-                        .unwrap();
-                    out_cols.push(cascade.select_booleans(seg_range, base_ba));
-                } else {
-                    out_cols.push(base_arc);
-                }
+                    .unwrap();
+                out_cols.push(cascade.select_booleans(seg_range, base_ba));
+            } else {
+                out_cols.push(base_arc);
             }
-            Ok((cs.row_start, cs.row_len, out_cols))
-        })
+        }
+        (cs.row_start, cs.row_len, out_cols)
     }
 
     /// Text slices per row-segment (erased as ArrayRef for Utf8 today; future Dict/View support).
@@ -2801,73 +2897,82 @@ impl<'a> RangeView<'a> {
         &self,
     ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::StringArray>>), ExcelError>> + '_
     {
-        self.iter_row_chunks().map(move |res| {
-            let cs = res?;
-            let mut out_cols: Vec<Arc<arrow_array::StringArray>> =
-                Vec::with_capacity(cs.cols.len());
-            let sheet = self.sheet();
-            let chunk_starts = &sheet.chunk_starts;
+        self.iter_row_chunks()
+            .map(move |res| res.map(|cs| self.lowered_text_slice(cs.row_start, cs.row_len)))
+    }
 
-            for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-                if let Some(tail) = &self.tail {
-                    if cs.row_start >= tail.active_rows {
-                        let val = if local_c < tail.active_cols {
-                            tail.bottom_tail
-                                .get(local_c)
-                                .unwrap_or(&LiteralValue::Empty)
-                        } else {
-                            &tail.corner_tail
-                        };
-                        out_cols.push(tail_lowered_text_array(
-                            TailValues::Constant(val),
-                            cs.row_len,
-                        ));
-                        continue;
-                    }
-                    if local_c >= tail.active_cols {
-                        let slice = tail.right_tail_slice(cs.row_start, cs.row_len);
-                        out_cols.push(tail_lowered_text_array(
-                            TailValues::Slice(slice),
-                            cs.row_len,
-                        ));
-                        continue;
-                    }
-                }
-                // Identify chunk
-                let abs_seg_start = self.sr + cs.row_start;
-                let ch_idx = match chunk_starts.binary_search(&abs_seg_start) {
-                    Ok(i) => i,
-                    Err(0) => 0,
-                    Err(i) => i - 1,
-                };
-                if col_idx >= sheet.columns.len() {
-                    out_cols.push(Arc::new(arrow_array::StringArray::new_null(cs.row_len)));
+    /// [`Self::lowered_text_slices`] from the last row segment to the first.
+    pub(crate) fn lowered_text_slices_rev(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize, Vec<Arc<arrow_array::StringArray>>), ExcelError>> + '_
+    {
+        self.iter_row_segments().rev().map(move |res| {
+            res.map(|segment| self.lowered_text_slice(segment.row_start, segment.row_len))
+        })
+    }
+
+    fn lowered_text_slice(
+        &self,
+        row_start: usize,
+        row_len: usize,
+    ) -> (usize, usize, Vec<Arc<arrow_array::StringArray>>) {
+        let mut out_cols: Vec<Arc<arrow_array::StringArray>> = Vec::with_capacity(self.cols);
+        let sheet = self.sheet();
+        let chunk_starts = &sheet.chunk_starts;
+
+        for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
+            if let Some(tail) = &self.tail {
+                if row_start >= tail.active_rows {
+                    let val = if local_c < tail.active_cols {
+                        tail.bottom_tail
+                            .get(local_c)
+                            .unwrap_or(&LiteralValue::Empty)
+                    } else {
+                        &tail.corner_tail
+                    };
+                    out_cols.push(tail_lowered_text_array(TailValues::Constant(val), row_len));
                     continue;
                 }
-                let col = &sheet.columns[col_idx];
-                let Some(ch) = col.chunk(ch_idx) else {
-                    out_cols.push(Arc::new(arrow_array::StringArray::new_null(cs.row_len)));
+                if local_c >= tail.active_cols {
+                    let slice = tail.right_tail_slice(row_start, row_len);
+                    out_cols.push(tail_lowered_text_array(TailValues::Slice(slice), row_len));
                     continue;
-                };
-                let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
-                let seg_range = rel_off..(rel_off + cs.row_len);
-
-                let base_lowered = ch.text_lower_or_null();
-                let base_seg = base_lowered.slice(rel_off, cs.row_len);
-                let base_sa = base_seg
-                    .as_any()
-                    .downcast_ref::<arrow_array::StringArray>()
-                    .expect("lowered slice downcast");
-
-                let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
-                if cascade.has_any_in_range(seg_range.clone()) {
-                    out_cols.push(cascade.select_lowered_text(seg_range, base_sa));
-                } else {
-                    out_cols.push(Arc::new(base_sa.clone()));
                 }
             }
-            Ok((cs.row_start, cs.row_len, out_cols))
-        })
+            // Identify chunk
+            let abs_seg_start = self.sr + row_start;
+            let ch_idx = match chunk_starts.binary_search(&abs_seg_start) {
+                Ok(i) => i,
+                Err(0) => 0,
+                Err(i) => i - 1,
+            };
+            if col_idx >= sheet.columns.len() {
+                out_cols.push(Arc::new(arrow_array::StringArray::new_null(row_len)));
+                continue;
+            }
+            let col = &sheet.columns[col_idx];
+            let Some(ch) = col.chunk(ch_idx) else {
+                out_cols.push(Arc::new(arrow_array::StringArray::new_null(row_len)));
+                continue;
+            };
+            let rel_off = (self.sr + row_start) - chunk_starts[ch_idx];
+            let seg_range = rel_off..(rel_off + row_len);
+
+            let base_lowered = ch.text_lower_or_null();
+            let base_seg = base_lowered.slice(rel_off, row_len);
+            let base_sa = base_seg
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .expect("lowered slice downcast");
+
+            let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+            if cascade.has_any_in_range(seg_range.clone()) {
+                out_cols.push(cascade.select_lowered_text(seg_range, base_sa));
+            } else {
+                out_cols.push(Arc::new(base_sa.clone()));
+            }
+        }
+        (row_start, row_len, out_cols)
     }
 
     /// Typed error-code slices per row-segment.
@@ -4534,6 +4639,65 @@ mod bounded_projection_tests {
         assert_projection(&sheet.range_view(0, 0, 55, 4));
         sheet.delete_columns(0, 1);
         assert_projection(&sheet.range_view(0, 0, 55, 4));
+    }
+
+    #[test]
+    fn segments_from_the_back_are_the_forward_segments_reversed() {
+        let key = |segment: Result<RowSegment, ExcelError>| {
+            let segment = segment.unwrap();
+            let kind = match segment.kind {
+                SegmentKind::Backing {
+                    chunk_idx,
+                    chunk_offset,
+                } => Some((chunk_idx, chunk_offset)),
+                SegmentKind::BottomTail => None,
+            };
+            (kind, segment.row_start, segment.row_len)
+        };
+        let tailed = |rows: usize, active_rows: usize| {
+            let mut ib = IngestBuilder::new("__tmp", 1, 32, DateSystem::Excel1900);
+            for r in 0..active_rows {
+                ib.append_row(&[LiteralValue::Number(r as f64)]).unwrap();
+            }
+            RangeView::from_core_and_tail(
+                rows,
+                1,
+                active_rows,
+                1,
+                Arc::new(ib.finish()),
+                Vec::new(),
+                vec![LiteralValue::Number(-1.0)],
+                LiteralValue::Empty,
+                None,
+                DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            )
+        };
+        let tail_rows = 2 * SYNTHETIC_TAIL_CHUNK_ROWS;
+        let views = [
+            tailed(100, 100),
+            tailed(100, 0),
+            tailed(100, 70),
+            tailed(70 + tail_rows, 70),
+            tailed(71 + tail_rows, 70),
+            tailed(100, 70).sub_view(40, 0, 50, 1),
+        ];
+        for view in &views {
+            let forward: Vec<_> = view.iter_row_segments().map(key).collect();
+            let mut backward: Vec<_> = view.iter_row_segments().rev().map(key).collect();
+            backward.reverse();
+            assert_eq!(forward, backward);
+            assert_eq!(forward.iter().map(|s| s.2).sum::<usize>(), view.dims().0);
+
+            // Taken from both ends, every segment is still visited once.
+            for from_front in 0..=forward.len() {
+                let mut segments = view.iter_row_segments();
+                let mut seen: Vec<_> = segments.by_ref().take(from_front).map(key).collect();
+                let mut rest: Vec<_> = segments.rev().map(key).collect();
+                rest.reverse();
+                seen.extend(rest);
+                assert_eq!(seen, forward);
+            }
+        }
     }
 
     #[test]

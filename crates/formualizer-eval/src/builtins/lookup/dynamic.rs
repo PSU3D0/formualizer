@@ -393,19 +393,12 @@ impl XLookupFn {
                     _ctx.date_system(),
                 )?;
             } else if search_mode == -1 {
-                let prepared_matcher =
-                    PreparedLookupMatcher::new(&needle, wildcard, _ctx.date_system());
-                for i in (0..lookup_len).rev() {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
+                found = super::lookup_utils::find_last_exact_index_in_view(
+                    &lookup_view,
+                    &needle,
+                    wildcard,
+                    _ctx.date_system(),
+                )?;
             } else {
                 // Fallback linear scan (also used when the lookup view is empty and
                 // we are treating missing cells as Empty).
@@ -782,19 +775,12 @@ impl XMatchFn {
                 }
             } else if search_mode == -1 || search_mode == -2 {
                 // Reverse search (last to first) or binary descending (treated as reverse for exact)
-                let prepared_matcher =
-                    PreparedLookupMatcher::new(&needle, wildcard, _ctx.date_system());
-                for i in (0..lookup_len).rev() {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
+                found = super::lookup_utils::find_last_exact_index_in_view(
+                    &lookup_view,
+                    &needle,
+                    wildcard,
+                    _ctx.date_system(),
+                )?;
             } else {
                 // Fallback linear scan
                 let prepared_matcher =
