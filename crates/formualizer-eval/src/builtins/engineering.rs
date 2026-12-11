@@ -3521,6 +3521,8 @@ impl Function for ImSumFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
+                // A blank cell is skipped, as SUM and PRODUCT skip one.
+                LiteralValue::Empty => continue,
                 other => match coerce_complex_str(&other) {
                     Ok(s) => s,
                     Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
@@ -3709,6 +3711,8 @@ impl Function for ImProductFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
+                // A blank cell is skipped, as SUM and PRODUCT skip one.
+                LiteralValue::Empty => continue,
                 other => match coerce_complex_str(&other) {
                     Ok(s) => s,
                     Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
@@ -3736,6 +3740,13 @@ impl Function for ImProductFn {
                 prod_real = new_real;
                 prod_imag = new_imag;
             }
+        }
+
+        if first {
+            // Every operand was blank: like PRODUCT, the result is 0.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+                "0".to_string(),
+            )));
         }
 
         let result = format_complex(prod_real, prod_imag, result_suffix.unwrap_or('i'));
@@ -5743,6 +5754,69 @@ mod tests {
                 "expected #VALUE! for {formula}, got {:?}",
                 eval(formula)
             );
+        }
+    }
+
+    /// Evaluate `formula` in `B1` with `A1` and `A4:A5` blank, `A2 = "1+i"`,
+    /// `A3 = 3` and `A6 = TRUE`.
+    fn eval_complex_in_engine(formula: &str) -> LiteralValue {
+        use crate::engine::{Engine, EvalConfig};
+
+        crate::builtins::load_builtins();
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Text("1+i".to_string()))
+            .expect("set A2");
+        engine
+            .set_cell_value("Sheet1", 3, 1, LiteralValue::Number(3.0))
+            .expect("set A3");
+        engine
+            .set_cell_value("Sheet1", 6, 1, LiteralValue::Boolean(true))
+            .expect("set A6");
+        engine
+            .set_cell_formula("Sheet1", 1, 2, parse(formula).expect("parse"))
+            .expect("set B1");
+        engine.evaluate_all().expect("evaluate");
+        engine.get_cell_value("Sheet1", 1, 2).expect("B1 value")
+    }
+
+    #[test]
+    fn imsum_improduct_skip_blank_cell_references() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        for (formula, expected) in [
+            ("=IMSUM(A1,A2)", text("1+i")),
+            ("=IMSUM(A2,A1,A3)", text("4+i")),
+            ("=IMSUM(A1)", text("0")),
+            ("=IMSUM(A1,A4)", text("0")),
+            ("=IMPRODUCT(A1,A2)", text("1+i")),
+            ("=IMPRODUCT(A2,A1,A3)", text("3+3i")),
+            ("=IMPRODUCT(A1)", text("0")),
+            ("=IMPRODUCT(A1,A4)", text("0")),
+        ] {
+            assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn imsum_improduct_unchanged_for_non_blank_inputs() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        for (formula, expected) in [
+            ("=IMSUM(A2,A3)", text("4+i")),
+            ("=IMPRODUCT(A2,A2)", text("2i")),
+            // An omitted argument is 0, not a blank cell.
+            ("=IMSUM(A2,)", text("1+i")),
+            ("=IMPRODUCT(A2,)", text("0")),
+            (
+                "=IMSUM(A2,\"\")",
+                LiteralValue::Error(ExcelError::new_num()),
+            ),
+            ("=IMSUM(A6)", LiteralValue::Error(ExcelError::new_value())),
+            (
+                "=IMPRODUCT(A2,A6)",
+                LiteralValue::Error(ExcelError::new_value()),
+            ),
+        ] {
+            assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
         }
     }
 }
