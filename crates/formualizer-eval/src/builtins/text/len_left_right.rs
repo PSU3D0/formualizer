@@ -20,7 +20,7 @@ pub struct LenFn;
 /// Returns the number of characters in a text value.
 ///
 /// # Remarks
-/// - Counts UTF-16 code units. A supplementary character counts as two.
+/// - Counts Unicode scalar values, as in Excel Compatibility Version 2. A surrogate pair counts as one character. Variation selectors count separately.
 /// - Empty values return `0`.
 /// - Non-text values are converted to their text form before counting.
 /// - Errors are propagated unchanged.
@@ -74,20 +74,26 @@ impl Function for LenFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let v = scalar_text_value(&args[0])?;
-        let count = match v {
-            LiteralValue::Text(s) => s.encode_utf16().count() as i64,
-            LiteralValue::Empty => 0,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            LiteralValue::Number(f) => {
-                crate::coercion::number_to_text(f).encode_utf16().count() as i64
-            }
-            other => other.to_string().encode_utf16().count() as i64,
-        };
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(count)))
+        eval_len(&args[0], |text| text.chars().count())
     }
+}
+
+pub(super) fn eval_len<'b>(
+    arg: &ArgumentHandle<'_, 'b>,
+    measure: impl FnOnce(&str) -> usize,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let text = match scalar_text_value(arg)? {
+        LiteralValue::Text(s) => s,
+        LiteralValue::Empty => String::new(),
+        LiteralValue::Error(e) => {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
+        LiteralValue::Number(f) => crate::coercion::number_to_text(f),
+        other => other.to_string(),
+    };
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
+        measure(&text) as i64,
+    )))
 }
 
 #[derive(Debug)]
@@ -318,18 +324,27 @@ mod tests {
         ASTNode::new(ASTNodeType::Literal(v), None)
     }
     #[test]
-    fn len_basic() {
+    fn len_counts_unicode_scalars() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(LenFn));
         let ctx = wb.interpreter();
         let f = ctx.context.get_function("", "LEN").unwrap();
-        let s = lit(LiteralValue::Text("abc".into()));
-        let out = f
-            .dispatch(
-                &[ArgumentHandle::new(&s, &ctx)],
-                &ctx.function_context(None),
-            )
-            .unwrap();
-        assert_eq!(out.into_literal(), LiteralValue::Int(3));
+        for (text, expected) in [
+            ("abc", 3),
+            ("😀", 1),
+            ("a😀", 2),
+            ("𝟏", 1),
+            ("e\u{301}", 2),
+            ("😀\u{fe0f}", 2),
+        ] {
+            let s = lit(LiteralValue::Text(text.into()));
+            let out = f
+                .dispatch(
+                    &[ArgumentHandle::new(&s, &ctx)],
+                    &ctx.function_context(None),
+                )
+                .unwrap();
+            assert_eq!(out.into_literal(), LiteralValue::Int(expected), "{text:?}");
+        }
     }
     #[test]
     fn left_right() {

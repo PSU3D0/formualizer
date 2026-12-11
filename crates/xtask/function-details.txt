@@ -99,8 +99,8 @@ T.INV.2T | Finds the nonnegative cutoff q with P(|T| ≥ q) equal to the request
 WEIBULL.DIST | With positive shape α and scale β, the Weibull CDF is 1 − exp(−(x/β) raised to α). Density is its derivative with respect to x. The observation must be nonnegative.
 FINDB | Delegates to FIND in Formualizer’s invariant locale. It returns 1 plus the number of Unicode scalar characters before the case-sensitive match. An out-of-range start or absent match returns an error.
 LEFTB | Delegates to LEFT. Takes the first n Unicode scalar characters in Formualizer’s invariant locale, so a multibyte character occupies one position. A negative count is invalid.
-LENB | Delegates to LEN. Sums one for each Unicode scalar character in Formualizer’s invariant locale. The result can differ from a byte count in a double-byte Excel locale.
+LENB | Counts UTF-16 code units in Formualizer’s invariant locale. A supplementary character counts as two units. The result can differ from a byte count in a double-byte Excel locale.
 MIDB | Delegates to MID. Starting at a one-based character index, takes up to the requested count of Unicode scalar characters. A nonpositive starting position or negative count is invalid.
 REPLACEB | Delegates to REPLACE. Keeps the characters before the one-based start, inserts the new text, then appends the original suffix after the removed character span. A start before one or negative removal count is invalid.
 RIGHTB | Delegates to RIGHT. Takes up to the final n Unicode scalar characters in Formualizer’s invariant locale. At zero it returns empty text, and a negative count is invalid.
-SEARCHB | Delegates to SEARCH. Returns the one-based character position of a case-insensitive match, with Excel-style wildcards, in Formualizer’s invariant locale. It returns an error if there is no match at or after the start.
+SEARCHB | Returns the one-based UTF-16 code unit position of a case-insensitive match in Formualizer’s invariant locale. It supports Excel wildcards and counts the starting position in the same units.

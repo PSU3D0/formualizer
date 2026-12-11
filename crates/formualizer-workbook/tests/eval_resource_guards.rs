@@ -178,11 +178,11 @@ fn text_functions_refuse_results_past_the_limit() {
     }
 }
 
-/// The limit counts UTF-16 code units, as `LEN` does: "😀" (U+1F600) is one
-/// scalar value, two units and four bytes.
+/// "😀" (U+1F600) contributes one character to `LEN` and two UTF-16 units
+/// to the cell's storage limit.
 #[test]
 fn the_text_limit_counts_utf16_units() {
-    assert_number(&eval(r#"=LEN("😀")"#), 2.0, "LEN of one emoji");
+    assert_number(&eval(r#"=LEN("😀")"#), 1.0, "LEN of one emoji");
     for formula in [
         r#"=LEN(REPT("😀",16384))"#,
         r#"=LEN(REPT("😀",32767))"#,
@@ -200,6 +200,7 @@ fn the_text_limit_counts_utf16_units() {
     ] {
         assert_error(&eval(formula), ExcelErrorKind::Value, formula);
     }
+    // At the limit, 16,383 supplementary characters plus one BMP character.
     for formula in [
         r#"=LEN(REPT("😀",16383)&"a")"#,
         r#"=LEN(REPT("😀",16383)&"a"&"")"#,
@@ -208,11 +209,12 @@ fn the_text_limit_counts_utf16_units() {
         r#"=LEN(TEXTJOIN("",TRUE,REPT("😀",16383),"a"))"#,
         r#"=LEN(SUBSTITUTE(REPT("a",16383)&"z","a","😀"))"#,
         r#"=LEN(REPLACE(REPT("😀",16383)&"a",1,1,"😀"))"#,
-        r#"=LEN(REPLACE(REPT("a",32766),1,1,"😀"))"#,
         r#"=LEN(ARRAYTOTEXT(REPT("😀",16383)&"a"))"#,
     ] {
-        assert_number(&eval(formula), CELL_TEXT_LIMIT as f64, formula);
+        assert_number(&eval(formula), 16_384.0, formula);
     }
+    let formula = r#"=LEN(REPLACE(REPT("a",32766),1,1,"😀"))"#;
+    assert_number(&eval(formula), 32_766.0, formula);
 }
 
 #[test]

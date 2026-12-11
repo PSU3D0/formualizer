@@ -24,6 +24,7 @@ use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::ArgKind;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
+use formualizer_parse::parser::ReferenceType;
 
 /// Approximate search over a lookup vector, returning a position in the
 /// *original* vector.
@@ -292,13 +293,39 @@ impl Function for MatchFn {
         match args[0].value()?.into_literal() {
             LiteralValue::Array(needles) => {
                 let cost = super::lookup_utils::lookup_cost(&args[1]);
+                let mut array_values = None;
                 super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
-                    MatchFn::lookup_one(args, ctx, needle)
+                    MatchFn::lookup_one(args, ctx, needle, &mut array_values)
                 })
             }
-            lookup_value => MatchFn::lookup_one(args, ctx, lookup_value),
+            lookup_value => MatchFn::lookup_one(args, ctx, lookup_value, &mut None),
         }
     }
+}
+
+/// The exact MATCH search, shared by lifted lookup values and plain scalar probes.
+pub(crate) fn exact_position_in_view<'b>(
+    view: &crate::engine::range_view::RangeView<'b>,
+    needle: &LiteralValue,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<LiteralValue, ExcelError> {
+    let wildcard = matches!(needle, LiteralValue::Text(s) if s.contains(['*', '?', '~']));
+    let axis = match view.dims() {
+        (_, 1) => Some(LookupAxis::ColumnInView(0)),
+        (1, _) => Some(LookupAxis::RowInView(0)),
+        _ => None,
+    };
+    let position = if !wildcard
+        && let Some(index) = axis.and_then(|axis| ctx.get_lookup_index(view, axis))
+    {
+        index.find_first_exact(needle)
+    } else {
+        super::lookup_utils::find_exact_index_in_view(view, needle, wildcard, ctx.date_system())?
+    };
+    Ok(position.map_or_else(
+        || LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+        |i| LiteralValue::Int((i + 1) as i64),
+    ))
 }
 
 impl MatchFn {
@@ -307,6 +334,7 @@ impl MatchFn {
         args: &[ArgumentHandle<'_, 'b>],
         ctx: &dyn FunctionContext<'b>,
         lookup_value: LiteralValue,
+        array_values: &mut Option<Result<Vec<LiteralValue>, ExcelError>>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -341,47 +369,23 @@ impl MatchFn {
         } else {
             0
         };
-        let arr_ref = args[1].as_reference_or_eval().ok();
-        if let Some(r) = arr_ref {
-            let current_sheet = ctx.current_sheet();
-            match ctx.resolve_range_view(&r, current_sheet) {
+        let lookup_array = &args[1];
+        let lookup_view = match lookup_array.bare_reference() {
+            // Validation already resolved ordinary worksheet references.
+            // Reuse that view, including its range bounds and cancellation.
+            Some(ReferenceType::Cell { .. } | ReferenceType::Range { .. }) => {
+                Some(lookup_array.range_view())
+            }
+            reference => reference
+                .or_else(|| lookup_array.as_reference_or_eval().ok())
+                .map(|r| ctx.resolve_range_view(&r, ctx.current_sheet())),
+        };
+        if let Some(view) = lookup_view {
+            match view {
                 Ok(rv) => {
                     if mt == 0 {
-                        let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                        if !wildcard_mode {
-                            let axis = if rv.dims().1 == 1 {
-                                Some(LookupAxis::ColumnInView(0))
-                            } else if rv.dims().0 == 1 {
-                                Some(LookupAxis::RowInView(0))
-                            } else {
-                                None
-                            };
-                            if let Some(axis) = axis
-                                && let Some(index) = ctx.get_lookup_index(&rv, axis)
-                            {
-                                if let Some(idx) = index.find_first_exact(&lookup_value) {
-                                    return Ok(crate::traits::CalcValue::Scalar(
-                                        LiteralValue::Int((idx + 1) as i64),
-                                    ));
-                                }
-                                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                    ExcelError::new(ExcelErrorKind::Na),
-                                )));
-                            }
-                        }
-                        if let Some(idx) = super::lookup_utils::find_exact_index_in_view(
-                            &rv,
-                            &lookup_value,
-                            wildcard_mode,
-                            ctx.date_system(),
-                        )? {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
-                                (idx + 1) as i64,
-                            )));
-                        }
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Na),
-                        )));
+                        return exact_position_in_view(&rv, &lookup_value, ctx)
+                            .map(CalcValue::Scalar);
                     }
 
                     // Approximate modes: use the cached sorted projection on the
@@ -429,31 +433,23 @@ impl MatchFn {
                 Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             }
         } else {
-            // Handle array literals and other non-reference values
-            let v = args[1].value()?.into_literal();
-            let values: Vec<LiteralValue> = match v {
-                LiteralValue::Array(rows) => {
-                    // Flatten the array (MATCH works on 1D, so take first row or column)
-                    if rows.len() == 1 {
-                        // Single row - use as-is
-                        rows.into_iter().next().unwrap_or_default()
-                    } else if rows.iter().all(|r| r.len() == 1) {
-                        // Column vector - extract first element of each row
-                        rows.into_iter()
-                            .filter_map(|r| r.into_iter().next())
-                            .collect()
-                    } else {
-                        // 2D array - flatten row by row
-                        rows.into_iter().flatten().collect()
-                    }
-                }
-                other => vec![other],
-            };
+            // The argument's value is already memoized. Reuse its flattened
+            // array so each lifted lookup need not clone and reshape it again.
+            let values = array_values
+                .get_or_insert_with(|| {
+                    Ok(match args[1].value()?.into_literal() {
+                        LiteralValue::Array(mut rows) if rows.len() == 1 => rows.pop().unwrap(),
+                        LiteralValue::Array(rows) => rows.into_iter().flatten().collect(),
+                        value => vec![value],
+                    })
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
             let idx = if mt == 0 {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                find_exact_index(&values, &lookup_value, wildcard_mode, ctx.date_system())
+                find_exact_index(values, &lookup_value, wildcard_mode, ctx.date_system())
             } else {
-                binary_search_match(&values, &lookup_value, mt, ctx.date_system())?
+                binary_search_match(values, &lookup_value, mt, ctx.date_system())?
             };
             match idx {
                 Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(

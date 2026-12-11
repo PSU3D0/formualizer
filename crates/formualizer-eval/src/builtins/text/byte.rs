@@ -1,10 +1,10 @@
 //! Byte-oriented text functions for non-DBCS locales.
 //!
 //! Excel's `*B` functions count bytes in double-byte character set locales. Formualizer's locale
-//! layer is currently invariant/non-DBCS, so these functions delegate to their character-counting
-//! counterparts.
+//! layer is currently invariant/non-DBCS. Most of these functions delegate to their
+//! character-counting counterparts. LENB and SEARCHB count UTF-16 code units.
 
-use super::{FindFn, LeftFn, LenFn, MidFn, ReplaceFn, RightFn, SearchFn};
+use super::{FindFn, LeftFn, MidFn, ReplaceFn, RightFn};
 use crate::args::ArgSchema;
 use crate::builtins::utils::ARG_ANY_ONE;
 use crate::function::Function;
@@ -123,7 +123,7 @@ impl Function for LeftBFn {
 
 /// Returns a numeric value for the character count in a non-DBCS locale.
 ///
-/// In Formualizer's invariant locale, LENB delegates to LEN.
+/// In Formualizer's invariant locale, LENB counts UTF-16 code units.
 ///
 /// ```yaml,sandbox
 /// title: "Length of text"
@@ -138,7 +138,7 @@ impl Function for LeftBFn {
 ///   - RIGHTB
 /// faq:
 ///   - q: "Does LENB count UTF-8 bytes?"
-///     a: "No. In the invariant locale it matches LEN."
+///     a: "No. In the invariant locale, a supplementary character counts as two UTF-16 code units."
 /// ```
 #[derive(Debug)]
 pub struct LenBFn;
@@ -166,9 +166,9 @@ impl Function for LenBFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        ctx: &dyn FunctionContext<'b>,
+        _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        LenFn.eval(args, ctx)
+        super::len_left_right::eval_len(&args[0], crate::text_limit::utf16_len)
     }
 }
 
@@ -330,8 +330,8 @@ impl Function for RightBFn {
 
 /// Searches text using non-DBCS byte-compatible semantics.
 ///
-/// In Formualizer's invariant locale, SEARCHB delegates to SEARCH and supports
-/// the same wildcard behavior.
+/// In Formualizer's invariant locale, SEARCHB counts positions and matches
+/// wildcards in UTF-16 code units.
 ///
 /// ```yaml,sandbox
 /// title: "Wildcard byte-compatible search"
@@ -346,7 +346,7 @@ impl Function for RightBFn {
 ///   - LENB
 /// faq:
 ///   - q: "Is SEARCHB case-sensitive?"
-///     a: "No. It follows SEARCH behavior in the invariant locale."
+///     a: "No. SEARCHB uses the same case-insensitive comparison as SEARCH."
 /// ```
 #[derive(Debug)]
 pub struct SearchBFn;
@@ -379,7 +379,7 @@ impl Function for SearchBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        SearchFn.eval(args, ctx)
+        super::find_search_exact::SearchMode::Utf16Units.eval(args, ctx)
     }
 }
 
@@ -417,8 +417,9 @@ mod tests {
     }
 
     #[test]
-    fn byte_functions_delegate_in_non_dbcs_locale() {
+    fn byte_functions_in_non_dbcs_locale() {
         assert_eq!(eval("=LENB(\"éx\")"), LiteralValue::Int(2));
+        assert_eq!(eval("=LENB(\"a😀\")"), LiteralValue::Int(3));
         assert_eq!(eval("=LEFTB(\"hello\",2)"), LiteralValue::Text("he".into()));
         assert_eq!(
             eval("=RIGHTB(\"hello\",2)"),
@@ -434,5 +435,7 @@ mod tests {
         );
         assert_eq!(eval("=FINDB(\"CD\",\"abcDEFCD\")"), LiteralValue::Int(7));
         assert_eq!(eval("=SEARCHB(\"d?f\",\"abcDEF\")"), LiteralValue::Int(4));
+        assert_eq!(eval(r#"=SEARCHB("x","😀x")"#), LiteralValue::Int(3));
+        assert_eq!(eval(r#"=SEARCHB("?x","😀x")"#), LiteralValue::Int(2));
     }
 }

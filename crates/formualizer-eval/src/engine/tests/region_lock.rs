@@ -83,12 +83,13 @@ mod region_lock_tests {
             engine.graph.make_cell_ref("Sheet1", 1, 1),
             engine.graph.make_cell_ref("Sheet1", 1, 2),
         ];
-        let values = vec![vec![LiteralValue::Number(1.0), LiteralValue::Number(2.0)]];
+        let values = [vec![LiteralValue::Number(1.0), LiteralValue::Number(2.0)]];
         let res = shim.commit_array_with_value_probe(
             &mut engine.graph,
             anchor_vertex,
             &targets,
-            values,
+            &values,
+            None,
             |g, cell| unsafe {
                 let sheet_name = g.sheet_name(cell.sheet_id);
                 let asheet = (*store_ptr).sheet(sheet_name)?;

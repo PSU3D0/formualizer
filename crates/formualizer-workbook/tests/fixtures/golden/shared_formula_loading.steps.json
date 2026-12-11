@@ -1,0 +1,204 @@
+{
+ "steps": [
+  {
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B2",
+     "value": 3
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "BQ2",
+     "value": 198
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AC151",
+     "value": 919
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "K3",
+     "value": 0
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "B151",
+     "value": 850
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "BO151",
+     "value": 1045
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "BH2",
+     "value": 711
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AQ151",
+     "value": 2650
+    },
+    {
+     "sheet": "Summary",
+     "cell": "E2",
+     "value": 4
+    },
+    {
+     "sheet": "Summary",
+     "cell": "G2",
+     "value": 10
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Timeline",
+     "cell": "H1",
+     "value": 100
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Timeline",
+     "cell": "D3",
+     "value": -97
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "H3",
+     "value": 5
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "I3",
+     "value": 7
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "J3",
+     "value": -85
+    },
+    {
+     "sheet": "Timeline",
+     "cell": "BQ3",
+     "value": 33
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "FY1",
+     "cell": "B2",
+     "value": 0
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "E2",
+     "value": 6444
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "E151",
+     "value": 10200
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AG151",
+     "value": 10653
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B2",
+     "value": 1257900
+    },
+    {
+     "sheet": "Summary",
+     "cell": "D6",
+     "value": 2055.0
+    },
+    {
+     "sheet": "Summary",
+     "cell": "H6",
+     "value": 4110.0
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "B77",
+     "value": 5000
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Summary",
+     "cell": "B3",
+     "value": 9330359
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B4",
+     "value": 76
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B5",
+     "value": "U00076"
+    },
+    {
+     "sheet": "Summary",
+     "cell": "B6",
+     "value": 120000
+    },
+    {
+     "sheet": "Cash Flow",
+     "cell": "AD77",
+     "value": 5084
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AL25",
+     "value": 16300
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AI25",
+     "value": 13930
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Inputs",
+     "cell": "B4",
+     "value": 3
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Rent Roll",
+     "cell": "AH2",
+     "value": 0
+    },
+    {
+     "sheet": "Rent Roll",
+     "cell": "AH151",
+     "value": 0
+    }
+   ]
+  }
+ ]
+}

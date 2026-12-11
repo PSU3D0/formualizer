@@ -1,4 +1,4 @@
-//! Counted closed-interval sweep for single-column refined pieces.
+//! Counted closed-interval queries over single-column refined pieces.
 //! START < Q_LO < Q_HI < END is load-bearing: touching either endpoint hits.
 //! Input slice order is (sheet, column, row); readers use that same numbering.
 
@@ -68,6 +68,8 @@ pub(crate) struct Sweep {
     pub hits: Vec<Hit>,
     /// Parallel to hits: the projection witness, independent of sorting.
     pub probes: Vec<usize>,
+    /// Candidate query-column pairs, including those without a row hit.
+    pub discoveries: u64,
     pub work: SweepWork,
     pub peak_heap_bytes: u64,
 }
@@ -170,8 +172,56 @@ fn sort(
 /// Key counts sorted by one comparison sort instead of byte passes.
 const SMALL_SORT: usize = 32;
 
+/// Wide query batches often hit many short columns. Search the already
+/// ordered slices directly when the event buffers would dwarf the inputs.
+/// Both row endpoints are monotone within a column because slices are
+/// disjoint. The boundary checks also handle fully covered and empty columns
+/// without a binary search.
+#[inline]
+fn direct_row_hit(
+    slices: &[Slice],
+    col: &Column,
+    image: Rect,
+    work: &mut SweepWork,
+    control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
+) -> Result<(usize, usize), SweepError> {
+    let rows = &slices[col.start..col.end];
+    let first = rows.first().expect("nonempty sweep column");
+    let last = rows.last().expect("nonempty sweep column");
+    let mut comparisons = 2;
+    let hit = if image.r1 < first.r0 {
+        (col.start, col.start)
+    } else if image.r0 > last.r1 {
+        (col.end, col.end)
+    } else {
+        comparisons += 2;
+        let lo = if first.r1 >= image.r0 {
+            0
+        } else {
+            rows.partition_point(|s| {
+                comparisons += 1;
+                s.r1 < image.r0
+            })
+        };
+        let hi = if last.r0 <= image.r1 {
+            rows.len()
+        } else {
+            lo + rows[lo..].partition_point(|s| {
+                comparisons += 1;
+                s.r0 <= image.r1
+            })
+        };
+        (col.start + lo, col.start + hi)
+    };
+    work.keys += comparisons;
+    control.charge(comparisons)?;
+    Ok(hit)
+}
+
 /// The caller has already computed exact images from refined piece/edge
-/// projections. No store scan, cell expansion, or per-probe binary search.
+/// projections. Candidate columns come from a merge over column starts.
+/// Row bounds use an event sweep for ordinary batches and a direct search
+/// for large batches with many query-column incidences per input.
 /// Borrowed slices/probes are excluded from the supplied remaining budget.
 /// `discovery_limit` caps query-column incidences during the sizing merge,
 /// before allocating or filling hit/event arrays. Empty row hits count too.
@@ -191,6 +241,19 @@ pub(crate) fn sweep_controlled(
     probes: &[Probe],
     limit: Option<u64>,
     discovery_limit: Option<u64>,
+    checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Sweep, SweepError> {
+    sweep_with_extra_outputs(slices, probes, limit, discovery_limit, (0, 0), checkpoint)
+}
+
+/// Reserve space for the shared-range adapter's synthetic column and
+/// reader links while allocating the sweep output only once.
+pub(super) fn sweep_with_extra_outputs(
+    slices: &[Slice],
+    probes: &[Probe],
+    limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    (extra_columns, extra_hits): (usize, usize),
     checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Sweep, SweepError> {
     let mut control = PlanControl::new(checkpoint)?;
@@ -231,14 +294,17 @@ pub(crate) fn sweep_controlled(
             return Err(SweepError::InvalidInput);
         }
     }
+    let column_capacity = columns
+        .checked_add(extra_columns)
+        .ok_or(AuthorityError::Alloc)?;
     let phase1 = add(
-        add(bytes::<Column>(columns)?, bytes::<u64>(columns)?)?,
+        add(bytes::<Column>(column_capacity)?, bytes::<u64>(columns)?)?,
         bytes::<Key>(probes.len())?
             .checked_mul(2)
             .ok_or(AuthorityError::Alloc)?,
     )?;
     admit(phase1, limit)?;
-    let mut cols: Vec<Column> = reserve(columns)?;
+    let mut cols: Vec<Column> = reserve(column_capacity)?;
     let mut cc = reserve(columns)?;
     let mut starts = reserve(probes.len())?;
     let mut start_temp = reserve(probes.len())?;
@@ -299,39 +365,52 @@ pub(crate) fn sweep_controlled(
             c += 1;
         }
     }
-    let key_count = slices
-        .len()
-        .checked_add(pairs)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or(AuthorityError::Alloc)?;
+    // The sort path keeps two event arrays with two keys per incidence.
+    // Keep its linear comparison bound for narrow or small queries; a
+    // wide batch benefits from resolving the original column slices in
+    // place and touching only the hit output.
+    let direct = pairs >= 4_096
+        && (extra_hits != 0 || pairs / 4 > slices.len().saturating_add(probes.len()));
+    let key_count = if direct {
+        0
+    } else {
+        slices
+            .len()
+            .checked_add(pairs)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(AuthorityError::Alloc)?
+    };
+    let hit_capacity = pairs.checked_add(extra_hits).ok_or(AuthorityError::Alloc)?;
     let phase2 = add(
         phase1,
         add(
-            add(bytes::<Hit>(pairs)?, bytes::<usize>(pairs)?)?,
+            add(bytes::<Hit>(hit_capacity)?, bytes::<usize>(hit_capacity)?)?,
             bytes::<Key>(key_count)?
                 .checked_mul(2)
                 .ok_or(AuthorityError::Alloc)?,
         )?,
     )?;
     admit(phase2, limit)?;
-    let mut hits = reserve(pairs)?;
-    let mut query_ids = reserve(pairs)?;
+    let mut hits = reserve(hit_capacity)?;
+    let mut query_ids = reserve(hit_capacity)?;
     let mut keys = reserve(key_count)?;
     let mut temp = reserve(key_count)?;
-    for (column, col) in cols.iter().enumerate() {
-        work.columns += 1;
-        control.tick()?;
-        for s in &slices[col.start..col.end] {
-            work.keys += 2;
-            control.charge(2)?;
-            keys.push(Key {
-                key: event_key(column, s.r0, 0),
-                payload: 0,
-            });
-            keys.push(Key {
-                key: event_key(column, s.r1, 3),
-                payload: 0,
-            });
+    if !direct {
+        for (column, col) in cols.iter().enumerate() {
+            work.columns += 1;
+            control.tick()?;
+            for s in &slices[col.start..col.end] {
+                work.keys += 2;
+                control.charge(2)?;
+                keys.push(Key {
+                    key: event_key(column, s.r0, 0),
+                    payload: 0,
+                });
+                keys.push(Key {
+                    key: event_key(column, s.r1, 3),
+                    payload: 0,
+                });
+            }
         }
     }
     ptr = 0;
@@ -349,24 +428,33 @@ pub(crate) fn sweep_controlled(
         while c < cc.len() && cc[c] <= end {
             work.pairs += 1;
             control.tick()?;
-            let id = hits.len();
-            hits.push(Hit {
-                reader: q.reader,
-                column: c,
-                start: 0,
-                end: 0,
-            });
-            query_ids.push(k.payload);
-            keys.push(Key {
-                key: event_key(c, q.image.r0, 1),
-                payload: id,
-            });
-            keys.push(Key {
-                key: event_key(c, q.image.r1, 2),
-                payload: id,
-            });
-            work.keys += 2;
-            control.charge(2)?;
+            let (start, end) = if direct {
+                direct_row_hit(slices, &cols[c], q.image, &mut work, &mut control)?
+            } else {
+                let id = hits.len();
+                keys.push(Key {
+                    key: event_key(c, q.image.r0, 1),
+                    payload: id,
+                });
+                keys.push(Key {
+                    key: event_key(c, q.image.r1, 2),
+                    payload: id,
+                });
+                work.keys += 2;
+                control.charge(2)?;
+                (0, 0)
+            };
+            // The direct bounds are final. Empty pairs have no arc or
+            // projection witness, so only their discovery work survives.
+            if !direct || start < end {
+                hits.push(Hit {
+                    reader: q.reader,
+                    column: c,
+                    start,
+                    end,
+                });
+                query_ids.push(k.payload);
+            }
             c += 1;
         }
     }
@@ -398,6 +486,7 @@ pub(crate) fn sweep_controlled(
         columns: cols,
         hits,
         probes: query_ids,
+        discoveries: pairs as u64,
         work,
         peak_heap_bytes: phase2,
     })

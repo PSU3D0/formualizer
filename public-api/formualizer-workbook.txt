@@ -42,6 +42,7 @@ pub fn formualizer_workbook::CalamineAdapter::open_bytes_with_limits(alloc::vec:
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source_and_limits<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_reader_with_limits(alloc::boxed::Box<(dyn alloc::io::read::Read + core::marker::Send + core::marker::Sync)>, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::CalamineAdapter::with_dynamic_array_anchors(self, &[(&str, u32, u32)]) -> Self
 impl formualizer_workbook::traits::SpreadsheetReader for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::access_granularity(&self) -> formualizer_workbook::traits::AccessGranularity
@@ -485,6 +486,7 @@ pub fn formualizer_workbook::CalamineAdapter::open_bytes_with_limits(alloc::vec:
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source_and_limits<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_reader_with_limits(alloc::boxed::Box<(dyn alloc::io::read::Read + core::marker::Send + core::marker::Sync)>, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::CalamineAdapter::with_dynamic_array_anchors(self, &[(&str, u32, u32)]) -> Self
 impl formualizer_workbook::traits::SpreadsheetReader for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::access_granularity(&self) -> formualizer_workbook::traits::AccessGranularity
@@ -638,6 +640,7 @@ pub fn formualizer_workbook::CalamineAdapter::open_bytes_with_limits(alloc::vec:
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source_and_limits<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_reader_with_limits(alloc::boxed::Box<(dyn alloc::io::read::Read + core::marker::Send + core::marker::Sync)>, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::CalamineAdapter::with_dynamic_array_anchors(self, &[(&str, u32, u32)]) -> Self
 impl formualizer_workbook::traits::SpreadsheetReader for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::access_granularity(&self) -> formualizer_workbook::traits::AccessGranularity
@@ -2963,6 +2966,7 @@ pub fn formualizer_workbook::CalamineAdapter::open_bytes_with_limits(alloc::vec:
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source_and_limits<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_reader_with_limits(alloc::boxed::Box<(dyn alloc::io::read::Read + core::marker::Send + core::marker::Sync)>, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::CalamineAdapter::with_dynamic_array_anchors(self, &[(&str, u32, u32)]) -> Self
 impl formualizer_workbook::traits::SpreadsheetReader for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::access_granularity(&self) -> formualizer_workbook::traits::AccessGranularity
@@ -3241,6 +3245,7 @@ pub fn formualizer_workbook::CalamineAdapter::open_bytes_with_limits(alloc::vec:
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_path_with_source_and_limits<P: core::convert::AsRef<std::path::Path>>(P, formualizer_workbook::XlsxPathSource, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::CalamineAdapter::open_reader_with_limits(alloc::boxed::Box<(dyn alloc::io::read::Read + core::marker::Send + core::marker::Sync)>, formualizer_workbook::XlsxLoadLimits) -> core::result::Result<Self, formualizer_workbook::error::IoError>
+pub fn formualizer_workbook::CalamineAdapter::with_dynamic_array_anchors(self, &[(&str, u32, u32)]) -> Self
 impl formualizer_workbook::traits::SpreadsheetReader for formualizer_workbook::CalamineAdapter
 pub type formualizer_workbook::CalamineAdapter::Error = formualizer_workbook::error::IoError
 pub fn formualizer_workbook::CalamineAdapter::access_granularity(&self) -> formualizer_workbook::traits::AccessGranularity

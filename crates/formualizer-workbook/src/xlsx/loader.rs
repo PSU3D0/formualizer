@@ -9,6 +9,19 @@ mod retained_tests {
     use crate::{CalamineAdapter, Workbook};
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn large_literal_sheets_skip_the_formula_worker() {
+        let literals = br#"<c r="A1"><v>1.0</v></c>"#.repeat(24_000);
+        assert!(!should_pipeline_formulas(&literals));
+        for tag in [b"<f>1</f>".as_slice(), br#"<f t="shared" si="1"/>"#] {
+            let mut formulas = literals.clone();
+            formulas[100..100 + tag.len()].copy_from_slice(tag);
+            assert!(should_pipeline_formulas(&formulas));
+            assert!(!should_pipeline_formulas(&formulas[..1024]));
+        }
+    }
+
+    #[test]
     fn bulk_unique_loader_inflates_consumed_parts_once() {
         let bytes = include_bytes!("../../tests/fixtures/zip_containers/libreoffice.xlsx");
         package::take_part_inflates();
@@ -83,6 +96,196 @@ mod retained_tests {
                 .unwrap();
             assert!(parsed.stream_error.is_some(), "{body}");
         }
+    }
+
+    #[test]
+    fn contiguous_shared_followers_match_the_event_reader() {
+        let bytes = include_bytes!("../../tests/fixtures/zip_containers/libreoffice.xlsx");
+        let mut native = NativeXlsxAdapter::open_bytes(bytes.to_vec()).unwrap();
+        let sheet = SheetSource {
+            name: "test".into(),
+            data: concat!(
+                r#"<worksheet><sheetData><row><c r="A1"><f t="shared" si="7" ref="A1:J1">1</f><v>1</v></c>"#,
+                r#"<c r="C1" s="0"><f t="shared" si="7"/><v>-2.25</v></c>"#,
+                r#"<c r="D1" s="0" t="str"><f t="shared" si="7"/><v></v></c>"#,
+                r#"<c r="E1"><f t="shared" si="7"/><v>12</v></c>"#,
+                r#"<c r="F1" t="n"><f t="shared" si="7"/><v>1e3</v></c>"#,
+                r#"<c r="G1" t="str"><f t="shared" si="7"/><v/></c>"#,
+                r#"<c r="H1" t="b"><f t="shared" si="7"/><v>1</v></c>"#,
+                r#"<c r="I1" t="e"><f t="shared" si="7"/><v>#N/A</v></c>"#,
+                r#"<c r="J1"><f t="shared" si="7"/></c>"#,
+                "<c><v>42</v></c></row></sheetData></worksheet>",
+            )
+            .as_bytes()
+            .to_vec(),
+            tables: Vec::new(),
+            reader: OnceLock::new(),
+            reader_parsed: OnceLock::new(),
+        };
+        let scan = |native: &NativeXlsxAdapter| {
+            native
+                .scan_sheet(
+                    &sheet,
+                    ScanLimits {
+                        limits: &Default::default(),
+                        text_bytes_before: 0,
+                    },
+                    DateSystem::Excel1900,
+                    true,
+                )
+                .unwrap()
+        };
+        let fast = scan(&native);
+        // Installing a cancellation token selects event-by-event reading.
+        native.options.cancel = Some(formualizer_eval::engine::CancelToken::new());
+        let ordinary = scan(&native);
+        assert!(fast.stream_error.is_none() && ordinary.stream_error.is_none());
+        assert_eq!(fast.records.len(), 9);
+        assert_eq!(fast.records, ordinary.records);
+        let fast = fast.reader_values.unwrap();
+        let ordinary = ordinary.reader_values.unwrap();
+        for col in 0..11 {
+            assert_eq!(
+                fast.arrow.get_cell_value(0, col),
+                ordinary.arrow.get_cell_value(0, col)
+            );
+        }
+        assert_eq!(
+            fast.arrow.get_cell_value(0, 10),
+            formualizer_common::LiteralValue::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn consecutive_styled_blanks_keep_coordinates_and_count_against_limits() {
+        let bytes = include_bytes!("../../tests/fixtures/zip_containers/libreoffice.xlsx");
+        let mut native = NativeXlsxAdapter::open_bytes(bytes.to_vec()).unwrap();
+        let sheet = SheetSource {
+            name: "test".into(),
+            data: br#"<worksheet><sheetData><row><c r="A1"/><c r="D1" s="1"/><c r="E1" s="3"/><c><v>42</v></c></row></sheetData></worksheet>"#.to_vec(),
+            tables: Vec::new(),
+            reader: OnceLock::new(),
+            reader_parsed: OnceLock::new(),
+        };
+        let parsed = native
+            .scan_sheet(
+                &sheet,
+                ScanLimits {
+                    limits: &Default::default(),
+                    text_bytes_before: 0,
+                },
+                DateSystem::Excel1900,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            parsed.values.arrow.get_cell_value(0, 5),
+            formualizer_common::LiteralValue::Number(42.0)
+        );
+        native.options.limits.max_cells = 2;
+        let error = native
+            .scan_sheet(
+                &sheet,
+                ScanLimits {
+                    limits: &Default::default(),
+                    text_bytes_before: 0,
+                },
+                DateSystem::Excel1900,
+                false,
+            )
+            .err()
+            .expect("styled blank cells must count against the worksheet limit");
+        assert!(error.to_string().contains("cell count limit"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pipelined_xml_preserves_error_order_and_stops_a_blocked_producer() {
+        let bytes = include_bytes!("../../tests/fixtures/zip_containers/libreoffice.xlsx");
+        let native = NativeXlsxAdapter::open_bytes(bytes.to_vec()).unwrap();
+        let body = "<c><f>1</f></c>".repeat(2_000);
+        let sheet = SheetSource {
+            name: "test".into(),
+            data: format!("<worksheet><sheetData><row>{body}<c t=\"s\"><v>999999</v></c><c><f>2</f></c></row></sheetData></worksheet>").into_bytes(),
+            tables: Vec::new(),
+            reader: OnceLock::new(),
+            reader_parsed: OnceLock::new(),
+        };
+        let mut count = 0;
+        let parsed = native
+            .scan_sheet_pipelined(
+                &sheet,
+                ScanLimits {
+                    limits: &Default::default(),
+                    text_bytes_before: 0,
+                },
+                DateSystem::Excel1900,
+                &mut |_| {
+                    count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 2_000);
+        assert!(parsed.stream_error.is_some());
+        let error = native
+            .scan_sheet_pipelined(
+                &sheet,
+                ScanLimits {
+                    limits: &Default::default(),
+                    text_bytes_before: 0,
+                },
+                DateSystem::Excel1900,
+                &mut |_| {
+                    Err(IoError::from_backend(
+                        "test",
+                        std::io::Error::other("early staging failure"),
+                    ))
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("early staging failure"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pipelined_sheet_charges_text_already_loaded_from_prior_sheets() {
+        let bytes = include_bytes!("../../tests/fixtures/zip_containers/libreoffice.xlsx");
+        let native = NativeXlsxAdapter::open_bytes(bytes.to_vec()).unwrap();
+        let sheet = SheetSource {
+            name: "test".into(),
+            data: br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>abc</t></is></c></row></sheetData></worksheet>"#.to_vec(),
+            tables: Vec::new(),
+            reader: OnceLock::new(),
+            reader_parsed: OnceLock::new(),
+        };
+        let limits = formualizer_eval::engine::WorkbookLoadLimits {
+            max_text_bytes: 10,
+            ..Default::default()
+        };
+        let scan = |before| {
+            native.scan_sheet_pipelined(
+                &sheet,
+                ScanLimits {
+                    limits: &limits,
+                    text_bytes_before: before,
+                },
+                DateSystem::Excel1900,
+                &mut |_| Ok(()),
+            )
+        };
+        let at_limit = scan(7).unwrap();
+        assert!(at_limit.stream_error.is_none());
+        assert_eq!(at_limit.text_bytes(), 3);
+        let refused = match scan(8) {
+            Err(error) => error,
+            Ok(parsed) => parsed.stream_error.expect("workbook text limit").to_error(),
+        };
+        assert!(
+            refused.to_string().contains("workbook text budget"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -275,6 +478,17 @@ struct SheetSource {
     reader_parsed: OnceLock<ParsedSheet>,
 }
 
+/// A worker overlaps formula staging with XML decoding. Sample a bounded prefix
+/// before starting it so a large literal grid can be decoded on the caller.
+/// Late or namespace-prefixed formulas still go through the ordinary parser.
+#[cfg(not(target_arch = "wasm32"))]
+fn should_pipeline_formulas(data: &[u8]) -> bool {
+    data.len() >= 512 * 1024
+        && data[..64 * 1024]
+            .windows(3)
+            .any(|tag| tag[..2] == *b"<f" && (tag[2] == b'>' || tag[2].is_ascii_whitespace()))
+}
+
 /// Native XLSX reader using the shared Compatible read policy.
 pub struct NativeXlsxAdapter {
     source: XlsxSource,
@@ -283,6 +497,7 @@ pub struct NativeXlsxAdapter {
     styles: Styles,
     /// Validated XLDAPR declarations, when the package has an admissible part.
     dynamic: Option<DynamicMetadata>,
+    dynamic_array_anchors: BTreeMap<String, HashSet<(u32, u32)>>,
     options: ReadOptions,
     budget: package::ConsumptionBudget,
     loaded: HashSet<String>,
@@ -301,6 +516,19 @@ pub struct NativeXlsxAdapter {
     external_formulas_ms: f64,
 }
 impl NativeXlsxAdapter {
+    /// Treat the listed one-based sheet coordinates as dynamic array anchors
+    /// when the source declares a single-cell legacy array. Expressions and
+    /// all unlisted array declarations retain their ordinary import behavior.
+    pub fn with_dynamic_array_anchors(mut self, anchors: &[(&str, u32, u32)]) -> Self {
+        for &(sheet, row, col) in anchors {
+            self.dynamic_array_anchors
+                .entry(sheet.to_owned())
+                .or_default()
+                .insert((row, col));
+        }
+        self
+    }
+
     /// Open an XLSX path using an explicitly selected retained backing source.
     pub fn open_path_with_source<P: AsRef<Path>>(
         path: P,
@@ -635,6 +863,7 @@ impl NativeXlsxAdapter {
             strings,
             styles,
             dynamic,
+            dynamic_array_anchors: BTreeMap::new(),
             options,
             budget,
             loaded: HashSet::new(),
@@ -869,6 +1098,75 @@ impl NativeXlsxAdapter {
             !retain_reader_values,
         )
     }
+    /// On a large worksheet, decode XML and build its Arrow values while the
+    /// caller stages the preceding formula records. A rendezvous channel keeps
+    /// one producer batch and one consumer batch, independent of worksheet size.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scan_sheet_pipelined(
+        &self,
+        sheet: &SheetSource,
+        limits: ScanLimits<'_>,
+        date_system: DateSystem,
+        emit: &mut dyn FnMut(OwnedSpoolFormulaRecord) -> Result<(), IoError>,
+    ) -> Result<ParsedSheet, IoError> {
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::sync_channel::<Vec<OwnedSpoolFormulaRecord>>(0);
+            let worker = std::thread::Builder::new()
+                .name("xlsx-cells".into())
+                .spawn_scoped(scope, move || {
+                    let mut batch = Vec::new();
+                    let mut size = 0;
+                    let parsed = self.scan_sheet_produced(
+                        sheet,
+                        limits,
+                        date_system,
+                        false,
+                        Some(&mut |record| {
+                            let text_len = match &record {
+                                OwnedSpoolFormulaRecord::Ordinary { text, .. }
+                                | OwnedSpoolFormulaRecord::SharedAnchor { text, .. } => text.len(),
+                                _ => 0,
+                            };
+                            size += std::mem::size_of::<OwnedSpoolFormulaRecord>() + text_len;
+                            batch.push(record);
+                            if size >= 32 * 1024 {
+                                size = 0;
+                                send.send(std::mem::take(&mut batch))
+                                    .map_err(|e| IoError::from_backend("xlsx-loader", e))?;
+                            }
+                            Ok(())
+                        }),
+                        true,
+                    );
+                    // Records preceding a source error must reach staging first,
+                    // even when that error was encountered partway through a batch.
+                    if !batch.is_empty() {
+                        let _ = send.send(batch);
+                    }
+                    parsed
+                });
+            let Ok(worker) = worker else {
+                // Thread creation is optional for ingestion.
+                return self.scan_sheet_produced(
+                    sheet,
+                    limits,
+                    date_system,
+                    false,
+                    Some(emit),
+                    true,
+                );
+            };
+            for batch in receive {
+                for record in batch {
+                    emit(record)?;
+                }
+            }
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     fn scan_sheet_produced<'a>(
         &'a self,
         sheet: &'a SheetSource,
@@ -952,6 +1250,17 @@ impl NativeXlsxAdapter {
             .map(|values| values.finish(bounds))
             .transpose()?;
         let sinks_ms = sinks_timer.elapsed_ms();
+        if let Some(anchors) = self.dynamic_array_anchors.get(&sheet.name) {
+            for array in &mut sink.arrays {
+                if array.row == array.last_row
+                    && array.col == array.last_col
+                    && anchors.contains(&(array.row, array.col))
+                {
+                    array.dynamic = true;
+                    array.offset_selector = 0.0;
+                }
+            }
+        }
         sink.hidden_rows.sort_unstable();
         sink.hidden_rows.dedup();
         Ok(ParsedSheet {
@@ -1147,6 +1456,20 @@ impl LoadSink<'_> {
         formula: Option<OwnedSpoolFormulaRecord>,
     ) -> Result<(), IoError> {
         if let Some(record) = formula {
+            // Formula installation clears the source anchor from the grid.
+            // Preserve only a scheduling hint with the ownership metadata.
+            if let Some(array) = self.arrays.last_mut()
+                && array.row == row
+                && array.col == col
+                && !array.dynamic
+                && array.last_row == row
+                && array.last_col == col
+                && let worksheet::events::Value::Number(saved) = &value
+                && saved.is_finite()
+                && *saved != 0.0
+            {
+                array.offset_selector = *saved;
+            }
             if let (Some(seeds), worksheet::events::Value::Number(value)) =
                 (&mut self.iteration_seeds, &value)
                 && value.is_finite()
@@ -1391,6 +1714,10 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
             let mut formulas_observed = 0;
             let mut formulas_handed = 0;
             let mut shared = 0;
+            #[cfg(not(target_arch = "wasm32"))]
+            let parallel_xml = engine.config.enable_parallel
+                && engine.config.max_threads != Some(1)
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
             // Cell text installed so far: the budget covers the workbook.
             let mut text_bytes = 0u64;
             for index in 0..self.sheets.len() {
@@ -1404,6 +1731,8 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     .collect();
                 let limits = engine.workbook_load_limits().clone();
                 let date_system = engine.config.date_system;
+                #[cfg(not(target_arch = "wasm32"))]
+                let pipeline = parallel_xml && should_pipeline_formulas(&sheet.data);
                 let mut parsed_result = None;
                 let formula_timer = timing::Timer::start(self.debug_load);
                 let staged = formulas::stage_records_produced::<R, true>(
@@ -1411,17 +1740,29 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     &sheet.name,
                     index as u32,
                     |emit| {
-                        let mut parsed = self.scan_sheet_produced(
-                            sheet,
-                            ScanLimits {
-                                limits: &limits,
-                                text_bytes_before: text_bytes,
-                            },
-                            date_system,
-                            false,
-                            Some(emit),
-                            true,
-                        )?;
+                        let scan_limits = ScanLimits {
+                            limits: &limits,
+                            text_bytes_before: text_bytes,
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let pipelined = pipeline.then(|| {
+                            self.scan_sheet_pipelined(sheet, scan_limits, date_system, emit)
+                        });
+                        #[cfg(target_arch = "wasm32")]
+                        let pipelined: Option<
+                            Result<ParsedSheet, IoError>,
+                        > = None;
+                        let mut parsed = match pipelined {
+                            Some(parsed) => parsed?,
+                            None => self.scan_sheet_produced(
+                                sheet,
+                                scan_limits,
+                                date_system,
+                                false,
+                                Some(emit),
+                                true,
+                            )?,
+                        };
                         if let Some(error) = &parsed.stream_error {
                             return Err(error.to_error());
                         }
@@ -1437,13 +1778,9 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                 )?;
                 let parsed = parsed_result.expect("producer completed");
                 text_bytes = text_bytes.saturating_add(parsed.text_bytes());
-                arrays.extend(
-                    parsed
-                        .arrays
-                        .iter()
-                        .cloned()
-                        .map(|array| (sheet.name.clone(), array)),
-                );
+                if !parsed.arrays.is_empty() {
+                    arrays.push((sheet.name.as_str(), parsed.arrays));
+                }
                 let combined_ms = formula_timer.elapsed_ms();
                 phases.formulas_ms += (combined_ms - parsed.scan_ms - parsed.sinks_ms).max(0.0);
                 // External-cache preparation may already have populated these
@@ -1540,26 +1877,24 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     )?;
                 }
             }
-            if !arrays.is_empty() {
+            let selectors = if !arrays.is_empty() {
                 // Publish packed load-time coordinate mappings before the
                 // declaration API resolves anchor vertices.
-                engine.set_first_load_assume_new(false);
-                if arrays.iter().any(|(_, array)| !array.dynamic) {
-                    // Fixed CSE results must bypass scalar family memoization.
-                    engine.config.family_execution = false;
-                }
+                engine.prepare_loaded_array_declarations();
                 if engine.has_staged_formulas() {
                     engine.build_graph_all().map_err(IoError::from)?;
                 }
+                // Declarations only install array metadata. On a freshly loaded engine the
+                // declaration window skips the dirty walks entirely: nothing has been
+                // evaluated yet, so every formula is already dirty.
                 engine
                     .with_declaration_window(|engine| {
-                        for (sheet, array) in arrays {
-                            array.declare(engine, &sheet)?;
-                        }
-                        Ok(())
+                        crate::legacy_formula::arrays::ArrayFormula::declare_loaded(engine, &arrays)
                     })
-                    .map_err(IoError::from)?;
-            }
+                    .map_err(IoError::from)?
+            } else {
+                Vec::new()
+            };
             self.name_diagnostics = self.names.import_diagnostics()?;
             for diagnostic in &self.name_diagnostics {
                 use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
@@ -1594,6 +1929,7 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
                     )));
                 }
             }
+            engine.seed_loaded_offset_selectors(selectors);
             self.stats = AdapterLoadStats {
                 formula_cells_observed: Some(formulas_observed),
                 value_cells_observed: Some(values_observed),
@@ -1604,9 +1940,9 @@ impl<R: EvaluationContext> EngineLoadStream<R> for NativeXlsxAdapter {
             phases.install_ms += install_timer.elapsed_ms();
             Ok(())
         })();
+        let install_timer = timing::Timer::start(self.debug_load);
         previous.restore(engine);
         if result.is_ok() {
-            let install_timer = timing::Timer::start(self.debug_load);
             engine.finalize_all_sheet_indexes(names.iter().map(String::as_str));
             phases.install_ms += install_timer.elapsed_ms();
             if self.debug_load {

@@ -1,0 +1,93 @@
+{
+ "steps": [
+  {
+   "set": [
+    {
+     "sheet": "Src",
+     "cell": "A1",
+     "value": 10
+    }
+   ],
+   "eval": [
+    "Out!C3"
+   ],
+   "expect": [
+    {
+     "sheet": "Out",
+     "cell": "C3",
+     "value": 21
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Src",
+     "cell": "A1",
+     "value": 2
+    }
+   ],
+   "eval": [
+    "Out!C5"
+   ],
+   "expect": [
+    {
+     "sheet": "Out",
+     "cell": "C5",
+     "value": 7
+    },
+    {
+     "sheet": "Out",
+     "cell": "C3",
+     "value": 5
+    }
+   ]
+  },
+  {
+   "set": [
+    {
+     "sheet": "Src",
+     "cell": "A1",
+     "value": 3
+    }
+   ],
+   "expect": [
+    {
+     "sheet": "Out",
+     "cell": "B2",
+     "value": 3
+    },
+    {
+     "sheet": "Out",
+     "cell": "C2",
+     "value": 6
+    },
+    {
+     "sheet": "Out",
+     "cell": "D2",
+     "value": 9
+    },
+    {
+     "sheet": "Out",
+     "cell": "B3",
+     "value": 4
+    },
+    {
+     "sheet": "Out",
+     "cell": "C3",
+     "value": 7
+    },
+    {
+     "sheet": "Out",
+     "cell": "D3",
+     "value": 10
+    },
+    {
+     "sheet": "Out",
+     "cell": "C5",
+     "value": 10
+    }
+   ]
+  }
+ ]
+}

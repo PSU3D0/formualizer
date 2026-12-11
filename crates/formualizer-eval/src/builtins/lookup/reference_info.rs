@@ -125,6 +125,20 @@ impl Function for RowFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
+        if let ReferenceType::Range {
+            start_row, end_row, ..
+        } = &reference
+            && args[0].in_fixed_array_formula()
+        {
+            let start = start_row.unwrap_or(1);
+            let end = end_row.unwrap_or(1_048_576);
+            let first = i64::from(start.min(end));
+            let len = start.abs_diff(end) as usize + 1;
+            return crate::builtins::utils::generate_array((len, 1), ctx, |r, _| {
+                Ok(LiteralValue::Int(first + r as i64))
+            });
+        }
+
         // Extract row number from reference (1-based)
         let row_1based = match &reference {
             ReferenceType::Cell { row, .. } => *row as i64,
@@ -408,6 +422,20 @@ impl Function for ColumnFn {
             Ok(r) => r,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
+
+        if let ReferenceType::Range {
+            start_col, end_col, ..
+        } = &reference
+            && args[0].in_fixed_array_formula()
+        {
+            let start = start_col.unwrap_or(1);
+            let end = end_col.unwrap_or(16_384);
+            let first = i64::from(start.min(end));
+            let len = start.abs_diff(end) as usize + 1;
+            return crate::builtins::utils::generate_array((1, len), ctx, |_, c| {
+                Ok(LiteralValue::Int(first + c as i64))
+            });
+        }
 
         // Extract column number from reference (1-based)
         let col_1based = match &reference {

@@ -139,7 +139,8 @@ pub struct SearchFn;
 ///
 /// # Remarks
 /// - Search is case-insensitive.
-/// - `*` matches any sequence and `?` matches a single character.
+/// - Positions count Unicode scalar values. A match can only start at a character boundary.
+/// - `*` matches any sequence and `?` matches a single UTF-16 code unit.
 /// - `~` before `*`, `?` or `~` matches that character literally.
 /// - `start_num` is 1-based and must be greater than `0`.
 /// - If no match is found, returns `#VALUE!`.
@@ -165,7 +166,7 @@ pub struct SearchFn;
 ///   - SUBSTITUTE
 /// faq:
 ///   - q: "How are case and wildcards handled?"
-///     a: "SEARCH is case-insensitive and supports * for any sequence plus ? for one character."
+///     a: "SEARCH ignores case. An asterisk matches any sequence and a question mark matches one UTF-16 code unit."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: SEARCH
@@ -196,14 +197,31 @@ impl Function for SearchFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        SearchMode::Characters.eval(args, ctx)
+    }
+}
+
+pub(super) enum SearchMode {
+    Characters,
+    Utf16Units,
+}
+
+impl SearchMode {
+    pub(super) fn eval<'b>(
+        self,
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.len() < 2 || args.len() > 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
-        let needle = to_text(&args[0])?.to_ascii_lowercase();
-        let hay_raw = to_text(&args[1])?;
-        let hay = hay_raw.to_ascii_lowercase();
+        // Both SEARCH and SEARCHB match the narrow fold in UTF-16 units.
+        let pattern = crate::text_collation::narrow_pattern(&to_text(&args[0])?);
+        let text = crate::text_collation::narrow_search_text(&to_text(&args[1])?, &pattern);
+        let needle: Vec<u16> = pattern.encode_utf16().collect();
+        let characters = matches!(self, Self::Characters) && !text.is_ascii();
         let start = if args.len() == 3 {
             let n = number_like(&args[2])?;
             if n < 1 {
@@ -215,28 +233,41 @@ impl Function for SearchFn {
         } else {
             0
         };
-        // SEARCH renvoie une position en CARACTERES et accepte les jokers * et ?.
-        // On indexe par char (pas par octet) -> pas de panique "char boundary" sur
-        // l'accentue, et ? compte bien pour UN caractere (sémantique Excel).
-        let hay_chars: Vec<char> = hay.chars().collect();
-        if start > hay_chars.len() {
+        let start = if characters {
+            text.chars().take(start).map(char::len_utf16).sum()
+        } else {
+            start
+        };
+        let hay: Vec<u16> = text.encode_utf16().collect();
+        // start_num must point inside the text, even for an empty find_text
+        if start >= hay.len() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
+        let wildcard = |u: &u16| matches!(*u, 0x2A | 0x3F);
         let found = if needle.is_empty() {
             Some(start)
-        } else if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
-            let pat: Vec<char> = needle.chars().collect();
+        } else if needle.iter().any(wildcard) || needle.windows(2).any(|w| w == [0x7E, 0x7E]) {
             let token = ctx.cancellation_token();
-            char_wildcard_search(&pat, &hay_chars, start, token.as_ref())?
+            // SEARCH cannot begin a match at the low half of a surrogate pair.
+            char_wildcard_search(&needle, &hay, start, token.as_ref(), |unit| {
+                !characters || !(0xDC00..=0xDFFF).contains(&unit)
+            })?
         } else {
-            char_find(&hay, &needle, start)
+            find_chars(&hay, &needle, start)
         };
         match found {
-            Some(idx) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
-                (idx + 1) as i64,
-            ))),
+            Some(idx) => {
+                let position = if characters {
+                    char::decode_utf16(hay[..idx].iter().copied()).count()
+                } else {
+                    idx
+                };
+                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
+                    (position + 1) as i64,
+                )))
+            }
             None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::from_error_string("#VALUE!"),
             ))),
@@ -260,7 +291,7 @@ const KMP_MIN_NEEDLE: usize = 16;
 /// First index `>= from` at which `needle` occurs in `hay`, in time linear in
 /// both (Knuth-Morris-Pratt): both operands may be 32,767 characters, and a
 /// window comparison per position is their product.
-fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+fn find_chars<T: Copy + Eq>(hay: &[T], needle: &[T], from: usize) -> Option<usize> {
     if from > hay.len() || needle.len() > hay.len() - from {
         return None;
     }
@@ -303,17 +334,26 @@ fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 
 /// A `*`-free piece of a SEARCH pattern: its characters, and which of them
 /// are `?` (any one character).
-#[derive(Default)]
-struct WildcardPiece {
-    chars: Vec<char>,
+struct WildcardPiece<T> {
+    chars: Vec<T>,
     any: Vec<bool>,
     /// Whether any character is `?`. A piece without one is plain text,
     /// which the linear search handles.
     has_any: bool,
 }
 
-impl WildcardPiece {
-    fn push(&mut self, unit: char, any: bool) {
+impl<T> Default for WildcardPiece<T> {
+    fn default() -> Self {
+        Self {
+            chars: Vec::new(),
+            any: Vec::new(),
+            has_any: false,
+        }
+    }
+}
+
+impl<T> WildcardPiece<T> {
+    fn push(&mut self, unit: T, any: bool) {
         self.chars.push(unit);
         self.any.push(any);
         self.has_any |= any;
@@ -324,19 +364,23 @@ impl WildcardPiece {
 /// `~`; any other tilde, and a trailing one, is a literal (the rules of
 /// [`wildcard_match_units`](crate::builtins::utils::wildcard_match_units)).
 /// There is always at least one piece.
-fn split_wildcard_pattern(pat: &[char]) -> Vec<WildcardPiece> {
+fn split_wildcard_pattern<T: Copy + Eq + From<u8>>(pat: &[T]) -> Vec<WildcardPiece<T>> {
+    let (star, question, tilde) = (T::from(b'*'), T::from(b'?'), T::from(b'~'));
     let mut pieces = vec![WildcardPiece::default()];
     let mut units = pat.iter().copied().peekable();
     while let Some(unit) = units.next() {
         let piece = pieces.last_mut().expect("at least one piece");
-        match unit {
-            '~' => match units.next_if(|next| matches!(next, '*' | '?' | '~')) {
+        if unit == tilde {
+            match units.next_if(|&next| next == star || next == question || next == tilde) {
                 Some(escaped) => piece.push(escaped, false),
-                None => piece.push('~', false),
-            },
-            '*' => pieces.push(WildcardPiece::default()),
-            '?' => piece.push('?', true),
-            literal => piece.push(literal, false),
+                None => piece.push(tilde, false),
+            }
+        } else if unit == star {
+            pieces.push(WildcardPiece::default());
+        } else if unit == question {
+            piece.push(unit, true);
+        } else {
+            piece.push(unit, false);
         }
     }
     pieces
@@ -352,14 +396,16 @@ const WILDCARD_STEPS_PER_WORK_UNIT: u64 = 64;
 /// is a linear search. One with `?` compares a window per position, which is
 /// `O(piece * hay)` in the worst case, so that scan polls `token`: a deadline,
 /// a work budget or a cancellation stops it.
-fn find_piece(
-    hay: &[char],
-    piece: &WildcardPiece,
+fn find_piece<T: Copy + Eq>(
+    hay: &[T],
+    piece: &WildcardPiece<T>,
     from: usize,
     token: Option<&crate::engine::CancelToken>,
     steps: &mut u64,
+    valid_start: impl Fn(T) -> bool,
 ) -> Result<Option<usize>, ExcelError> {
     if !piece.has_any {
+        // A literal from a valid string cannot begin with a low surrogate.
         return Ok(find_chars(hay, &piece.chars, from));
     }
     let len = piece.chars.len();
@@ -367,6 +413,9 @@ fn find_piece(
         return Ok(None);
     }
     for at in from..=hay.len() - len {
+        if !valid_start(hay[at]) {
+            continue;
+        }
         let mismatch = hay[at..at + len]
             .iter()
             .zip(piece.chars.iter().zip(&piece.any))
@@ -384,10 +433,9 @@ fn find_piece(
     Ok(None)
 }
 
-/// Recherche joker (* / ?) en espace CARACTERES. `?` = exactement un caractere.
-///
 /// The 0-based position of the first match at or after `start`, where a match
-/// may end anywhere in `hay`.
+/// may end anywhere in `hay`. Only the head must begin at a valid start.
+/// After `*`, a piece may start at any UTF-16 unit.
 ///
 /// The pattern is `head * piece * piece ...`. A match at `i` needs `head` at
 /// `i` and then every later piece in order, each anywhere after the previous
@@ -397,11 +445,12 @@ fn find_piece(
 /// the answer is that first position or nothing. Each piece is therefore
 /// searched for once, over text no earlier piece used, instead of matching
 /// the whole pattern again at every start position.
-fn char_wildcard_search(
-    pat: &[char],
-    hay: &[char],
+fn char_wildcard_search<T: Copy + Eq + From<u8>>(
+    pat: &[T],
+    hay: &[T],
     start: usize,
     token: Option<&crate::engine::CancelToken>,
+    valid_start: impl Fn(T) -> bool,
 ) -> Result<Option<usize>, ExcelError> {
     let pieces = split_wildcard_pattern(pat);
     let mut steps = 0u64;
@@ -409,12 +458,12 @@ fn char_wildcard_search(
     let Some(head) = pieces.next() else {
         return Ok(None);
     };
-    let Some(found) = find_piece(hay, head, start, token, &mut steps)? else {
+    let Some(found) = find_piece(hay, head, start, token, &mut steps, valid_start)? else {
         return Ok(None);
     };
     let mut after = found + head.chars.len();
     for piece in pieces {
-        match find_piece(hay, piece, after, token, &mut steps)? {
+        match find_piece(hay, piece, after, token, &mut steps, |_| true)? {
             Some(at) => after = at + piece.chars.len(),
             None => return Ok(None),
         }
@@ -602,7 +651,7 @@ mod tests {
             for hay in &texts {
                 for start in 0..=hay.len() {
                     assert_eq!(
-                        char_wildcard_search(pat, hay, start, None).unwrap(),
+                        char_wildcard_search(pat, hay, start, None, |_| true).unwrap(),
                         reference_wildcard_search(pat, hay, start),
                         "pattern {pat:?} in {hay:?} from {start}"
                     );
@@ -641,7 +690,7 @@ mod tests {
             }
             let start = next(hay.len() as u32 + 1) as usize;
             assert_eq!(
-                char_wildcard_search(&pat, &hay, start, None).unwrap(),
+                char_wildcard_search(&pat, &hay, start, None, |_| true).unwrap(),
                 reference_wildcard_search(&pat, &hay, start),
                 "pattern {pat:?} from {start}"
             );
@@ -677,11 +726,14 @@ mod tests {
         let pat: Vec<char> = "a".repeat(20_000).chars().chain("?b".chars()).collect();
         let token = crate::engine::CancelToken::new();
         token.cancel();
-        let error = char_wildcard_search(&pat, &hay, 0, Some(&token)).unwrap_err();
+        let error = char_wildcard_search(&pat, &hay, 0, Some(&token), |_| true).unwrap_err();
         assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
         // A piece without `?` is linear: it finishes without polling.
         let pat: Vec<char> = "a".repeat(20_000).chars().chain("b".chars()).collect();
-        assert_eq!(char_wildcard_search(&pat, &hay, 0, Some(&token)), Ok(None));
+        assert_eq!(
+            char_wildcard_search(&pat, &hay, 0, Some(&token), |_| true),
+            Ok(None)
+        );
     }
 
     /// Regression: FIND/SEARCH must index by CHARACTER (Excel), not by byte.
@@ -712,11 +764,51 @@ mod tests {
         // Byte-based FIND returned 3; the correct Excel answer is 2.
         assert_eq!(call(&f, "z", "éz"), LiteralValue::Int(2));
 
+        // A repetitive literal takes the same linear search as FIND and
+        // reports a character position even after a surrogate pair.
+        let needle = format!("{}b", "a".repeat(1024));
+        let hay = format!("😀{}B", "a".repeat(2048));
+        assert_eq!(call(&s, &needle, &hay), LiteralValue::Int(1026));
+
         // SEARCH wildcard scan over an accented haystack. The byte-based loop sliced
         // &hay[1..] at offset 1 — inside 'é' — and panicked. Must return char position 1.
         assert_eq!(call(&s, "?z", "éz"), LiteralValue::Int(1));
 
         // '?' matches exactly one CHARACTER (not one byte) even when that char is multi-byte.
         assert_eq!(call(&s, "c?fé", "cafés"), LiteralValue::Int(1));
+    }
+
+    #[test]
+    fn search_counts_scalar_positions_but_wildcards_consume_utf16_units() {
+        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SearchFn));
+        let ctx = wb.interpreter();
+        let eval = |formula| {
+            let ast = formualizer_parse::parser::parse(formula).unwrap();
+            ctx.evaluate_ast(&ast).unwrap().into_literal()
+        };
+        for (formula, expected) in [
+            (r#"=SEARCH("x","😀x")"#, 2),
+            (r#"=SEARCH("~?","😀?")"#, 2),
+            (r#"=SEARCH("?","😀x",2)"#, 2),
+            (r#"=SEARCH("?","😀")"#, 1),
+            (r#"=SEARCH("??x","😀x")"#, 1),
+            (r#"=SEARCH("?*x","😀x")"#, 1),
+            (r#"=SEARCH("a*?x","a😀x")"#, 1),
+            (r#"=SEARCH("?x","😀xax")"#, 3),
+            ("=SEARCH(\"\u{316}\",\"a\u{305}\u{316}\")", 3),
+            ("=SEARCH(\"\u{305}\u{316}\",\"a\u{316}\u{305}\")", 2),
+        ] {
+            assert_eq!(eval(formula), LiteralValue::Int(expected), "{formula}");
+        }
+        for formula in [
+            r#"=SEARCH("?x","😀x")"#,
+            r#"=SEARCH("x","😀x",3)"#,
+            r#"=SEARCH("?","😀",2)"#,
+        ] {
+            assert!(
+                matches!(eval(formula), LiteralValue::Error(e) if e.kind == ExcelErrorKind::Value),
+                "{formula}"
+            );
+        }
     }
 }

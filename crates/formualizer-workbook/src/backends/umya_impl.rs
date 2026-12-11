@@ -1566,9 +1566,6 @@ where
 
         if !array_declarations.is_empty() {
             engine.set_first_load_assume_new(false);
-            if array_declarations.iter().any(|(_, array)| !array.dynamic) {
-                engine.config.family_execution = false;
-            }
             if engine.has_staged_formulas() {
                 engine.build_graph_all().map_err(IoError::Engine)?;
             }

@@ -242,6 +242,29 @@ impl Store {
             }
             count += 1;
         });
+        // A singleton or an owner column uniformly covered by its few
+        // incident edges has one piece. No boundary events or active list
+        // are needed to recover its edge set.
+        if count <= INLINE_EDGES && inline.iter().all(|(_, dep)| dep.contains_rect(&domain)) {
+            let peak = add(bytes::<RefinedPiece>(1)?, bytes::<EdgeKey>(count)?)?;
+            admit(peak, scratch_limit)?;
+            out.pieces = reserved(1)?;
+            out.pieces.push(RefinedPiece {
+                owner,
+                sheet,
+                domain,
+                edge_start: 0,
+                edge_end: count,
+            });
+            out.edges = reserved(count)?;
+            out.edges
+                .extend(inline.into_iter().rev().map(|(key, _)| key));
+            out.work.pieces += 1;
+            out.work.references += count as u64;
+            out.cell_references = domain.area() * count as u64;
+            out.peak_heap_bytes = peak;
+            return Ok(out);
+        }
         let event_count = count.checked_mul(2).ok_or(AuthorityError::Alloc)?;
         let event_bytes = bytes::<Event>(event_count)?;
         let link_bytes = bytes::<usize>(count)?;

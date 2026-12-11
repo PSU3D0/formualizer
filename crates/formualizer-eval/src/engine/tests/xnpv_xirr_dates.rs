@@ -178,6 +178,20 @@ fn xnpv_missing_dates_returns_num_error() {
 }
 
 #[test]
+fn xirr_rejects_errors_inside_cash_flow_or_date_ranges() {
+    for column in [1, 2] {
+        let mut engine = xnpv_fixture();
+        engine
+            .set_cell_formula("Sheet1", 2, column, parse("=NA()").unwrap())
+            .unwrap();
+        let actual = eval_formula(engine, "=XIRR(A1:A5,B1:B5)");
+        assert!(
+            matches!(actual, LiteralValue::Error(error) if error.kind == ExcelErrorKind::Value)
+        );
+    }
+}
+
+#[test]
 fn xirr_accepts_date_cells() {
     assert_number("=XIRR(A1:A5,B1:B5)", XIRR_EXPECTED, 1e-9);
 }

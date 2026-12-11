@@ -4,6 +4,8 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+- **Excel text ordering, length and case conversion.** Comparisons, criteria and lookups share punctuation and accent ordering. `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
+
 ## [0.17.1] - 2026-12-09
 
 Formualizer 0.17.1 is a hardening, performance, and Excel-parity patch release with no Rust public API changes. It delivers 219×–448× faster XLSX array-formula loading (#758, #765), 11× lower peak WASM memory and O(precedents) targeted evaluation for `[#This Row]` structured table columns (#719, #763), and another wave of resource-budget, deadline, and Excel compatibility fixes.
