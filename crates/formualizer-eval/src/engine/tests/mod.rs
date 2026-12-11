@@ -49,6 +49,7 @@ mod spill_user_values;
 mod unverified_providers;
 mod wildcard_escapes;
 //mod mark_dirty_benchmarks;
+mod geometry_only_references;
 mod mark_dirty_multi_source;
 mod mixed_target_coordinator;
 mod parallel;

@@ -463,6 +463,7 @@ pub fn extract_formula(
         |_, name, _| refs::builtin_local_binding_style(name),
         collect_keyed,
         is_named_call,
+        refs::GeometryArguments::Skip,
     );
     // Keep only references that instantiate at the cell (all do for an
     // installed formula), then deduplicate: R is a set.

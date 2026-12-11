@@ -59,6 +59,7 @@ impl DependencyGraph {
                     Ok(())
                 },
                 |_, _| false,
+                refs::GeometryArguments::Visit,
             );
             if probe.2 {
                 readers.push(vertex);
@@ -126,6 +127,7 @@ impl DependencyGraph {
                 |_, _, _| refs::LocalBindingStyle::None,
                 visit,
                 |_, _| false,
+                refs::GeometryArguments::Visit,
             );
             if probe.hit {
                 out.push(v);
