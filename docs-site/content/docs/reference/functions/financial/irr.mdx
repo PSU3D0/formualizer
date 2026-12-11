@@ -24,10 +24,11 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 ## Remarks
  - Output is a rate per cash-flow period (not automatically annualized).
  - Cash-flow sign convention: outflows are negative and inflows are positive.
+ - Blank, text, and logical entries in arrays and ranges are ignored; zeros count as cash flows.
 
 ## Error cases
 
- - Non-numeric cells in arrays and ranges are ignored. A scalar first argument returns `#VALUE!`.
+ - The first error in the values is returned. A scalar first argument returns `#VALUE!`.
  - A callable value input returns `#CALC!`.
  - Returns `#NUM!` if cash flows lack both signs or the solver fails to converge in 20 iterations.
 

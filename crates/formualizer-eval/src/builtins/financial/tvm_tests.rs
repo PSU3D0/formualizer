@@ -374,3 +374,105 @@ fn ipmt_ppmt_non_zero_fv_and_negative_rate_values() {
         -800.0 / 12.0,
     );
 }
+
+/// Evaluate `formula` against `A1:A8 = -100, (blank), 60, 70, TRUE, "x",
+/// FALSE, "5"`, `B1:B3 = -100, 60, 70` and `C1:C3 = -100, #N/A, 70`.
+fn eval_cash_flow_formula(formula: &str) -> LiteralValue {
+    use formualizer_parse::parser::parse;
+
+    let number = LiteralValue::Number;
+    let wb = TestWorkbook::new()
+        .with_function(Arc::new(IrrFn))
+        .with_function(Arc::new(MirrFn))
+        .with_cell_a1("Sheet1", "A1", number(-100.0))
+        .with_cell_a1("Sheet1", "A2", LiteralValue::Empty)
+        .with_cell_a1("Sheet1", "A3", number(60.0))
+        .with_cell_a1("Sheet1", "A4", number(70.0))
+        .with_cell_a1("Sheet1", "A5", LiteralValue::Boolean(true))
+        .with_cell_a1("Sheet1", "A6", LiteralValue::Text("x".into()))
+        .with_cell_a1("Sheet1", "A7", LiteralValue::Boolean(false))
+        .with_cell_a1("Sheet1", "A8", LiteralValue::Text("5".into()))
+        .with_cell_a1("Sheet1", "B1", number(-100.0))
+        .with_cell_a1("Sheet1", "B2", number(60.0))
+        .with_cell_a1("Sheet1", "B3", number(70.0))
+        .with_cell_a1("Sheet1", "C1", number(-100.0))
+        .with_cell_a1(
+            "Sheet1",
+            "C2",
+            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+        )
+        .with_cell_a1("Sheet1", "C3", number(70.0));
+    let ast = parse(formula).unwrap();
+    match wb.interpreter().evaluate_ast(&ast) {
+        Ok(value) => value.into_literal(),
+        Err(error) => LiteralValue::Error(error),
+    }
+}
+
+fn cash_flow_number(formula: &str) -> f64 {
+    match eval_cash_flow_formula(formula) {
+        LiteralValue::Number(n) => n,
+        other => panic!("{formula}: expected a number, got {other:?}"),
+    }
+}
+
+/// Solution of `-100 + 60 / (1 + r) + 70 / (1 + r)^2 = 0`.
+fn irr_of_minus_100_60_70() -> f64 {
+    (60.0 + (60.0_f64 * 60.0 + 4.0 * 100.0 * 70.0).sqrt()) / 200.0 - 1.0
+}
+
+/// MIRR of `-100, 60, 70` at 10% finance and reinvest rates.
+fn mirr_of_minus_100_60_70() -> f64 {
+    ((60.0 * 1.1 + 70.0) / 100.0_f64).sqrt() - 1.0
+}
+
+#[test]
+fn irr_ignores_blank_text_and_logical_cells() {
+    let want = irr_of_minus_100_60_70();
+    close(cash_flow_number("=IRR(B1:B3)"), want);
+    for formula in [
+        "=IRR(A1:A4)",
+        "=IRR(A1:A8)",
+        "=IRR(A1:A8,0.3)",
+        "=IRR({-100,TRUE,60,70})",
+        "=IRR({-100,FALSE,60,\"x\",70})",
+    ] {
+        let got = cash_flow_number(formula);
+        assert!((got - want).abs() < 1e-9, "{formula}: {got} vs {want}");
+    }
+}
+
+#[test]
+fn mirr_ignores_blank_text_and_logical_cells() {
+    let want = mirr_of_minus_100_60_70();
+    close(cash_flow_number("=MIRR(B1:B3,0.1,0.1)"), want);
+    for formula in [
+        "=MIRR(A1:A4,0.1,0.1)",
+        "=MIRR(A1:A8,0.1,0.1)",
+        "=MIRR({-100,TRUE,60,70},0.1,0.1)",
+        "=MIRR({-100,FALSE,60,\"x\",70},0.1,0.1)",
+    ] {
+        let got = cash_flow_number(formula);
+        assert!((got - want).abs() < 1e-12, "{formula}: {got} vs {want}");
+    }
+}
+
+#[test]
+fn irr_mirr_count_zero_cash_flows() {
+    // A zero is a cash flow, unlike a blank cell.
+    let got = cash_flow_number("=IRR({-100,0,60,70})");
+    assert!((got - 0.109_472_943_548_976_8).abs() < 1e-9, "{got}");
+    assert!((got - irr_of_minus_100_60_70()).abs() > 1e-3);
+    let want = ((60.0 * 1.1 + 70.0) / 100.0_f64).powf(1.0 / 3.0) - 1.0;
+    close(cash_flow_number("=MIRR({-100,0,60,70},0.1,0.1)"), want);
+}
+
+#[test]
+fn irr_mirr_propagate_error_cells() {
+    for formula in ["=IRR(C1:C3)", "=MIRR(C1:C3,0.1,0.1)"] {
+        match eval_cash_flow_formula(formula) {
+            LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Na, "{formula}"),
+            other => panic!("{formula}: expected #N/A, got {other:?}"),
+        }
+    }
+}
