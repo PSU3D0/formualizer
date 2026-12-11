@@ -3,7 +3,7 @@
 Every cached value here was observed in Excel for Mac 16.115 (en_DE locale), not
 computed by a model of the rules. Excel uses three comparisons:
 
-* wide, for `=` and COUNTIF: case-insensitive, NFKC compatibility forms (also multi-character
+* wide, for `=` and COUNTIF: case-insensitive, NFKD compatibility forms (also multi-character
   ones such as ligatures), NFC = NFD, ignorable code points (ZWSP, soft hyphen, ...) dropped,
   sharp s = ss, final sigma = sigma;
 * narrow, for exact MATCH/VLOOKUP and SEARCH: case-insensitive and only single-code-point

@@ -1,5 +1,9 @@
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_normalization::{
+    UnicodeNormalization,
+    char::{canonical_combining_class, is_combining_mark},
+};
 
 // Primary order of printable ASCII in Excel for Mac 16.115.3 (en_DE).
 // Keep controls below space. Uppercase and lowercase share a weight. The
@@ -97,7 +101,7 @@ impl TextSortKey {
         }
         let mut primary = String::with_capacity(text.len());
         let mut accents = Vec::new();
-        for ch in wide_key(text).nfd() {
+        for ch in wide_key(text).chars() {
             match ch {
                 _ if ch.is_ascii() => primary.push(ascii_weight(ch as u8) as char),
                 _ if is_combining_mark(ch) => {
@@ -145,7 +149,7 @@ fn is_ignorable(c: char) -> bool {
 }
 
 /// The "wide" comparison key of Excel's `=`, `<>`, ordering and COUNTIF criteria (observed in Excel for Mac 16.115):
-/// ignorable code points are dropped, text is NFKC-normalized (multi-character compatibility forms such as
+/// ignorable code points are dropped, text is NFKD-normalized (multi-character compatibility forms such as
 /// ligatures, `™` or `㎏` and canonical equivalents included), lowercased, then `ß` -> `ss` and `ς` -> `σ`.
 pub(crate) fn wide_key(text: &str) -> String {
     if plain_ascii(text) {
@@ -159,7 +163,9 @@ pub(crate) fn wide_key(text: &str) -> String {
     for c in text
         .chars()
         .filter(|&c| !is_ignorable(c))
-        .nfkc()
+        // Order marks before grouping them. A representative can have a
+        // different combining class, so normalizing again would reorder it.
+        .nfkd()
         .flat_map(char::to_lowercase)
     {
         match c {
@@ -198,10 +204,45 @@ pub(crate) fn narrow_char(c: char) -> char {
     }
 }
 
-/// The "narrow" folded form of `text`, see [`narrow_char`].
+// Narrow comparison orders adjacent combining marks without composing them
+// with their base. Keep the original string unless a run is out of order.
+fn ordered_marks(text: &str) -> Cow<'_, str> {
+    let mut previous = 0;
+    for ch in text.chars() {
+        let class = canonical_combining_class(ch);
+        if class != 0 && class < previous {
+            let mut chars: Vec<_> = text.chars().collect();
+            for marks in chars.split_mut(|&c| canonical_combining_class(c) == 0) {
+                marks.sort_by_key(|&c| canonical_combining_class(c));
+            }
+            return Cow::Owned(chars.into_iter().collect());
+        }
+        previous = class;
+    }
+    Cow::Borrowed(text)
+}
+
+/// The narrow key for an entire lookup value.
 pub(crate) fn narrow_key(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
+    }
+    ordered_marks(text).chars().map(narrow_char).collect()
+}
+
+/// SEARCH can address a single mark by its original position. Only a
+/// sequence of marks in the needle calls for canonical ordering.
+pub(crate) fn narrow_search_text(text: &str, needle: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut previous_mark = false;
+    for ch in needle.chars() {
+        let mark = canonical_combining_class(ch) != 0;
+        if previous_mark && mark {
+            return narrow_key(text);
+        }
+        previous_mark = mark;
     }
     text.chars().map(narrow_char).collect()
 }
@@ -215,7 +256,7 @@ pub(crate) fn narrow_pattern(pattern: &str) -> String {
     }
     let mut result = String::with_capacity(pattern.len());
     let mut escaped = false;
-    for ch in pattern.chars() {
+    for ch in ordered_marks(pattern).chars() {
         let folded = narrow_char(ch);
         if !escaped && ch != folded && matches!(folded, '*' | '?' | '~') {
             result.push('~');
@@ -354,6 +395,10 @@ mod tests {
         ("a\u{316}", "a\u{32c}", true, true),
         ("x\u{336}", "x\u{337}", true, true),
         ("a\u{30d}", "a\u{316}", false, false),
+        ("a\u{305}\u{35c}", "a\u{305}\u{316}", false, false),
+        ("a\u{301}\u{35c}", "a\u{301}\u{316}", false, false),
+        ("a\u{315}\u{301}", "a\u{301}\u{30d}", true, true),
+        ("a\u{305}\u{316}", "a\u{316}\u{305}", true, true),
         ("ab", "a\u{200B}b", true, false),
         ("ab", "a\u{00AD}b", true, false),
         ("ab", "a\u{200D}b", true, false),

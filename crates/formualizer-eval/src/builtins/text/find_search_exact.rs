@@ -218,10 +218,9 @@ impl SearchMode {
             )));
         }
         // Both SEARCH and SEARCHB match the narrow fold in UTF-16 units.
-        let needle: Vec<u16> = crate::text_collation::narrow_pattern(&to_text(&args[0])?)
-            .encode_utf16()
-            .collect();
-        let text = crate::text_collation::narrow_key(&to_text(&args[1])?);
+        let pattern = crate::text_collation::narrow_pattern(&to_text(&args[0])?);
+        let text = crate::text_collation::narrow_search_text(&to_text(&args[1])?, &pattern);
+        let needle: Vec<u16> = pattern.encode_utf16().collect();
         let characters = matches!(self, Self::Characters) && !text.is_ascii();
         let start = if args.len() == 3 {
             let n = number_like(&args[2])?;
@@ -796,6 +795,8 @@ mod tests {
             (r#"=SEARCH("?*x","😀x")"#, 1),
             (r#"=SEARCH("a*?x","a😀x")"#, 1),
             (r#"=SEARCH("?x","😀xax")"#, 3),
+            ("=SEARCH(\"\u{316}\",\"a\u{305}\u{316}\")", 3),
+            ("=SEARCH(\"\u{305}\u{316}\",\"a\u{316}\u{305}\")", 2),
         ] {
             assert_eq!(eval(formula), LiteralValue::Int(expected), "{formula}");
         }
