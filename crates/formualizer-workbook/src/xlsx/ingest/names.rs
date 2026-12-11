@@ -298,7 +298,10 @@ impl CalculationNames {
             .flatten()
     }
 
-    fn names_only_kept_sheets(&self, ast: &ASTNode, scope: Option<usize>) -> bool {
+    /// Rejects references to inert sheets (such as chartsheets). A reference
+    /// without a sheet uses the scope's sheet if the name has one; for a
+    /// workbook-scoped name it is left to normal grounding.
+    fn avoids_inert_sheet_refs(&self, ast: &ASTNode, scope: Option<usize>) -> bool {
         use formualizer_parse::parser::RefView;
         let base = scope.and_then(|id| self.sheet_names.get(id).map(String::as_str));
         let mut kept = true;
@@ -344,7 +347,7 @@ impl CalculationNames {
         if masked
             && !parsed.as_ref().is_some_and(|ast| {
                 crate::cached_external_links::absolute_local_leaf(text, Some(ast))
-                    && self.names_only_kept_sheets(ast, scope)
+                    && self.avoids_inert_sheet_refs(ast, scope)
                     && self.definition_count(name, scope) == 1
             })
         {
@@ -1315,5 +1318,85 @@ impl CalculationNames {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use formualizer_parse::parser::ASTNodeType;
+
+    fn test_sheets() -> Vec<package::Sheet> {
+        vec![package::Sheet {
+            name: "Assumptions".to_owned(),
+            part: "xl/worksheets/sheet1.xml".to_owned(),
+            inert: false,
+            kind: "worksheet",
+            sheet_id: 1,
+            tables: Default::default(),
+        }]
+    }
+
+    fn is_ref_ast(ast: &ASTNode) -> bool {
+        matches!(
+            &ast.node_type,
+            ASTNodeType::Literal(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Ref
+        )
+    }
+
+    #[test]
+    fn grounded_name_ast_keeps_mask_for_duplicate_local_leaves_and_unmasks_unique_leaf() {
+        let sheets = test_sheets();
+
+        // Duplicate workbook-scoped absolute local leaves stay masked as #REF!.
+        let dup_xml = concat!(
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+            "<definedNames>",
+            "<definedName name=\"CurrentCase\">Assumptions!$E$1+0</definedName>",
+            "<definedName name=\"currentcase\">Assumptions!$A$1+0</definedName>",
+            "</definedNames>",
+            "</workbook>",
+        );
+        let mut dup = CalculationNames::new(
+            dup_xml.as_bytes(),
+            &sheets,
+            None,
+            NameImportPolicy::COMPATIBLE_REFERENCED,
+        );
+        dup.refused_external_names.insert("currentcase".to_owned());
+        let first = dup
+            .grounded_name_ast("CurrentCase", "Assumptions!$E$1+0", None)
+            .expect("masked duplicate returns #REF!");
+        let second = dup
+            .grounded_name_ast("currentcase", "Assumptions!$A$1+0", None)
+            .expect("masked duplicate returns #REF!");
+        assert!(is_ref_ast(&first), "expected #REF!, got {first:?}");
+        assert!(is_ref_ast(&second), "expected #REF!, got {second:?}");
+
+        // Control: a single workbook-scoped absolute local leaf grounds as itself.
+        let single_xml = concat!(
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+            "<definedNames>",
+            "<definedName name=\"CurrentCase\">Assumptions!$E$1+0</definedName>",
+            "</definedNames>",
+            "</workbook>",
+        );
+        let mut single = CalculationNames::new(
+            single_xml.as_bytes(),
+            &sheets,
+            None,
+            NameImportPolicy::COMPATIBLE_REFERENCED,
+        );
+        single
+            .refused_external_names
+            .insert("currentcase".to_owned());
+        let grounded = single
+            .grounded_name_ast("CurrentCase", "Assumptions!$E$1+0", None)
+            .expect("unique leaf grounds as itself");
+        assert!(!is_ref_ast(&grounded), "unexpected mask: {grounded:?}");
+        assert_eq!(
+            grounded,
+            formualizer_parse::parser::parse("=Assumptions!$E$1+0").unwrap()
+        );
     }
 }

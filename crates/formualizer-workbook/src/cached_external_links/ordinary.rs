@@ -192,6 +192,13 @@ fn proven_local_enforces_scope_calls_and_leaves() {
         "SUM(OFFSET(A1,,,,CurrentCase+CÄse))",
         0
     ));
+    // Positive Unicode folding: ASCII folding would find no candidate for `CÄse`.
+    let unicode_leaf = build(&[("Cäse", "Assumptions!$E$1", None)]);
+    assert!(check(&unicode_leaf, "ROW(CÄse)", 0));
+    // Negative Unicode folding: a local leaf `CÄse` beside a linked workbook `Cäse`
+    // must still fail; ASCII folding would miss the workbook definition.
+    let unicode_shadow = build(&[("CÄse", "5", Some(0)), ("Cäse", "[1]Source!$A$1", None)]);
+    assert!(!check(&unicode_shadow, "ROW(CÄse)", 0));
     assert!(!check(
         &base,
         "SUM(OFFSET(A1,,,,CurrentCase))+[1]Source!A1",

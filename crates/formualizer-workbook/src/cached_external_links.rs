@@ -15,14 +15,17 @@
 //!
 //! When the spelling-based check refuses a cell formula, admission drops the
 //! refusal if the whole formula is proven to hold no reference into a linked
-//! workbook (`LocalNames::proven_local`). Trust boundary: that proof trusts
-//! the global function registry as it stands at admission (unprefixed stock
-//! builtins held directly as registrations, not aliases, with
-//! `trusted_builtin` set, excluding `INDIRECT`), matching today's assumption
-//! that admitted formulas execute stock builtin behaviour. If a host later
-//! displaces a builtin after the load (via `register_function` under its name
-//! or a workbook custom function with `allow_override_builtin`), waived cells
-//! are already live rather than `#REF!` and are not revalidated.
+//! workbook (`LocalNames::proven_local`). The proof only reads the global
+//! function registry and never changes it (`LocalNames::new` initializes the
+//! stock builtins only when nothing is registered yet, so a host registration
+//! is never overwritten). Trust boundary: the proof trusts the registry as it
+//! stands at admission (unprefixed stock builtins held directly as
+//! registrations, not aliases, with `trusted_builtin` set, excluding
+//! `INDIRECT`), matching today's assumption that admitted formulas execute
+//! stock builtin behaviour. If a host later displaces a builtin after the load
+//! (via `register_function` under its name or a workbook custom function with
+//! `allow_override_builtin`), waived cells are already live rather than
+//! `#REF!` and are not revalidated.
 use crate::IoError;
 #[cfg(feature = "xlsx-recalc")]
 use crate::cache_recalculate::XlsxRecalculateOptions;
@@ -739,6 +742,10 @@ struct LocalNames {
 }
 impl LocalNames {
     fn new(names: &[(String, String, Option<usize>)], parsed: &[Option<ASTNode>]) -> Self {
+        if formualizer_eval::function_registry::snapshot_registered().is_empty() {
+            // With nothing registered, loading stock builtins cannot replace a host registration.
+            formualizer_eval::builtins::load_builtins();
+        }
         let mut leaves = HashMap::new();
         for ((name, text, scope), ast) in names.iter().zip(parsed) {
             let is_leaf = absolute_local_leaf(text, ast.as_ref());
@@ -767,23 +774,23 @@ impl LocalNames {
     /// (`formualizer_eval::engine::graph::names::resolve_name_entry` and
     /// `normalize_name_key`) and call dispatch
     /// (`formualizer_eval::interpreter::Interpreter`, which resolves registry
-    /// builtins before local callables and defined LAMBDAs).
+    /// builtins before local callables and defined LAMBDAs). This method only
+    /// reads the global function registry and never changes it.
     ///
     /// # Trust boundary
     ///
-    /// This proof trusts the global function registry as it stands at
-    /// admission: every call head must resolve directly (not via an alias or
-    /// Excel prefix) to a registration with `trusted_builtin` set, excluding
-    /// `INDIRECT`. Today's stock-behaviour link check relies on the same
-    /// assumption. If a host displaces a builtin after the load (via
-    /// `register_function` under that builtin's name or a workbook custom
-    /// function with `allow_override_builtin`), waived cells are already live
-    /// instead of `#REF!` and are not revalidated.
+    /// This proof reads and trusts the global function registry as it stands at
+    /// admission without mutating it: every call head must resolve directly
+    /// (not via an alias or Excel prefix) to a registration with
+    /// `trusted_builtin` set, excluding `INDIRECT`. Today's stock-behaviour
+    /// link check relies on the same assumption. If a host displaces a builtin
+    /// after the load (via `register_function` under that builtin's name or a
+    /// workbook custom function with `allow_override_builtin`), waived cells
+    /// are already live instead of `#REF!` and are not revalidated.
     fn proven_local(&self, text: &str, ast: &ASTNode, sheet: usize) -> bool {
         if text.contains('[') {
             return false;
         }
-        formualizer_eval::builtins::load_builtins();
         fn walk(names: &LocalNames, ast: &ASTNode, sheet: usize) -> bool {
             match &ast.node_type {
                 ASTNodeType::Literal(_) | ASTNodeType::Omitted => true,

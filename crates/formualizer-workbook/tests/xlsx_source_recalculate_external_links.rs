@@ -1296,6 +1296,29 @@ fn absolute_name_that_cannot_register_keeps_todays_mask() {
             Some(formualizer_common::LiteralValue::Number(3.0))
         );
     }
+    // Different-case sheet formula: grounding fails, so the fallback keeps #REF!
+    // (without the fallback the name would not register and B3 would be #NAME?).
+    let wrong_case_formula = "<definedName name=\"Cäse\">assumptions!$E$1+0</definedName>";
+    for names in both_orders(wrong_case_formula, twin_case) {
+        let bytes = twin_book(
+            vec![formula("B3", "CÄse")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert!(is_ref_error(wb.get_value("Assumptions", 3, 2)));
+    }
+    // Missing-sheet formula: grounding fails, so the fallback keeps #REF!.
+    let missing_sheet_formula = "<definedName name=\"Cäse\">Ghost!$A$1+0</definedName>";
+    for names in both_orders(missing_sheet_formula, twin_case) {
+        let bytes = twin_book(
+            vec![formula("B3", "CÄse")],
+            vec![formula("A3", "Cäse")],
+            &names,
+        );
+        let wb = ordinary_workbook(bytes);
+        assert!(is_ref_error(wb.get_value("Assumptions", 3, 2)));
+    }
     // Chartsheet formula keeps today's mask so the load succeeds.
     let chart_name = "<definedName name=\"CurrentCase\">Chart1!$A$1+0</definedName>";
     let twin_chart =
