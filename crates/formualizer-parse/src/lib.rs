@@ -4,6 +4,7 @@ mod token_cache;
 pub use limits::ParserLimits;
 pub mod parser;
 pub mod pretty;
+pub mod repair;
 mod structured_ref;
 #[doc(hidden)]
 pub mod template_lex;
@@ -17,11 +18,12 @@ pub use parser::{
     parse_with_volatility_classifier,
 };
 pub use pretty::{canonical_formula, pretty_parse_render, pretty_print};
+pub use repair::{FormulaRepair, UnrepairableReason, repair_formula, repair_formula_with_dialect};
 pub use tokenizer::{
     RecoveryAction, Token, TokenDiagnostic, TokenSpan, TokenStream, TokenSubType, TokenType,
     TokenView, Tokenizer, TokenizerError,
 };
-pub use types::{FormulaDialect, ParsingError};
+pub use types::{FormulaDialect, ParserErrorKind, ParsingError};
 
 // Re-export common types
 pub use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};

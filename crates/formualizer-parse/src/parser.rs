@@ -3,7 +3,7 @@ use crate::structured_ref;
 use crate::tokenizer::{
     Associativity, Token, TokenSpan, TokenStream, TokenSubType, TokenType, TokenizerError,
 };
-use crate::types::{FormulaDialect, ParsingError};
+use crate::types::{FormulaDialect, ParserErrorKind, ParsingError};
 use crate::{ExcelError, LiteralValue};
 
 #[cfg(feature = "serde")]
@@ -30,12 +30,29 @@ type VolatilityClassifierBox = Box<VolatilityFn>;
 type VolatilityClassifierArc = Arc<VolatilityFn>;
 
 /// A custom error type for the parser.
+///
+/// `#[non_exhaustive]`: build one with [`ParserError::new`], and match it
+/// with `..`, so a field added later is not a breaking change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ParserError {
     pub message: String,
     /// Byte offset into the formula source where the error was found, when
     /// known. At the end of the input it is the source length.
     pub position: Option<usize>,
+    /// What went wrong, for callers that classify failures. `message` is for
+    /// people and its wording may change.
+    pub kind: ParserErrorKind,
+}
+
+impl ParserError {
+    pub fn new(kind: ParserErrorKind, message: impl Into<String>, position: Option<usize>) -> Self {
+        Self {
+            message: message.into(),
+            position,
+            kind,
+        }
+    }
 }
 
 impl Display for ParserError {
@@ -921,6 +938,24 @@ impl ReferenceType {
 
         // Extract sheet specification (none / single / 3D range) if present.
         let (sheet_spec, ref_part) = Self::extract_sheet_spec(reference);
+
+        // A name cannot contain `!` or `'`, so a qualifier with nothing after
+        // it (`Sheet1!`, `'My Sheet'!`) and a quoted operand with no `!`
+        // (`'abc'`) are not references. Without this they fell through to
+        // `NamedRange` below.
+        match &sheet_spec {
+            SheetSpec::Single(_) if ref_part.is_empty() => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "missing reference after '!' in {reference}"
+                )));
+            }
+            SheetSpec::None if ref_part.starts_with('\'') => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "quoted name without '!' in {reference}"
+                )));
+            }
+            _ => {}
+        }
 
         let sheet = match sheet_spec {
             SheetSpec::None => None,
@@ -2699,6 +2734,7 @@ impl From<TokenizerError> for ParserError {
         ParserError {
             message: err.message,
             position: Some(err.pos),
+            kind: err.kind,
         }
     }
 }
@@ -2851,6 +2887,7 @@ impl Parser {
                         ParserError {
                             message: message.to_string(),
                             position: Some(span.start),
+                            kind: ParserErrorKind::Other,
                         }
                     })?,
                     expr: Box::new(expr.node),
@@ -2880,6 +2917,7 @@ impl Parser {
                 message.to_string()
             },
             position: Some(span.start),
+            kind: ParserErrorKind::UnexpectedToken,
         })?;
         if op == BinaryOperator::Union
             && (is_constant_literal(&left.node) || is_constant_literal(&right.node))
@@ -2887,6 +2925,7 @@ impl Parser {
             return Err(ParserError {
                 message: "the union operator joins references; a number, text or logical constant is not a reference".to_string(),
                 position: Some(span.start),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         }
         let volatile = left.contains_volatile || right.contains_volatile;
@@ -3032,6 +3071,7 @@ impl Parser {
         ParserError {
             message: format!("Formula {budget} (max {limit})"),
             position: Some(self.byte_offset(self.position)),
+            kind: ParserErrorKind::LimitExceeded,
         }
     }
     #[expect(
@@ -3060,6 +3100,7 @@ impl Parser {
             return Err(ParserError {
                 message: error.message.clone(),
                 position: error.position,
+                kind: error.kind,
             });
         }
         self.nodes = 0;
@@ -3067,6 +3108,7 @@ impl Parser {
             return Err(ParserError {
                 message: "No tokens to parse".to_string(),
                 position: None,
+                kind: ParserErrorKind::Empty,
             });
         }
 
@@ -3075,6 +3117,7 @@ impl Parser {
             return Err(ParserError {
                 message: "No tokens to parse".to_string(),
                 position: None,
+                kind: ParserErrorKind::Empty,
             });
         };
 
@@ -3086,6 +3129,7 @@ impl Parser {
                 return Err(ParserError {
                     message: format!("Unexpected token at position {}: {extra:?}", extra.start),
                     position: Some(extra.start),
+                    kind: ParserErrorKind::UnexpectedToken,
                 });
             }
 
@@ -3103,6 +3147,7 @@ impl Parser {
             return Err(ParserError {
                 message: format!("Unexpected token at position {}: {extra:?}", extra.start),
                 position: Some(extra.start),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         }
         Ok(ast.node)
@@ -3221,6 +3266,7 @@ impl Parser {
             return Err(ParserError {
                 message: "Unexpected end of tokens".to_string(),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedEnd,
             });
         };
 
@@ -3241,6 +3287,11 @@ impl Parser {
                     return Err(ParserError {
                         message: "Expected closing parenthesis".to_string(),
                         position: Some(self.byte_offset(self.position)),
+                        kind: if self.peek().is_none() {
+                            ParserErrorKind::UnexpectedEnd
+                        } else {
+                            ParserErrorKind::UnexpectedToken
+                        },
                     });
                 }
                 self.advance();
@@ -3259,6 +3310,7 @@ impl Parser {
             _ => Err(ParserError {
                 message: format!("Unexpected token: {token:?}"),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             }),
         }
     }
@@ -3273,6 +3325,7 @@ impl Parser {
                 let value = value.parse::<f64>().map_err(|_| ParserError {
                     message: format!("Invalid number: {value}"),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::InvalidNumber,
                 })?;
                 Ok(BuiltNode {
                     height: 1,
@@ -3314,6 +3367,7 @@ impl Parser {
                     .map_err(|e| ParserError {
                         message: format!("Invalid reference '{value}': {e}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::InvalidReference,
                     })?;
                 Ok(BuiltNode {
                     height: 1,
@@ -3329,6 +3383,7 @@ impl Parser {
             _ => Err(ParserError {
                 message: format!("Unexpected operand subtype: {:?}", span.subtype),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             }),
         }
     }
@@ -3342,6 +3397,7 @@ impl Parser {
             return Err(ParserError {
                 message: "Invalid function token".to_string(),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         };
         let name = name.to_string();
@@ -3397,6 +3453,7 @@ impl Parser {
                     return Err(ParserError {
                         message: "Unterminated call argument list".to_string(),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedEnd,
                     });
                 };
 
@@ -3433,6 +3490,7 @@ impl Parser {
                     return Err(ParserError {
                         message: format!("Expected ',' or ')' in call arguments, got {token:?}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedToken,
                     });
                 }
             }
@@ -3458,6 +3516,7 @@ impl Parser {
                 return Err(ParserError {
                     message: "Unterminated function argument list".to_string(),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::UnexpectedEnd,
                 });
             };
 
@@ -3493,6 +3552,7 @@ impl Parser {
                 return Err(ParserError {
                     message: format!("Expected ',' or ')' in function arguments, got {token:?}"),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::UnexpectedToken,
                 });
             }
         }
@@ -3569,6 +3629,7 @@ impl Parser {
                     return Err(ParserError {
                         message: format!("Unexpected token in array: {token:?}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedToken,
                     });
                 }
             }
@@ -3583,6 +3644,7 @@ impl Parser {
             return Err(ParserError {
                 message: "Array rows must have equal length".to_string(),
                 position: Some(self.byte_offset(self.position.saturating_sub(1))),
+                kind: ParserErrorKind::RaggedArray,
             });
         }
 

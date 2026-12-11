@@ -99,6 +99,7 @@ impl ParserLimits {
                     self.source_bytes
                 ),
                 pos: 0,
+                kind: crate::ParserErrorKind::LimitExceeded,
             });
         }
         Ok(())
