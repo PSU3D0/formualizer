@@ -24,8 +24,8 @@ pub type ObservedRect = (u16, u32, u32, u32, u32);
 
 #[derive(Debug)]
 pub(crate) struct ObservedReadRecord {
-    reads: Vec<ObservedRect>,
-    route_slots: Vec<u32>,
+    reads: Box<[ObservedRect]>,
+    route_slots: super::observed::RouteSlots,
     value_committed: bool,
 }
 
@@ -266,7 +266,7 @@ impl AuthorityHost {
     pub fn observed(&self, reader: VertexId) -> Option<&[ObservedRect]> {
         self.observed
             .get(&reader)
-            .map(|record| record.reads.as_slice())
+            .map(|record| record.reads.as_ref())
     }
 
     /// Rectangles bound to the installed value. This attests the write lifetime,
@@ -276,7 +276,7 @@ impl AuthorityHost {
             return None;
         }
         let record = self.observed.get(&reader)?;
-        record.value_committed.then_some(record.reads.as_slice())
+        record.value_committed.then_some(record.reads.as_ref())
     }
 
     pub fn observed_value_revision(&self) -> u64 {
@@ -320,7 +320,7 @@ impl AuthorityHost {
         let mut entry = self.observed.entry(reader);
         if let std::collections::hash_map::Entry::Occupied(occupied) = &mut entry {
             let record = occupied.get_mut();
-            if record.reads == reads {
+            if record.reads.as_ref() == reads {
                 if record.value_committed != value_committed {
                     record.value_committed = value_committed;
                     self.rev_observed_value += 1;
@@ -332,14 +332,14 @@ impl AuthorityHost {
             }
         }
         let route_slots = if reads.is_empty() {
-            Vec::new()
+            Default::default()
         } else {
             self.observed_routes
                 .get_or_insert_with(Default::default)
                 .insert(reader, &reads)
         };
         entry.insert_entry(ObservedReadRecord {
-            reads,
+            reads: reads.into_boxed_slice(),
             route_slots,
             value_committed,
         });

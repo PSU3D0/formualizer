@@ -6,6 +6,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_and_larger_read_sets_remove_and_reuse_all_routes() {
+        let mut routes = ObservedRoutes::default();
+        let reads = [(0, 0, 0, 0, 0), (0, 1, 0, 3, 0), (1, 0, 0, 0, 0)];
+        for count in [2, 3, 1] {
+            let slots = routes.insert(VertexId(1), &reads[..count]);
+            assert_eq!(slots.spilled(), count > 2);
+            let mut found = Vec::new();
+            routes.query(0, &Rect::cell(0, 0), &mut found);
+            assert_eq!(found, [VertexId(1)]);
+            routes.remove(&reads[..count], &slots);
+            for sheet in [0, 1] {
+                found.clear();
+                routes.query(sheet, &Rect::new(0, 0, 3, 0), &mut found);
+                assert!(found.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn tall_observed_queries_build_and_maintain_column_rows_after_repeated_misses() {
         let mut routes = ObservedRoutes::default();
         for r in 0..256 {
@@ -100,6 +119,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// A point read plus its selector can keep both reverse-index handles
+// inline. Larger read sets spill to the heap as before.
+pub(super) type RouteSlots = SmallVec<[u32; 2]>;
+
 #[derive(Debug, Default)]
 struct SheetRoutes {
     // A scalar read needs one point lookup. Keep rows and columns ordered
@@ -191,7 +214,7 @@ impl ObservedRoutes {
         &mut self,
         reader: VertexId,
         reads: &[(u16, u32, u32, u32, u32)],
-    ) -> Vec<u32> {
+    ) -> RouteSlots {
         reads
             .iter()
             .map(|&(sheet, r0, c0, r1, c1)| {
