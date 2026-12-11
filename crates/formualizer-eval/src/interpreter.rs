@@ -470,6 +470,14 @@ impl std::ops::Deref for ResolvedFunction<'_> {
     }
 }
 
+/// The evaluated arguments of a LAMBDA call, by position.
+struct CallArguments {
+    values: Vec<LiteralValue>,
+    references: Vec<Option<ReferenceType>>,
+    omissions: smallvec::SmallVec<[bool; 4]>,
+    callables: smallvec::SmallVec<[Option<Arc<dyn crate::traits::CustomCallable>>; 4]>,
+}
+
 pub struct Interpreter<'a> {
     pub context: &'a dyn EvaluationContext,
     pub(crate) diagnostics: Option<&'a crate::operation_diagnostics::OperationDiagnosticCollector>,
@@ -481,6 +489,9 @@ pub struct Interpreter<'a> {
     // Set only on the interpreter passed across a callable boundary. A
     // closure consumes the slot flags when it constructs its lexical frame.
     call_omissions: smallvec::SmallVec<[bool; 4]>,
+    // Set alongside `call_omissions`: the callable each argument evaluated
+    // to, when it did, so a LAMBDA argument binds as a callable parameter.
+    call_callables: smallvec::SmallVec<[Option<Arc<dyn crate::traits::CustomCallable>>; 4]>,
     allow_missing_trailing_args: bool,
     reference_row_delta: i64,
     reference_col_delta: i64,
@@ -715,6 +726,7 @@ impl<'a> Interpreter<'a> {
             current_cell: None,
             local_env: LocalEnv::default(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: 0,
             reference_col_delta: 0,
@@ -742,6 +754,7 @@ impl<'a> Interpreter<'a> {
             current_cell: Some(cell),
             local_env: LocalEnv::default(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: 0,
             reference_col_delta: 0,
@@ -879,6 +892,7 @@ impl<'a> Interpreter<'a> {
             current_cell: Some(cell),
             local_env: self.local_env.clone(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
@@ -902,6 +916,7 @@ impl<'a> Interpreter<'a> {
             current_cell: self.current_cell,
             local_env: env,
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
@@ -928,6 +943,7 @@ impl<'a> Interpreter<'a> {
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: self.reference_row_delta,
             reference_col_delta: self.reference_col_delta,
@@ -1168,16 +1184,17 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         Some((|| {
-            let scoped = self.for_defined_name(sheet, relative)?;
+            let mut scoped = self.for_defined_name(sheet, relative)?;
             let crate::traits::CalcValue::Callable(callable) = scoped.evaluate_ast(ast)? else {
                 return Err(ExcelError::new(ExcelErrorKind::Value));
             };
-            let mut values = Vec::new();
-            let mut references = Vec::new();
-            for arg in args {
-                references.push(arg.bound_reference_in_env(&self.local_env));
-                values.push(arg.value()?.into_literal());
-            }
+            let CallArguments {
+                values,
+                references,
+                callables,
+                ..
+            } = self.evaluate_call_arguments(args)?;
+            scoped.call_callables = callables;
             self.callable_checkpoint()?;
             self.function_call(name, || {
                 callable.invoke_with_references(&scoped, &values, &references)
@@ -1780,6 +1797,7 @@ impl<'a> Interpreter<'a> {
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
@@ -1845,6 +1863,7 @@ impl<'a> Interpreter<'a> {
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
@@ -1876,6 +1895,7 @@ impl<'a> Interpreter<'a> {
             current_cell: self.current_cell,
             local_env: self.local_env.clone(),
             call_omissions: smallvec::SmallVec::new(),
+            call_callables: smallvec::SmallVec::new(),
             allow_missing_trailing_args: false,
             reference_row_delta: row_delta,
             reference_col_delta: col_delta,
@@ -2901,7 +2921,7 @@ impl<'a> Interpreter<'a> {
         self.eval_reference_to_calc(&reference)
     }
 
-    fn eval_reference_to_calc(
+    pub(crate) fn eval_reference_to_calc(
         &self,
         reference: &ReferenceType,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
@@ -3377,16 +3397,15 @@ impl<'a> Interpreter<'a> {
         args: impl Iterator<Item = ArgumentHandle<'h, 'a>>,
         allow_missing_trailing_args: bool,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        let mut values = Vec::with_capacity(args.size_hint().0);
-        let mut references = Vec::with_capacity(values.capacity());
-        let mut omissions = smallvec::SmallVec::new();
-        for arg in args {
-            omissions.push(arg.is_omitted_slot());
-            references.push(arg.bound_reference_in_env(&self.local_env));
-            values.push(arg.value()?.into_literal());
-        }
+        let CallArguments {
+            values,
+            references,
+            omissions,
+            callables,
+        } = self.evaluate_call_arguments(args)?;
         let mut scoped = self.with_local_env(self.local_env.clone());
         scoped.call_omissions = omissions;
+        scoped.call_callables = callables;
         scoped.allow_missing_trailing_args = allow_missing_trailing_args;
         self.callable_checkpoint()?;
         self.function_call(name, || {
@@ -3396,6 +3415,47 @@ impl<'a> Interpreter<'a> {
 
     pub(crate) fn is_call_argument_omitted(&self, index: usize) -> bool {
         self.call_omissions.get(index).copied().unwrap_or(false)
+    }
+
+    /// The callable call argument `index` evaluated to (a LAMBDA passed to a
+    /// LAMBDA), when it did. Like [`Self::is_call_argument_omitted`], set only
+    /// on the interpreter passed across a callable boundary.
+    pub(crate) fn call_argument_callable(
+        &self,
+        index: usize,
+    ) -> Option<Arc<dyn crate::traits::CustomCallable>> {
+        self.call_callables.get(index).cloned().flatten()
+    }
+
+    /// Evaluate the arguments of a LAMBDA call left to right. Each argument
+    /// is evaluated once, together with the reference it was written as, and
+    /// one that evaluates to a callable is kept as one beside its value.
+    fn evaluate_call_arguments<'h>(
+        &self,
+        args: impl IntoIterator<Item = ArgumentHandle<'h, 'a>>,
+    ) -> Result<CallArguments, ExcelError>
+    where
+        'a: 'h,
+    {
+        let args = args.into_iter();
+        let capacity = args.size_hint().0;
+        let mut out = CallArguments {
+            values: Vec::with_capacity(capacity),
+            references: Vec::with_capacity(capacity),
+            omissions: smallvec::SmallVec::with_capacity(capacity),
+            callables: smallvec::SmallVec::with_capacity(capacity),
+        };
+        for arg in args {
+            out.omissions.push(arg.is_omitted_slot());
+            let (value, reference) = arg.value_and_bound_reference()?;
+            out.references.push(reference);
+            out.callables.push(match &value {
+                crate::traits::CalcValue::Callable(callable) => Some(Arc::clone(callable)),
+                _ => None,
+            });
+            out.values.push(value.into_literal());
+        }
+        Ok(out)
     }
 
     pub(crate) fn allows_missing_trailing_args(&self) -> bool {

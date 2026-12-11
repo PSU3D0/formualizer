@@ -201,8 +201,8 @@ impl Function for LetFn {
                     },
                 );
             }
-            let bound_reference = args[pair_idx + 1].bound_reference_in_env(&env);
-            let bound = args[pair_idx + 1].value_with_env(env.clone())?;
+            let (bound, bound_reference) =
+                args[pair_idx + 1].value_and_bound_reference_in_env(&env)?;
             env = env.with_binding(&name, binding_from_calc_value(bound, bound_reference)?);
         }
 
@@ -262,15 +262,21 @@ impl CustomCallable for LambdaClosure {
                 );
                 continue;
             };
-            // A parameter written as a range keeps that range beside the value
-            // the caller already materialized, so a by-ref slot in the body
-            // sees the range rather than the lifted array.
-            let binding = match references.get(idx).and_then(Option::as_ref) {
-                Some(reference) => LocalBinding::ValueWithReference {
+            // A LAMBDA argument binds as a callable the body can call
+            // (`LAMBDA(f,f(3))(LAMBDA(x,x*2))`). A parameter written as a
+            // range keeps that range beside the value the caller already
+            // materialized, so a by-ref slot in the body sees the range
+            // rather than the lifted array.
+            let binding = match (
+                interp.call_argument_callable(idx),
+                references.get(idx).and_then(Option::as_ref),
+            ) {
+                (Some(callable), _) => LocalBinding::Callable(callable),
+                (None, Some(reference)) => LocalBinding::ValueWithReference {
                     value: value.clone(),
                     reference: reference.clone(),
                 },
-                None => LocalBinding::Value(value.clone()),
+                (None, None) => LocalBinding::Value(value.clone()),
             };
             env = env.with_parameter(name, binding, interp.is_call_argument_omitted(idx));
         }
