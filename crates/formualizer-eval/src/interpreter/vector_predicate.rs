@@ -13,7 +13,98 @@ pub(crate) enum VectorPredicate<'p> {
     Member(&'p [String]),
 }
 
-impl Interpreter<'_> {
+impl<'a> Interpreter<'a> {
+    /// An open axis can be trimmed to the used extent by the range resolver.
+    /// That extent cannot prove shape parity with an array expression.
+    pub(super) fn finite_vector_view(
+        &self,
+        ds: &DataStore,
+        id: AstNodeId,
+    ) -> Option<RangeView<'a>> {
+        let AstNodeData::Reference { ref_type, .. } = ds.get_node(id)? else {
+            return None;
+        };
+        let CompactRefType::Range {
+            start_row,
+            end_row,
+            start_col,
+            end_col,
+            ..
+        } = ds.compact_ref(*ref_type)
+        else {
+            return None;
+        };
+        if *start_row == 0 || *start_col == 0 || *end_row == u32::MAX || *end_col == u32::MAX {
+            return None;
+        }
+        self.resolve_arena_argument_range(id, ds)?.ok()
+    }
+
+    /// Predicates can be inspected before another operand causes fallback.
+    /// Only evaluate a scalar leaf or a pure, eager builtin of scalar leaves,
+    /// so the ordinary walk may safely evaluate it again.
+    pub(super) fn vector_comparison_operand(
+        &self,
+        ds: &DataStore,
+        reg: &SheetRegistry,
+        id: AstNodeId,
+    ) -> Option<LiteralValue> {
+        use crate::args::ShapeKind;
+        use crate::function::FnCaps;
+        use crate::traits::CalcValue;
+
+        let scalar_leaf = |id| match ds.get_node(id) {
+            Some(AstNodeData::Literal(_)) => true,
+            Some(AstNodeData::UnaryOp {
+                operator: UnaryOperator::Minus,
+                expr_id,
+            }) => matches!(ds.get_node(*expr_id), Some(AstNodeData::Literal(_))),
+            Some(AstNodeData::Reference { ref_type, .. }) => {
+                matches!(ds.compact_ref(*ref_type), CompactRefType::Cell { .. })
+            }
+            _ => false,
+        };
+        if let AstNodeData::Function { name_id, .. } = ds.get_node(id)? {
+            // A fallback must not charge the call's work budget twice.
+            if self.context.cancellation_token().is_some() {
+                return None;
+            }
+            let functions = self.resolved_functions?;
+            let caps = functions.pure_builtin_capabilities(*name_id)?;
+            if caps.intersects(
+                FnCaps::VOLATILE
+                    | FnCaps::DYNAMIC_DEPENDENCY
+                    | FnCaps::LOCAL_ENVIRONMENT
+                    | FnCaps::RETURNS_REFERENCE
+                    | FnCaps::MAY_SPILL
+                    | FnCaps::SHORT_CIRCUIT,
+            ) {
+                return None;
+            }
+            let function = functions.get(*name_id)?;
+            let args = ds.get_args(id)?;
+            let schema = function.arg_schema();
+            if args.is_empty()
+                || !(function.min_args()..=schema.len()).contains(&args.len())
+                || !args.iter().zip(schema).all(|(&arg, spec)| {
+                    spec.shape == ShapeKind::Scalar && !spec.by_ref && scalar_leaf(arg)
+                })
+            {
+                return None;
+            }
+        } else if !scalar_leaf(id) {
+            return None;
+        }
+        let value = match self.evaluate_arena_ast_inner(id, ds, reg).ok()? {
+            CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
+            _ => return None,
+        };
+        match value {
+            LiteralValue::Array(_) | LiteralValue::Error(_) | LiteralValue::Pending => None,
+            _ => Some(value),
+        }
+    }
+
     pub(super) fn vector_mask(
         &self,
         view: &RangeView<'_>,
