@@ -1129,6 +1129,67 @@ fn family_criteria_kernel_matches_per_cell() {
     }
 }
 
+#[test]
+fn shared_criteria_tuple_results_follow_target_aggregate_and_edits() {
+    let mut engine = Engine::new(TestWorkbook::new(), arrow_eval_config());
+    let numbers = [1e16, 2.0, 1.0, 2.0, -1e16, 2.0, 8.0, 2.0];
+    for (i, n) in numbers.into_iter().enumerate() {
+        let row = i as u32 + 1;
+        let category = if row % 2 == 1 { "x" } else { "y" };
+        for (c, value) in [
+            (1, LiteralValue::Text(category.into())),
+            (2, LiteralValue::Number(n)),
+            (3, LiteralValue::Number(f64::from(row))),
+        ] {
+            engine.set_cell_value("Sheet1", row, c, value).unwrap();
+        }
+    }
+    for row in 1..=80 {
+        let category = if row % 4 == 0 { "y" } else { "x" };
+        engine
+            .set_cell_value("Sheet1", row, 6, LiteralValue::Text(category.into()))
+            .unwrap();
+        for (c, formula) in [
+            (7, format!("=SUMIFS($B$1:$B$8,$A$1:$A$8,F{row})")),
+            (8, format!("=AVERAGEIFS($B$1:$B$8,$A$1:$A$8,F{row})")),
+            (9, format!("=SUMIFS($C$1:$C$8,$A$1:$A$8,F{row})")),
+            (10, format!("=COUNTIFS($A$1:$A$8,F{row})")),
+        ] {
+            engine
+                .set_cell_formula("Sheet1", row, c, parse(&formula).unwrap())
+                .unwrap();
+        }
+    }
+    let num = LiteralValue::Number;
+    let error = LiteralValue::Error(formualizer_common::ExcelError::new_ref());
+    for (edit, sum, avg) in [
+        (None, num(8.0), num(2.0)),
+        (Some(LiteralValue::Empty), num(0.0), num(0.0)),
+        (Some(error.clone()), error.clone(), error),
+        (Some(num(12.0)), num(12.0), num(3.0)),
+    ] {
+        if let Some(value) = edit {
+            engine.set_cell_value("Sheet1", 7, 2, value).unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for row in 1..=80 {
+            let expected = if row % 4 == 0 {
+                [num(8.0), num(2.0), num(20.0), num(4.0)]
+            } else {
+                [sum.clone(), avg.clone(), num(16.0), num(4.0)]
+            };
+            for (c, value) in (7..=10).zip(expected) {
+                assert_eq!(
+                    engine.get_cell_value("Sheet1", row, c),
+                    Some(value),
+                    "row {row} col {c}"
+                );
+            }
+        }
+    }
+    assert!(engine.criteria_kernel_members_for_test() > 0);
+}
+
 /// Program 3: a family template's run-invariant calls (a lookup's column
 /// index from a MATCH over a named header row, an INDEX's column) are
 /// computed once per run and bound for the walk of every member; values

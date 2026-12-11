@@ -249,9 +249,11 @@ fn fr_dynamic_reader_of_moved_dirty_target_never_publishes_stale() {
         };
         formula(&mut e, 1, 6, "=LEN(D1)*10"); // S
         set(&mut e, 1, 1, 1.0);
-        formula(&mut e, 2, 1, "=A1+1");
+        // Distinct formulas keep the chain in separate schedule layers.
+        // A single affine family may finish before X reaches its new target.
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
         formula(&mut e, 3, 1, "=A2+1");
-        formula(&mut e, 4, 1, "=A3+1");
+        formula(&mut e, 4, 1, "=1+A3");
         formula(&mut e, 1, 4, "=IF(A1>1,\"A4\",\"A1\")");
         formula(&mut e, 1, 2, "=INDIRECT(D1)"); // X
         formula(&mut e, 1, 3, "=B1+1"); // Z
@@ -603,4 +605,192 @@ fn dynamic_reader_chain_with_per_period_dynamic_readers_converges() {
         assert_eq!(num(&e, 1, periods), Some(last), "{periods} periods, chain");
         assert_eq!(num(&e, 2, periods), Some(last), "{periods} periods, reader");
     }
+}
+
+#[test]
+fn loaded_dynamic_family_retains_template_and_reads_member_relative_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    let mut e = engine();
+    for row in 1..=3 {
+        set(&mut e, row, 2, 2.0);
+        formula(&mut e, row, 3, &format!("={row}*10"));
+        formula(&mut e, row, 4, &format!("={row}*100"));
+    }
+    let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,B1)").unwrap());
+    let formulas = vec![
+        FormulaIngestRecord::new(1, 5, template, None),
+        FormulaIngestRecord::member(2, 5, template, (0, 4)),
+        FormulaIngestRecord::member(3, 5, template, (0, 4)),
+    ];
+    e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+    let member = e
+        .graph
+        .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", 2, 5))
+        .unwrap();
+    let view = e.graph.formula_view(member).unwrap();
+    assert_eq!(
+        (view.template, view.row_delta, view.col_delta),
+        (template, 1, 0)
+    );
+    assert!(e.graph.is_dynamic(member));
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 5), Some(10.0));
+    assert_eq!(num(&e, 2, 5), Some(20.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+
+    set(&mut e, 2, 2, 3.0);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 2, 5), Some(200.0));
+    assert_eq!(num(&e, 3, 5), Some(30.0));
+}
+
+#[test]
+fn shared_dynamic_run_publishes_routing_for_nonstatic_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    const ROWS: u32 = 128;
+    for parallel in [false, true] {
+        let mut e = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: parallel,
+                max_threads: Some(2),
+                ..EvalConfig::default()
+            },
+        );
+        for row in 1..=ROWS {
+            set(&mut e, row, 3, f64::from(row));
+        }
+        let sheet = e.graph.sheet_id("Sheet1").unwrap();
+        let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,2)").unwrap());
+        let formulas = (1..=ROWS)
+            .map(|row| {
+                if row == 1 {
+                    FormulaIngestRecord::new(row, 5, template, None)
+                } else {
+                    FormulaIngestRecord::member(row, 5, template, (0, 4))
+                }
+            })
+            .collect();
+        e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+            .unwrap();
+        formula(&mut e, 1, 7, "=E2+1");
+        e.evaluate_all().unwrap();
+        let vertex = |row, col| {
+            e.graph
+                .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", row, col))
+                .unwrap()
+        };
+        for row in 1..=ROWS {
+            let reads = e.graph.authority_host().committed_observed(vertex(row, 5));
+            assert!(
+                reads.is_some_and(|reads| reads.contains(&(sheet, row - 1, 2, row - 1, 2))),
+                "missing installed OFFSET evidence at E{row}, parallel={parallel}: {reads:?}"
+            );
+        }
+        let reader = vertex(2, 5);
+        let downstream = vertex(1, 7);
+        // OFFSET re-dirties itself for the next request. Clear these flags
+        // to prove that C2, outside the static dependency, reaches both.
+        e.graph.clear_dirty_flags(&[reader, downstream]);
+        set(&mut e, 2, 3, 50.0);
+        assert!(e.graph.is_dirty(reader) && e.graph.is_dirty(downstream));
+        e.evaluate_all().unwrap();
+        assert_eq!((num(&e, 2, 5), num(&e, 1, 7)), (Some(50.0), Some(51.0)));
+        let plan = e.cached_static_schedule_for_test().unwrap();
+        assert!(plan.layers.iter().any(|layer| {
+            layer.runs.iter().any(|run| {
+                layer.vertices[run.start as usize..(run.start + run.len) as usize].contains(&reader)
+            })
+        }));
+
+        // Every member's observed reads now cover the repeated candidate set.
+        e.reset_recalc_reuse_probe();
+        e.evaluate_all().unwrap();
+        assert_eq!(e.recalc_reuse_probe().schedule_builds, 0);
+        assert_eq!(e.recalc_reuse_probe().schedule_cache_hits, 1);
+    }
+}
+
+#[test]
+fn loaded_offset_selector_orders_a_cold_target_without_publishing_cache_values() {
+    for saved in [Some(3.0), Some(0.0), None] {
+        let mut e = engine();
+        set(&mut e, 1, 1, 1.0);
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
+        formula(&mut e, 3, 1, "=A2+1");
+        formula(&mut e, 4, 1, "=1+A3");
+        formula(&mut e, 1, 4, "=3");
+        e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+        formula(&mut e, 1, 2, "=@(OFFSET(A1,D1,0))");
+        formula(&mut e, 1, 3, "=B1+1");
+        let sheet = e.sheet_id("Sheet1").unwrap();
+        e.seed_loaded_offset_selectors(saved.map(|n| (sheet, 1, 4, n)));
+        assert_eq!(num(&e, 1, 4), None);
+        e.evaluate_all().unwrap();
+        assert_eq!(num(&e, 1, 4), Some(3.0));
+        assert_eq!(num(&e, 1, 2), Some(4.0));
+        assert_eq!(num(&e, 1, 3), Some(5.0));
+        let (_, barriers) = e.freshness_counters_for_test();
+        assert_eq!(barriers == 0, saved == Some(3.0), "saved={saved:?}");
+        assert!(e.source_probe_hints.is_empty());
+    }
+}
+
+#[test]
+fn loaded_offset_selector_cannot_introduce_a_static_cycle() {
+    use crate::engine::{CycleConfig, CycleDetection, CyclePolicy};
+    let mut e = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig::default().with_cycle(CycleConfig {
+            detection: CycleDetection::Static,
+            policy: CyclePolicy::Error,
+        }),
+    );
+    set(&mut e, 1, 1, 4.0);
+    formula(&mut e, 1, 4, "=0");
+    e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+    formula(&mut e, 1, 2, "=OFFSET(A1,D1,0)");
+    formula(&mut e, 2, 1, "=B1+1");
+    let sheet = e.sheet_id("Sheet1").unwrap();
+    // A separate cold chain needs a good hint to avoid a freshness stop.
+    set(&mut e, 1, 6, 1.0);
+    formula(&mut e, 2, 6, "=SUM(F1,1)");
+    formula(&mut e, 3, 6, "=F2+1");
+    formula(&mut e, 4, 6, "=1+F3");
+    formula(&mut e, 1, 7, "=3");
+    e.declare_fixed_array_formula("Sheet1", 1, 7, 1, 1).unwrap();
+    formula(&mut e, 1, 8, "=OFFSET(F1,G1,0)");
+    // A stale offset of 1 would order A2 before B1, closing a false cycle.
+    e.seed_loaded_offset_selectors([(sheet, 1, 4, 1.0), (sheet, 1, 7, 3.0)]);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(4.0));
+    assert_eq!(num(&e, 2, 1), Some(5.0));
+    assert_eq!(num(&e, 1, 8), Some(4.0));
+    assert_eq!(e.recalc_reuse_probe().loaded_offset_cycle_fallbacks, 1);
+    assert_eq!(e.freshness_counters_for_test().1, 0);
+    e.seed_loaded_offset_selectors([(sheet, 1, 4, 1.0)]);
+    assert!(!e.source_probe_hints.is_empty());
+    set(&mut e, 2, 3, 7.0);
+    assert!(e.source_probe_hints.is_empty());
+}
+
+#[test]
+fn imported_offset_in_inactive_probe_branch_uses_affine_selector() {
+    let mut e = engine();
+    set(&mut e, 1, 1, 1.0);
+    formula(&mut e, 2, 1, "=SUM(A1,1)");
+    formula(&mut e, 3, 1, "=A2+1");
+    formula(&mut e, 4, 1, "=1+A3");
+    formula(&mut e, 1, 4, "=4");
+    e.declare_fixed_array_formula("Sheet1", 1, 4, 1, 1).unwrap();
+    formula(&mut e, 1, 5, "=TRUE");
+    formula(&mut e, 1, 2, "=IF(E1,MAX(OFFSET(A1,D1-1,0),0),0)");
+    e.seed_loaded_offset_selectors([(e.sheet_id("Sheet1").unwrap(), 1, 4, 4.0)]);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(4.0));
+    assert_eq!(e.freshness_counters_for_test().1, 0);
+    assert_eq!(e.recalc_reuse_probe().loaded_offset_edges, 1);
 }

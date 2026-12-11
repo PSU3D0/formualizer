@@ -31,6 +31,10 @@ impl<T> Range<T> {
     pub fn get_value(&self, cell: (u32, u32)) -> Option<&T> {
         self.0.get(&cell)
     }
+    /// Every stored cell as `((row, col), value)`, zero-based, in row-major order.
+    pub fn cells(&self) -> impl Iterator<Item = (&(u32, u32), &T)> {
+        self.0.iter()
+    }
 }
 type CachedCells = BTreeMap<(u32, u32), (String, String, String)>;
 pub struct Xlsx {

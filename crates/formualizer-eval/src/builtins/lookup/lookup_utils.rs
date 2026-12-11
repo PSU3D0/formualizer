@@ -124,7 +124,7 @@ pub fn value_to_f64_lenient(v: &LiteralValue, date_system: DateSystem) -> Option
 
 /// Case-insensitive text equality (no wildcards).
 pub fn text_equal_ci(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    crate::text_collation::equal(a, b)
 }
 
 /// Fast bit-exact IEEE-754 numeric comparison for lookup functions (`-0.0 == +0.0`,
@@ -581,6 +581,15 @@ impl<'a> PreparedLookupMatcher<'a> {
         }
     }
 
+    /// Match a text candidate whose Unicode lowercase form is already available.
+    pub(crate) fn matches_folded_text(&self, candidate: &str) -> bool {
+        match &self.text {
+            Some(PreparedTextMatcher::Exact { folded_needle }) => folded_needle == candidate,
+            Some(PreparedTextMatcher::Wildcard { compiled }) => compiled.matches_folded(candidate),
+            None => false,
+        }
+    }
+
     pub(crate) fn matches(&self, candidate: &LiteralValue) -> bool {
         // Exact lookup eligibility is asymmetric: blank needles still coerce
         // to zero, but a blank range entry can never satisfy a match (#319).
@@ -992,25 +1001,15 @@ fn find_exact_number_in_view(
     n: f64,
     vertical: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    if vertical {
-        for res in view.numbers_slices() {
-            let (row_start, _row_len, cols) = res?;
-            if !cols.is_empty() {
-                let arr = &cols[0];
-                for i in 0..arr.len() {
-                    if !arr.is_null(i) && arr.value(i) == n {
-                        return Ok(Some(row_start + i));
-                    }
-                }
-            }
-        }
-    } else {
-        // Horizontal: check columns in the first row segment
-        for res in view.numbers_slices() {
-            let (_row_start, _row_len, cols) = res?;
-            for (c, arr) in cols.iter().enumerate() {
-                if !arr.is_null(0) && arr.value(0) == n {
-                    return Ok(Some(c));
+    if !vertical {
+        return view.find_exact_number_in_row(n);
+    }
+    for res in view.numbers_slices() {
+        let (row_start, _row_len, cols) = res?;
+        if let Some(arr) = cols.first() {
+            for i in 0..arr.len() {
+                if !arr.is_null(i) && arr.value(i) == n {
+                    return Ok(Some(row_start + i));
                 }
             }
         }
@@ -1330,6 +1329,52 @@ mod tests {
             .unwrap(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn exact_numeric_row_search_respects_overlay_precedence_and_subrange() {
+        let mut engine = build_horizontal_text_engine(
+            &[
+                LiteralValue::Number(9.0),
+                LiteralValue::Number(9.0),
+                LiteralValue::Empty,
+                LiteralValue::Number(9.0),
+            ],
+            8,
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("9".into()))
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                3,
+                formualizer_parse::parser::parse("=4+5").unwrap(),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        let range = ReferenceType::range(Some("Sheet1".into()), Some(1), Some(2), Some(1), Some(5));
+        let position = |engine: &Engine<TestWorkbook>| {
+            let view = engine.resolve_range_view(&range, "Sheet1").unwrap();
+            find_exact_index_in_view(
+                &view,
+                &LiteralValue::Number(9.0),
+                false,
+                DateSystem::Excel1900,
+            )
+            .unwrap()
+        };
+        crate::engine::range_view::range_work::begin();
+        assert_eq!(position(&engine), Some(1));
+        assert_eq!(
+            crate::engine::range_view::range_work::take().provider_requests[0],
+            0
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 3, LiteralValue::Boolean(true))
+            .unwrap();
+        assert_eq!(position(&engine), Some(2));
     }
 
     #[test]

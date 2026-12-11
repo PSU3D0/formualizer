@@ -1741,7 +1741,8 @@ impl OverlayValue {
             LiteralValue::Int(i) => OverlayValue::Number(*i as f64),
             LiteralValue::Number(n) => OverlayValue::Number(*n),
             LiteralValue::Boolean(b) => OverlayValue::Boolean(*b),
-            LiteralValue::Text(s) => OverlayValue::Text(Arc::from(s.clone())),
+            LiteralValue::Text(s) if s.is_empty() => OverlayValue::Text(Arc::default()),
+            LiteralValue::Text(s) => OverlayValue::Text(Arc::from(s.as_str())),
             LiteralValue::Error(e)
                 if matches!(
                     e.extra(),
@@ -1883,53 +1884,71 @@ impl OverlayValue {
 pub(crate) enum OverlayScalar<'a> {
     Borrowed(&'a OverlayValue),
     Owned(OverlayValue),
+    /// The Arrow string buffer owns these bytes for the lifetime of the read.
+    Text(&'a str),
 }
 
-impl<'a> OverlayScalar<'a> {
+impl OverlayScalar<'_> {
     #[inline]
-    fn as_value(&self) -> &OverlayValue {
+    fn overlay_value_ref(&self) -> Option<&OverlayValue> {
         match self {
-            OverlayScalar::Borrowed(value) => value,
-            OverlayScalar::Owned(value) => value,
+            Self::Borrowed(value) => Some(value),
+            Self::Owned(value) => Some(value),
+            Self::Text(_) => None,
         }
     }
 
     #[inline]
     pub(crate) fn to_overlay_value(&self) -> OverlayValue {
-        self.as_value().clone()
+        match self {
+            Self::Text(text) => OverlayValue::Text(Arc::from(*text)),
+            Self::Borrowed(value) => (*value).clone(),
+            Self::Owned(value) => value.clone(),
+        }
     }
 
     #[inline]
     pub(crate) fn type_tag(&self) -> TypeTag {
-        self.as_value().type_tag()
+        self.overlay_value_ref()
+            .map_or(TypeTag::Text, OverlayValue::type_tag)
     }
 
     #[inline]
     pub(crate) fn numeric_lane_value(&self) -> Option<f64> {
-        self.as_value().numeric_lane_value()
+        self.overlay_value_ref()?.numeric_lane_value()
     }
 
     #[inline]
     pub(crate) fn boolean_lane_value(&self) -> Option<bool> {
-        self.as_value().boolean_lane_value()
+        self.overlay_value_ref()?.boolean_lane_value()
     }
 
     #[inline]
     pub(crate) fn text_lane_value(&self) -> Option<&str> {
-        self.as_value().text_lane_value()
+        match self {
+            Self::Text(text) => Some(text),
+            _ => self.overlay_value_ref()?.text_lane_value(),
+        }
     }
 
     #[inline]
     pub(crate) fn error_lane_value(&self) -> Option<u8> {
-        self.as_value().error_lane_value()
+        self.overlay_value_ref()?.error_lane_value()
     }
 
     pub(crate) fn lowered_text_value(&self) -> Option<String> {
-        self.as_value().lowered_text_value()
+        match self {
+            Self::Text(text) => Some(text.to_lowercase()),
+            _ => self.overlay_value_ref()?.lowered_text_value(),
+        }
     }
 
     pub(crate) fn to_literal_for(&self, date_system: crate::engine::DateSystem) -> LiteralValue {
-        self.as_value().to_literal_for(date_system)
+        match self {
+            Self::Text(text) => LiteralValue::Text((*text).to_owned()),
+            Self::Borrowed(value) => value.to_literal_for(date_system),
+            Self::Owned(value) => value.to_literal_for(date_system),
+        }
     }
 
     #[cfg(test)]
@@ -2021,6 +2040,27 @@ impl OverlayFragmentPayload {
         let len = values.len();
         let mut tag_b = UInt8Builder::with_capacity(len);
         let mut nb = Float64Builder::with_capacity(len);
+        if len != 0 && values.iter().all(|v| matches!(v, OverlayValue::Number(_))) {
+            tag_b.append_value_n(TypeTag::Number as u8, len);
+            for value in values {
+                if let OverlayValue::Number(number) = value {
+                    nb.append_value(number);
+                }
+            }
+            let type_tags = Arc::new(tag_b.finish());
+            let numbers = Arc::new(nb.finish());
+            return Self {
+                estimated_bytes: type_tags.get_array_memory_size()
+                    + numbers.get_array_memory_size(),
+                type_tags,
+                panic_errors: None,
+                numbers: Some(numbers),
+                booleans: None,
+                text: None,
+                errors: None,
+                root_len: len,
+            };
+        }
         let mut bb = BooleanBuilder::with_capacity(len);
         let mut sb = StringBuilder::with_capacity(len, len.saturating_mul(8));
         let mut eb = UInt8Builder::with_capacity(len);
@@ -2133,6 +2173,11 @@ impl OverlayFragmentPayload {
 
     #[inline]
     fn get_scalar(&self, idx: usize) -> Option<OverlayScalar<'_>> {
+        if self.type_tags.values().get(idx) == Some(&(TypeTag::Text as u8))
+            && self.type_tags.is_valid(idx)
+        {
+            return self.text_at(idx).map(OverlayScalar::Text);
+        }
         self.overlay_value(idx).map(OverlayScalar::Owned)
     }
 
@@ -2258,20 +2303,29 @@ impl OverlayFragment {
     const MAX_SPLIT_SEGMENTS_BEFORE_SPARSE_FALLBACK: usize = 128;
 
     pub(crate) fn sparse_offsets(items: Vec<(usize, OverlayValue)>) -> Option<Self> {
-        let mut by_offset: BTreeMap<usize, OverlayValue> = BTreeMap::new();
-        for (offset, value) in items {
-            by_offset.insert(offset, value);
-        }
-        if by_offset.is_empty() {
+        if items.is_empty() {
             return None;
         }
-
-        let mut offsets = Vec::with_capacity(by_offset.len());
-        let mut values = Vec::with_capacity(by_offset.len());
-        for (offset, value) in by_offset {
-            offsets.push(u32::try_from(offset).expect("overlay offset fits in u32"));
-            values.push(value);
-        }
+        // Coalesced computed writes and slices already have distinct sorted
+        // offsets. Other callers may supply duplicates; retain the last write.
+        let items = if items.windows(2).all(|w| w[0].0 < w[1].0) {
+            items
+        } else {
+            items
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect()
+        };
+        let (offsets, values) = items
+            .into_iter()
+            .map(|(offset, value)| {
+                (
+                    u32::try_from(offset).expect("overlay offset fits in u32"),
+                    value,
+                )
+            })
+            .unzip();
 
         Some(Self::SparseOffsets {
             offsets,
@@ -2283,6 +2337,17 @@ impl OverlayFragment {
         items: Vec<(usize, OverlayValue)>,
         point_estimate: usize,
     ) -> Option<Result<Self, Vec<(usize, OverlayValue)>>> {
+        // A sparse fragment always owns its offsets and a non-null tag array.
+        // For short sorted groups this alone can exceed the point estimate.
+        let min_bytes = OVERLAY_FRAGMENT_BASE_BYTES
+            .saturating_add(size_of::<UInt8Array>())
+            .saturating_add(items.len().saturating_mul(size_of::<u32>() + 1));
+        if !items.is_empty()
+            && min_bytes >= point_estimate
+            && items.windows(2).all(|w| w[0].0 < w[1].0)
+        {
+            return Some(Err(items));
+        }
         let fragment = Self::sparse_offsets(items)?;
         if fragment.estimated_bytes() < point_estimate {
             Some(Ok(fragment))
@@ -5065,10 +5130,20 @@ impl ArrowSheet {
         })
     }
 
+    #[inline]
+    fn cell_chunk(&self, row: usize, col: usize) -> Option<(&ColumnChunk, usize)> {
+        let (index, offset) = self.chunk_of_row(row)?;
+        Some((self.columns.get(col)?.chunk(index)?, offset))
+    }
+
     /// Return the effective explicit/derived format for a cell.
     pub fn format_id(&self, abs_row: usize, abs_col: usize) -> Option<FormatId> {
-        let (ch_idx, in_off) = self.chunk_of_row(abs_row)?;
-        let ch = self.columns.get(abs_col)?.chunk(ch_idx)?;
+        let (chunk, offset) = self.cell_chunk(abs_row, abs_col)?;
+        Self::chunk_format(chunk, offset)
+    }
+
+    #[inline]
+    fn chunk_format(ch: &ColumnChunk, in_off: usize) -> Option<FormatId> {
         ch.overlay
             .get_format(in_off)
             .or_else(|| {
@@ -5086,21 +5161,31 @@ impl ArrowSheet {
     /// This avoids constructing a 1x1 RangeView and is intended for tight read loops.
     #[inline]
     pub fn get_cell_value(&self, abs_row: usize, abs_col: usize) -> LiteralValue {
-        let sheet_rows = self.nrows as usize;
-        if abs_row >= sheet_rows {
-            return LiteralValue::Empty;
-        }
-        if abs_col >= self.columns.len() {
-            return LiteralValue::Empty;
-        }
-        let Some((ch_idx, in_off)) = self.chunk_of_row(abs_row) else {
-            return LiteralValue::Empty;
-        };
-        let col_ref = &self.columns[abs_col];
-        let Some(ch) = col_ref.chunk(ch_idx) else {
-            return LiteralValue::Empty;
-        };
+        self.cell_chunk(abs_row, abs_col)
+            .map_or(LiteralValue::Empty, |(ch, offset)| {
+                self.chunk_value(ch, offset)
+            })
+    }
 
+    /// A formula cell read needs both lanes. Locate dense or sparse chunk
+    /// storage once, even when both the cell and its format are missing.
+    #[inline]
+    pub(crate) fn cell_value_and_format(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> (LiteralValue, Option<FormatId>) {
+        let Some((chunk, offset)) = self.cell_chunk(row, col) else {
+            return (LiteralValue::Empty, None);
+        };
+        (
+            self.chunk_value(chunk, offset),
+            Self::chunk_format(chunk, offset),
+        )
+    }
+
+    #[inline]
+    fn chunk_value(&self, ch: &ColumnChunk, in_off: usize) -> LiteralValue {
         // Overlay takes precedence: user edits over computed over base.
         let cascade = OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
         if let Some(ov) = cascade.get_scalar(in_off) {
@@ -6426,26 +6511,12 @@ impl ArrowSheet {
             // Sparse sheet: keep inserted columns cheap by materializing no chunks.
             Vec::new()
         };
-        let mut cols_new: Vec<ArrowColumn> = Vec::with_capacity(self.columns.len() + count);
         let before_idx = before.min(self.columns.len());
-        for (i, col) in self.columns.iter_mut().enumerate() {
-            if i == before_idx {
-                for _ in 0..count {
-                    cols_new.push(empty_col(&lens));
-                }
-            }
-            cols_new.push(col.clone());
-        }
-        if before_idx == self.columns.len() {
-            for _ in 0..count {
-                cols_new.push(empty_col(&lens));
-            }
-        }
-        // Fix column indices
-        for (idx, col) in cols_new.iter_mut().enumerate() {
+        self.columns
+            .splice(before_idx..before_idx, (0..count).map(|_| empty_col(&lens)));
+        for (idx, col) in self.columns.iter_mut().enumerate() {
             col.index = idx as u32;
         }
-        self.columns = cols_new;
         // chunk_starts unchanged; lens were matched
     }
 

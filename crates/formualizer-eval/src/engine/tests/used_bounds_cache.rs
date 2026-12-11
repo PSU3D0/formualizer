@@ -261,7 +261,9 @@ fn used_cols_for_rows_invalidates_on_data_edit() {
 
 #[test]
 fn evaluate_whole_column_sum_uses_cached_bounds() {
-    let cfg = off_axis_cache_config();
+    let mut cfg = off_axis_cache_config();
+    // Resolve the whole-column range for each SUM so repeated bounds reads hit the cache.
+    cfg.family_execution = false;
     let mut engine = Engine::new(TestWorkbook::new(), cfg);
 
     for row in 1..=100 {
