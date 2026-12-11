@@ -4115,3 +4115,100 @@ fn defined_names_bound_a_range_with_the_range_operator() {
         &[lit_num(1.0), lit_num(3.0), lit_num(5.0), lit_num(2.0)],
     );
 }
+
+fn formula_text(engine: &Engine<TestWorkbook>, sheet: &str, row: u32, col: u32) -> String {
+    let (ast, _) = engine.get_cell(sheet, row, col).unwrap();
+    canonical_formula(&ast.unwrap())
+}
+
+/// Defines `Rate` scoped to `sheet` over that sheet's A1, holding `value`.
+fn define_sheet_rate(engine: &mut Engine<TestWorkbook>, sheet: &str, value: f64) {
+    engine
+        .set_cell_value(sheet, 1, 1, LiteralValue::Number(value))
+        .unwrap();
+    let sheet_id = engine.sheet_id(sheet).unwrap();
+    let rate = range_on(engine, sheet, (1, 1, 1, 1));
+    engine
+        .define_name(
+            "Rate",
+            NamedDefinition::Range(rate),
+            NameScope::Sheet(sheet_id),
+        )
+        .unwrap();
+}
+
+#[test]
+fn sheet_rename_respells_sheet_qualified_names() {
+    // A rename re-spelled `Sheet2!A1` but left `Sheet2!Rate` naming the old
+    // sheet, so the formula turned #NAME?.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet1").unwrap();
+    engine.add_sheet("Sheet2").unwrap();
+    define_sheet_rate(&mut engine, "Sheet2", 3.0);
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        1,
+        &["=Sheet2!Rate*2", "='sheet2'!Rate+Sheet2!A1"],
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(6.0)));
+
+    let sheet2 = engine.sheet_id("Sheet2").unwrap();
+    engine.rename_sheet(sheet2, "Q1 Rates").unwrap();
+    assert_eq!(
+        formula_text(&engine, "Sheet1", 1, 1),
+        "='Q1 Rates'!Rate * 2"
+    );
+    assert_eq!(
+        formula_text(&engine, "Sheet1", 2, 1),
+        "='Q1 Rates'!Rate + 'Q1 Rates'!A1"
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(6.0)));
+    assert_eq!(engine.get_cell_value("Sheet1", 2, 1), Some(lit_num(6.0)));
+
+    // The re-spelled reference still tracks edits to the named cell.
+    engine
+        .set_cell_value("Q1 Rates", 1, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(10.0)));
+    assert_eq!(engine.get_cell_value("Sheet1", 2, 1), Some(lit_num(10.0)));
+}
+
+#[test]
+fn duplicate_sheet_retargets_names_qualified_by_the_source() {
+    // The copy of `Src!Rate` reads the copy's own `Rate`, as the copy's
+    // `Src!A1` already reads the copy's A1; names qualified by other sheets
+    // and bare names are kept.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Src").unwrap();
+    engine.add_sheet("Other").unwrap();
+    define_sheet_rate(&mut engine, "Src", 2.0);
+    define_sheet_rate(&mut engine, "Other", 100.0);
+    set_formulas(
+        &mut engine,
+        "Src",
+        2,
+        &["=Src!Rate*10", "=Other!Rate+Rate", "=Src!A1"],
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Src", 1, 2), Some(lit_num(20.0)));
+
+    engine.duplicate_sheet("Src", "Src (2)").unwrap();
+    engine
+        .set_cell_value("Src (2)", 1, 1, LiteralValue::Number(7.0))
+        .unwrap();
+    assert_eq!(
+        formula_text(&engine, "Src (2)", 1, 2),
+        "='Src (2)'!Rate * 10"
+    );
+    assert_eq!(formula_text(&engine, "Src (2)", 2, 2), "=Other!Rate + Rate");
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Src (2)", 1, 2), Some(lit_num(70.0)));
+    assert_eq!(engine.get_cell_value("Src (2)", 2, 2), Some(lit_num(107.0)));
+    assert_eq!(engine.get_cell_value("Src (2)", 3, 2), Some(lit_num(7.0)));
+    // The source keeps reading its own name.
+    assert_eq!(engine.get_cell_value("Src", 1, 2), Some(lit_num(20.0)));
+}
