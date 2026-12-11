@@ -1019,3 +1019,42 @@ fn spill_dirties_clean_reader_before_its_dirty_dependent_runs() {
         }
     }
 }
+
+#[test]
+fn parallel_schedule_combines_static_edges_with_dynamic_previews_and_observed_reads() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    const ROWS: u32 = 16 * 1024;
+    let mut e = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: true,
+            max_threads: Some(2),
+            enable_virtual_dep_telemetry: true,
+            ..EvalConfig::default()
+        },
+    );
+    set(&mut e, 1, 1, 3.0);
+    formula(&mut e, 2, 1, "=A1+1");
+    formula(&mut e, 1, 3, "=A1*2");
+    let template = e.intern_formula_ast(&parse("=OFFSET($A$1,1,0)+$C$1").unwrap());
+    let mut formulas = vec![FormulaIngestRecord::new(1, 2, template, None)];
+    formulas.extend((2..=ROWS).map(|row| FormulaIngestRecord::member(row, 2, template, (0, 1))));
+    e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, ROWS, 2), Some(10.0));
+    assert_eq!(
+        e.last_virtual_dep_telemetry().vdeps_vertices_total,
+        ROWS as usize
+    );
+    assert_eq!(e.last_virtual_dep_telemetry().replan_iterations, 0);
+
+    set(&mut e, 1, 1, 9.0);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(28.0));
+    assert_eq!(num(&e, ROWS, 2), Some(28.0));
+    assert_eq!(e.last_virtual_dep_telemetry().vdeps_vertices_total, 0);
+    assert_eq!(e.last_virtual_dep_telemetry().replan_iterations, 0);
+}

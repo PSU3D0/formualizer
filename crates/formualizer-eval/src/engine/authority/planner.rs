@@ -1198,17 +1198,43 @@ pub(crate) fn plan_with_hints_controlled(
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
+    let input = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
+    plan_input_with_hints_controlled(
+        input,
+        hints,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
+}
+
+/// Static refinement is independent of request-local reads. A caller may
+/// prepare it while discovering the hints, then join the two here.
+pub(crate) fn plan_input_with_hints_controlled(
+    mut source: PlanningInput,
+    hints: &[PlanHint],
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
+) -> Result<OrderedPlan, TopologyError> {
     if hints.is_empty() {
-        return plan_controlled(
-            store,
-            cover,
+        let prepared = prepare_input(
+            source,
+            scratch_limit,
+            arc_limit,
+            discovery_limit,
+            &mut *checkpoint,
+        )?;
+        return plan_prepared(
+            prepared,
             scratch_limit,
             arc_limit,
             discovery_limit,
             checkpoint,
         );
     }
-    let mut source = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
     let mut pieces = 0usize;
     let mut probes = 0usize;
     let mut work = source.work;

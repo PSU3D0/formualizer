@@ -2529,6 +2529,14 @@ pub struct CycleTelemetry {
     pub elapsed_ms: u128,
 }
 
+type PreparedAuthorityInputs = (
+    Result<
+        crate::engine::authority::planner::PlanningInput,
+        crate::engine::authority::arc_topology::TopologyError,
+    >,
+    Vec<crate::engine::authority::planner::PlanHint>,
+);
+
 #[derive(Debug, Clone, Copy)]
 struct ScheduleBuildMeta {
     candidate_vertices: usize,
@@ -17389,6 +17397,7 @@ where
                 let result = self.create_authority_schedule(
                     &precedents_to_eval,
                     &old_vdeps,
+                    None,
                     ledger.as_mut(),
                 );
                 self.active_resource_ledger = ledger;
@@ -18485,7 +18494,7 @@ where
         }
 
         // Create schedule for the minimal subgraph honoring virtual edges
-        let schedule = self.create_authority_schedule(&precedents_to_eval, &vdeps, None)?;
+        let schedule = self.create_authority_schedule(&precedents_to_eval, &vdeps, None, None)?;
 
         // Build layer information
         let mut layers = Vec::new();
@@ -18893,26 +18902,60 @@ where
             self.recalc_reuse_probe.lock().unwrap().schedule_builds += 1;
         }
         let builder = VirtualDepBuilder::for_schedule(self, to_evaluate);
-        #[allow(unused_mut)]
-        let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges) =
-            if self.config.enable_virtual_dep_telemetry {
-                let build_started = crate::instant::FzInstant::now();
-                let (vdeps, augmented) = builder.build(to_evaluate);
-                let builder_elapsed_ms = build_started.elapsed().as_millis();
-                let vdeps_edges = vdeps.values().map(|deps| deps.len()).sum::<usize>();
-                (vdeps, augmented, builder_elapsed_ms, vdeps_edges)
-            } else {
-                let (vdeps, augmented) = builder.build(to_evaluate);
-                (vdeps, augmented, 0, 0)
-            };
-
-        let request_scoped_hints =
-            !vdeps.is_empty() || !augmented.is_empty() || self.freshness_has_hints();
-        // Replan hints from stale dynamic reads earlier in this request.
-        {
+        let discover = || {
+            let started = self
+                .config
+                .enable_virtual_dep_telemetry
+                .then(crate::instant::FzInstant::now);
+            let (mut vdeps, augmented) = builder.build(to_evaluate);
+            let (builder_elapsed_ms, vdeps_edges) = started.map_or((0, 0), |start| {
+                (
+                    start.elapsed().as_millis(),
+                    vdeps.values().map(Vec::len).sum(),
+                )
+            });
+            let request_scoped_hints =
+                !vdeps.is_empty() || !augmented.is_empty() || self.freshness_has_hints();
             self.freshness_merge_hints(to_evaluate, &mut vdeps);
             self.freshness_extent_hints(to_evaluate, &mut vdeps);
-        }
+            (
+                vdeps,
+                augmented,
+                builder_elapsed_ms,
+                vdeps_edges,
+                request_scoped_hints,
+            )
+        };
+        // Build static geometry on a worker while the caller discovers dynamic
+        // reads. Keep requests with limits on the checkpointed path. A changed
+        // candidate set invalidates the static input and is planned as usual.
+        let mut input = None;
+        let mut hints = None;
+        let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges, request_scoped_hints) =
+            if to_evaluate.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES
+                && let Some(pool) = self.thread_pool.as_deref()
+                && pool.current_num_threads() > 1
+                && self.evaluation_resource_budgets == Default::default()
+                && self.cancellation_token().is_none()
+                && self.active_evaluation_deadline.is_none()
+                && let Ok(store) = self.graph.authority_plan_store()
+            {
+                pool.in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let cover = self.authority_schedule_cover(to_evaluate);
+                        input = Some(crate::engine::authority::planner::input(
+                            store, &cover, None,
+                        ));
+                    });
+                    let result = discover();
+                    if result.1.is_empty() {
+                        hints = Some(self.authority_schedule_hints(to_evaluate, &result.0));
+                    }
+                    result
+                })
+            } else {
+                discover()
+            };
         let mut final_evaluate = to_evaluate.to_vec();
         if !augmented.is_empty() {
             final_evaluate.extend(augmented);
@@ -18920,8 +18963,12 @@ where
             final_evaluate.dedup();
         }
 
-        let mut schedule =
-            self.create_authority_schedule(&final_evaluate, &vdeps, ledger.as_deref_mut())?;
+        let mut schedule = self.create_authority_schedule(
+            &final_evaluate,
+            &vdeps,
+            input.zip(hints),
+            ledger.as_deref_mut(),
+        )?;
         let source_edges = builder.into_source_edges();
         #[cfg(any(test, feature = "benchmark_internal"))]
         {
@@ -18963,7 +19010,7 @@ where
                 vdeps.retain(|_, deps| !deps.is_empty());
                 self.freshness_merge_hints(to_evaluate, &mut vdeps);
                 self.freshness_extent_hints(to_evaluate, &mut vdeps);
-                schedule = self.create_authority_schedule(&final_evaluate, &vdeps, ledger)?;
+                schedule = self.create_authority_schedule(&final_evaluate, &vdeps, None, ledger)?;
             }
         }
         let use_virtual = !vdeps.is_empty();
@@ -18982,18 +19029,138 @@ where
         Ok((schedule, vdeps, meta))
     }
 
+    fn authority_schedule_cover(
+        &self,
+        candidates: &[VertexId],
+    ) -> crate::engine::authority::geom::Cover {
+        use crate::engine::authority::geom::{Cover, Rect};
+        // Names are symbol-plane nodes (design §4.1): a name vertex plans as
+        // the unit at its node, between its precedents and its readers.
+        // Candidates become cells, sorted by (sheet, column, row) and
+        // coalesced into row intervals: one cover insert per interval.
+        let mut cover = Cover::new();
+        {
+            let cell_of = |&id: &VertexId| {
+                self.graph
+                    .authority_cell_of_vertex(id)
+                    .map(|(sheet, row, col)| (sheet, col, row))
+            };
+            // A full recalc maps and sorts every formula: on the pool when
+            // there is one (first eval's schedule is serial work otherwise).
+            let cells: Vec<(u16, u32, u32)> = match self.thread_pool.as_deref() {
+                Some(pool) if candidates.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        let mut cells: Vec<_> = candidates.par_iter().filter_map(cell_of).collect();
+                        cells.par_sort_unstable();
+                        cells
+                    })
+                }
+                _ => {
+                    let mut cells: Vec<_> = candidates.iter().filter_map(cell_of).collect();
+                    cells.sort_unstable();
+                    cells
+                }
+            };
+            let mut i = 0;
+            while i < cells.len() {
+                let (sheet, col, r0) = cells[i];
+                let mut r1 = r0;
+                let mut j = i + 1;
+                while j < cells.len() && cells[j].0 == sheet && cells[j].1 == col {
+                    if cells[j].2 > r1 + 1 {
+                        break;
+                    }
+                    r1 = r1.max(cells[j].2);
+                    j += 1;
+                }
+                cover.insert_rect(sheet, &Rect::new(r0, col, r1, col));
+                i = j;
+            }
+        }
+        cover
+    }
+
+    fn authority_schedule_hints(
+        &self,
+        candidates: &[VertexId],
+        vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+    ) -> Vec<crate::engine::authority::planner::PlanHint> {
+        use crate::engine::authority::{
+            planner,
+            proj::{AxisMap, RefProj},
+            store::{EdgeKey, Tag},
+        };
+        let mut hints = Vec::new();
+        for (&reader, deps) in vdeps {
+            let Some(reader) = self.graph.authority_cell_of_vertex(reader) else {
+                continue;
+            };
+            for &dependency in deps {
+                let Some(dep) = self.graph.authority_cell_of_vertex(dependency) else {
+                    continue;
+                };
+                hints.push(planner::PlanHint {
+                    reader: (reader.0, reader.2, reader.1),
+                    edge: EdgeKey {
+                        dep_sheet: reader.0,
+                        tag: Tag::X,
+                        lk: u32::MAX,
+                        proj: RefProj {
+                            sheet: dep.0,
+                            rows: AxisMap::fixed(dep.1, dep.1),
+                            cols: AxisMap::fixed(dep.2, dep.2),
+                        },
+                    },
+                });
+            }
+        }
+        // rdi_dyn: order each dynamic reader after its observed reads.
+        let host = self.graph.authority_host();
+        for &id in candidates.iter().filter(|_| host.has_observed()) {
+            let Some(reads) = host.observed(id) else {
+                continue;
+            };
+            let Some(reader) = self.graph.authority_cell_of_vertex(id) else {
+                continue;
+            };
+            for &(sheet, r0, c0, r1, c1) in reads {
+                hints.push(planner::PlanHint {
+                    reader: (reader.0, reader.2, reader.1),
+                    edge: EdgeKey {
+                        dep_sheet: reader.0,
+                        tag: Tag::X,
+                        lk: u32::MAX,
+                        proj: RefProj {
+                            sheet,
+                            rows: AxisMap::fixed(r0, r1),
+                            cols: AxisMap::fixed(c0, c1),
+                        },
+                    },
+                });
+            }
+        }
+        if let Some(pool) = self.thread_pool.as_deref()
+            && hints.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES
+        {
+            use rayon::prelude::*;
+            pool.install(|| hints.par_sort_unstable_by_key(|hint| hint.reader));
+        } else {
+            hints.sort_unstable_by_key(|hint| hint.reader);
+        }
+        hints
+    }
+
     fn create_authority_schedule(
         &self,
         candidates: &[VertexId],
         vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+        prepared: Option<PreparedAuthorityInputs>,
         mut ledger: Option<&mut ResourceLedger>,
     ) -> Result<crate::engine::scheduler::Schedule, ExcelError> {
-        use crate::engine::authority::{
-            geom::{Cover, Rect},
-            plan_schedule, planner,
-            proj::{AxisMap, RefProj},
-            store::{EdgeKey, Tag},
-        };
+        #[cfg(debug_assertions)]
+        use crate::engine::authority::geom::{Cover, Rect};
+        use crate::engine::authority::{plan_schedule, planner};
         let failure = |message: String| {
             ExcelError::new(ExcelErrorKind::Error)
                 .with_message(format!("unified_authority planner: {message}"))
@@ -19115,100 +19282,6 @@ where
                 return Ok(adapted.schedule);
             }
         }
-        // Names are symbol-plane nodes (design §4.1): a name vertex plans as
-        // the unit at its node, between its precedents and its readers.
-        // Candidates become cells, sorted by (sheet, column, row) and
-        // coalesced into row intervals: one cover insert per interval.
-        let mut cover = Cover::new();
-        {
-            let cell_of = |&id: &VertexId| {
-                self.graph
-                    .authority_cell_of_vertex(id)
-                    .map(|(sheet, row, col)| (sheet, col, row))
-            };
-            // A full recalc maps and sorts every formula: on the pool when
-            // there is one (first eval's schedule is serial work otherwise).
-            let cells: Vec<(u16, u32, u32)> = match self.thread_pool.as_deref() {
-                Some(pool) if candidates.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
-                    use rayon::prelude::*;
-                    pool.install(|| {
-                        let mut cells: Vec<_> = candidates.par_iter().filter_map(cell_of).collect();
-                        cells.par_sort_unstable();
-                        cells
-                    })
-                }
-                _ => {
-                    let mut cells: Vec<_> = candidates.iter().filter_map(cell_of).collect();
-                    cells.sort_unstable();
-                    cells
-                }
-            };
-            let mut i = 0;
-            while i < cells.len() {
-                let (sheet, col, r0) = cells[i];
-                let mut r1 = r0;
-                let mut j = i + 1;
-                while j < cells.len() && cells[j].0 == sheet && cells[j].1 == col {
-                    if cells[j].2 > r1 + 1 {
-                        break;
-                    }
-                    r1 = r1.max(cells[j].2);
-                    j += 1;
-                }
-                cover.insert_rect(sheet, &Rect::new(r0, col, r1, col));
-                i = j;
-            }
-        }
-        let mut hints = Vec::new();
-        for (&reader, deps) in vdeps {
-            let Some(reader) = self.graph.authority_cell_of_vertex(reader) else {
-                continue;
-            };
-            for &dependency in deps {
-                let Some(dep) = self.graph.authority_cell_of_vertex(dependency) else {
-                    continue;
-                };
-                hints.push(planner::PlanHint {
-                    reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet: dep.0,
-                            rows: AxisMap::fixed(dep.1, dep.1),
-                            cols: AxisMap::fixed(dep.2, dep.2),
-                        },
-                    },
-                });
-            }
-        }
-        // rdi_dyn: order each dynamic reader after its observed reads.
-        let host = self.graph.authority_host();
-        for &id in candidates.iter().filter(|_| host.has_observed()) {
-            let Some(reads) = host.observed(id) else {
-                continue;
-            };
-            let Some(reader) = self.graph.authority_cell_of_vertex(id) else {
-                continue;
-            };
-            for &(sheet, r0, c0, r1, c1) in reads {
-                hints.push(planner::PlanHint {
-                    reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet,
-                            rows: AxisMap::fixed(r0, r1),
-                            cols: AxisMap::fixed(c0, c1),
-                        },
-                    },
-                });
-            }
-        }
-        hints.sort_unstable_by_key(|hint| hint.reader);
         let checkpoint = ledger
             .as_ref()
             .map_or(0, |ledger| ledger.scratch_checkpoint());
@@ -19218,23 +19291,40 @@ where
             .map(|limit| limit.saturating_sub(checkpoint));
         // Refinement and topology of a large request take seconds: they stop
         // at the request's deadline or cancellation, as the adaptation below.
-        let ordered = planner::plan_with_hints_controlled(
-            store,
-            &cover,
-            &hints,
-            scratch_limit,
-            None,
-            None,
-            &mut |_work| {
-                self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
-                if let Some(ledger) = ledger.as_deref_mut() {
-                    ledger
-                        .checkpoint_deadline()
-                        .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
-                }
-                Ok(())
-            },
-        )
+        let mut check = |_work| {
+            self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
+            if let Some(ledger) = ledger.as_deref_mut() {
+                ledger
+                    .checkpoint_deadline()
+                    .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+            }
+            Ok(())
+        };
+        let ordered = match prepared {
+            Some((input, hints)) => input.and_then(|input| {
+                planner::plan_input_with_hints_controlled(
+                    input,
+                    &hints,
+                    scratch_limit,
+                    None,
+                    None,
+                    &mut check,
+                )
+            }),
+            None => {
+                let cover = self.authority_schedule_cover(candidates);
+                let hints = self.authority_schedule_hints(candidates, vdeps);
+                planner::plan_with_hints_controlled(
+                    store,
+                    &cover,
+                    &hints,
+                    scratch_limit,
+                    None,
+                    None,
+                    &mut check,
+                )
+            }
+        }
         .map_err(|error| match error.runtime() {
             Some(stop) => stop.clone(),
             None => failure(format!("{error:?}")),
