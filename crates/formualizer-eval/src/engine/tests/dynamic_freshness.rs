@@ -249,9 +249,11 @@ fn fr_dynamic_reader_of_moved_dirty_target_never_publishes_stale() {
         };
         formula(&mut e, 1, 6, "=LEN(D1)*10"); // S
         set(&mut e, 1, 1, 1.0);
-        formula(&mut e, 2, 1, "=A1+1");
+        // Distinct formulas keep the chain in separate schedule layers.
+        // A single affine family may finish before X reaches its new target.
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
         formula(&mut e, 3, 1, "=A2+1");
-        formula(&mut e, 4, 1, "=A3+1");
+        formula(&mut e, 4, 1, "=1+A3");
         formula(&mut e, 1, 4, "=IF(A1>1,\"A4\",\"A1\")");
         formula(&mut e, 1, 2, "=INDIRECT(D1)"); // X
         formula(&mut e, 1, 3, "=B1+1"); // Z

@@ -50,7 +50,7 @@ fn check(nodes: usize, arcs: &[(usize, usize)]) {
         assert_eq!(graph.successors(node), expected);
     }
     // Exact loop counts, not an asymptotic estimate assigned after the run.
-    assert_eq!(graph.work.total(), (3 * nodes + 3 * arcs.len() + 1) as u64);
+    assert_eq!(graph.work.total(), (2 * nodes + 3 * arcs.len() + 1) as u64);
     assert_eq!(
         components.work.total(),
         (7 * nodes + 2 * arcs.len() + 1) as u64
@@ -150,7 +150,7 @@ fn graph_and_scc_every_allocation_is_fallible_and_peak_is_exact() {
     let graph = result.unwrap();
     assert_eq!(graph_measure.peak as u64, graph.peak_heap_bytes);
     assert_eq!(graph_measure.net as u64, graph.heap_bytes());
-    assert_eq!(graph_measure.allocs, 3);
+    assert_eq!(graph_measure.allocs, 2);
     for nth in 0..graph_measure.allocs {
         let (failed, m) = measure(Some(nth), || PlanGraph::build(128, &arcs, None));
         assert!(m.failed);
@@ -336,8 +336,8 @@ fn scc_counted_scaling_and_deep_graphs_use_no_call_stack() {
             let components = graph.components(None).unwrap();
             assert_eq!(components.len(), if cycle { 1 } else { nodes });
             let total = graph.work.total() + components.work.total();
-            assert_eq!(total, (10 * nodes + 5 * arcs.len() + 2) as u64);
-            assert!(total <= (15 * nodes + 2) as u64);
+            assert_eq!(total, (9 * nodes + 5 * arcs.len() + 2) as u64);
+            assert!(total <= (14 * nodes + 2) as u64);
             println!(
                 "PLAN_GRAPH nodes={nodes} cycle={cycle} edges={} csr_work={} scc_work={} total={total} combined_peak={}",
                 arcs.len(),
