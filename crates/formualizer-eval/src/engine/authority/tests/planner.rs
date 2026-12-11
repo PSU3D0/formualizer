@@ -8,8 +8,53 @@ use crate::engine::authority::plan_graph::GraphError;
 use crate::engine::authority::planner::{
     PlanHint, plan, plan_with_hints, plan_with_hints_controlled, prepare,
 };
-use crate::engine::authority::store::{AuthorityError, EdgeKey, Store, Tag};
+use crate::engine::authority::store::{AuthorityError, Store};
 use formualizer_common::{ExcelError, ExcelErrorKind};
+
+#[test]
+fn dynamic_rectangles_keep_cross_sheet_targets_and_clip_to_the_grid() {
+    use crate::engine::authority::geom::{MAX_COL, MAX_ROW};
+    let reader = Formula {
+        refs: vec![abs(MAX_ROW, MAX_COL, 0)],
+        l: 0,
+        literal: 0,
+    };
+    let source = Formula {
+        refs: vec![],
+        l: 1,
+        literal: 0,
+    };
+    let store = Store::build(vec![
+        ((0, 0, 0), reader.facts()),
+        ((1, MAX_ROW, MAX_COL), source.facts()),
+    ]);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::cell(0, 0));
+    cover.insert_rect(1, &Rect::cell(MAX_ROW, MAX_COL));
+    let hints = [
+        PlanHint {
+            reader: (0, 0, 0),
+            sheet: 1,
+            target: Rect::new(MAX_ROW - 1, MAX_COL - 1, MAX_ROW + 1, MAX_COL + 1),
+        },
+        PlanHint {
+            reader: (0, 0, 0),
+            sheet: 1,
+            target: Rect::cell(MAX_ROW + 1, MAX_COL),
+        },
+    ];
+    let order = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    let input = &order.prepared.input;
+    assert_eq!(input.probes.capacity(), 0);
+    assert_eq!(input.edges.len(), 2);
+    let cross = input.edges.iter().find(|q| q.sheet == 1).unwrap();
+    assert_eq!(
+        cross.instantiate(0, 0).unwrap(),
+        Rect::new(MAX_ROW - 1, MAX_COL - 1, MAX_ROW, MAX_COL)
+    );
+    let layer = |sheet| order.cells.iter().find(|c| c.sheet == sheet).unwrap().layer;
+    assert!(layer(1) < layer(0));
+}
 
 #[test]
 fn sparse_hints_preserve_range_family_pieces_and_only_order_their_readers() {
@@ -33,24 +78,20 @@ fn sparse_hints_preserve_range_family_pieces_and_only_order_their_readers() {
     let store = Store::build(formulas);
     let mut cover = Cover::new();
     cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 2));
-    let hint = |reader, proj| PlanHint {
+    let hint = |reader, target| PlanHint {
         reader,
-        edge: EdgeKey {
-            dep_sheet: 0,
-            tag: Tag::X,
-            lk: u32::MAX,
-            proj,
-        },
+        sheet: 0,
+        target,
     };
     let hints = [
-        hint((0, 1, HINT_ROW), abs(HINT_ROW - 1, 2, 0)),
-        hint((0, 1, HINT_ROW), abs(HINT_ROW, 2, 0)),
-        hint((0, 1, ROWS), abs(0, 0, 0)), // outside the cover
+        hint((0, 1, HINT_ROW), Rect::cell(HINT_ROW - 1, 2)),
+        hint((0, 1, HINT_ROW), Rect::cell(HINT_ROW, 2)),
+        hint((0, 1, ROWS), Rect::cell(0, 0)), // outside the cover
     ];
     let ordered = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
     assert_eq!(ordered.cells.len(), (3 * ROWS) as usize);
     assert!(ordered.prepared.input.slices.len() <= 5);
-    assert!(ordered.prepared.input.probes.len() <= 6);
+    assert!(ordered.prepared.input.edges.len() <= 6);
     let cells: std::collections::BTreeMap<_, _> = ordered
         .cells
         .iter()
@@ -91,12 +132,8 @@ fn dynamic_guard_hints_keep_the_static_family_partition() {
         }
         hints.push(PlanHint {
             reader: (0, 1, row),
-            edge: EdgeKey {
-                dep_sheet: 0,
-                tag: Tag::X,
-                lk: u32::MAX,
-                proj: abs(row, 0, 0),
-            },
+            sheet: 0,
+            target: Rect::cell(row, 0),
         });
     }
     let store = Store::build(formulas);
@@ -110,7 +147,7 @@ fn dynamic_guard_hints_keep_the_static_family_partition() {
 
     // The target is inside the family image, but outside this reader's
     // own static dependency. The extra edge must survive.
-    hints[1].edge.proj = abs(0, 0, 0);
+    hints[1].target = Rect::cell(0, 0);
     let mixed = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
     assert_eq!(
         mixed.prepared.input.references,
@@ -141,20 +178,16 @@ fn adjacent_hints_share_exact_fixed_and_translated_projections() {
             };
             formulas.push(((0, row, col), formula.facts()));
         }
-        let mut precedents = vec![abs(row, 0, 0)]; // covered by the reader's static edge
+        let mut precedents = vec![Rect::cell(row, 0)]; // covered by the reader's static edge
         if row != GAP {
             // Mix a fixed point, a translated point, and a duplicate. Each
             // translated point creates a distinct two-member cycle on its row.
-            precedents.extend([abs(0, 3, 0), abs(row, 2, 0), abs(row, 2, 0)]);
+            precedents.extend([Rect::cell(0, 3), Rect::cell(row, 2), Rect::cell(row, 2)]);
         }
-        hints.extend(precedents.into_iter().map(|proj| PlanHint {
+        hints.extend(precedents.into_iter().map(|target| PlanHint {
             reader: (0, 1, row),
-            edge: EdgeKey {
-                dep_sheet: 0,
-                tag: Tag::X,
-                lk: u32::MAX,
-                proj,
-            },
+            sheet: 0,
+            target,
         }));
     }
     let store = Store::build(formulas);
@@ -169,8 +202,8 @@ fn adjacent_hints_share_exact_fixed_and_translated_projections() {
         ordinary.prepared.input.slices.len() + 2
     );
     assert_eq!(
-        grouped.prepared.input.probes.len(),
-        ordinary.prepared.input.probes.len() + 6
+        grouped.prepared.input.edges.len(),
+        ordinary.prepared.input.edges.len() + 6
     );
     assert_eq!(
         grouped.prepared.input.references,
@@ -377,7 +410,7 @@ fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
         }
         assert_eq!(input.edges.len(), input.probes.len());
         for (q, edge) in input.probes.iter().zip(&input.edges) {
-            assert_eq!(q.sheet, edge.proj.sheet);
+            assert_eq!(q.sheet, edge.sheet);
         }
     }
 }
@@ -784,7 +817,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
     let unchecked = plan(&store, &cover, None, None, None).unwrap();
     let mut calls = 0u64;
     let mut charged = 0u64;
-    let checked = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |work| {
+    let checked = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |work| {
         assert!(work <= 4096, "a checkpoint delta is bounded: {work}");
         calls += 1;
         charged += work;
@@ -801,7 +834,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
 
     for stop_at in [1, 2, calls / 2, calls] {
         let mut seen = 0u64;
-        let error = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |_| {
+        let error = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |_| {
             seen += 1;
             if seen == stop_at {
                 Err(ExcelError::new(ExcelErrorKind::Cancelled))

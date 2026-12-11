@@ -7,7 +7,8 @@ use super::arc_topology::{Topology, TopologyError, plan_topology};
 use super::candidates::discover;
 use super::geom::Cover;
 use super::plan_control::PlanControl;
-use super::store::{AuthorityError, EdgeKey, Store};
+use super::proj::RefProj;
+use super::store::{AuthorityError, Store};
 use formualizer_common::ExcelError;
 
 /// The planner's request-local checkpoint: called with bounded work deltas
@@ -31,8 +32,9 @@ pub(crate) struct PlanningInput {
     pub slices: Vec<Slice>,
     pub identities: Vec<PieceIdentity>,
     pub probes: Vec<Probe>,
-    /// Parallel to probes, retaining each projection for displacement proofs.
-    pub edges: Vec<EdgeKey>,
+    /// Parallel to probes. After refinement, only the projection is needed
+    /// for displacement proofs and exact fallback, not the store key.
+    pub edges: Vec<RefProj>,
     pub cells: u64,
     /// R = sum of reference incidences over candidate cells, counted once.
     pub references: u64,
@@ -44,7 +46,7 @@ impl PlanningInput {
         (self.slices.capacity() * size_of::<Slice>()
             + self.identities.capacity() * size_of::<PieceIdentity>()
             + self.probes.capacity() * size_of::<Probe>()
-            + self.edges.capacity() * size_of::<EdgeKey>()) as u64
+            + self.edges.capacity() * size_of::<RefProj>()) as u64
     }
 }
 
@@ -161,7 +163,7 @@ fn input_controlled(
     }
     let aggregate = add(
         add(bytes::<Slice>(pieces)?, bytes::<PieceIdentity>(pieces)?)?,
-        add(bytes::<Probe>(probes)?, bytes::<EdgeKey>(probes)?)?,
+        add(bytes::<Probe>(probes)?, bytes::<RefProj>(probes)?)?,
     )?;
     let live = add(live, aggregate)?;
     remaining(scratch_limit, live)?;
@@ -204,7 +206,7 @@ fn input_controlled(
                         sheet: edge.proj.sheet,
                         image,
                     });
-                    out.edges.push(edge);
+                    out.edges.push(edge.proj);
                 }
             }
             out.identities[reader].probe_end = out.probes.len();
@@ -485,7 +487,7 @@ fn classify(
         visit_witnesses(&mut out.work, &mut |cid, from, to, q| {
             let members = topo.components.members(cid);
             let (reader, precedent) = (&input.slices[members[to]], &input.slices[members[from]]);
-            let proj = &input.edges[q].proj;
+            let proj = &input.edges[q];
             let rows = axis_displacement(
                 &proj.rows,
                 (reader.r0, reader.r1),
@@ -704,10 +706,10 @@ fn expand_component(
             let start = out.probes.len();
             for &edge in &top.input.edges[id.probe_start..id.probe_end] {
                 work += 1;
-                if let Some(image) = edge.proj.instantiate(row, s.col) {
+                if let Some(image) = edge.instantiate(row, s.col) {
                     out.probes.push(Probe {
                         reader,
-                        sheet: edge.proj.sheet,
+                        sheet: edge.sheet,
                         image,
                     });
                 }
@@ -975,19 +977,17 @@ pub(crate) fn plan_small(store: &Store, cells: &[(u16, u32, u32)]) -> Option<Vec
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlanHint {
     pub reader: (u16, u32, u32),
-    pub edge: EdgeKey,
+    // Dynamic reads are absolute. Keep the rectangle, and build the full
+    // projection only for reads not already covered by a static edge.
+    pub sheet: u16,
+    pub target: super::geom::Rect,
 }
 
 /// Infer the projection for one edge from the first two rows of a run.
 /// Every endpoint can stay fixed or advance by exactly one per reader row.
-fn hint_run_edge(first: EdgeKey, next: EdgeKey, row: u32) -> Option<EdgeKey> {
+fn hint_run_edge(first: RefProj, next: RefProj, row: u32) -> Option<RefProj> {
     use super::proj::{AxisMap, Bound};
-    if first.proj.sheet != next.proj.sheet
-        || first.proj.cols != next.proj.cols
-        || first.dep_sheet != next.dep_sheet
-        || first.tag != next.tag
-        || first.lk != next.lk
-    {
+    if first.sheet != next.sheet || first.cols != next.cols {
         return None;
     }
     let endpoint = |a, b| match (a, b) {
@@ -1000,13 +1000,10 @@ fn hint_run_edge(first: EdgeKey, next: EdgeKey, row: u32) -> Option<EdgeKey> {
         _ => None,
     };
     let rows = AxisMap {
-        lo: endpoint(first.proj.rows.lo, next.proj.rows.lo)?,
-        hi: endpoint(first.proj.rows.hi, next.proj.rows.hi)?,
+        lo: endpoint(first.rows.lo, next.rows.lo)?,
+        hi: endpoint(first.rows.hi, next.rows.hi)?,
     };
-    Some(EdgeKey {
-        proj: super::proj::RefProj { rows, ..first.proj },
-        ..first
-    })
+    Some(RefProj { rows, ..first })
 }
 
 /// Visit the static pieces split only where their hint projections change.
@@ -1014,12 +1011,13 @@ fn hint_run_edge(first: EdgeKey, next: EdgeKey, row: u32) -> Option<EdgeKey> {
 fn visit_hinted_pieces(
     source: &PlanningInput,
     hints: &[PlanHint],
-    buffers: &mut [Vec<EdgeKey>; 2],
+    buffers: &mut [Vec<RefProj>; 2],
     work: &mut u64,
-    mut visit: impl FnMut(Slice, u32, PieceIdentity, &[EdgeKey]) -> Result<(), AuthorityError>,
+    mut visit: impl FnMut(Slice, u32, PieceIdentity, &[RefProj]) -> Result<(), AuthorityError>,
 ) -> Result<(), AuthorityError> {
-    use super::geom::MAX_ROW;
+    use super::geom::{MAX_COL, MAX_ROW, Rect};
     use super::proj::AxisMap;
+    let grid = Rect::new(0, 0, MAX_ROW, MAX_COL);
     let [previous, current] = buffers;
     let mut hint = 0;
     for (&slice, &identity) in source.slices.iter().zip(&source.identities) {
@@ -1037,43 +1035,34 @@ fn visit_hinted_pieces(
         previous.clear();
         while hint < hints.len() && hints[hint].reader <= last {
             let reader = hints[hint].reader;
-            let cell = super::geom::Rect::cell(reader.2, reader.1);
             current.clear();
             while hint < hints.len() && hints[hint].reader == reader {
                 *work += 1;
-                let mut edge = hints[hint].edge;
+                let read = hints[hint];
                 hint += 1;
                 // Compare this hint's exact row image with the static reads.
                 // Guards often repeat a static read alongside a new target.
-                let Some(target) = edge.proj.forward(&cell) else {
+                let Some(target) = read.target.intersect(&grid) else {
                     continue;
                 };
                 if static_edges.iter().any(|e| {
                     *work += 1;
-                    e.proj.sheet == edge.proj.sheet
-                        && e.proj
-                            .instantiate(reader.2, reader.1)
+                    e.sheet == read.sheet
+                        && e.instantiate(reader.2, reader.1)
                             .is_some_and(|image| image.contains_rect(&target))
                 }) {
                     continue;
                 }
-                edge.proj.rows = AxisMap::fixed(target.r0, target.r1);
-                edge.proj.cols = AxisMap::fixed(target.c0, target.c1);
-                current.push(edge);
+                current.push(RefProj {
+                    sheet: read.sheet,
+                    rows: AxisMap::fixed(target.r0, target.r1),
+                    cols: AxisMap::fixed(target.c0, target.c1),
+                });
             }
             if current.is_empty() {
                 continue;
             }
-            let key = |e: &EdgeKey| {
-                (
-                    e.dep_sheet,
-                    e.tag,
-                    e.lk,
-                    e.proj.sheet,
-                    e.proj.cols,
-                    e.proj.rows,
-                )
-            };
+            let key = |e: &RefProj| (e.sheet, e.cols, e.rows);
             current.sort_unstable_by(|a, b| {
                 *work += 1;
                 key(a).cmp(&key(b))
@@ -1087,18 +1076,15 @@ fn visit_hinted_pieces(
                     if starts_run {
                         hint_run_edge(a, b, run_start).is_some()
                     } else {
-                        let (r0, r1) = a.proj.rows.window(reader.2, MAX_ROW);
+                        let (r0, r1) = a.rows.window(reader.2, MAX_ROW);
                         let Ok(r0) = u32::try_from(r0) else {
                             return false;
                         };
                         let Ok(r1) = u32::try_from(r1) else {
                             return false;
                         };
-                        let projected = EdgeKey {
-                            proj: super::proj::RefProj {
-                                rows: AxisMap::fixed(r0, r1),
-                                ..a.proj
-                            },
+                        let projected = RefProj {
+                            rows: AxisMap::fixed(r0, r1),
                             ..a
                         };
                         projected == b
@@ -1192,7 +1178,7 @@ pub(crate) fn plan_with_hints(
 pub(crate) fn plan_with_hints_controlled(
     store: &Store,
     cover: &Cover,
-    hints: &[PlanHint],
+    hints: impl AsRef<[PlanHint]>,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
@@ -1213,13 +1199,17 @@ pub(crate) fn plan_with_hints_controlled(
 /// prepare it while discovering the hints, then join the two here.
 pub(crate) fn plan_input_with_hints_controlled(
     mut source: PlanningInput,
-    hints: &[PlanHint],
+    hint_source: impl AsRef<[PlanHint]>,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
+    // Requests own their hint vector. Once the source or split input is
+    // complete, topology and ordering no longer need that allocation.
+    let hints = hint_source.as_ref();
     if hints.is_empty() {
+        drop(hint_source);
         let prepared = prepare_input(
             source,
             scratch_limit,
@@ -1251,8 +1241,8 @@ pub(crate) fn plan_input_with_hints_controlled(
         max_per_reader = max_per_reader.max(per_reader);
     }
     let buffers_bytes = add(
-        bytes::<EdgeKey>(max_per_reader)?,
-        bytes::<EdgeKey>(max_per_reader)?,
+        bytes::<RefProj>(max_per_reader)?,
+        bytes::<RefProj>(max_per_reader)?,
     )?;
     let source_and_buffers = add(source.heap_bytes(), buffers_bytes)?;
     remaining(scratch_limit, source_and_buffers)?;
@@ -1280,6 +1270,7 @@ pub(crate) fn plan_input_with_hints_controlled(
         source.work = work;
         source.peak_heap_bytes = source.peak_heap_bytes.max(source_and_buffers);
         drop(buffers);
+        drop(hint_source);
         checkpoint(0).map_err(TopologyError::Runtime)?;
         let prepared = prepare_input(
             source,
@@ -1298,7 +1289,7 @@ pub(crate) fn plan_input_with_hints_controlled(
     }
     let aggregate = add(
         add(bytes::<Slice>(pieces)?, bytes::<PieceIdentity>(pieces)?)?,
-        add(bytes::<Probe>(probes)?, bytes::<EdgeKey>(probes)?)?,
+        add(bytes::<Probe>(probes)?, bytes::<RefProj>(probes)?)?,
     )?;
     let live = add(source_and_buffers, aggregate)?;
     remaining(scratch_limit, live)?;
@@ -1341,10 +1332,10 @@ pub(crate) fn plan_input_with_hints_controlled(
             }
             for &edge in static_edges.iter().chain(attached) {
                 image_work += 1;
-                if let Some(image) = edge.proj.forward(&domain) {
+                if let Some(image) = edge.forward(&domain) {
                     split.probes.push(Probe {
                         reader,
-                        sheet: edge.proj.sheet,
+                        sheet: edge.sheet,
                         image,
                     });
                     split.edges.push(edge);
@@ -1362,6 +1353,7 @@ pub(crate) fn plan_input_with_hints_controlled(
     split.work = work + image_work;
     drop(buffers);
     drop(source);
+    drop(hint_source);
     checkpoint(0).map_err(TopologyError::Runtime)?;
     let prepared = prepare_input(
         split,
@@ -1380,13 +1372,16 @@ pub(crate) fn plan_input_with_hints_controlled(
 }
 
 fn plan_prepared(
-    prepared: PreparedPlan,
+    mut prepared: PreparedPlan,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
     checkpoint(0).map_err(TopologyError::Runtime)?;
+    // Classification consumed the probe images. Exact fallback only
+    // needs the projections and the per-slice offsets into them.
+    prepared.input.probes = Vec::new();
     let count = usize::try_from(prepared.input.cells).map_err(|_| AuthorityError::Alloc)?;
     let output_bytes = bytes::<OrderedCell>(count)?;
     let starts_bytes = bytes::<u64>(prepared.topology.components.len())?;

@@ -9,7 +9,6 @@ pub(in crate::engine) struct HeldRecalcSchedule {
     /// Readers invalidated by a spill and their dependents. These stay dirty
     /// until the next schedule can order them after the newly discovered reads.
     deferred: crate::engine::idset::DenseIdSet,
-    old_vdeps: FxHashMap<VertexId, Vec<VertexId>>,
     aux_retained_bytes: u64,
 }
 struct Walk {
@@ -392,7 +391,7 @@ impl<R: EvaluationContext> Engine<R> {
                     if saved.is_some() {
                         self.active_cancel_flag = saved;
                     }
-                    let (schedule, old_vdeps, _) = planned?;
+                    let (schedule, _) = planned?;
                     self.record_original_cycle_seeds(&schedule);
                     // Conservative: function calls and array/reference expressions
                     // may introduce a first spill even with no current anchor.
@@ -405,13 +404,8 @@ impl<R: EvaluationContext> Engine<R> {
                         &self.graph,
                     );
                     let authority_revision = self.authority_plan_revision();
-                    let aux_retained_bytes = (candidates.capacity()
-                        * std::mem::size_of::<VertexId>()
-                        + old_vdeps.capacity() * std::mem::size_of::<(VertexId, Vec<VertexId>)>()
-                        + old_vdeps
-                            .values()
-                            .map(|v| v.capacity() * std::mem::size_of::<VertexId>())
-                            .sum::<usize>()) as u64;
+                    let aux_retained_bytes =
+                        (candidates.capacity() * std::mem::size_of::<VertexId>()) as u64;
                     let full = Walk::new(schedule);
                     let s = self.resumable.as_mut().unwrap();
                     s.pass += 1;
@@ -424,7 +418,6 @@ impl<R: EvaluationContext> Engine<R> {
                         priority: None,
                         candidates,
                         deferred: Default::default(),
-                        old_vdeps,
                         aux_retained_bytes,
                     });
                     self.account_recalc_retained()?;
@@ -629,7 +622,7 @@ impl<R: EvaluationContext> Engine<R> {
                     }
                 }
                 cycle_errors += self.freshness_take_direct_spill_cycles();
-                let changed = self.changed_virtual_dep_vertices(&held.candidates, &held.old_vdeps);
+                let changed = self.changed_virtual_dep_vertices(&held.candidates);
                 self.resource_checkpoint(0)?;
                 let mut installed = std::mem::take(&mut self.resumable.as_mut().unwrap().installed);
                 let pending = self.freshness_finish_interrupted_pass(

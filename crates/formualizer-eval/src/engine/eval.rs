@@ -2719,17 +2719,9 @@ impl std::ops::Deref for EvaluationSchedule {
     }
 }
 
-type ScheduleBuildOutput = (
-    crate::engine::scheduler::Schedule,
-    FxHashMap<VertexId, Vec<VertexId>>,
-    ScheduleBuildMeta,
-);
+type ScheduleBuildOutput = (crate::engine::scheduler::Schedule, ScheduleBuildMeta);
 
-type EvaluationScheduleBuildOutput = (
-    EvaluationSchedule,
-    FxHashMap<VertexId, Vec<VertexId>>,
-    ScheduleBuildMeta,
-);
+type EvaluationScheduleBuildOutput = (EvaluationSchedule, ScheduleBuildMeta);
 
 /// Opaque, revision-bound recalculation recipe.
 #[derive(Debug)]
@@ -17403,6 +17395,7 @@ where
                 self.active_resource_ledger = ledger;
                 result?
             };
+            drop(old_vdeps);
             self.freshness_begin_target_pass(&schedule);
             for (unit_index, &unit) in schedule.units.iter().enumerate() {
                 self.cancellation_checkpoint("Evaluation cancelled before target schedule unit")?;
@@ -17439,7 +17432,7 @@ where
                 }
             }
             cycle_errors = cycle_errors.saturating_add(self.freshness_take_direct_spill_cycles());
-            let changed = self.changed_virtual_dep_vertices(&precedents_to_eval, &old_vdeps);
+            let changed = self.changed_virtual_dep_vertices(&precedents_to_eval);
             self.resource_checkpoint(0)?;
             if !self.finish_target_pass_dirty(&precedents_to_eval, &changed) {
                 break;
@@ -18027,7 +18020,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -18037,7 +18030,7 @@ where
             cycle_errors += pass_cycles;
 
             // Check if dynamic dependencies changed
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -18149,7 +18142,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -18185,7 +18178,7 @@ where
             }
 
             cycle_errors += self.freshness_take_direct_spill_cycles();
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -18605,15 +18598,13 @@ where
                 }
                 return Ok((
                     EvaluationSchedule::Shared(Arc::clone(&cached.schedule)),
-                    FxHashMap::default(),
                     meta,
                 ));
             }
 
-            let (schedule, vdeps, mut meta) = match self.schedule_from_base(to_evaluate)? {
+            let (schedule, mut meta) = match self.schedule_from_base(to_evaluate)? {
                 Some(schedule) => (
                     schedule,
-                    FxHashMap::default(),
                     ScheduleBuildMeta {
                         candidate_vertices: to_evaluate.len(),
                         vdeps_vertices: 0,
@@ -18671,10 +18662,10 @@ where
             } else {
                 EvaluationSchedule::Owned(schedule)
             };
-            return Ok((schedule, vdeps, meta));
+            return Ok((schedule, meta));
         }
 
-        let (schedule, vdeps, mut meta) = self.create_evaluation_schedule_active(to_evaluate)?;
+        let (schedule, mut meta) = self.create_evaluation_schedule_active(to_evaluate)?;
         meta.schedule_cache_hit = false;
         meta.schedule_cache_eligible = false;
         #[cfg(any(test, feature = "benchmark_internal"))]
@@ -18684,7 +18675,7 @@ where
                 .unwrap()
                 .schedule_cache_ineligible += 1;
         }
-        Ok((EvaluationSchedule::Owned(schedule), vdeps, meta))
+        Ok((EvaluationSchedule::Owned(schedule), meta))
     }
 
     /// Plan reuse: the base schedule restricted to `to_evaluate` when it
@@ -18956,15 +18947,18 @@ where
             } else {
                 discover()
             };
-        let mut final_evaluate = to_evaluate.to_vec();
-        if !augmented.is_empty() {
-            final_evaluate.extend(augmented);
-            final_evaluate.sort_unstable();
-            final_evaluate.dedup();
-        }
-
+        let mut expanded;
+        let final_evaluate = if augmented.is_empty() {
+            to_evaluate
+        } else {
+            expanded = to_evaluate.to_vec();
+            expanded.extend(augmented);
+            expanded.sort_unstable();
+            expanded.dedup();
+            &expanded
+        };
         let mut schedule = self.create_authority_schedule(
-            &final_evaluate,
+            final_evaluate,
             &vdeps,
             input.zip(hints),
             ledger.as_deref_mut(),
@@ -19010,7 +19004,7 @@ where
                 vdeps.retain(|_, deps| !deps.is_empty());
                 self.freshness_merge_hints(to_evaluate, &mut vdeps);
                 self.freshness_extent_hints(to_evaluate, &mut vdeps);
-                schedule = self.create_authority_schedule(&final_evaluate, &vdeps, None, ledger)?;
+                schedule = self.create_authority_schedule(final_evaluate, &vdeps, None, ledger)?;
             }
         }
         let use_virtual = !vdeps.is_empty();
@@ -19026,7 +19020,7 @@ where
             request_scoped_hints,
         };
 
-        Ok((schedule, vdeps, meta))
+        Ok((schedule, meta))
     }
 
     fn authority_schedule_cover(
@@ -19086,11 +19080,7 @@ where
         candidates: &[VertexId],
         vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
     ) -> Vec<crate::engine::authority::planner::PlanHint> {
-        use crate::engine::authority::{
-            planner,
-            proj::{AxisMap, RefProj},
-            store::{EdgeKey, Tag},
-        };
+        use crate::engine::authority::{geom::Rect, planner::PlanHint};
         let mut hints = Vec::new();
         for (&reader, deps) in vdeps {
             let Some(reader) = self.graph.authority_cell_of_vertex(reader) else {
@@ -19100,18 +19090,10 @@ where
                 let Some(dep) = self.graph.authority_cell_of_vertex(dependency) else {
                     continue;
                 };
-                hints.push(planner::PlanHint {
+                hints.push(PlanHint {
                     reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet: dep.0,
-                            rows: AxisMap::fixed(dep.1, dep.1),
-                            cols: AxisMap::fixed(dep.2, dep.2),
-                        },
-                    },
+                    sheet: dep.0,
+                    target: Rect::cell(dep.1, dep.2),
                 });
             }
         }
@@ -19125,18 +19107,10 @@ where
                 continue;
             };
             for &(sheet, r0, c0, r1, c1) in reads {
-                hints.push(planner::PlanHint {
+                hints.push(PlanHint {
                     reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet,
-                            rows: AxisMap::fixed(r0, r1),
-                            cols: AxisMap::fixed(c0, c1),
-                        },
-                    },
+                    sheet,
+                    target: Rect::new(r0, c0, r1, c1),
                 });
             }
         }
@@ -19304,7 +19278,7 @@ where
             Some((input, hints)) => input.and_then(|input| {
                 planner::plan_input_with_hints_controlled(
                     input,
-                    &hints,
+                    hints,
                     scratch_limit,
                     None,
                     None,
@@ -19317,7 +19291,7 @@ where
                 planner::plan_with_hints_controlled(
                     store,
                     &cover,
-                    &hints,
+                    hints,
                     scratch_limit,
                     None,
                     None,
@@ -19332,9 +19306,14 @@ where
         // max_work_units is an execution budget. Planning work must be capped
         // independently: charging it here changes the observable publication
         // boundary (e.g. a spill must commit before the next execution fails).
+        // Translation and sorting only need the ordered cells. Release the
+        // projections, graph and classification before allocating sort buffers.
+        let planner_peak = ordered.peak_heap_bytes;
+        let cells = ordered.cells;
+        drop(ordered.prepared);
         let adapted = plan_schedule::schedule(
-            &ordered.cells,
-            ordered.heap_bytes(),
+            cells,
+            0,
             scratch_limit,
             |cell| {
                 self.graph
@@ -19356,20 +19335,13 @@ where
             other => failure(format!("{other:?}")),
         })?;
         if let Some(ledger) = ledger {
-            let peak = ordered.peak_heap_bytes.max(adapted.peak_heap_bytes);
+            let peak = planner_peak.max(adapted.peak_heap_bytes);
             ledger
                 .reserve_schedule_discovery(peak)
                 .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
             ledger
                 .release_scratch(peak)
                 .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
-        }
-        // The planner's order is scratch now; a full recalc's is large.
-        match self.thread_pool.as_deref() {
-            Some(pool) if ordered.cells.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
-                pool.spawn(move || drop(ordered))
-            }
-            _ => drop(ordered),
         }
         Ok(adapted.schedule)
     }
@@ -19478,10 +19450,12 @@ where
         self.freshness_stop_after_unit(schedule, index)
     }
 
+    /// All drivers arm the freshness recorder before execution. It detects
+    /// changed reads as values commit, so the discovery map can be released
+    /// with the planner. Only the replan-limit tests inject extra changes.
     fn changed_virtual_dep_vertices(
         &mut self,
-        to_evaluate: &[VertexId],
-        old_vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+        #[cfg_attr(not(test), allow(unused_variables))] to_evaluate: &[VertexId],
     ) -> Vec<VertexId> {
         #[cfg(test)]
         if self.force_virtual_dep_changes_remaining_for_test > 0
@@ -19490,33 +19464,8 @@ where
             self.force_virtual_dep_changes_remaining_for_test -= 1;
             return vec![vertex];
         }
-        // An armed pass detects stale dynamic reads directly; the pre-probe
-        // comparison is legacy's substitute for that (design §8.2).
-        if self.freshness_armed() {
-            return Vec::new();
-        }
-        if !to_evaluate
-            .iter()
-            .copied()
-            .any(|v| self.graph.is_dynamic(v))
-        {
-            return Vec::new();
-        }
-
-        let builder = VirtualDepBuilder::new(self);
-        let (new_vdeps, _) = builder.build(to_evaluate);
-
-        let mut candidates = FxHashSet::default();
-        candidates.extend(old_vdeps.keys().copied());
-        candidates.extend(new_vdeps.keys().copied());
-
-        let mut changed = Vec::new();
-        for v in candidates {
-            if old_vdeps.get(&v) != new_vdeps.get(&v) {
-                changed.push(v);
-            }
-        }
-        changed
+        debug_assert!(self.freshness_armed());
+        Vec::new()
     }
 
     /// Build a demand-driven subgraph for the given targets, including ephemeral edges for
@@ -19783,7 +19732,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -19845,7 +19794,7 @@ where
             }
 
             cycle_errors += self.freshness_take_direct_spill_cycles();
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -25095,7 +25044,7 @@ where
                     break;
                 }
 
-                let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+                let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
                 if let Some(t) = telemetry.as_mut() {
                     Self::accumulate_schedule_meta(t, &meta);
                 }
@@ -25132,7 +25081,7 @@ where
                 }
 
                 cycle_errors += self.freshness_take_direct_spill_cycles();
-                let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+                let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
                 if let Some(t) = telemetry.as_mut() {
                     t.changed_vdeps_total += changed_vertices.len();
                 }

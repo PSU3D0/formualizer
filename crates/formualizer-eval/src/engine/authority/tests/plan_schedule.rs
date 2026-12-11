@@ -88,6 +88,42 @@ fn schedule_adapter_sparse_layers_cycles_ids_and_side_table() {
 }
 
 #[test]
+fn owned_cell_order_is_released_before_sorting_and_its_capacity_is_charged() {
+    for spare in [0, 1000] {
+        let (result, usage) = measure(None, || {
+            let mut input = fixture(127);
+            input.reserve_exact(spare);
+            schedule(input, 0, None, translate, |_| Ok(()))
+        });
+        let owned = result.unwrap();
+        assert_eq!(owned.peak_heap_bytes, usage.peak as u64);
+        assert_eq!(owned.heap_bytes(), usage.net as u64);
+        let mut input = fixture(127);
+        input.reserve_exact(spare);
+        let held = (input.capacity() * size_of::<OrderedCell>()) as u64;
+        let borrowed = schedule(&input, held, None, translate, |_| Ok(())).unwrap();
+        assert!(owned.peak_heap_bytes < borrowed.peak_heap_bytes);
+        assert!(
+            owned
+                .entries
+                .iter()
+                .map(|e| e.vertex)
+                .eq(borrowed.entries.iter().map(|e| e.vertex))
+        );
+        assert!(matches!(
+            schedule(
+                input,
+                0,
+                Some(owned.peak_heap_bytes - 1),
+                translate,
+                |_| Ok(())
+            ),
+            Err(ScheduleError::Authority(AuthorityError::Admission { .. }))
+        ));
+    }
+}
+
+#[test]
 fn schedule_adapter_fail_every_allocation_and_simultaneous_admission() {
     let input = fixture(127);
     let held = 12345;
