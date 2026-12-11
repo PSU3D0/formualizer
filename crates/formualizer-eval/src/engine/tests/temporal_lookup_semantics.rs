@@ -309,7 +309,11 @@ fn warm_lookup_hash_index_keys_fractional_temporal_serials() {
     for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
         let mut engine = Engine::new(
             TestWorkbook::new(),
-            EvalConfig::default().with_date_system(system),
+            EvalConfig {
+                // Repeated temporal keys must reach the warmed index.
+                family_execution: false,
+                ..EvalConfig::default().with_date_system(system)
+            },
         );
         let start = NaiveDate::from_ymd_opt(2024, 1, 1)
             .unwrap()

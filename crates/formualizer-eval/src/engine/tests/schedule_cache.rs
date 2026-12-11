@@ -47,6 +47,74 @@ fn schedule_cache_hits_on_repeated_value_only_chain_recalc() -> Result<(), Excel
 }
 
 #[test]
+fn schedule_cache_reuses_fixed_spill_order_until_geometry_changes() -> Result<(), ExcelError> {
+    if run_probe_in_subprocess("schedule_cache_reuses_fixed_spill_order_until_geometry_changes") {
+        return Ok(());
+    }
+    use formualizer_parse::parser::parse;
+    use std::sync::Arc;
+
+    let mut engine = make_engine();
+    engine.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(1.0))?;
+    engine.set_cell_formula("Sheet1", 1, 2, parse("=SEQUENCE(2,1,A1)").unwrap())?;
+    engine.declare_fixed_array_formula("Sheet1", 1, 2, 2, 1)?;
+    engine.evaluate_all()?;
+    // Add a reader after geometry exists so this candidate set's first plan
+    // includes an extent hint, with no earlier plan eligible for reuse.
+    engine.set_cell_formula("Sheet1", 1, 3, parse("=B2*2").unwrap())?;
+    let vertex = |engine: &Engine<TestWorkbook>, col| {
+        let addr = engine.graph.make_cell_ref("Sheet1", 1, col);
+        engine.graph.get_vertex_id_for_address(&addr).unwrap()
+    };
+    let anchor = vertex(&engine, 2);
+    let reader = vertex(&engine, 3);
+    let members = [anchor, reader];
+    let geometry = engine.graph.spill_geometry_revision();
+
+    engine.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(2.0))?;
+    engine.graph.mark_vertices_dirty_batch(&members);
+    engine.evaluate_all()?;
+    assert_eq!(
+        engine.last_virtual_dep_telemetry().schedule_virtual_passes,
+        1
+    );
+    let extent_schedule = engine.cached_static_schedule_for_test().unwrap();
+    assert_eq!(engine.graph.spill_geometry_revision(), geometry);
+
+    engine.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(3.0))?;
+    engine.graph.mark_vertices_dirty_batch(&members);
+    engine.reset_recalc_reuse_probe();
+    engine.evaluate_all()?;
+    assert_eq!(engine.recalc_reuse_probe().schedule_cache_hits, 1);
+    assert_eq!(engine.recalc_reuse_probe().schedule_builds, 0);
+    assert!(Arc::ptr_eq(
+        &extent_schedule,
+        &engine.cached_static_schedule_for_test().unwrap()
+    ));
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 3),
+        Some(LiteralValue::Number(8.0))
+    );
+
+    // Remove ownership directly to isolate the spill revision from an
+    // ordinary formula or sheet topology change.
+    let topology = engine.graph.authority_host().revision();
+    engine.graph.clear_spill_region(anchor);
+    assert_eq!(engine.graph.authority_host().revision(), topology);
+    assert_ne!(engine.graph.spill_geometry_revision(), geometry);
+    engine.graph.mark_vertices_dirty_batch(&members);
+    engine.reset_recalc_reuse_probe();
+    engine.evaluate_all()?;
+    assert!(engine.recalc_reuse_probe().schedule_builds >= 1);
+    assert_eq!(engine.recalc_reuse_probe().schedule_cache_hits, 0);
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 3),
+        Some(LiteralValue::Number(8.0))
+    );
+    Ok(())
+}
+
+#[test]
 fn schedule_cache_invalidates_after_formula_edit() -> Result<(), ExcelError> {
     let mut engine = make_engine();
     engine.set_cell_value("Sheet1", 1, 1, LiteralValue::Int(1))?;

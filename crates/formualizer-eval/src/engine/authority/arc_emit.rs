@@ -211,6 +211,20 @@ pub(crate) fn emit_controlled(
     arc_limit: Option<u64>,
     checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Emission, EmitError> {
+    emit_with_shared_nodes::<true>(real, 0, columns, hits, scratch_limit, arc_limit, checkpoint)
+}
+
+/// `nodes` includes the shared-range adapter's auxiliary nodes. Charge
+/// them together with the other ARC auxiliaries before emitting edges.
+pub(super) fn emit_with_shared_nodes<const RECORD_WITNESSES: bool>(
+    real: usize,
+    shared: usize,
+    columns: &[Column],
+    hits: &[Hit],
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Emission, EmitError> {
     let mut control = PlanControl::new(checkpoint)?;
     let mut work = EmitWork::default();
     let mut previous = 0;
@@ -236,10 +250,11 @@ pub(crate) fn emit_controlled(
     let mut nodes = real;
     let mut reader_arcs = 0u64;
     let mut structural_arcs = 0u64;
-    let mut aux_nodes = 0u64;
+    let mut aux_nodes = shared as u64;
     let mut witnesses = 0usize;
     let mut h = 0u64;
     let mut charged = 0u64;
+    charge(&mut charged, shared as u64, arc_limit, work)?;
     for hit in hits {
         work.hits += 1;
         control.tick()?;
@@ -253,13 +268,26 @@ pub(crate) fn emit_controlled(
         let k = hit.end - hit.start;
         h = add(h, k as u64)?;
         if k <= threshold(n) {
-            witnesses = witnesses.checked_add(k).ok_or(AuthorityError::Alloc)?;
-            for precedent in hit.start..hit.end {
+            if RECORD_WITNESSES {
+                witnesses = witnesses.checked_add(k).ok_or(AuthorityError::Alloc)?;
+            }
+            if !RECORD_WITNESSES && arc_limit.is_none() {
                 work.pairwise += 1;
                 control.tick()?;
-                if precedent != hit.reader {
-                    reader_arcs = add(reader_arcs, 1)?;
-                    charge(&mut charged, 1, arc_limit, work)?;
+                let self_hit = usize::from(hit.start <= hit.reader && hit.reader < hit.end);
+                let arcs = (k - self_hit) as u64;
+                reader_arcs = add(reader_arcs, arcs)?;
+                charged = add(charged, arcs)?;
+            } else {
+                // Report the first over-budget arc, including exact work up to
+                // the rejection point.
+                for precedent in hit.start..hit.end {
+                    work.pairwise += 1;
+                    control.tick()?;
+                    if precedent != hit.reader {
+                        reader_arcs = add(reader_arcs, 1)?;
+                        charge(&mut charged, 1, arc_limit, work)?;
+                    }
                 }
             }
         } else {
@@ -318,10 +346,12 @@ pub(crate) fn emit_controlled(
             for precedent in hit.start..hit.end {
                 work.pairwise += 1;
                 control.tick()?;
-                pair_witnesses.push(PairWitness {
-                    hit: hit_id,
-                    precedent,
-                });
+                if RECORD_WITNESSES {
+                    pair_witnesses.push(PairWitness {
+                        hit: hit_id,
+                        precedent,
+                    });
+                }
                 if precedent != hit.reader {
                     arcs.push((precedent, hit.reader));
                 }

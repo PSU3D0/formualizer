@@ -461,18 +461,15 @@ where
             row.saturating_sub(1) as usize,
             col.saturating_sub(1) as usize,
         );
+        let (value, explicit) = asheet.map_or((LiteralValue::Empty, None), |sheet| {
+            sheet.cell_value_and_format(r0, c0)
+        });
         // A coordinate off the grid has no derived format (and no value): the
         // asserting constructor must never see one.
-        let format = asheet.and_then(|a| a.format_id(r0, c0)).or_else(|| {
+        let format = explicit.or_else(|| {
             let coord = Coord::try_from_excel(row, col, true, true).ok()?;
             self.derived_formats.get(&CellRef::new(sheet_id, coord))
         });
-        let raw = asheet
-            .map(|a| a.get_cell_value(r0, c0))
-            .filter(|v| !matches!(v, LiteralValue::Empty));
-        // Formula evaluation consumes numeric serials plus a separate format
-        // annotation. Native temporal materialization belongs only at public egress.
-        let value = raw.unwrap_or(LiteralValue::Empty);
         (value, format)
     }
 
@@ -494,7 +491,8 @@ where
             crate::reference::CellRef::new(run.sheet, Coord::new(run.row0, run.col, true, true));
         let interpreter =
             crate::interpreter::Interpreter::new_with_cell(self, current_sheet, first)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
         // Each node is used once (the program is a tree): children's columns
         // are moved into their parent, and constants stay one value.
         let mut columns: Vec<Column> = Vec::with_capacity(program.nodes.len());
@@ -905,7 +903,8 @@ where
             crate::reference::CellRef::new(run.sheet, Coord::new(run.row0, run.col, true, true));
         let interpreter =
             crate::interpreter::Interpreter::new_with_cell(self, current_sheet, first)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
         let read = |sheet_id: SheetId, asheet: Option<usize>, row: u32, col: u32| -> Lifted {
             let asheet = asheet.and_then(|i| self.arrow_sheets.sheets.get(i));
             Ok(self.read_cell_formatted_in(sheet_id, asheet, row, col))

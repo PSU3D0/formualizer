@@ -66,6 +66,37 @@ fn mark_closure_equals_the_model_closure() {
     assert!(d.is_dirty((0, 21, 2)) && !d.is_dirty((0, 20, 2)));
 }
 
+/// Adjacent sources can share a rectangle query. A missing row between
+/// two wide ranges must still be visited when a later wave reaches it.
+#[test]
+fn dirty_frontiers_preserve_gaps_between_wide_ranges() {
+    use super::super::store::{Store, TagFilter};
+
+    let store = Store::default();
+    let seeds: Vec<_> = (0..16).map(|col| (0, Rect::cell(0, col))).collect();
+    let mut origin_queries = 0;
+    let (cover, _) =
+        store.dependents_with(&seeds, TagFilter::All, |sheet, rect, hits| match sheet {
+            0 => {
+                origin_queries += 1;
+                hits.extend([1, 3, 3].map(|row| (1, Rect::new(row, rect.c0, row, rect.c1))));
+            }
+            1 => {
+                if rect.contains(1, 0) {
+                    hits.push((2, Rect::cell(0, 0)));
+                }
+                if rect.contains(2, 5) {
+                    hits.push((3, Rect::cell(0, 0)));
+                }
+            }
+            2 => hits.push((1, Rect::new(2, 0, 2, 15))),
+            _ => {}
+        });
+    assert_eq!(origin_queries, 1);
+    assert_eq!(cover.cell_count(), 50);
+    assert!(cover.intersects_rect(3, &Rect::cell(0, 0)));
+}
+
 /// Whole-row (`1:1`, `3:13`, `$5:$5`) dirty projection and inversion match
 /// the cell-expanding model across near and far (XFD) columns, and edits
 /// outside the row band mark nothing dirty.

@@ -186,19 +186,46 @@ where
                 other => split.push((other, None)),
             }
         }
+        // The layer is immutable for this entire phase. Adjacent singleton
+        // formulas can share a worker callback scope and output buffer while
+        // retaining an independent interpreter and read log per formula.
+        let chunk_size = split.len().div_ceil(threads * 8).clamp(1, 16);
         let chunks: Result<Vec<_>, ExcelError> = split
-            .par_iter()
-            .map(|&(unit, memo)| {
+            .par_chunks(chunk_size)
+            .map(|units| {
                 let _callbacks = crate::external_callbacks::enter(self.resolver.callbacks.clone());
-                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(ExcelError::new(ExcelErrorKind::Cancelled).with_message(
-                        "Parallel evaluation cancelled during execution".to_string(),
-                    ));
+                let mut out = Vec::with_capacity(units.len());
+                let mut guards = super::guarded::GuardBatch::default();
+                for &(unit, memo) in units {
+                    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(ExcelError::new(ExcelErrorKind::Cancelled).with_message(
+                            "Parallel evaluation cancelled during execution".to_string(),
+                        ));
+                    }
+                    match unit {
+                        LayerUnit::Cell(i) => {
+                            let vertex = layer.vertices[i];
+                            let value = self
+                                .evaluate_vertex_immutable_in_batch(vertex, Some(&mut guards))
+                                .unwrap_or_else(LiteralValue::Error);
+                            out.push((vertex, value));
+                        }
+                        LayerUnit::Run(run) => {
+                            let members = unit_members(layer, LayerUnit::Run(run));
+                            let values =
+                                self.evaluate_run_immutable(run, members, memo.map(|k| &memos[k]));
+                            out.extend(members.iter().copied().zip(values));
+                        }
+                    }
                 }
-                Ok(self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k])))
+                Ok(out)
             })
             .collect();
-        Ok(chunks?.into_iter().flatten().collect())
+        let mut results = Vec::with_capacity(total);
+        for chunk in chunks? {
+            results.extend(chunk);
+        }
+        Ok(results)
     }
 
     /// Whether a unit reads a compressed range (the per-cell flush rule,
@@ -212,13 +239,22 @@ where
     }
 
     fn evaluate_members_per_cell(&self, members: &[VertexId]) -> Vec<LiteralValue> {
+        let mut guards = super::guarded::GuardBatch::default();
         members
             .iter()
             .map(|&v| {
-                self.evaluate_vertex_immutable(v)
+                self.evaluate_vertex_immutable_in_batch(v, Some(&mut guards))
                     .unwrap_or_else(LiteralValue::Error)
             })
             .collect()
+    }
+
+    // Fixed array declarations can give copies of a template different
+    // output shapes. Fit these members individually before publication.
+    fn per_cell_family_member(&self, vertex: VertexId) -> bool {
+        self.graph.is_dynamic(vertex)
+            || self.graph.fixed_single_arrays.contains(&vertex)
+            || self.graph.fixed_array_shapes.contains_key(&vertex)
     }
 
     /// Evaluate the members of a family run (tier 1): one template, one
@@ -235,7 +271,7 @@ where
         let Ok(store) = self.graph.authority_plan_store() else {
             return self.evaluate_members_per_cell(members);
         };
-        if members.iter().any(|&v| self.graph.is_dynamic(v)) {
+        if members.iter().any(|&v| self.per_cell_family_member(v)) {
             return self.evaluate_members_per_cell(members);
         }
         let (template, anchor) = store.owner_template(run.owner);
@@ -351,7 +387,8 @@ where
             };
             let row_delta = i64::from(row) - i64::from(anchor.0);
             let interpreter = Interpreter::new_with_cell(self, sheet_name, cell_ref)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_arena_cells(self);
             let compute =
                 || self.run_invariant_values(&interpreter, &invariant_nodes, row_delta, col_delta);
             let invariant_values: Option<&crate::interpreter::InvariantValues> =
@@ -637,6 +674,7 @@ where
                     let row_delta = i64::from(run.row0 + i as u32) - i64::from(anchor.0);
                     Interpreter::new_with_cell(self, sheet_name, cell)
                         .with_resolved_functions(&self.resolved_functions)
+                        .with_arena_cells(self)
                         .evaluate_arena_ast_root_with_offset(
                             template, row_delta, col_delta, ds, reg,
                         )
@@ -696,7 +734,7 @@ where
         let store = self.graph.authority_plan_store().ok()?;
         if members
             .iter()
-            .any(|&v| self.graph.is_dynamic(v) || self.graph.is_volatile(v))
+            .any(|&v| self.per_cell_family_member(v) || self.graph.is_volatile(v))
         {
             return None;
         }
@@ -1146,6 +1184,9 @@ where
             || values
                 .iter()
                 .any(|(_, v)| matches!(v, LiteralValue::Array(_)))
+            // A dynamic member's recorded reads must be bound to its own
+            // installed write. The scalar block write carries no such proof.
+            || (self.freshness_armed() && members.iter().any(|&v| self.graph.is_dynamic(v)))
             || !self.freshness_group_commit_ok()
             || (self.graph.has_spill_anchors()
                 && members.iter().any(|&v| self.graph.is_spill_anchor(v)))

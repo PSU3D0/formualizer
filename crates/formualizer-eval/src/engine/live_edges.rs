@@ -627,8 +627,12 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
             return;
         }
         if let Some(sid) = self.engine.sheet_id(sheet_name) {
-            self.collector.record_scalar(sid, row - 1, col - 1);
+            self.record_bound_cell(sid, row, col);
         }
+    }
+
+    fn record_bound_cell(&self, sheet: SheetId, row: u32, col: u32) {
+        self.collector.record_scalar(sheet, row - 1, col - 1);
     }
 
     /// Record the resolved rect of a `RangeView`. View bounds are absolute,
@@ -667,6 +671,7 @@ impl<'a, R: EvaluationContext> TrialContext<'a, R> {
 
     fn record_name(&self, _name: &str) {}
     fn record_cell_1based(&self, _sheet: &str, _row: u32, _col: u32) {}
+    fn record_bound_cell(&self, _sheet: SheetId, _row: u32, _col: u32) {}
     fn record_view(&self, _view: &RangeView<'_>) {}
 }
 
@@ -784,6 +789,10 @@ macro_rules! impl_read_context {
         }
 
         impl<'a, R: EvaluationContext, $($extra)*> EvaluationContext for $context {
+            fn is_fixed_array_formula(&self, cell: crate::CellRef) -> bool {
+                self.engine.is_fixed_array_formula(cell)
+            }
+
             fn evaluate_what_if_table(
                 &self,
                 current_sheet: &str,
@@ -892,6 +901,34 @@ macro_rules! impl_read_context {
                 self.record_cell_1based(sheet.unwrap_or(current_sheet), row, col);
                 self.engine
                     .resolve_cell_reference_value_formatted(sheet, row, col, current_sheet)
+            }
+
+            fn resolve_bound_cell_reference_value(
+                &self,
+                sheet: SheetId,
+                row: u32,
+                col: u32,
+            ) -> Option<(LiteralValue, Option<crate::format::FormatId>)> {
+                if self.trial().is_some() {
+                    return None;
+                }
+                let value = self.engine.read_bound_cell_formatted(sheet, row, col)?;
+                self.record_bound_cell(sheet, row, col);
+                Some(value)
+            }
+
+            fn resolve_bound_cell_literal(
+                &self,
+                sheet: SheetId,
+                row: u32,
+                col: u32,
+            ) -> Option<LiteralValue> {
+                if self.trial().is_some() {
+                    return None;
+                }
+                let value = self.engine.read_bound_cell_literal(sheet, row, col)?;
+                self.record_bound_cell(sheet, row, col);
+                Some(value)
             }
 
             fn resolve_cell_format(

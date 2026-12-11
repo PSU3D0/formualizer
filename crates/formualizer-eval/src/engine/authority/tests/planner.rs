@@ -5,9 +5,196 @@ use crate::engine::authority::arc_sweep::SweepError;
 use crate::engine::authority::arc_topology::TopologyError;
 use crate::engine::authority::geom::{Cover, Rect};
 use crate::engine::authority::plan_graph::GraphError;
-use crate::engine::authority::planner::{plan, plan_with_hints_controlled, prepare};
-use crate::engine::authority::store::{AuthorityError, Store};
+use crate::engine::authority::planner::{
+    PlanHint, plan, plan_with_hints, plan_with_hints_controlled, prepare,
+};
+use crate::engine::authority::store::{AuthorityError, EdgeKey, Store, Tag};
 use formualizer_common::{ExcelError, ExcelErrorKind};
+
+#[test]
+fn sparse_hints_preserve_range_family_pieces_and_only_order_their_readers() {
+    const ROWS: u32 = 1_024;
+    const HINT_ROW: u32 = ROWS / 2;
+    let mut formulas = Vec::new();
+    for (col, refs) in [
+        (0, vec![]),
+        (1, vec![column(0, 0)]),
+        (2, vec![rel(0, -1, 0)]),
+    ] {
+        let formula = Formula {
+            refs,
+            l: col as u64,
+            literal: 0,
+        };
+        for row in 0..ROWS {
+            formulas.push(((0, row, col), formula.facts()));
+        }
+    }
+    let store = Store::build(formulas);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 2));
+    let hint = |reader, proj| PlanHint {
+        reader,
+        edge: EdgeKey {
+            dep_sheet: 0,
+            tag: Tag::X,
+            lk: u32::MAX,
+            proj,
+        },
+    };
+    let hints = [
+        hint((0, 1, HINT_ROW), abs(HINT_ROW - 1, 2, 0)),
+        hint((0, 1, HINT_ROW), abs(HINT_ROW, 2, 0)),
+        hint((0, 1, ROWS), abs(0, 0, 0)), // outside the cover
+    ];
+    let ordered = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(ordered.cells.len(), (3 * ROWS) as usize);
+    assert!(ordered.prepared.input.slices.len() <= 5);
+    assert!(ordered.prepared.input.probes.len() <= 6);
+    let cells: std::collections::BTreeMap<_, _> = ordered
+        .cells
+        .iter()
+        .map(|cell| ((cell.row, cell.col), cell))
+        .collect();
+    let middle = cells[&(HINT_ROW, 1)];
+    assert!(middle.cycle.is_some());
+    assert_eq!(middle.cycle, cells[&(HINT_ROW, 2)].cycle);
+    assert!(cells[&(HINT_ROW - 1, 2)].layer < middle.layer);
+    for row in 0..ROWS {
+        for col in 0..=2 {
+            let cell = cells[&(row, col)];
+            assert_eq!(cell.id, store.ids().lookup((0, row, col)).unwrap().0);
+            assert_eq!(cell.cycle.is_some(), row == HINT_ROW && col > 0);
+        }
+        assert!(cells[&(ROWS - 1, 0)].layer < cells[&(row, 1)].layer);
+        if row != HINT_ROW {
+            assert!(cells[&(row, 1)].layer < cells[&(row, 2)].layer);
+        }
+    }
+}
+
+#[test]
+fn dynamic_guard_hints_keep_the_static_family_partition() {
+    const ROWS: u32 = 128;
+    let mut formulas = Vec::new();
+    let mut hints = Vec::new();
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 1));
+    for row in 0..ROWS {
+        for (col, refs) in [(0, vec![]), (1, vec![rel(0, -1, 0)])] {
+            let formula = Formula {
+                refs,
+                l: u64::from(col),
+                literal: 0,
+            };
+            formulas.push(((0, row, col), formula.facts()));
+        }
+        hints.push(PlanHint {
+            reader: (0, 1, row),
+            edge: EdgeKey {
+                dep_sheet: 0,
+                tag: Tag::X,
+                lk: u32::MAX,
+                proj: abs(row, 0, 0),
+            },
+        });
+    }
+    let store = Store::build(formulas);
+    let ordinary = plan(&store, &cover, None, None, None).unwrap();
+    let guarded = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(ordinary.cells, guarded.cells);
+    assert_eq!(
+        ordinary.prepared.input.slices.len(),
+        guarded.prepared.input.slices.len()
+    );
+
+    // The target is inside the family image, but outside this reader's
+    // own static dependency. The extra edge must survive.
+    hints[1].edge.proj = abs(0, 0, 0);
+    let mixed = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(
+        mixed.prepared.input.references,
+        ordinary.prepared.input.references + 1
+    );
+    assert!(mixed.prepared.input.slices.len() <= ordinary.prepared.input.slices.len() + 2);
+}
+
+#[test]
+fn adjacent_hints_share_exact_fixed_and_translated_projections() {
+    const ROWS: u32 = 128;
+    const GAP: u32 = 64;
+    let mut formulas = Vec::new();
+    let mut hints = Vec::new();
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 3));
+    for row in 0..ROWS {
+        for (col, refs) in [
+            (0, vec![]),
+            (1, vec![rel(0, -1, 0)]),
+            (2, vec![rel(0, -1, 0)]),
+            (3, vec![]),
+        ] {
+            let formula = Formula {
+                refs,
+                l: u64::from(col),
+                literal: 0,
+            };
+            formulas.push(((0, row, col), formula.facts()));
+        }
+        let mut precedents = vec![abs(row, 0, 0)]; // covered by the reader's static edge
+        if row != GAP {
+            // Mix a fixed point, a translated point, and a duplicate. Each
+            // translated point creates a distinct two-member cycle on its row.
+            precedents.extend([abs(0, 3, 0), abs(row, 2, 0), abs(row, 2, 0)]);
+        }
+        hints.extend(precedents.into_iter().map(|proj| PlanHint {
+            reader: (0, 1, row),
+            edge: EdgeKey {
+                dep_sheet: 0,
+                tag: Tag::X,
+                lk: u32::MAX,
+                proj,
+            },
+        }));
+    }
+    let store = Store::build(formulas);
+    let ordinary = plan(&store, &cover, None, None, None).unwrap();
+    let (result, heap) = measure(None, || {
+        plan_with_hints(&store, &cover, &hints, None, None, None)
+    });
+    let grouped = result.unwrap();
+    assert_eq!(grouped.peak_heap_bytes, heap.peak as u64);
+    assert_eq!(
+        grouped.prepared.input.slices.len(),
+        ordinary.prepared.input.slices.len() + 2
+    );
+    assert_eq!(
+        grouped.prepared.input.probes.len(),
+        ordinary.prepared.input.probes.len() + 6
+    );
+    assert_eq!(
+        grouped.prepared.input.references,
+        ordinary.prepared.input.references + u64::from(2 * (ROWS - 1))
+    );
+    let cells: std::collections::BTreeMap<_, _> = grouped
+        .cells
+        .iter()
+        .map(|cell| ((cell.row, cell.col), cell))
+        .collect();
+    let mut cycles = std::collections::BTreeSet::new();
+    for row in 0..ROWS {
+        let reader = cells[&(row, 1)];
+        let target = cells[&(row, 2)];
+        if row == GAP {
+            assert!(reader.cycle.is_none() && target.cycle.is_none());
+            assert!(reader.layer < target.layer);
+        } else {
+            assert_eq!(reader.cycle, target.cycle);
+            assert!(cycles.insert(reader.cycle.expect("translated point cycle")));
+            assert!(cells[&(0, 3)].layer < reader.layer);
+        }
+    }
+}
 
 #[test]
 fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
@@ -140,7 +327,7 @@ fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
         assert!(ordered.prepared.topology.emission.reader_arcs <= top_h);
         assert!(ordered.fallback_reader_arcs <= ordered.fallback_hits);
         assert!(ordered.fallback_references <= ordered.prepared.input.references);
-        assert!(ordered.prepared.topology.sweep.hits.len() as u64 <= o3);
+        assert!(ordered.prepared.topology.sweep.discoveries <= o3);
         assert!(ordered.discoveries <= 2 * o3);
         let n = ordered.cells.len();
         let mut reach = vec![vec![false; n]; n];
@@ -252,7 +439,7 @@ fn planner_assembly_fail_every_allocation_and_exact_simultaneous_peak() {
         &cover,
         Some(out.peak_heap_bytes),
         Some(out.topology.emission.charged),
-        Some(out.topology.sweep.hits.len() as u64),
+        Some(out.topology.sweep.discoveries),
     )
     .unwrap();
     println!(

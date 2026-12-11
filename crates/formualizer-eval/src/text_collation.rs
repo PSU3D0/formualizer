@@ -32,6 +32,17 @@ impl TextSortKey {
     }
 }
 
+/// Operator and exact lookup equality use Unicode lowercase mappings.
+pub(crate) fn equal(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.to_lowercase() == b.to_lowercase()
+}
+
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
     if is_plain(a) && is_plain(b) {
         return compare_plain(a, b);

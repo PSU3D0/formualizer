@@ -101,7 +101,9 @@ impl DependencyGraph {
     }
 
     fn authority_formula_input(&self, vid: VertexId) -> Option<BuildInput> {
-        let (cell, facts) = self.authority_formula_input_shared(vid, None)?;
+        let cell = cell_of(&self.get_cell_ref(vid)?);
+        let (cell, facts) =
+            self.authority_formula_input_shared(vid, self.vertex_formulas.get(&vid)?, cell, None)?;
         Some((cell, std::sync::Arc::unwrap_or_clone(facts)))
     }
 
@@ -111,16 +113,17 @@ impl DependencyGraph {
     fn authority_formula_input_shared(
         &self,
         vid: VertexId,
+        formula: super::FormulaRef,
+        cell: Cell,
         shared: Option<&mut FxHashMap<SharedFactsKey, (std::sync::Arc<FormulaFacts>, bool)>>,
     ) -> Option<SharedBuildInput> {
-        let cell = self.get_cell_ref(vid)?;
         if self.store.is_deleted(vid) {
             return None;
         }
-        let (sheet, row, col) = cell_of(&cell);
+        let (sheet, row, col) = cell;
         // A compressed member's facts are its template's at the anchor
         // (relative, so equal to the member's own).
-        let (ast, (arow, acol)) = match self.vertex_formulas.get(&vid)? {
+        let (ast, (arow, acol)) = match formula {
             super::FormulaRef::Own(ast) => (ast, (row, col)),
             super::FormulaRef::Member { template, anchor } => (template, anchor),
         };
@@ -329,20 +332,23 @@ impl DependencyGraph {
         let count = self.name_vertex_lookup.len()
             + self.table_vertex_lookup.len()
             + self.source_vertex_lookup.len();
-        let inventory_bytes = count * size_of::<SymbolAddr>();
-        let input_bytes = input.capacity() * size_of::<(Cell, IdentifiedFacts)>()
-            + input
-                .iter()
-                .map(|(_, f)| f.owned_heap_bytes())
-                .sum::<usize>();
-        let needed = (inventory_bytes + input_bytes) as u64 + prior.map_or(0, Store::heap_bytes);
-        if let Some(limit) = budget.scratch.filter(|&limit| needed > limit) {
-            self.authority.state = HostState::Failed(AuthorityError::Admission {
-                resource: "scratch",
-                needed,
-                limit,
-            });
-            return;
+        if let Some(limit) = budget.scratch {
+            let inventory_bytes = count * size_of::<SymbolAddr>();
+            let input_bytes = input.capacity() * size_of::<(Cell, IdentifiedFacts)>()
+                + input
+                    .iter()
+                    .map(|(_, f)| f.owned_heap_bytes())
+                    .sum::<usize>();
+            let needed =
+                (inventory_bytes + input_bytes) as u64 + prior.map_or(0, Store::heap_bytes);
+            if needed > limit {
+                self.authority.state = HostState::Failed(AuthorityError::Admission {
+                    resource: "scratch",
+                    needed,
+                    limit,
+                });
+                return;
+            }
         }
         let mut symbols = Vec::new();
         if symbols.try_reserve_exact(count).is_err() {
@@ -1071,12 +1077,13 @@ impl DependencyGraph {
     /// - a failed host (a typed error evaluation will report): every
     ///   formula is marked, conservatively.
     pub(super) fn authority_mark_dirty(&mut self, seeds: &[VertexId]) -> Vec<VertexId> {
-        let mut affected: FxHashSet<VertexId> = seeds.iter().copied().collect();
-        for &v in seeds {
+        let mut source_ids: FxHashSet<VertexId> = seeds.iter().copied().collect();
+        for &v in &source_ids {
             if self.is_dirtyable_kind(v) {
                 self.store.set_dirty(v, true);
             }
         }
+        let mut affected = Vec::new();
         if !self.authority_load_skips_closures() {
             if self.authority.structural_pending || self.first_load_assume_new {
                 self.authority.pending_dirty.extend_from_slice(seeds);
@@ -1084,48 +1091,60 @@ impl DependencyGraph {
                 self.authority_sync();
             } else {
                 self.authority_sync();
-                self.authority_mark_closure(seeds, &mut affected);
+                affected = self.authority_mark_closure(seeds);
             }
         }
-        // Only evaluable kinds enter the dirty set: value seeds are never
-        // evaluated, so nothing would ever remove them, and the set (which
-        // every pass iterates) would grow with each distinct edited cell.
-        let dirtyable: Vec<VertexId> = affected
-            .iter()
-            .copied()
-            .filter(|&v| self.is_dirtyable_kind(v))
-            .collect();
-        self.formula_dirty.legacy_extend(dirtyable);
-        affected.into_iter().collect()
+        // An exact geometric cover emits each dependent once. Only sources
+        // also reached by the closure can overlap the two sets.
+        for v in &affected {
+            if source_ids.is_empty() {
+                break;
+            }
+            source_ids.remove(v);
+        }
+        affected.extend(source_ids);
+        self.track_dirty_evaluation_vertices(&affected);
+        affected
     }
 
-    /// Mark the closure of `seeds` (the host is synced), adding it to
-    /// `affected`.
-    fn authority_mark_closure(&mut self, seeds: &[VertexId], affected: &mut FxHashSet<VertexId>) {
-        if self.authority.state != HostState::Ready {
-            let all: Vec<VertexId> = self
-                .vertex_formulas
-                .keys()
-                .chain(self.name_vertex_lookup.keys().copied())
-                .filter(|&v| !self.store.is_deleted(v))
-                .collect();
-            for v in all {
-                self.store.set_dirty(v, true);
-                affected.insert(v);
+    fn track_dirty_evaluation_vertices(&mut self, affected: &[VertexId]) {
+        // A value seed is never evaluated and would never leave the bitmap.
+        for &v in affected {
+            if self.is_dirtyable_kind(v) {
+                self.formula_dirty.legacy_insert(v);
             }
-            return;
         }
-        let before = affected.len();
+    }
+
+    fn authority_mark_all_on_failure(&mut self) -> Vec<VertexId> {
+        let mut all: Vec<_> = self
+            .vertex_formulas
+            .keys()
+            .chain(self.name_vertex_lookup.keys().copied())
+            .filter(|&v| !self.store.is_deleted(v))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        for &v in &all {
+            self.store.set_dirty(v, true);
+        }
+        all
+    }
+
+    /// Mark the closure of `seeds` (the host is synced).
+    fn authority_mark_closure(&mut self, seeds: &[VertexId]) -> Vec<VertexId> {
+        if self.authority.state != HostState::Ready {
+            return self.authority_mark_all_on_failure();
+        }
         let closure = self.authority_closure_vertices(seeds);
         self.dirty_propagation_visits += closure.len() as u64;
         for &v in &closure {
             self.store.set_dirty(v, true);
-            affected.insert(v);
         }
-        let _ = before;
         if diff_mode().is_some() {
             self.authority_diff_propagation(seeds, &closure);
         }
+        closure
     }
 
     /// Mark the closure of seeds queued while the store lagged (after a
@@ -1186,9 +1205,8 @@ impl DependencyGraph {
         }
         let rects = std::mem::take(&mut self.authority.pending_dirty_rects);
         if !rects.is_empty() {
-            let mut affected = FxHashSet::default();
-            self.authority_mark_rect_closure(&rects, &mut affected);
-            self.formula_dirty.legacy_extend(affected.iter().copied());
+            let affected = self.authority_mark_rect_closure(&rects);
+            self.formula_dirty.legacy_extend(affected);
         }
         if self.authority.pending_dirty.is_empty() {
             return;
@@ -1202,9 +1220,8 @@ impl DependencyGraph {
         if seeds.is_empty() {
             return;
         }
-        let mut affected = FxHashSet::default();
-        self.authority_mark_closure(&seeds, &mut affected);
-        self.formula_dirty.legacy_extend(affected.iter().copied());
+        let affected = self.authority_mark_closure(&seeds);
+        self.formula_dirty.legacy_extend(affected);
     }
 
     /// The executor vertices of the transitive dependents (positive
@@ -1229,7 +1246,6 @@ impl DependencyGraph {
 
     /// [`Self::authority_mark_dirty_cells`] for rectangles.
     pub(super) fn authority_mark_dirty_rects(&mut self, rects: &[(u16, Rect)]) -> Vec<VertexId> {
-        let mut affected: FxHashSet<VertexId> = FxHashSet::default();
         if rects.is_empty() || self.authority_load_skips_closures() {
             return Vec::new();
         }
@@ -1242,40 +1258,20 @@ impl DependencyGraph {
             return Vec::new();
         }
         self.authority_sync();
-        self.authority_mark_rect_closure(rects, &mut affected);
-        let dirtyable: Vec<VertexId> = affected
-            .iter()
-            .copied()
-            .filter(|&v| self.is_dirtyable_kind(v))
-            .collect();
-        self.formula_dirty.legacy_extend(dirtyable);
-        affected.into_iter().collect()
+        let affected = self.authority_mark_rect_closure(rects);
+        self.track_dirty_evaluation_vertices(&affected);
+        affected
     }
 
     /// Mark the closure of `rects` (the host is synced).
-    fn authority_mark_rect_closure(
-        &mut self,
-        rects: &[(u16, Rect)],
-        affected: &mut FxHashSet<VertexId>,
-    ) {
+    fn authority_mark_rect_closure(&mut self, rects: &[(u16, Rect)]) -> Vec<VertexId> {
         if self.authority.state != HostState::Ready {
-            let all: Vec<VertexId> = self
-                .vertex_formulas
-                .keys()
-                .chain(self.name_vertex_lookup.keys().copied())
-                .filter(|&v| !self.store.is_deleted(v))
-                .collect();
-            for v in all {
-                self.store.set_dirty(v, true);
-                affected.insert(v);
-            }
-            return;
+            return self.authority_mark_all_on_failure();
         }
         let closure = self.authority_closure_of_rects(rects);
         self.dirty_propagation_visits += closure.len() as u64;
         for &v in &closure {
             self.store.set_dirty(v, true);
-            affected.insert(v);
         }
         #[cfg(any(test, feature = "legacy_oracle"))]
         if let Some(mode) = diff_mode()
@@ -1297,6 +1293,7 @@ impl DependencyGraph {
             mine.dedup();
             assert_eq!(legacy, mine, "cell-seeded dirty closure of {grid:?}");
         }
+        closure
     }
 
     /// The executor vertices of the transitive dependents of `cells`.
@@ -1305,104 +1302,26 @@ impl DependencyGraph {
         self.authority_closure_of_rects(&rects)
     }
 
-    /// Coalesce adjacent/overlapping seed rects on grid sheets into fewer
-    /// rectangles so multi-source closures over runs/ranges issue O(runs)
-    /// store queries instead of O(cells) queries.
-    fn coalesce_seed_rects(rects: &[(u16, Rect)]) -> Vec<(u16, Rect)> {
-        let mut merged: Vec<(u16, Rect)> = rects.to_vec();
-        // Pass 1: merge vertically adjacent/overlapping rects sharing (sheet, c0, c1).
-        merged.sort_unstable_by_key(|&(s, r)| (s, r.c0, r.c1, r.r0, r.r1));
-        let mut write = 0usize;
-        for read in 0..merged.len() {
-            let cur = merged[read];
-            if write > 0 {
-                let prev = &mut merged[write - 1];
-                if prev.0 == cur.0 && prev.1 == cur.1 {
-                    continue;
-                }
-                if prev.0 != SYMBOL_SHEET
-                    && prev.0 == cur.0
-                    && prev.1.c0 == cur.1.c0
-                    && prev.1.c1 == cur.1.c1
-                    && cur.1.r0 <= prev.1.r1.saturating_add(1)
-                {
-                    prev.1.r1 = prev.1.r1.max(cur.1.r1);
-                    continue;
-                }
-            }
-            merged[write] = cur;
-            write += 1;
-        }
-        merged.truncate(write);
-
-        // Pass 2: merge horizontally adjacent/overlapping rects sharing (sheet, r0, r1).
-        merged.sort_unstable_by_key(|&(s, r)| (s, r.r0, r.r1, r.c0, r.c1));
-        let mut write = 0usize;
-        for read in 0..merged.len() {
-            let cur = merged[read];
-            if write > 0 {
-                let prev = &mut merged[write - 1];
-                if prev.0 == cur.0 && prev.1 == cur.1 {
-                    continue;
-                }
-                if prev.0 != SYMBOL_SHEET
-                    && prev.0 == cur.0
-                    && prev.1.r0 == cur.1.r0
-                    && prev.1.r1 == cur.1.r1
-                    && cur.1.c0 <= prev.1.c1.saturating_add(1)
-                {
-                    prev.1.c1 = prev.1.c1.max(cur.1.c1);
-                    continue;
-                }
-            }
-            merged[write] = cur;
-            write += 1;
-        }
-        merged.truncate(write);
-        merged
-    }
-
     /// The executor vertices of the transitive dependents of `rects`.
     pub(crate) fn authority_closure_of_rects(&self, rects: &[(u16, Rect)]) -> Vec<VertexId> {
         if rects.is_empty() {
             return Vec::new();
         }
-        let coalesced;
-        let seeds = if rects.len() > 1 {
-            coalesced = Self::coalesce_seed_rects(rects);
-            coalesced.as_slice()
-        } else {
-            rects
-        };
-        // Observations are planner hints as well as runtime reverse routes.
-        // Query their geometric index alongside static relations; a producer
-        // need not exist yet (e.g. the first publication into an empty spill
-        // child). Coverage differences bound the traversal to affected pieces.
-        let cover = if !self.authority.has_observed_routes() {
-            self.authority.store.dependents(seeds, TagFilter::All).0
-        } else {
-            let mut cover = Cover::new();
-            let mut frontier = seeds.to_vec();
-            let mut hits = Vec::new();
-            let mut readers = Vec::new();
-            while let Some((sheet, rect)) = frontier.pop() {
-                hits.clear();
-                readers.clear();
-                self.authority
-                    .store
-                    .direct_dependents(sheet, &rect, TagFilter::All, &mut hits);
-                self.authority.observed_readers(sheet, &rect, &mut readers);
-                for &reader in &readers {
-                    if let Some((s, r, c)) = self.authority_cell_of_vertex(reader) {
-                        hits.push((s, Rect::cell(r, c)));
+        let mut readers = Vec::new();
+        let routes = self.authority.has_observed_routes();
+        let (cover, _) =
+            self.authority
+                .store
+                .dependents_with(rects, TagFilter::All, |sheet, rect, hits| {
+                    if routes {
+                        readers.clear();
+                        self.authority.observed_readers(sheet, rect, &mut readers);
+                        hits.extend(readers.iter().filter_map(|&reader| {
+                            let (s, r, c) = self.authority_cell_of_vertex(reader)?;
+                            Some((s, Rect::cell(r, c)))
+                        }));
                     }
-                }
-                for &(s, r) in &hits {
-                    cover.insert_rect_fresh(s, &r, &mut frontier);
-                }
-            }
-            cover
-        };
+                });
         let ids = self.authority.store.ids();
         let mut out = Vec::new();
         let mut runs = Vec::new();
@@ -1787,38 +1706,77 @@ impl DependencyGraph {
 
     /// Every formula cell's build input, with its vertex as its id.
     fn authority_formula_inputs(&self) -> Vec<(Cell, IdentifiedFacts)> {
-        let vids: Vec<VertexId> = self.vertex_formulas.keys().collect();
+        let virtuals = self.vertex_formulas.virtual_members();
+        let materialized = self.vertex_formulas.len() - virtuals.len();
+        // Name nodes are appended before the store consumes this vector.
+        // Leave room now to avoid moving the whole workbook for one more node.
+        let capacity = self.vertex_formulas.len() + self.authority.symbols.len();
+        let explicit = || {
+            self.vertex_formulas
+                .map_iter()
+                .filter_map(|(v, f)| Some((v, f, cell_of(&self.get_cell_ref(v)?))))
+        };
+        let compressed = || {
+            virtuals
+                .iter()
+                .map(|m| (m.vertex, m.formula, (m.sheet, m.row, m.col)))
+        };
+
+        if materialized.min(virtuals.len()) >= 8192
+            && self.config.enable_parallel
+            && self.authority.store.budget.scratch.is_none()
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1
+        {
+            let (mut inputs, members) = rayon::join(
+                || self.collect_authority_inputs(explicit(), capacity),
+                || self.collect_authority_inputs(compressed(), virtuals.len()),
+            );
+            inputs.extend(members);
+            inputs
+        } else {
+            self.collect_authority_inputs(explicit().chain(compressed()), capacity)
+        }
+    }
+
+    fn collect_authority_inputs(
+        &self,
+        entries: impl Iterator<Item = (VertexId, super::FormulaRef, Cell)>,
+        count: usize,
+    ) -> Vec<(Cell, IdentifiedFacts)> {
         use crate::engine::authority::{extract::LK_TABLE, store::OriginSpec};
 
-        // Family members share their template's facts (one allocation per
-        // family instead of one per cell).
         let mut shared = FxHashMap::default();
         // Excel stores calculated-column formulas independently. Adjacent rows
         // frequently produce identical facts, but table boundaries, other
         // references and flags can make them differ. Compare the complete facts
         // before sharing; keep at most one candidate per physical column.
         let mut by_column = FxHashMap::<_, std::sync::Arc<FormulaFacts>>::default();
-        vids.into_iter()
-            .filter_map(|v| {
-                let (cell, mut facts) =
-                    self.authority_formula_input_shared(v, Some(&mut shared))?;
-                if !self.tables.is_empty() && facts.template_anchor.is_none()
-                    && facts.edges.iter().any(|edge| {
-                        matches!(&edge.origin, OriginSpec::Symbol(key) if key.kind == LK_TABLE)
-                    })
-                {
-                    let previous = by_column
-                        .entry((cell.0, cell.2))
-                        .or_insert_with(|| facts.clone());
-                    if **previous == *facts {
-                        facts = previous.clone();
-                    } else {
-                        *previous = facts.clone();
-                    }
+        let mut inputs = Vec::with_capacity(count);
+        for (v, formula, cell) in entries {
+            let Some((cell, mut facts)) =
+                self.authority_formula_input_shared(v, formula, cell, Some(&mut shared))
+            else {
+                continue;
+            };
+            if !self.tables.is_empty()
+                && facts.template_anchor.is_none()
+                && facts.edges.iter().any(
+                    |edge| matches!(&edge.origin, OriginSpec::Symbol(key) if key.kind == LK_TABLE),
+                )
+            {
+                let previous = by_column
+                    .entry((cell.0, cell.2))
+                    .or_insert_with(|| facts.clone());
+                if **previous == *facts {
+                    facts = previous.clone();
+                } else {
+                    *previous = facts.clone();
                 }
-                Some((cell, IdentifiedFacts { id: v.0, facts }))
-            })
-            .collect()
+            }
+            inputs.push((cell, IdentifiedFacts { id: v.0, facts }));
+        }
+        inputs
     }
 
     /// Name `vertex`'s node at row `slot`, with the binding keys its
@@ -2141,11 +2099,10 @@ impl DependencyGraph {
             && id < crate::engine::authority::identity::HOST_SYMBOL_ID_BASE
             && self.store.vertex_exists(v)
             && !self.store.is_deleted(v)
-            && self.store.sheet_id(v) == cell.0
             && self
                 .store
-                .grid_addr(v)
-                .is_some_and(|a| a.row() == cell.1 && a.col() == cell.2)
+                .grid_location(v)
+                .is_some_and(|(sheet, a)| sheet == cell.0 && a.row() == cell.1 && a.col() == cell.2)
         {
             return Some(v);
         }

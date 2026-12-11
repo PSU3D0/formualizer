@@ -148,6 +148,7 @@ mod tests {
 /// Per-request freshness state.
 #[derive(Default)]
 pub(crate) struct Freshness {
+    pub(super) guard_plans: super::guarded::GuardPlans,
     /// The current pass enforces FR (its schedule has a dynamic reader).
     armed: bool,
     /// Opaque pass identity; retained effects cannot attest another pass/engine.
@@ -276,11 +277,16 @@ impl<R: EvaluationContext> Engine<R> {
         let mut record_edge = |reader: VertexId, anchor: VertexId| {
             if wanted.contains(&reader) {
                 let deps = vdeps.entry(reader).or_default();
-                if seen
-                    .entry(reader)
-                    .or_insert_with(|| deps.iter().copied().collect())
-                    .insert(anchor)
-                {
+                // Short dependency lists fit a linear probe; longer ones are
+                // indexed once per reader.
+                let new_anchor = if deps.len() < 8 {
+                    !deps.contains(&anchor)
+                } else {
+                    seen.entry(reader)
+                        .or_insert_with(|| deps.iter().copied().collect())
+                        .insert(anchor)
+                };
+                if new_anchor {
                     deps.push(anchor);
                 }
             }
@@ -831,7 +837,7 @@ impl<R: EvaluationContext> Engine<R> {
                 .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
                 .map(|cv| {
                     let format = cv.format_id();
-                    self.record_derived_format(vertex, format);
+                    self.record_derived_format_at(cell_ref, format);
                     self.materialize_formula_result(vertex, cv)
                 })
                 .or_else(|error| self.fit_formula_error(vertex, error))
@@ -864,7 +870,11 @@ impl<R: EvaluationContext> Engine<R> {
         Some(result)
     }
 
-    fn freshness_record_reads(&self, vertex: VertexId, reads: Vec<ReadRect>) {
+    pub(super) fn freshness_record_reads(&self, vertex: VertexId, mut reads: Vec<ReadRect>) {
+        // Every repeated read in this evaluation saw the same committed state.
+        // Check each rectangle only once before constructing the observed set.
+        reads.sort_unstable();
+        reads.dedup();
         let dirty = self.freshness_dirty_reads(&reads);
         if dirty.is_empty() {
             self.freshness
@@ -888,6 +898,23 @@ impl<R: EvaluationContext> Engine<R> {
         let ids = store.ids();
         for &(sheet, r0, c0, r1, c1) in reads {
             if sheet == SYMBOL_SHEET {
+                continue;
+            }
+            if r0 == r1 && c0 == c1 {
+                let cell = (sheet, r0, c0);
+                if let Some(v) = ids
+                    .id_of(cell)
+                    .and_then(|id| self.graph.authority_vertex_of_formula(id, cell))
+                    && (self.graph.is_dirty(v) || self.freshness.unflushed.contains(&v))
+                {
+                    out.push(v);
+                }
+                let address = self.graph.make_cell_ref_internal(sheet, r0, c0);
+                if let Some(anchor) = self.graph.spill_registry_anchor_for_cell(address)
+                    && self.graph.is_dirty(anchor)
+                {
+                    out.push(anchor);
+                }
                 continue;
             }
             for col in c0..=c1 {
