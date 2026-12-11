@@ -165,24 +165,6 @@ pub(crate) fn fold_text_boxed(s: &str) -> Box<str> {
     }
 }
 
-/// Lowercase `src` into a reusable UTF-8 byte buffer without per-call heap allocations.
-#[inline]
-pub(crate) fn fold_into_bytes(src: &str, dst: &mut Vec<u8>) {
-    dst.clear();
-    if src.is_ascii() {
-        dst.extend(src.bytes().map(|b| b.to_ascii_lowercase()));
-    } else {
-        for ch in src.chars() {
-            let mut utf8 = [0u8; 4];
-            dst.extend_from_slice(
-                crate::text_collation::narrow_char(ch)
-                    .encode_utf8(&mut utf8)
-                    .as_bytes(),
-            );
-        }
-    }
-}
-
 /// Binary search over a sorted numeric slice for approximate `MATCH`/`VLOOKUP`/`HLOOKUP`.
 ///
 /// - `mode == 1` (ascending): largest value `<= needle` (last index among ties).
@@ -217,51 +199,6 @@ pub(crate) fn binary_search_f64_slice(values: &[f64], needle: f64, mode: i32) ->
             }
         }
         if lo < values.len() && cmp_f64_lookup(values[lo], needle) == 0 {
-            Some(lo)
-        } else if lo > 0 {
-            Some(lo - 1)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Binary search over a sorted, pre-lowercased text slice for approximate lookups.
-#[inline]
-pub(crate) fn binary_search_text_slice(
-    folded: &[Box<str>],
-    needle_folded: &str,
-    mode: i32,
-) -> Option<usize> {
-    if folded.is_empty() {
-        return None;
-    }
-    if mode == 1 {
-        let mut lo = 0usize;
-        let mut hi = folded.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        if lo == 0 { None } else { Some(lo - 1) }
-    } else if mode == -1 {
-        let mut lo = 0usize;
-        let mut hi = folded.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < folded.len() && folded[lo].as_ref() == needle_folded {
             Some(lo)
         } else if lo > 0 {
             Some(lo - 1)
@@ -337,10 +274,8 @@ pub(crate) fn approximate_search_in_view(
         LiteralValue::Text(s) => {
             if try_parse_f64_fast(s).is_none() {
                 // Non-numeric text needle: only text cells are comparable.
-                let mut needle_folded = Vec::with_capacity(s.len());
-                fold_into_bytes(s, &mut needle_folded);
-                let mut prev_folded: Vec<u8> = Vec::new();
-                let mut curr_folded: Vec<u8> = Vec::new();
+                let needle_order = crate::text_collation::CompareTo::new(s);
+                let mut previous = String::new();
                 let mut has_prev = false;
                 let mut prev_num: Option<f64> = None;
                 let mut best: Option<usize> = None;
@@ -348,12 +283,11 @@ pub(crate) fn approximate_search_in_view(
                 let mut unsorted = false;
 
                 view.visit_axis_approx_text(axis, &mut |idx, text| {
-                    fold_into_bytes(text, &mut curr_folded);
                     let curr_num = try_parse_f64_fast(text);
                     if has_prev {
                         let c = match (prev_num, curr_num) {
                             (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                            _ => match prev_folded.cmp(&curr_folded) {
+                            _ => match crate::text_collation::compare(&previous, text) {
                                 std::cmp::Ordering::Less => -1,
                                 std::cmp::Ordering::Equal => 0,
                                 std::cmp::Ordering::Greater => 1,
@@ -365,11 +299,11 @@ pub(crate) fn approximate_search_in_view(
                         }
                     }
                     if mode == 1 {
-                        if curr_folded.as_slice() <= needle_folded.as_slice() {
+                        if needle_order.compare(text).is_le() {
                             best = Some(idx);
                         }
                     } else if !found_exact_desc {
-                        match curr_folded.as_slice().cmp(needle_folded.as_slice()) {
+                        match needle_order.compare(text) {
                             std::cmp::Ordering::Equal => {
                                 best = Some(idx);
                                 found_exact_desc = true;
@@ -380,7 +314,8 @@ pub(crate) fn approximate_search_in_view(
                             std::cmp::Ordering::Less => {}
                         }
                     }
-                    std::mem::swap(&mut prev_folded, &mut curr_folded);
+                    previous.clear();
+                    previous.push_str(text);
                     prev_num = curr_num;
                     has_prev = true;
                     ControlFlow::Continue(())
