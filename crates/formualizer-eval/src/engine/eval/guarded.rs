@@ -57,13 +57,21 @@ impl Plan {
         if selected_literals == [None, None] {
             return None;
         }
-        let is_or = match builtin(*condition)? {
-            "OR" => true,
-            "AND" => false,
+        // A single comparison is a conjunction of one. SmallVec's inline
+        // capacity is only a storage choice, not a limit on AND/OR arity.
+        let (is_or, args) = match store.get_node(*condition)? {
+            AstNodeData::BinaryOp { .. } => (false, std::slice::from_ref(condition)),
+            AstNodeData::Function { .. } => {
+                let is_or = match builtin(*condition)? {
+                    "OR" => true,
+                    "AND" => false,
+                    _ => return None,
+                };
+                (is_or, store.get_args(*condition)?)
+            }
             _ => return None,
         };
-        let args = store.get_args(*condition)?;
-        if args.is_empty() || args.len() > 3 {
+        if args.is_empty() {
             return None;
         }
         let mut tests = smallvec::SmallVec::new();
@@ -76,15 +84,17 @@ impl Plan {
             else {
                 return None;
             };
-            let AstNodeData::Literal(rhs) = store.get_node(*right_id)? else {
-                return None;
+            let (ref_type, literal) = match (store.get_node(*left_id)?, store.get_node(*right_id)?)
+            {
+                (AstNodeData::Reference { ref_type, .. }, AstNodeData::Literal(v))
+                | (AstNodeData::Literal(v), AstNodeData::Reference { ref_type, .. }) => {
+                    (ref_type, v)
+                }
+                _ => return None,
             };
-            if !matches!(store.retrieve_value(*rhs), LiteralValue::Text(s) if s.is_empty()) {
+            if !matches!(store.retrieve_value(*literal), LiteralValue::Text(s) if s.is_empty()) {
                 return None;
             }
-            let AstNodeData::Reference { ref_type, .. } = store.get_node(*left_id)? else {
-                return None;
-            };
             let CompactRefType::Cell {
                 sheet,
                 row,
@@ -224,6 +234,49 @@ mod tests {
     use super::*;
     use crate::test_workbook::TestWorkbook;
     use formualizer_parse::parser::parse;
+
+    #[test]
+    fn guards_accept_either_operand_order_and_variadic_logical_tests() {
+        crate::builtins::load_builtins();
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 1, 2, LiteralValue::Int(0))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 1, 3, LiteralValue::Text(String::new()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 1, 4, LiteralValue::Boolean(false))
+            .unwrap();
+        let cases = [
+            (r#"=IF(""=A1,"yes","no")"#, "yes", 1),
+            (r#"=IF(B1="","yes","no")"#, "no", 1),
+            (
+                r#"=IF(AND(A1="",""<>B1,C1="",D1<>""),"yes","no")"#,
+                "yes",
+                4,
+            ),
+            (r#"=IF(OR(B1="",D1="",C1<>"",""=A1),"yes","no")"#, "yes", 4),
+        ];
+        for (i, (source, _, _)) in cases.iter().enumerate() {
+            engine
+                .set_cell_formula("Sheet1", 2, i as u32 + 1, parse(source).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        let sheet = engine.sheet_id("Sheet1").unwrap();
+        let mut batch = GuardBatch::default();
+        for (i, (source, expected, count)) in cases.iter().enumerate() {
+            let col = i as u32 + 1;
+            let cell = engine.graph.make_cell_ref("Sheet1", 2, col);
+            let id = engine.graph.get_vertex_id_for_address(&cell).unwrap();
+            let view = engine.graph.formula_view(id).unwrap();
+            let (value, reads) = batch.evaluate(&engine, view, sheet).unwrap();
+            assert_eq!(value, LiteralValue::Text((*expected).into()), "{source}");
+            assert_eq!(reads.len(), *count, "{source}");
+            assert_eq!(engine.get_cell_value("Sheet1", 2, col), Some(value));
+        }
+    }
 
     #[test]
     fn copied_guards_keep_all_points_and_defer_active_or_erroneous_branches() {

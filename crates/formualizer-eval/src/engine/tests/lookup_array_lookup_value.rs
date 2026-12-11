@@ -257,3 +257,60 @@ fn vector_sumproduct_preserves_membership_comparisons_and_error_order() {
         Some(LiteralValue::Error(ExcelErrorKind::Ref.into()))
     );
 }
+
+#[test]
+fn vector_sumproduct_accepts_pure_scalar_criteria_across_function_families() {
+    use crate::traits::RANGE_MATERIALIZED_CELLS;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: false,
+            ..EvalConfig::default()
+        },
+    );
+    for row in 1..=64 {
+        engine
+            .set_cell_value("Sheet1", row, 1, n(row as f64))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", row, 2, n((row % 4) as f64))
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                row,
+                5,
+                t(if row % 4 == 2 { "ST*" } else { "ink" }),
+            )
+            .unwrap();
+    }
+    engine.set_cell_value("Sheet1", 1, 3, n(-2.0)).unwrap();
+    for (row, formula) in [
+        (1, "=SUMPRODUCT(A1:A64,--(B1:B64=ABS(C1)))"),
+        (2, "=SUMPRODUCT(A1:A64,--(B1:B64=DAY(2)))"),
+        (3, "=SUMPRODUCT(A1:A64,--(B1:B64=ROUND(1.7,0)))"),
+        (
+            4,
+            r#"=SUMPRODUCT(A1:A64,--ISNUMBER(MATCH(E1:E64,{"stamp";"pencil"},FALSE)))"#,
+        ),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", row, 4, parse(formula).unwrap())
+            .unwrap();
+        RANGE_MATERIALIZED_CELLS.with(|count| count.set(0));
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 4),
+            Some(n(512.0)),
+            "{formula}"
+        );
+        assert!(
+            RANGE_MATERIALIZED_CELLS.with(|count| count.get()) < 64,
+            "{formula}"
+        );
+    }
+    engine.set_cell_value("Sheet1", 1, 3, n(-1.0)).unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 4), Some(n(496.0)));
+}
