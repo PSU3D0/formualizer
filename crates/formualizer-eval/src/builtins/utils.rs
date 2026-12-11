@@ -714,7 +714,7 @@ struct LikeMatcher {
 impl LikeMatcher {
     fn new(pattern: &str, case_insensitive: bool) -> Self {
         let pattern = if case_insensitive {
-            crate::text_collation::narrow_key(pattern)
+            crate::text_collation::narrow_pattern(pattern)
         } else {
             pattern.to_owned()
         };

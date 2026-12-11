@@ -19,7 +19,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 | `text` | any | Required | — |
 
 ## Remarks
- - Counts UTF-16 code units. A supplementary character counts as two.
+ - Counts Unicode scalar values, as in Excel Compatibility Version 2. A surrogate pair counts as one character. Variation selectors count separately.
  - Empty values return `0`.
  - Non-text values are converted to their text form before counting.
  - Errors are propagated unchanged.

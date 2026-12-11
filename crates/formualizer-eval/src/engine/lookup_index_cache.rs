@@ -1290,11 +1290,15 @@ mod tests {
             "\u{212b}",
             "å",
             "Å",
-            // Combining marks, apostrophes and hyphens, which ordering treats
-            // specially and equality does not.
+            // Combining marks and punctuation with non-ASCII sort order.
             "é",
             "e\u{301}",
             "É",
+            "è",
+            "＊",
+            "*",
+            "？",
+            "?",
             "it's",
             "its",
             "IT'S",
@@ -1750,48 +1754,47 @@ mod tests {
 
         let axis = LookupAxis::ColumnInView(0);
         let system = DateSystem::Excel1900;
-        for (spelling, needle) in [("ﬁx", "fix"), ("ß", "ss"), ("e\u{301}", "é")] {
+        let check = |needle: &str, mode, values: [&str; 3], expected| {
             let needle = LiteralValue::Text(needle.into());
-            for (mode, values, expected) in [
-                (1, [spelling, spelling, "z"], Some(1)),
-                (-1, ["z", spelling, spelling], Some(1)),
-                (1, ["z", spelling, spelling], None),
-                (-1, [spelling, spelling, "z"], None),
-            ] {
-                let view = RangeView::from_owned_rows(
-                    values
-                        .into_iter()
-                        .map(|s| vec![LiteralValue::Text(s.into())])
-                        .collect(),
-                    system,
-                );
-                let build = || {
-                    let BuildOutcome::Built(index) =
-                        LookupIndex::build(&view, axis, system).unwrap()
-                    else {
-                        panic!("expected built index");
-                    };
-                    index
+            let view = RangeView::from_owned_rows(
+                values
+                    .into_iter()
+                    .map(|s| vec![LiteralValue::Text(s.into())])
+                    .collect(),
+                system,
+            );
+            let build = || {
+                let BuildOutcome::Built(index) = LookupIndex::build(&view, axis, system).unwrap()
+                else {
+                    panic!("expected built index");
                 };
-                let indexed = build();
-                let base = build();
-                let cache = LookupIndexCache::new(base.bytes);
-                let fallback = cache.insert_if_room(key(0), base).unwrap();
-                let streamed =
-                    approximate_search_in_view(&view, axis, &needle, mode, system).unwrap();
-                assert_eq!(streamed, expected, "{values:?}, mode {mode}");
-                for index in [&indexed, fallback.as_ref()] {
-                    assert_eq!(
-                        index.find_approximate(&needle, mode),
-                        expected,
-                        "{values:?}, mode {mode}"
-                    );
-                    assert_eq!(index.find_first_exact(&needle), None);
-                }
-                assert!(indexed.approx_text.get().unwrap().is_some());
-                assert!(fallback.approx_text.get().unwrap().is_none());
+                index
+            };
+            let indexed = build();
+            let base = build();
+            let cache = LookupIndexCache::new(base.bytes);
+            let fallback = cache.insert_if_room(key(0), base).unwrap();
+            let streamed = approximate_search_in_view(&view, axis, &needle, mode, system).unwrap();
+            assert_eq!(streamed, expected, "{values:?}, mode {mode}");
+            for index in [&indexed, fallback.as_ref()] {
+                assert_eq!(
+                    index.find_approximate(&needle, mode),
+                    expected,
+                    "{values:?}, mode {mode}"
+                );
+                assert_eq!(index.find_first_exact(&needle), None);
             }
+            assert!(indexed.approx_text.get().unwrap().is_some());
+            assert!(fallback.approx_text.get().unwrap().is_none());
+        };
+        for (spelling, needle) in [("ﬁx", "fix"), ("ß", "ss"), ("e\u{301}", "é")] {
+            check(needle, 1, [spelling, spelling, "z"], Some(1));
+            check(needle, -1, ["z", spelling, spelling], Some(1));
+            check(needle, 1, ["z", spelling, spelling], None);
+            check(needle, -1, [spelling, spelling, "z"], None);
         }
+        check("a1", 1, ["a?", "a~*", "a²"], Some(1));
+        check("è", 1, ["e", "é", "ê"], Some(1));
     }
 
     #[test]

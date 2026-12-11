@@ -10,8 +10,8 @@ computed by a model of the rules. Excel uses three comparisons:
   compatibility forms (superscript two = 2, fullwidth, no-break space);
 * exact, for EXACT: code point by code point.
 
-Wildcard `?` (MATCH, COUNTIF, SEARCH) matches one UTF-16 code unit, so an astral
-character such as an emoji needs `??`.
+Each wildcard question mark consumes one UTF-16 unit. Matching a whole emoji
+therefore takes two. SEARCH reports the match position in Unicode characters.
 """
 from xlsxmini import Err, Sheet
 
@@ -82,6 +82,12 @@ REGIONS = [
         ("한", "한", True, False),
         ("é", "è", False, False),
     ]),
+    ("Combining marks compare by accent group in equality and lookups", [
+        ("e\u030d", "e\u030e", True, True),
+        ("D\u032c", "D\u0316", True, True),
+        ("a\u0336", "a\u0337", True, True),
+        ("a\u030d", "a\u0316", False, False),
+    ]),
     ("Ignorable code points (ZWSP, soft hyphen, ZWJ, BOM, DEL) are dropped by = and COUNTIF only", [
         ("ab", "a​b", True, False),
         ("ab", "a­b", True, False),
@@ -108,8 +114,12 @@ REGIONS = [
     ("Leading and trailing spaces are significant (SEARCH still finds the substring)", [
         ("ab", "ab ", False, False),
     ]),
-    ("A fullwidth asterisk is data, never a wildcard", [
-        ("＊", "*", True, False),
+    ("Fullwidth wildcard symbols compare as their literal ASCII equivalents", [
+        ("＊", "*", True, True),
+        ("？", "?", True, True),
+        ("～", "~", True, True),
+        ("＊", "xyz", False, False),
+        ("？", "x", False, False),
     ]),
 ]
 
@@ -127,27 +137,62 @@ WILDCARDS = [
     ("a~*", "ab", NA, 0, VALUE),
     ("a~?", "a?", 1, 1, 1),
     ("a~?", "ab", NA, 0, VALUE),
+    ("~*", "＊", 1, 1, 1),
+    ("~?", "？", 1, 1, 1),
+    ("a＊?", "a*x", 1, 1, 1),
+    ("a＊?", "abx", NA, 0, VALUE),
+    ("*＊", "xy", NA, 0, VALUE),
+    ("*＊", "a*", 1, 1, 1),
+    ("～*", "~xy", 1, 1, 1),
     # COUNTIF left out: the sources do not settle whether its criteria (no `*` or `?`)
     # treat `~~` as an escape.
     ("a~~", "a~", 1, None, 1),
 ]
 
-# (formula, Excel result): UPPER/LOWER exceptions and SEARCH positions.
+# (formula, Excel result), including ordering and character counts verified on 16.115.3.
 SCALARS = [
+    ("Ordering compares punctuation before digits and letters, then accents", [
+        ('="e\u0301"<"e\u0300"', True),
+        ('="é"<"è"', True),
+        ('="aá"<"áa"', True),
+        ('="e\u0312"<"e\u0305"', True),
+        ('="a~*"<"abc"', True),
+        ('="a?"<"a²"', True),
+        ('="a?"<"a2"', True),
+        ('="a-a"<"aa"', True),
+        ('="a\'a"<"aa"', True),
+    ]),
+    ("LEN counts supplementary characters once and LENB counts both UTF-16 units", [
+        ('=LEN("😀")', 1),
+        ('=LEN("x😀")', 2),
+        ('=LEN("𝟏")', 1),
+        ('=LEN("𝐀")', 1),
+        ('=LEN("e\u0301")', 2),
+        ('=LEN("❤️")', 2),
+        ('=LENB("😀")', 2),
+    ]),
     ("UPPER/LOWER are simple one-to-one mappings with Excel's exceptions", [
         ('=UPPER("ſ")', "ſ"),
         ('=UPPER("µ")', "µ"),
         ('=UPPER("ⅰ")', "ⅰ"),
         ('=LOWER("İ")', "i"),
-        ('=UPPER("１")', "1"),
-        ('=LOWER("１")', "1"),
-        ('=UPPER("\U0001d7cf")', "1"),
-        ('=LOWER("\U0001d7cf")', "1"),
+        ('=UPPER("１")', "１"),
+        ('=LOWER("１")', "１"),
+        ('=UPPER("𝟏")', "𝟏"),
+        ('=LOWER("𝟏")', "𝟏"),
+        ('=UPPER("a１𝟏B")', "A１𝟏B"),
+        ('=LOWER("a１𝟏B")', "a１𝟏b"),
     ]),
     ("SEARCH uses the narrow comparison; an empty find_text in empty text is an error", [
         ('=SEARCH("É","café")', 4),
         ('=SEARCH("m2","Resi space (m²)")', 13),
         ('=SEARCH("","")', VALUE),
+        ('=SEARCH("x","😀x")', 2),
+        ('=SEARCH("x","😀x",3)', VALUE),
+        ('=SEARCH("?x","😀x")', VALUE),
+        ('=SEARCH("??x","😀x")', 1),
+        ('=SEARCH("*?x","😀x")', 1),
+        ('=SEARCHB("x","😀x")', 3),
     ]),
 ]
 

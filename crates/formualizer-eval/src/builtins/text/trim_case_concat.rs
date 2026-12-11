@@ -205,21 +205,8 @@ fn single_case_mapping(original: char, mut mapping: impl Iterator<Item = char>) 
     }
 }
 
-/// Fullwidth and mathematical digits come out of UPPER/LOWER as ASCII digits (observed in Excel for Mac).
-fn ascii_digit(ch: char) -> Option<char> {
-    let digit = match ch as u32 {
-        cp @ 0xFF10..=0xFF19 => cp - 0xFF10,
-        cp @ 0x1D7CE..=0x1D7FF => (cp - 0x1D7CE) % 10,
-        _ => return None,
-    };
-    char::from_digit(digit, 10)
-}
-
 /// Excel's UPPER leaves `ſ`, `µ` and the small roman numerals alone (their uppercase does not map back).
 fn excel_upper(ch: char) -> char {
-    if let Some(digit) = ascii_digit(ch) {
-        return digit;
-    }
     if matches!(ch, 'ſ' | '\u{B5}' | '\u{2170}'..='\u{217F}') {
         return ch;
     }
@@ -228,9 +215,6 @@ fn excel_upper(ch: char) -> char {
 
 /// Excel's LOWER maps `İ` to a plain `i`, where Unicode lowercase is two code points.
 fn excel_lower(ch: char) -> char {
-    if let Some(digit) = ascii_digit(ch) {
-        return digit;
-    }
     if ch == 'İ' {
         return 'i';
     }
@@ -780,6 +764,31 @@ mod tests {
             .unwrap();
         assert_eq!(out, LiteralValue::Text("a b".into()));
     }
+
+    #[test]
+    fn upper_and_lower_preserve_fullwidth_and_mathematical_digits() {
+        use formualizer_parse::parser::parse;
+
+        let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(UpperFn))
+            .with_function(std::sync::Arc::new(LowerFn))
+            .with_cell("Sheet1", 1, 1, LiteralValue::Text("a１𝟏B".into()));
+        let ctx = wb.interpreter();
+        for (formula, expected) in [
+            (r#"=LOWER("１𝟏")"#, "１𝟏"),
+            (r#"=UPPER("１𝟏")"#, "１𝟏"),
+            ("=UPPER(A1)", "A１𝟏B"),
+            ("=LOWER(A1)", "a１𝟏b"),
+        ] {
+            let result = ctx.evaluate_ast(&parse(formula).unwrap()).unwrap();
+            assert_eq!(
+                result.into_literal(),
+                LiteralValue::Text(expected.into()),
+                "{formula}"
+            );
+        }
+    }
+
     #[test]
     fn concat_variants() {
         let wb = TestWorkbook::new()

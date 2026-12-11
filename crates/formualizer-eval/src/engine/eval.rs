@@ -3172,13 +3172,6 @@ fn compute_criteria_mask(
         }
     }
 
-    // Keep spreadsheet tilde escapes in the shared scalar matcher.
-    if matches!(pred, crate::args::CriteriaPredicate::TextLike { pattern, .. }
-        if pattern.contains('~'))
-    {
-        return None;
-    }
-
     // Build masks per row chunk. Only wildcard criteria use the narrow key.
     // This avoids concatenating full-string columns just to compute a boolean mask.
     // `"="` / `"<>"`: truly blank cells only (empty text is not blank).
@@ -3225,9 +3218,17 @@ fn compute_criteria_mask(
     let empty_special = !wildcard && operand.is_empty();
     let ne_matches_blank = ne && !empty_special;
     let key = (!wildcard).then(|| crate::text_collation::wide_key(operand));
-    let pat = wildcard.then(|| {
-        StringArray::new_scalar(like_pattern(&crate::text_collation::narrow_key(operand)))
-    });
+    let pat = if wildcard {
+        let pattern = crate::text_collation::narrow_pattern(operand);
+        // Keep tilde escapes in the shared scalar matcher. Folding a
+        // literal compatibility symbol can introduce an escape too.
+        if pattern.contains('~') {
+            return None;
+        }
+        Some(StringArray::new_scalar(like_pattern(&pattern)))
+    } else {
+        None
+    };
     let mut bool_parts: Vec<BooleanArray> = Vec::new();
 
     let mut tag_slices = view.type_tags_slices();

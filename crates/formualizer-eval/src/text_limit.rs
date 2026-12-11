@@ -8,9 +8,8 @@
 //! allocated: without the limit one `=A1&A1` per row doubles a string until
 //! the process runs out of memory.
 //!
-//! Characters are UTF-16 code units, as `LEN` counts them and as Excel does:
-//! a character outside the Basic Multilingual Plane (most emoji) counts as
-//! two.
+//! A character outside the Basic Multilingual Plane (most emoji) uses two
+//! UTF-16 code units of cell storage even though `LEN` counts it once.
 
 use formualizer_common::ExcelError;
 
@@ -24,7 +23,7 @@ pub(crate) fn text_too_long() -> ExcelError {
     ExcelError::new_value()
 }
 
-/// The length of `text` in UTF-16 code units, as `LEN` counts it.
+/// The length of `text` in UTF-16 code units.
 #[inline]
 pub(crate) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()

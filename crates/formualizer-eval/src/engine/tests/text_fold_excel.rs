@@ -89,6 +89,59 @@ fn countif_prepared_and_indexed_criteria_agree_with_scalar_equality() {
 }
 
 #[test]
+fn folded_wildcard_symbols_match_literal_data() {
+    let cells = [(1, 1, "x"), (2, 1, "*"), (3, 1, "＊"), (4, 1, "x*")];
+    let got = eval(
+        &cells,
+        &[
+            "=MATCH(\"＊\",A1:A4,0)",
+            "=VLOOKUP(\"＊\",A1:A4,1,FALSE)",
+            "=MATCH(\"~*\",A3:A3,0)",
+            "=MATCH(\"?＊\",A1:A4,0)",
+            "=MATCH(\"＊\",{\"x\";\"*\"},0)",
+            "=COUNTIF(A1:A4,\"*＊\")",
+            "=COUNTIF(A1:A4,\"~*\")",
+            "=SEARCH(\"＊\",A4)",
+            "=SEARCH(\"？\",\"x?\")",
+            "=SEARCH(\"～*\",\"x~abc\")",
+        ],
+    );
+    assert_eq!(
+        got,
+        [
+            LiteralValue::Number(2.0),
+            text("*"),
+            LiteralValue::Number(1.0),
+            LiteralValue::Number(4.0),
+            LiteralValue::Number(2.0),
+            LiteralValue::Number(3.0),
+            LiteralValue::Number(2.0),
+            LiteralValue::Number(2.0),
+            LiteralValue::Number(2.0),
+            LiteralValue::Number(2.0),
+        ]
+    );
+}
+
+#[test]
+fn operators_criteria_and_approximate_lookups_share_excel_text_order() {
+    let cells = [(1, 1, "a?"), (2, 1, "a~*"), (3, 1, "a²"), (4, 1, "abc")];
+    let got = eval(
+        &cells,
+        &[
+            "=A1<A3",
+            "=A2<A4",
+            "=\"e\u{301}\"<\"e\u{300}\"",
+            "=COUNTIF(A1:A4,\"<a2\")",
+            "=MATCH(\"a1\",A1:A4,1)",
+            "=MATCH(\"a1\",{\"a?\";\"a~*\";\"a²\";\"abc\"},1)",
+        ],
+    );
+    assert_eq!(got[..3], vec![LiteralValue::Boolean(true); 3]);
+    assert_eq!(got[3..], vec![LiteralValue::Number(2.0); 3]);
+}
+
+#[test]
 fn operators_use_the_wide_comparison() {
     let got = eval(
         &[],

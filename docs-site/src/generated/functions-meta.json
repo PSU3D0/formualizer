@@ -21941,7 +21941,7 @@
     "shortSummary": "Returns the number of characters in a text value.",
     "signature": "=LEN(text)",
     "typeName": "LenFn",
-    "uniqueShare": 0.6187050359712231,
+    "uniqueShare": 0.6442953020134228,
     "variadic": false
   },
   "text/lenb": {
@@ -21976,7 +21976,7 @@
     "shortSummary": "Returns a numeric value for the character count in a non-DBCS locale.",
     "signature": "=LENB(text)",
     "typeName": "LenBFn",
-    "uniqueShare": 0.6582278481012658,
+    "uniqueShare": 0.6746987951807228,
     "variadic": false
   },
   "text/lower": {
@@ -22599,7 +22599,7 @@
     "shortSummary": "Returns the 1-based position of one text string inside another.",
     "signature": "=SEARCH(find_text, within_text, [start_num])",
     "typeName": "SearchFn",
-    "uniqueShare": 0.4394904458598726,
+    "uniqueShare": 0.5028248587570622,
     "variadic": false
   },
   "text/searchb": {
@@ -22662,7 +22662,7 @@
     "shortSummary": "Searches text using non-DBCS byte-compatible semantics.",
     "signature": "=SEARCHB(find_text, within_text, [start_num])",
     "typeName": "SearchBFn",
-    "uniqueShare": 0.6890243902439024,
+    "uniqueShare": 0.6792452830188679,
     "variadic": false
   },
   "text/substitute": {
