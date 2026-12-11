@@ -1196,7 +1196,8 @@ impl<'a> RangeView<'a> {
             let new_ar = if row_tail_non_empty { r_ov } else { ar };
             let new_ac = if col_tail_non_empty { c_ov } else { ac };
             let date_system = self.sheet().date_system;
-            let mut ib = IngestBuilder::new("__tmp", new_ac, 32 * 1024, date_system);
+            let mut ib =
+                IngestBuilder::new("__tmp", new_ac, new_ar.clamp(1, 32 * 1024), date_system);
             if new_ar > 0 && new_ac > 0 {
                 let mut row_buf = Vec::with_capacity(new_ac);
                 for r in 0..new_ar {
@@ -3999,7 +4000,14 @@ pub(crate) fn build_tailed_range_view(
         text.charge(&value)?;
         Ok(value)
     };
-    let mut ib = IngestBuilder::new("__tmp", active_cols, 32 * 1024, date_system);
+    // Only the core is materialized. A full-size chunk for each column
+    // of a short, wide result can cost far more than the values themselves.
+    let mut ib = IngestBuilder::new(
+        "__tmp",
+        active_cols,
+        active_rows.clamp(1, 32 * 1024),
+        date_system,
+    );
     let mut since_poll = 4096usize;
     let check_cancel = |since_poll: &mut usize| -> Result<(), ExcelError> {
         if *since_poll >= 4096 {
@@ -4170,6 +4178,32 @@ mod tests {
             RangeView::try_from_owned_rows(vec![values], DateSystem::Excel1900, Some(token))
                 .unwrap_err();
         assert_eq!(error.kind, formualizer_common::ExcelErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn short_array_cores_size_chunks_to_materialized_rows() {
+        let view = build_tailed_range_view(
+            (10, 64),
+            (2, 64),
+            DateSystem::Excel1900,
+            None,
+            DEFAULT_MATERIALIZED_ARRAY_CELLS,
+            NO_TAIL_TEXT_BUDGET,
+            |pos| {
+                Ok(LiteralValue::Number(match pos {
+                    TailPos::Core(r, _) => r as f64,
+                    TailPos::Bottom(c) => c as f64,
+                    _ => unreachable!(),
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(view.sheet().chunk_rows, 2);
+        let expanded = view.expand_to(15, 64);
+        assert_eq!(expanded.sheet().chunk_rows, 10);
+        assert_eq!(expanded.get_cell(1, 45), LiteralValue::Number(1.0));
+        assert_eq!(expanded.get_cell(9, 45), LiteralValue::Number(45.0));
+        assert_eq!(expanded.get_cell(10, 45), LiteralValue::Empty);
     }
 
     #[test]
