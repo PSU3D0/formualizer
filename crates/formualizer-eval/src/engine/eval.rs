@@ -22985,7 +22985,31 @@ where
             changed.fill(false);
             passes += 1;
             settle_passes += 1;
-            for (p, &i) in stale.iter().enumerate() {
+            // An iteration cap observes every pass, including the partial
+            // pass in which a cycle first appears. Keep its frontier exact.
+            if policy != CyclePolicy::Error {
+                for (p, &i) in stale.iter().enumerate() {
+                    edges_changed |= run_member!(i);
+                    pos[i] = p as i64;
+                }
+                continue;
+            }
+
+            // The live DAG orders inputs before readers. Follow a changed
+            // value down the chain in this sweep instead of advancing one
+            // edge per pass. Once a branch changes the graph, finish only
+            // the original frontier and reclassify before propagating again.
+            let mut pending = stale.iter().copied().peekable();
+            for (p, &member) in analysis.topo.iter().enumerate() {
+                let i = member as usize;
+                if pending.peek() == Some(&i) {
+                    pending.next();
+                } else if edges_changed
+                    || excluded[i]
+                    || !out_edges[i].iter().any(|&v| changed[v as usize])
+                {
+                    continue;
+                }
                 edges_changed |= run_member!(i);
                 pos[i] = p as i64;
             }
