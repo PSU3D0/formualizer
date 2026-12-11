@@ -243,14 +243,23 @@ pub(crate) fn sweep_controlled(
     discovery_limit: Option<u64>,
     checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Sweep, SweepError> {
-    sweep_with_extra_outputs(slices, probes, limit, discovery_limit, (0, 0), checkpoint)
+    sweep_with_extra_outputs(
+        slices,
+        probes.len(),
+        |i| &probes[i],
+        limit,
+        discovery_limit,
+        (0, 0),
+        checkpoint,
+    )
 }
 
 /// Reserve space for the shared-range adapter's synthetic column and
 /// reader links while allocating the sweep output only once.
-pub(super) fn sweep_with_extra_outputs(
+pub(super) fn sweep_with_extra_outputs<'a>(
     slices: &[Slice],
-    probes: &[Probe],
+    probe_count: usize,
+    probe: impl Fn(usize) -> &'a Probe,
     limit: Option<u64>,
     discovery_limit: Option<u64>,
     (extra_columns, extra_hits): (usize, usize),
@@ -282,7 +291,8 @@ pub(super) fn sweep_with_extra_outputs(
         }
         previous = Some(s);
     }
-    for q in probes {
+    for i in 0..probe_count {
+        let q = probe(i);
         work.input += 1;
         control.tick()?;
         if q.reader >= slices.len()
@@ -297,17 +307,14 @@ pub(super) fn sweep_with_extra_outputs(
     let column_capacity = columns
         .checked_add(extra_columns)
         .ok_or(AuthorityError::Alloc)?;
-    let phase1 = add(
-        add(bytes::<Column>(column_capacity)?, bytes::<u64>(columns)?)?,
-        bytes::<Key>(probes.len())?
-            .checked_mul(2)
-            .ok_or(AuthorityError::Alloc)?,
-    )?;
+    let column_bytes = bytes::<Column>(column_capacity)?;
+    let index_bytes = add(bytes::<u64>(columns)?, bytes::<Key>(probe_count)?)?;
+    let phase1 = add(add(column_bytes, index_bytes)?, bytes::<Key>(probe_count)?)?;
     admit(phase1, limit)?;
     let mut cols: Vec<Column> = reserve(column_capacity)?;
     let mut cc = reserve(columns)?;
-    let mut starts = reserve(probes.len())?;
-    let mut start_temp = reserve(probes.len())?;
+    let mut starts = reserve(probe_count)?;
+    let mut start_temp = reserve(probe_count)?;
     for (i, s) in slices.iter().enumerate() {
         work.input += 1;
         control.tick()?;
@@ -322,7 +329,8 @@ pub(super) fn sweep_with_extra_outputs(
             cols.last_mut().expect("column exists").end = i + 1;
         }
     }
-    for (i, q) in probes.iter().enumerate() {
+    for i in 0..probe_count {
+        let q = probe(i);
         work.input += 1;
         control.tick()?;
         starts.push(Key {
@@ -334,6 +342,7 @@ pub(super) fn sweep_with_extra_outputs(
         control.tick()?;
     }
     sort(&mut starts, &mut start_temp, &mut work, &mut control)?;
+    drop(start_temp);
     // First merge sizes exact query-column incidences. The fill merge repeats
     // the identical work, and both passes increment the counters.
     let mut pairs = 0usize;
@@ -346,7 +355,7 @@ pub(super) fn sweep_with_extra_outputs(
             control.tick()?;
             ptr += 1;
         }
-        let q = &probes[k.payload];
+        let q = probe(k.payload);
         let end = colkey(q.sheet, q.image.c1);
         let mut c = ptr;
         while c < cc.len() && cc[c] <= end {
@@ -369,8 +378,8 @@ pub(super) fn sweep_with_extra_outputs(
     // Keep its linear comparison bound for narrow or small queries; a
     // wide batch benefits from resolving the original column slices in
     // place and touching only the hit output.
-    let direct = pairs >= 4_096
-        && (extra_hits != 0 || pairs / 4 > slices.len().saturating_add(probes.len()));
+    let direct =
+        pairs >= 4_096 && (extra_hits != 0 || pairs / 4 > slices.len().saturating_add(probe_count));
     let key_count = if direct {
         0
     } else {
@@ -381,20 +390,21 @@ pub(super) fn sweep_with_extra_outputs(
             .ok_or(AuthorityError::Alloc)?
     };
     let hit_capacity = pairs.checked_add(extra_hits).ok_or(AuthorityError::Alloc)?;
+    // Filling the events needs the column index. Sorting them needs a
+    // second event buffer. Only the larger of those two is ever live.
+    let event_bytes = bytes::<Key>(key_count)?;
+    let output_bytes = add(
+        column_bytes,
+        add(bytes::<Hit>(hit_capacity)?, bytes::<usize>(hit_capacity)?)?,
+    )?;
     let phase2 = add(
-        phase1,
-        add(
-            add(bytes::<Hit>(hit_capacity)?, bytes::<usize>(hit_capacity)?)?,
-            bytes::<Key>(key_count)?
-                .checked_mul(2)
-                .ok_or(AuthorityError::Alloc)?,
-        )?,
+        output_bytes,
+        add(event_bytes, index_bytes.max(event_bytes))?,
     )?;
     admit(phase2, limit)?;
     let mut hits = reserve(hit_capacity)?;
     let mut query_ids = reserve(hit_capacity)?;
     let mut keys = reserve(key_count)?;
-    let mut temp = reserve(key_count)?;
     if !direct {
         for (column, col) in cols.iter().enumerate() {
             work.columns += 1;
@@ -422,7 +432,7 @@ pub(super) fn sweep_with_extra_outputs(
             control.tick()?;
             ptr += 1;
         }
-        let q = &probes[k.payload];
+        let q = probe(k.payload);
         let end = colkey(q.sheet, q.image.c1);
         let mut c = ptr;
         while c < cc.len() && cc[c] <= end {
@@ -458,6 +468,9 @@ pub(super) fn sweep_with_extra_outputs(
             c += 1;
         }
     }
+    drop(starts);
+    drop(cc);
+    let mut temp = reserve(key_count)?;
     for _ in 0..key_count {
         work.initialize += 1;
         temp.push(Key::default());
@@ -488,6 +501,6 @@ pub(super) fn sweep_with_extra_outputs(
         probes: query_ids,
         discoveries: pairs as u64,
         work,
-        peak_heap_bytes: phase2,
+        peak_heap_bytes: phase1.max(phase2),
     })
 }

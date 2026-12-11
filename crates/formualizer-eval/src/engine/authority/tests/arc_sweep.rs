@@ -723,7 +723,10 @@ fn shared_wide_ranges_preserve_reachability_and_charge_their_auxiliaries() {
     );
     assert_eq!(
         factored.emission.charged,
-        factored.emission.arcs.len() as u64 + factored.emission.aux_nodes
+        (0..factored.graph.node_count())
+            .map(|node| factored.graph.successors(node).len() as u64)
+            .sum::<u64>()
+            + factored.emission.aux_nodes
     );
     for root in 0..slices.len() {
         let reachable = |topo: &crate::engine::authority::arc_topology::Topology| {
@@ -752,4 +755,76 @@ fn shared_wide_ranges_preserve_reachability_and_charge_their_auxiliaries() {
         Some(factored.emission.charged),
     )
     .unwrap();
+}
+
+#[test]
+fn production_topology_releases_consumed_buffers_without_changing_csr_or_scc_order() {
+    use crate::engine::authority::arc_topology::plan_topology;
+
+    let slices: Vec<_> = (0..96)
+        .map(|row| Slice {
+            sheet: 0,
+            col: 0,
+            r0: row,
+            r1: row,
+        })
+        .collect();
+    let probes: Vec<_> = (0..96)
+        .map(|reader| Probe {
+            reader,
+            sheet: 0,
+            image: Rect::new(0, 0, reader as u32, 0),
+        })
+        .collect();
+    let ordinary = topology(&slices, &probes, None, None, None).unwrap();
+    let (result, usage) = measure(None, || {
+        plan_topology(&slices, &probes, None, None, None, |_| Ok(()))
+    });
+    let compact = result.unwrap();
+    assert_eq!(compact.heap_bytes(), usage.net as u64);
+    assert_eq!(compact.peak_heap_bytes, usage.peak as u64);
+    assert_eq!(compact.sweep.heap_bytes(), 0);
+    assert_eq!(compact.emission.arcs.capacity(), 0);
+    assert_eq!(compact.emission.selfdep, ordinary.emission.selfdep);
+    assert_eq!(compact.sweep.discoveries, ordinary.sweep.discoveries);
+    assert_eq!(compact.emission.charged, ordinary.emission.charged);
+    assert_eq!(compact.graph.node_count(), ordinary.graph.node_count());
+    for node in 0..compact.graph.node_count() {
+        assert_eq!(
+            compact.graph.successors(node),
+            ordinary.graph.successors(node)
+        );
+    }
+    assert_eq!(
+        compact.components.component_of,
+        ordinary.components.component_of
+    );
+    assert_eq!(compact.components.len(), ordinary.components.len());
+    for component in 0..compact.components.len() {
+        assert_eq!(
+            compact.components.members(component),
+            ordinary.components.members(component)
+        );
+    }
+    assert!(compact.peak_heap_bytes < ordinary.peak_heap_bytes);
+    plan_topology(
+        &slices,
+        &probes,
+        Some(compact.peak_heap_bytes),
+        None,
+        None,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        plan_topology(
+            &slices,
+            &probes,
+            Some(compact.peak_heap_bytes - 1),
+            None,
+            None,
+            |_| Ok(())
+        )
+        .is_err()
+    );
 }

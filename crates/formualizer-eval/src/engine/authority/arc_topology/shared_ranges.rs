@@ -194,26 +194,23 @@ pub(crate) fn plan_topology(
         .ok_or(AuthorityError::Alloc)?;
     let held = add(
         add(index_bytes, bytes::<(Targets, usize)>(shared)?)?,
-        add(bytes::<Probe>(reduced_len)?, bytes::<usize>(reduced_len)?)?,
+        bytes::<usize>(reduced_len)?,
     )?;
     remaining(limit, held)?;
     let mut targets = reserve(shared)?;
-    let mut reduced = reserve(reduced_len)?;
+    // Keep only the permutation. The sweep can read each projection
+    // directly from the caller instead of copying the entire probe array.
     let mut original = reserve(reduced_len)?;
-    let mut push = |index: usize| {
-        reduced.push(probes[index]);
-        original.push(index);
-    };
     for (i, p) in probes.iter().enumerate() {
         control.tick()?;
         if !eligible(slices, p) {
-            push(i);
+            original.push(i);
         }
     }
     control.charge(wide_count as u64)?;
     for group in groups().filter(|g| g.len() < MIN_READERS) {
         for &i in group {
-            push(i);
+            original.push(i);
         }
     }
     // Shared probes form one suffix. A sweep hit is then associated with
@@ -221,7 +218,7 @@ pub(crate) fn plan_topology(
     let shared_start = reduced_len - shared;
     control.charge(wide_count as u64)?;
     for group in groups().filter(|g| g.len() >= MIN_READERS) {
-        push(group[0]);
+        original.push(group[0]);
         targets.push((Targets::Empty, group.len()));
     }
 
@@ -229,7 +226,8 @@ pub(crate) fn plan_topology(
     let grouping_work = control.total();
     let mut sweep = sweep_with_extra_outputs(
         slices,
-        &reduced,
+        original.len(),
+        |i| &probes[original[i]],
         remaining(limit, held)?,
         discovery_limit,
         (1, readers),
@@ -237,7 +235,6 @@ pub(crate) fn plan_topology(
     )
     .map_err(TopologyError::Sweep)?;
     let peak = add(held, sweep.peak_heap_bytes)?;
-    drop(reduced);
     let mut control = PlanControl::new(&mut checkpoint)?;
     let mut pairwise_hits = 0u64;
     for (hit, &q) in sweep.hits.iter().zip(&sweep.probes) {
@@ -273,7 +270,7 @@ pub(crate) fn plan_topology(
             nodes = nodes.checked_add(1).ok_or(AuthorityError::Alloc)?;
         }
     }
-    // Preserve the original probe ID of each retained or redirected hit.
+    // Once redirected, hits no longer need projection witnesses.
     let mut write = 0;
     for i in 0..sweep.hits.len() {
         control.tick()?;
@@ -287,11 +284,10 @@ pub(crate) fn plan_topology(
             }
         }
         sweep.hits[write] = hit;
-        sweep.probes[write] = original[q];
         write += 1;
     }
     sweep.hits.truncate(write);
-    sweep.probes.truncate(write);
+    sweep.probes = Vec::new();
     drop(original);
     let shared_column = sweep.columns.len();
     if nodes > slices.len() {
@@ -318,7 +314,6 @@ pub(crate) fn plan_topology(
                 start: node,
                 end: node + 1,
             });
-            sweep.probes.push(q);
         }
     }
     control.flush()?;

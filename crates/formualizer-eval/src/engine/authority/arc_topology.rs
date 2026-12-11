@@ -82,7 +82,8 @@ fn remaining(limit: Option<u64>, held: u64) -> Result<Option<u64>, AuthorityErro
 
 /// All coexisting stage outputs are charged, not merely the largest helper
 /// peak. Borrowed caller input is excluded from the supplied remaining limit.
-/// Sweep hits stay live for future affine classification. No result
+/// The diagnostic path retains sweep hits and emitted arcs; production planning
+/// releases each after its last consumer. No result
 /// (including selfdep/SCCs) escapes on allocation or admission failure.
 /// `arc_limit` covers emission/structural charges; `discovery_limit` separately
 /// bounds query-column discovery before the quadratic hit arrays can be built.
@@ -145,14 +146,18 @@ fn topology_impl<const RECORD_WITNESSES: bool>(
 fn finish<const RECORD_WITNESSES: bool>(
     nodes: usize,
     shared: usize,
-    sweep: Sweep,
+    mut sweep: Sweep,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     mut checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Topology, TopologyError> {
     let mut peak = sweep.peak_heap_bytes;
+    if !RECORD_WITNESSES {
+        // Arc emission only needs columns and hits.
+        sweep.probes = Vec::new();
+    }
     let mut held = sweep.heap_bytes();
-    let emission = emit_with_shared_nodes::<RECORD_WITNESSES>(
+    let mut emission = emit_with_shared_nodes::<RECORD_WITNESSES>(
         nodes,
         shared,
         &sweep.columns,
@@ -163,7 +168,13 @@ fn finish<const RECORD_WITNESSES: bool>(
     )
     .map_err(TopologyError::Emit)?;
     peak = peak.max(add(held, emission.peak_heap_bytes)?);
-    held = add(held, emission.heap_bytes())?;
+    if !RECORD_WITNESSES {
+        // Classification uses the retained input projections, not sweep hits.
+        // Keep only the sweep counters once emission has consumed its buffers.
+        sweep.columns = Vec::new();
+        sweep.hits = Vec::new();
+    }
+    held = add(sweep.heap_bytes(), emission.heap_bytes())?;
     let graph = PlanGraph::build_controlled(
         emission.nodes,
         &emission.arcs,
@@ -172,7 +183,15 @@ fn finish<const RECORD_WITNESSES: bool>(
     )
     .map_err(TopologyError::Graph)?;
     peak = peak.max(add(held, graph.peak_heap_bytes)?);
-    held = add(held, graph.heap_bytes())?;
+    if !RECORD_WITNESSES {
+        // CSR preserves every arc and its order. Tarjan and scheduling need
+        // only that graph, so the original endpoint tuples can go now.
+        emission.arcs = Vec::new();
+    }
+    held = add(
+        add(sweep.heap_bytes(), emission.heap_bytes())?,
+        graph.heap_bytes(),
+    )?;
     let components = graph
         .components_controlled(remaining(scratch_limit, held)?, &mut checkpoint)
         .map_err(TopologyError::Graph)?;
