@@ -15,17 +15,20 @@
 //!
 //! When the spelling-based check refuses a cell formula, admission drops the
 //! refusal if the whole formula is proven to hold no reference into a linked
-//! workbook (`LocalNames::proven_local`). The proof only reads the global
-//! function registry and never changes it (`LocalNames::new` initializes the
-//! stock builtins only when nothing is registered yet, so a host registration
-//! is never overwritten). Trust boundary: the proof trusts the registry as it
-//! stands at admission (unprefixed stock builtins held directly as
-//! registrations, not aliases, with `trusted_builtin` set, excluding
-//! `INDIRECT`), matching today's assumption that admitted formulas execute
-//! stock builtin behaviour. If a host later displaces a builtin after the load
-//! (via `register_function` under its name or a workbook custom function with
-//! `allow_override_builtin`), waived cells are already live rather than
-//! `#REF!` and are not revalidated.
+//! workbook (`LocalNames::proven_local`). `proven_local` only reads the global
+//! function registry. `LocalNames::new` loads the stock builtins only when the
+//! registry holds no registration; when the registry holds registrations
+//! without the stock builtins (a host registered functions before any engine
+//! was built), calls do not resolve, so the proof fails and the formula keeps
+//! today's refusal. A registration made concurrently with that first load can
+//! still be replaced, as engine construction replaces it. Trust boundary: the
+//! proof trusts the registry as it stands at admission (unprefixed stock
+//! builtins held directly as registrations, not aliases, with `trusted_builtin`
+//! set, excluding `INDIRECT`), matching today's assumption that admitted
+//! formulas execute stock builtin behaviour. If a host later displaces a
+//! builtin after the load (via `register_function` under its name or a workbook
+//! custom function with `allow_override_builtin`), waived cells are already
+//! live rather than `#REF!` and are not revalidated.
 use crate::IoError;
 #[cfg(feature = "xlsx-recalc")]
 use crate::cache_recalculate::XlsxRecalculateOptions;
@@ -742,8 +745,15 @@ struct LocalNames {
 }
 impl LocalNames {
     fn new(names: &[(String, String, Option<usize>)], parsed: &[Option<ASTNode>]) -> Self {
+        // Load stock builtins only when the registry holds no registration.
+        // When it holds registrations without the stock builtins (a host
+        // registered functions before any engine was built), calls do not
+        // resolve, so the proof fails and formulas keep today's refusal. A
+        // registration made concurrently with this first load can still be
+        // replaced, as engine construction replaces it; inserting only missing
+        // builtins under the registry write lock in `formualizer-eval` is a
+        // separate follow-up.
         if formualizer_eval::function_registry::snapshot_registered().is_empty() {
-            // With nothing registered, loading stock builtins cannot replace a host registration.
             formualizer_eval::builtins::load_builtins();
         }
         let mut leaves = HashMap::new();
@@ -775,7 +785,13 @@ impl LocalNames {
     /// `normalize_name_key`) and call dispatch
     /// (`formualizer_eval::interpreter::Interpreter`, which resolves registry
     /// builtins before local callables and defined LAMBDAs). This method only
-    /// reads the global function registry and never changes it.
+    /// reads the global function registry; `LocalNames::new` loads the stock
+    /// builtins only when the registry holds no registration. When the
+    /// registry holds registrations without the stock builtins (a host
+    /// registered functions before any engine was built), calls do not
+    /// resolve, so the proof fails and the formula keeps today's refusal. A
+    /// registration made concurrently with that first load can still be
+    /// replaced, as engine construction replaces it.
     ///
     /// # Trust boundary
     ///
