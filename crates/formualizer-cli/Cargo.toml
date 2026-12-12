@@ -23,6 +23,8 @@ pkg-fmt = "zip"
 
 [features]
 default = ["signals", "system-clock"]
+# Use mimalloc as the global allocator (ignored on musl, which uses jemalloc).
+mimalloc = ["dep:mimalloc"]
 system-clock = ["formualizer-workbook/system-clock"]
 # Bindings disable defaults and supply their own cancellation token.
 signals = ["dep:ctrlc"]
@@ -37,16 +39,22 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 ctrlc = { version = "3.5.2", optional = true }
 
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.48", optional = true }
+
 # musl's allocator makes the parallel evaluator orders of magnitude slower
 # (a 9k SUMPRODUCT workbook: >90 s vs ~7.6 s with jemalloc, matching glibc).
-# Static musl binaries therefore use jemalloc; other targets keep the system
-# allocator.
+# Static musl binaries therefore always use jemalloc.
 [target.'cfg(target_env = "musl")'.dependencies]
 tikv-jemallocator = "0.6"
 
 [[bin]]
 name = "formualizer"
 path = "src/main.rs"
+required-features = ["signals"]
+
+[[test]]
+name = "recalc_golden"
 required-features = ["signals"]
 
 [dev-dependencies]
