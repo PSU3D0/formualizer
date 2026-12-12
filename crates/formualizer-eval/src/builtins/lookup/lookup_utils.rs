@@ -321,21 +321,45 @@ pub(crate) fn approximate_search_in_view(
             #[cfg(test)]
             crate::engine::lookup_index_cache::note_streamed_approx_text_search();
             // A text needle compares with text cells only, by Excel's sort key;
-            // text is never parsed as a number.
+            // text is never parsed as a number. Plain ASCII and ASCII-with-ties
+            // cells are compared directly via `compare_ascii_opt` without writing
+            // sort keys; non-ASCII cells fall back to lazily reused key buffers.
             let mut scratch = crate::text_collation::KeyScratch::default();
-            let mut needle_key = Vec::with_capacity(s.len());
-            crate::text_collation::write_sort_key(s, &mut needle_key, &mut scratch);
+            let mut needle_key: Option<Vec<u8>> = None;
+            let mut prev_text = String::new();
             let mut prev_key: Vec<u8> = Vec::new();
             let mut curr_key: Vec<u8> = Vec::new();
             let mut has_prev = false;
+            let mut prev_key_valid = false;
             let mut best: Option<usize> = None;
             let mut found_exact_desc = false;
             let mut unsorted = false;
 
             view.visit_axis_approx_text(axis, &mut |idx, text| {
-                crate::text_collation::write_sort_key(text, &mut curr_key, &mut scratch);
+                let mut curr_key_valid = false;
                 if has_prev {
-                    let ord = prev_key.cmp(&curr_key);
+                    let ord = match crate::text_collation::compare_ascii_opt(
+                        prev_text.as_bytes(),
+                        text.as_bytes(),
+                    ) {
+                        Some(ord) => ord,
+                        None => {
+                            if !prev_key_valid {
+                                crate::text_collation::write_sort_key(
+                                    &prev_text,
+                                    &mut prev_key,
+                                    &mut scratch,
+                                );
+                            }
+                            crate::text_collation::write_sort_key(
+                                text,
+                                &mut curr_key,
+                                &mut scratch,
+                            );
+                            curr_key_valid = true;
+                            prev_key.as_slice().cmp(curr_key.as_slice())
+                        }
+                    };
                     if (mode == 1 && ord == std::cmp::Ordering::Greater)
                         || (mode == -1 && ord == std::cmp::Ordering::Less)
                     {
@@ -344,11 +368,55 @@ pub(crate) fn approximate_search_in_view(
                     }
                 }
                 if mode == 1 {
-                    if curr_key.as_slice() <= needle_key.as_slice() {
+                    let ord = match crate::text_collation::compare_ascii_opt(
+                        text.as_bytes(),
+                        s.as_bytes(),
+                    ) {
+                        Some(ord) => ord,
+                        None => {
+                            if !curr_key_valid {
+                                crate::text_collation::write_sort_key(
+                                    text,
+                                    &mut curr_key,
+                                    &mut scratch,
+                                );
+                                curr_key_valid = true;
+                            }
+                            let nk = needle_key.get_or_insert_with(|| {
+                                let mut buf = Vec::with_capacity(s.len());
+                                crate::text_collation::write_sort_key(s, &mut buf, &mut scratch);
+                                buf
+                            });
+                            curr_key.as_slice().cmp(nk.as_slice())
+                        }
+                    };
+                    if ord != std::cmp::Ordering::Greater {
                         best = Some(idx);
                     }
                 } else if !found_exact_desc {
-                    match curr_key.as_slice().cmp(needle_key.as_slice()) {
+                    let ord = match crate::text_collation::compare_ascii_opt(
+                        text.as_bytes(),
+                        s.as_bytes(),
+                    ) {
+                        Some(ord) => ord,
+                        None => {
+                            if !curr_key_valid {
+                                crate::text_collation::write_sort_key(
+                                    text,
+                                    &mut curr_key,
+                                    &mut scratch,
+                                );
+                                curr_key_valid = true;
+                            }
+                            let nk = needle_key.get_or_insert_with(|| {
+                                let mut buf = Vec::with_capacity(s.len());
+                                crate::text_collation::write_sort_key(s, &mut buf, &mut scratch);
+                                buf
+                            });
+                            curr_key.as_slice().cmp(nk.as_slice())
+                        }
+                    };
+                    match ord {
                         std::cmp::Ordering::Equal => {
                             best = Some(idx);
                             found_exact_desc = true;
@@ -359,7 +427,14 @@ pub(crate) fn approximate_search_in_view(
                         std::cmp::Ordering::Less => {}
                     }
                 }
-                std::mem::swap(&mut prev_key, &mut curr_key);
+                prev_text.clear();
+                prev_text.push_str(text);
+                if curr_key_valid {
+                    std::mem::swap(&mut prev_key, &mut curr_key);
+                    prev_key_valid = true;
+                } else {
+                    prev_key_valid = false;
+                }
                 has_prev = true;
                 ControlFlow::Continue(())
             })?;

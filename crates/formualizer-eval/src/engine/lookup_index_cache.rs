@@ -994,22 +994,35 @@ impl LookupIndex {
                     #[cfg(test)]
                     note_approx_text_path(|c| c.indexed_fallbacks += 1);
                     // Tight-budget fallback: single-pass over cell_values using
-                    // reused key buffers, matching `approximate_search_in_view`.
+                    // streaming ASCII comparisons and lazily reused key buffers.
                     let mut scratch = KeyScratch::default();
-                    let mut needle_key = Vec::with_capacity(s.len());
-                    write_sort_key(s, &mut needle_key, &mut scratch);
+                    let mut needle_key: Option<Vec<u8>> = None;
+                    let mut prev_text: Option<&str> = None;
                     let mut prev_key: Vec<u8> = Vec::new();
                     let mut curr_key: Vec<u8> = Vec::new();
-                    let mut has_prev = false;
+                    let mut prev_key_valid = false;
                     let mut best: Option<usize> = None;
                     let mut found_exact_desc = false;
                     for (idx, cell) in self.cell_values.iter().enumerate() {
                         let LiteralValue::Text(cell_str) = cell else {
                             continue;
                         };
-                        write_sort_key(cell_str, &mut curr_key, &mut scratch);
-                        if has_prev {
-                            let ord = prev_key.cmp(&curr_key);
+                        let mut curr_key_valid = false;
+                        if let Some(prev) = prev_text {
+                            let ord = match crate::text_collation::compare_ascii_opt(
+                                prev.as_bytes(),
+                                cell_str.as_bytes(),
+                            ) {
+                                Some(ord) => ord,
+                                None => {
+                                    if !prev_key_valid {
+                                        write_sort_key(prev, &mut prev_key, &mut scratch);
+                                    }
+                                    write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                    curr_key_valid = true;
+                                    prev_key.as_slice().cmp(curr_key.as_slice())
+                                }
+                            };
                             if (mode == 1 && ord == std::cmp::Ordering::Greater)
                                 || (mode == -1 && ord == std::cmp::Ordering::Less)
                             {
@@ -1017,11 +1030,47 @@ impl LookupIndex {
                             }
                         }
                         if mode == 1 {
-                            if curr_key.as_slice() <= needle_key.as_slice() {
+                            let ord = match crate::text_collation::compare_ascii_opt(
+                                cell_str.as_bytes(),
+                                s.as_bytes(),
+                            ) {
+                                Some(ord) => ord,
+                                None => {
+                                    if !curr_key_valid {
+                                        write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                        curr_key_valid = true;
+                                    }
+                                    let nk = needle_key.get_or_insert_with(|| {
+                                        let mut buf = Vec::with_capacity(s.len());
+                                        write_sort_key(s, &mut buf, &mut scratch);
+                                        buf
+                                    });
+                                    curr_key.as_slice().cmp(nk.as_slice())
+                                }
+                            };
+                            if ord != std::cmp::Ordering::Greater {
                                 best = Some(idx);
                             }
                         } else if !found_exact_desc {
-                            match curr_key.as_slice().cmp(needle_key.as_slice()) {
+                            let ord = match crate::text_collation::compare_ascii_opt(
+                                cell_str.as_bytes(),
+                                s.as_bytes(),
+                            ) {
+                                Some(ord) => ord,
+                                None => {
+                                    if !curr_key_valid {
+                                        write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                        curr_key_valid = true;
+                                    }
+                                    let nk = needle_key.get_or_insert_with(|| {
+                                        let mut buf = Vec::with_capacity(s.len());
+                                        write_sort_key(s, &mut buf, &mut scratch);
+                                        buf
+                                    });
+                                    curr_key.as_slice().cmp(nk.as_slice())
+                                }
+                            };
+                            match ord {
                                 std::cmp::Ordering::Equal => {
                                     best = Some(idx);
                                     found_exact_desc = true;
@@ -1032,8 +1081,13 @@ impl LookupIndex {
                                 std::cmp::Ordering::Less => {}
                             }
                         }
-                        std::mem::swap(&mut prev_key, &mut curr_key);
-                        has_prev = true;
+                        prev_text = Some(cell_str.as_str());
+                        if curr_key_valid {
+                            std::mem::swap(&mut prev_key, &mut curr_key);
+                            prev_key_valid = true;
+                        } else {
+                            prev_key_valid = false;
+                        }
                     }
                     best
                 }
@@ -2474,13 +2528,14 @@ mod tests {
         use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
         use crate::engine::authority::tests::alloc::measure;
 
-        let make_fixture = |n: usize, accented: bool| {
+        let make_fixture = |n: usize, kind: &str| {
             let rows: Vec<Vec<LiteralValue>> = (0..n)
                 .map(|i| {
-                    let s = if accented {
-                        format!("é-k{i:04}")
-                    } else {
-                        format!("k{i:04}")
+                    let s = match kind {
+                        "ascii" => format!("k{i:04}"),
+                        "codes" => format!("AB-{i:07}"),
+                        "accented_hyphen" => format!("é-k{i:04}"),
+                        _ => unreachable!(),
                     };
                     vec![LiteralValue::Text(s)]
                 })
@@ -2497,12 +2552,13 @@ mod tests {
             (view, fb_idx)
         };
 
-        for (label, accented, needle_str) in [
-            ("ascii", false, "k0050"),
-            ("accented_hyphen", true, "é-k0050"),
+        for (label, needle_str) in [
+            ("ascii", "k0050"),
+            ("codes", "AB-0000050"),
+            ("accented_hyphen", "é-k0050"),
         ] {
-            let (view64, fb64) = make_fixture(64, accented);
-            let (view4096, fb4096) = make_fixture(4096, accented);
+            let (view64, fb64) = make_fixture(64, label);
+            let (view4096, fb4096) = make_fixture(4096, label);
             let needle = LiteralValue::Text(needle_str.into());
 
             let (r64, u64_stream) = measure(None, || {
@@ -2542,6 +2598,12 @@ mod tests {
                 "{label}: over-budget fallback over 4096 cells must allocate no more often than over 64 (4096={}, 64={})",
                 u4096_fb.allocs, u64_fb.allocs
             );
+            if label != "accented_hyphen" {
+                assert_eq!(
+                    u4096_fb.allocs, 0,
+                    "{label}: ASCII/codes over-budget fallback must not allocate"
+                );
+            }
         }
     }
 }

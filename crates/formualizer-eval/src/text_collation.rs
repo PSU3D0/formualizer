@@ -268,19 +268,161 @@ impl TextSortKey {
     }
 }
 
+#[inline]
+fn ascii_tie_weight(byte: u8) -> u8 {
+    if byte == 0x7F { b' ' } else { byte }
+}
+
+/// Fast-path comparison for ASCII bytes, including ASCII tie-breaks (`-`, `'`,
+/// and control characters) without allocating or writing keys.
+///
+/// Also returns `Some(Ordering::Equal)` in a single pass for byte-identical
+/// non-ASCII strings. Returns `None` if a non-ASCII byte (`>= 0x80`) is
+/// encountered before the comparison can be decided, so the caller can fall
+/// back to full sort-key collation on the whole strings.
+#[inline]
+pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
+    // Skip identical prefix (8 bytes at a time, then byte-by-byte), tracking
+    // whether any skipped byte was non-ASCII.
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    let mut non_ascii = 0u64;
+    while prefix + 8 <= min_len {
+        let wa = u64::from_ne_bytes(a[prefix..prefix + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[prefix..prefix + 8].try_into().unwrap());
+        if wa != wb {
+            break;
+        }
+        non_ascii |= wa & 0x8080_8080_8080_8080;
+        prefix += 8;
+    }
+    while prefix < min_len {
+        let ba = a[prefix];
+        if ba != b[prefix] {
+            break;
+        }
+        non_ascii |= u64::from(ba & 0x80);
+        prefix += 1;
+    }
+
+    if prefix == a.len() && prefix == b.len() {
+        return Some(Ordering::Equal);
+    }
+    if non_ascii != 0 {
+        return None;
+    }
+
+    // Pass 1: compare primary weights from `prefix`, skipping ASCII tie-breaks
+    // (WEIGHTS[byte] == 0 && byte < 0x80). Any byte >= 0x80 bails out.
+    let mut i = prefix;
+    let mut j = prefix;
+    let mut saw_tie = false;
+    loop {
+        let wa = loop {
+            if i == a.len() {
+                break 0u8;
+            }
+            let byte = a[i];
+            let w = WEIGHTS[byte as usize];
+            if w != 0 {
+                i += 1;
+                break w;
+            }
+            if byte >= 0x80 {
+                return None;
+            }
+            saw_tie = true;
+            i += 1;
+        };
+        let wb = loop {
+            if j == b.len() {
+                break 0u8;
+            }
+            let byte = b[j];
+            let w = WEIGHTS[byte as usize];
+            if w != 0 {
+                j += 1;
+                break w;
+            }
+            if byte >= 0x80 {
+                return None;
+            }
+            saw_tie = true;
+            j += 1;
+        };
+        if wa != wb {
+            // 0 represents end-of-string, which sorts strictly before every
+            // primary weight (1..=127), matching `None < Some(w)`.
+            return Some(wa.cmp(&wb));
+        }
+        if wa == 0 {
+            break;
+        }
+    }
+
+    if !saw_tie {
+        return Some(Ordering::Equal);
+    }
+
+    // Pass 2: primary weights are equal and at least one suffix contained an
+    // ASCII tie-break (and Pass 1 verified every byte in both strings is ASCII).
+    // If both lengths are <= MAX_POSITION, ties in the identical ASCII prefix
+    // are identical and cannot saturate, so we can start Pass 2 at `prefix`.
+    // Otherwise start from 0 so saturation at MAX_POSITION matches `write_sort_key`.
+    let start = if a.len() <= MAX_POSITION && b.len() <= MAX_POSITION {
+        prefix
+    } else {
+        0
+    };
+    let mut ia = start;
+    let mut ib = start;
+    let mut base_a = 0usize;
+    let mut base_b = 0usize;
+    loop {
+        let tie_a = loop {
+            if ia == a.len() {
+                break None;
+            }
+            let byte = a[ia];
+            ia += 1;
+            if WEIGHTS[byte as usize] != 0 {
+                base_a += 1;
+            } else {
+                break Some((base_a.min(MAX_POSITION), ascii_tie_weight(byte)));
+            }
+        };
+        let tie_b = loop {
+            if ib == b.len() {
+                break None;
+            }
+            let byte = b[ib];
+            ib += 1;
+            if WEIGHTS[byte as usize] != 0 {
+                base_b += 1;
+            } else {
+                break Some((base_b.min(MAX_POSITION), ascii_tie_weight(byte)));
+            }
+        };
+        match (tie_a, tie_b) {
+            (None, None) => return Some(Ordering::Equal),
+            (Some(_), None) => return Some(Ordering::Greater),
+            (None, Some(_)) => return Some(Ordering::Less),
+            (Some((pa, wa)), Some((pb, wb))) => {
+                // Earlier tie-break (smaller `base_len`) has a larger negated
+                // position, so it sorts greater.
+                match pb.cmp(&pa).then_with(|| wa.cmp(&wb)) {
+                    Ordering::Equal => {}
+                    ord => return Some(ord),
+                }
+            }
+        }
+    }
+}
+
 /// `a` against `b` in Excel's order, as their keys compare.
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
-    let mut a_weights = a.bytes().map(|byte| WEIGHTS[byte as usize]);
-    let mut b_weights = b.bytes().map(|byte| WEIGHTS[byte as usize]);
-    loop {
-        match (a_weights.next(), b_weights.next()) {
-            (None, None) => return Ordering::Equal,
-            // A tie-break or a character that is not ASCII: only the keys tell.
-            (Some(0), _) | (_, Some(0)) => break,
-            // The first parts of the keys differ here, whatever follows.
-            (x, y) if x != y => return x.cmp(&y),
-            _ => {}
-        }
+    if let Some(ord) = compare_ascii_opt(a.as_bytes(), b.as_bytes()) {
+        return ord;
     }
     TextSortKey::new(a).cmp(&TextSortKey::new(b))
 }
@@ -303,15 +445,8 @@ impl<'b> CompareTo<'b> {
 
     /// The same ordering as `compare(text, operand)`.
     pub(crate) fn compare(&self, text: &str) -> Ordering {
-        let mut a_weights = text.bytes().map(|byte| WEIGHTS[byte as usize]);
-        let mut b_weights = self.operand.bytes().map(|byte| WEIGHTS[byte as usize]);
-        loop {
-            match (a_weights.next(), b_weights.next()) {
-                (None, None) => return Ordering::Equal,
-                (Some(0), _) | (_, Some(0)) => break,
-                (x, y) if x != y => return x.cmp(&y),
-                _ => {}
-            }
+        if let Some(ord) = compare_ascii_opt(text.as_bytes(), self.operand.as_bytes()) {
+            return ord;
         }
         TextSortKey::new(text).cmp(&self.key)
     }
@@ -319,6 +454,9 @@ impl<'b> CompareTo<'b> {
 
 /// Whether [`compare`] finds `a` and `b` equal.
 pub(crate) fn equal(a: &str, b: &str) -> bool {
+    if a.as_bytes() == b.as_bytes() {
+        return true;
+    }
     if a.is_ascii() && b.is_ascii() {
         // Each ASCII byte adds one byte to the first part of the key or one
         // tie-break, whatever its position. So equal keys mean equal lengths.
@@ -330,6 +468,9 @@ pub(crate) fn equal(a: &str, b: &str) -> bool {
         if a.len() <= MAX_POSITION {
             return a.eq_ignore_ascii_case(b);
         }
+        return compare_ascii_opt(a.as_bytes(), b.as_bytes())
+            .expect("both inputs are ASCII")
+            .is_eq();
     }
     compare(a, b).is_eq()
 }
@@ -566,16 +707,12 @@ mod tests {
             assert_eq!((a.len(), b.len()), (len, len));
             // Not `assert_eq!` on the texts: it would print them.
             assert!(!a.eq_ignore_ascii_case(&b));
-            assert_eq!(compare(&a, &b), ordering, "{start}");
-            let (equal, used) = measure(None, || equal(&a, &b));
-            assert_eq!(equal, ordering.is_eq(), "{start}");
-            if len <= LIMIT {
-                assert_eq!(used.allocs, 0, "{start}");
-            } else {
-                // Two keys, with room for one to grow.
-                assert!(used.allocs > 0, "{start}");
-                assert!(used.peak < 6 * len as i64, "{start}: {used:?}");
-            }
+            let (got_cmp, cmp_used) = measure(None, || compare(&a, &b));
+            assert_eq!(got_cmp, ordering, "{start}");
+            assert_eq!(cmp_used.allocs, 0, "compare {start}");
+            let (got_eq, used) = measure(None, || equal(&a, &b));
+            assert_eq!(got_eq, ordering.is_eq(), "{start}");
+            assert_eq!(used.allocs, 0, "equal {start}");
         }
     }
 
@@ -924,6 +1061,50 @@ mod tests {
         #[test]
         fn any_text_is_decomposed_and_ordered_as_nfd_does(text in any_text(12)) {
             check_nfd(&text, &mut Marks::new());
+        }
+
+        #[test]
+        fn ascii_with_ties_and_long_prefixes_match_keys(
+            prefix in proptest::collection::vec(0..=0x7F_u8, 0..=24)
+                .prop_map(|bytes| bytes.into_iter().map(char::from).collect::<String>()),
+            a_tail in ascii_text(12),
+            b_tail in ascii_text(12),
+        ) {
+            let a = format!("{prefix}{a_tail}");
+            let b = format!("{prefix}{b_tail}");
+            let fast = compare_ascii_opt(a.as_bytes(), b.as_bytes());
+            let keys = TextSortKey::new(&a).cmp(&TextSortKey::new(&b));
+            prop_assert_eq!(fast, Some(keys), "{:?} {:?}", a, b);
+            prop_assert_eq!(order(&a, &b), keys);
+        }
+    }
+
+    #[test]
+    fn compare_does_not_allocate_for_ascii_with_ties() {
+        for (a, b) in [
+            ("Item 0000001 Bx", "Item 0000002 Bx"),
+            ("AB-0000001", "AB-0000002"),
+            ("AB-0000001", "ab-0000001"),
+            ("a-bc", "ab-c"),
+            ("its", "it's"),
+            ("a--b", "a-b"),
+            ("a\x7fb", "a'b"),
+            ("a\0b", "a\x01b"),
+            ("0123456789-abcdef", "0123456789-abcde-f"),
+            ("n0000001 Émilie Lefèvre", "n0000001 Émilie Lefèvre"),
+            ("n0000001 Émilie Lefèvre", "n0000002 Émilie Lefèvre"),
+        ] {
+            let want = TextSortKey::new(a).cmp(&TextSortKey::new(b));
+            let (got, used) = measure(None, || compare(a, b));
+            assert_eq!(got, want, "{a:?} {b:?}");
+            assert_eq!(used.allocs, 0, "compare({a:?}, {b:?}) allocated");
+            let cmp_to = CompareTo::new(b);
+            let (got2, used2) = measure(None, || cmp_to.compare(a));
+            assert_eq!(got2, want, "CompareTo {a:?} {b:?}");
+            assert_eq!(
+                used2.allocs, 0,
+                "CompareTo::compare({a:?}, {b:?}) allocated"
+            );
         }
     }
 
