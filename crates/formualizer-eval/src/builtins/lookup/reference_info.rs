@@ -16,6 +16,24 @@ use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 use formualizer_parse::parser::ReferenceType;
 
+fn value_dimensions(arg: &ArgumentHandle<'_, '_>) -> Result<(usize, usize), ExcelError> {
+    // Keep the existing array materialization limits. A deletion leaves a
+    // literal #REF!, but a one-cell array containing #REF! still has a size.
+    match arg.value()?.into_literal() {
+        LiteralValue::Array(rows) => Ok((rows.len(), rows.first().map_or(0, Vec::len))),
+        LiteralValue::Error(e)
+            if e.kind == ExcelErrorKind::Ref
+                && matches!(
+                    arg.ast().node_type,
+                    formualizer_parse::parser::ASTNodeType::Literal(LiteralValue::Error(_))
+                ) =>
+        {
+            Err(e)
+        }
+        _ => Ok((1, 1)),
+    }
+}
+
 #[derive(Debug)]
 pub struct RowFn;
 
@@ -289,12 +307,7 @@ impl Function for RowsFn {
             };
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(rows)))
         } else {
-            // Handle array literal
-            let v = args[0].value()?.into_literal();
-            let rows = match v {
-                LiteralValue::Array(arr) => arr.len() as i64,
-                _ => 1,
-            };
+            let rows = value_dimensions(&args[0])?.0 as i64;
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(rows)))
         }
     }
@@ -573,12 +586,7 @@ impl Function for ColumnsFn {
             };
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(cols)))
         } else {
-            // Handle array literal
-            let v = args[0].value()?.into_literal();
-            let cols = match v {
-                LiteralValue::Array(arr) => arr.first().map(|r| r.len()).unwrap_or(0) as i64,
-                _ => 1,
-            };
+            let cols = value_dimensions(&args[0])?.1 as i64;
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(cols)))
         }
     }
