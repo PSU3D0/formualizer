@@ -897,6 +897,7 @@ fn ordinary_linked_refused_names_reject_refused_reads_and_preserve_shadowed_loca
                     "<row r=\"2\"><c r=\"A2\"><f>LocalVal</f></c></row>",
                     "<row r=\"3\"><c r=\"A3\"><f>IFERROR(BadExt,99)</f></c></row>",
                     "<row r=\"4\"><c r=\"A4\"><f>IFERROR(DerivedExt,99)</f></c></row>",
+                    "<row r=\"5\"><c r=\"A5\"><f>IFERROR(Twin,99)</f></c></row>",
                 ),
             ),
             (
@@ -928,4 +929,6 @@ fn ordinary_linked_refused_names_reject_refused_reads_and_preserve_shadowed_loca
     assert!(is_ref_error(wb.get_value("Sheet1", 3, 1)));
     assert!(is_ref_error(wb.get_value("Sheet1", 4, 1)));
     assert!(is_ref_error(wb.get_value("Other", 3, 1)));
+    // The linked local Twin on Other must not mask the workbook name on Sheet1.
+    assert_eq!(wb.get_value("Sheet1", 5, 1), Some(Number(10.0)));
 }
