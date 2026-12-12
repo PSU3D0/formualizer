@@ -1,6 +1,7 @@
 //! What-if evaluation uses a request-local read overlay. Formula values computed
 //! for a trial never enter the live graph, Arrow store, or derived-format cache.
 use super::*;
+use crate::arrow_store::ArrowSheet;
 use crate::engine::live_edges::TrialContext;
 use crate::traits::{CalcValue, EvaluationContext};
 use std::sync::Mutex;
@@ -10,8 +11,20 @@ pub(in crate::engine) struct DataTableTrial<'a> {
     parent: Option<&'a Self>,
     inputs: smallvec::SmallVec<[(CellRef, LiteralValue); 2]>,
     values: Mutex<FxHashMap<CellRef, Option<LiteralValue>>>,
+    snapshots: Mutex<FxHashMap<SheetId, TrialSnapshot>>,
     depth: usize,
     active_reads: AtomicUsize,
+}
+
+/// A range can expand outside its initial bounds, so it needs a complete
+/// sheet. Reuse the backing once all views of it have been dropped. Keep
+/// room for alternating model and input sheets without retaining a copy
+/// of every sheet a trial might visit.
+const MAX_TRIAL_SNAPSHOTS: usize = 2;
+
+struct TrialSnapshot {
+    sheet: Arc<ArrowSheet>,
+    changed: FxHashSet<usize>,
 }
 
 impl<R: EvaluationContext> Engine<R> {
@@ -127,6 +140,7 @@ impl<R: EvaluationContext> Engine<R> {
             parent,
             inputs,
             values: Mutex::default(),
+            snapshots: Mutex::default(),
             depth,
             active_reads: AtomicUsize::default(),
         };
@@ -287,6 +301,26 @@ impl DataTableTrial<'_> {
         }))
     }
 
+    fn checkout_sheet(
+        &self,
+        live: Option<SheetId>,
+        base: &ArrowSheet,
+    ) -> (ArrowSheet, FxHashSet<usize>) {
+        // No lock during demand reads. Retained views (including subviews)
+        // keep their own immutable sheet, so a busy backing is a cache miss.
+        let saved = live.and_then(|id| self.snapshots.lock().unwrap().remove(&id));
+        if let Some(TrialSnapshot { sheet, mut changed }) = saved
+            && let Ok(mut sheet) = Arc::try_unwrap(sheet)
+        {
+            // Undo *all* prior patches. A later view may widen into any of them.
+            for col in changed.drain() {
+                sheet.columns[col] = base.columns[col].clone();
+            }
+            return (sheet, changed);
+        }
+        (base.clone(), FxHashSet::default())
+    }
+
     pub(in crate::engine) fn range<'a, R: EvaluationContext>(
         &self,
         engine: &Engine<R>,
@@ -316,20 +350,123 @@ impl DataTableTrial<'_> {
                     && (sr..=er).contains(&cell.coord.row())
                     && (sc..=ec).contains(&cell.coord.col())
             });
-        let mut sheet = None;
+        let base = view.sheet();
+        let live = engine
+            .arrow_sheet_by_id(id)
+            .is_some_and(|s| std::ptr::eq(s, base))
+            .then_some(id);
+        let mut snapshot = None;
         for cell in formula_cells.chain(inputs) {
             crate::engine::cancel::checkpoint(engine.cancellation_token().as_ref(), 1)?;
             let value = self.read(engine, cell)?;
-            let sheet = sheet.get_or_insert_with(|| view.sheet().clone());
+            let (sheet, changed) = snapshot.get_or_insert_with(|| self.checkout_sheet(live, base));
+            let col = cell.coord.col() as usize;
+            changed.insert(col);
             sheet.set_sparse_overlay_value(
                 cell.coord.row() as usize,
-                cell.coord.col() as usize,
+                col,
                 Engine::<R>::literal_to_overlay_value(&value, sheet.date_system),
             );
         }
-        Ok(match sheet {
-            Some(sheet) => view.with_owned_sheet(sheet),
-            None => view,
-        })
+        let Some((sheet, changed)) = snapshot else {
+            return Ok(view);
+        };
+        let sheet = Arc::new(sheet);
+        // Growth can change every column's last chunk. Recycle only stable
+        // snapshots of the engine's immutable store, never temporary arrays.
+        if let Some(id) = live
+            && sheet.nrows == base.nrows
+            && sheet.columns.len() == base.columns.len()
+        {
+            let mut snapshots = self.snapshots.lock().unwrap();
+            if snapshots.len() < MAX_TRIAL_SNAPSHOTS {
+                snapshots.insert(
+                    id,
+                    TrialSnapshot {
+                        sheet: sheet.clone(),
+                        changed,
+                    },
+                );
+            }
+        }
+        Ok(view.with_owned_sheet(sheet))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{CancelToken, EvalConfig};
+    use crate::format::FormatId;
+    use crate::test_workbook::TestWorkbook;
+
+    #[test]
+    fn recycled_range_restores_overrides_and_keeps_live_views_isolated() {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        let id = engine.graph.sheet_id_mut("Sheet1");
+        for col in 1..=100 {
+            engine
+                .set_cell_value("Sheet1", 2, col, LiteralValue::Number(f64::from(col)))
+                .unwrap();
+        }
+        engine
+            .arrow_sheet_by_id_mut(id)
+            .unwrap()
+            .set_sparse_overlay_format(1, 99, Some(FormatId::DATE));
+        let base = engine.arrow_sheet_by_id(id).unwrap();
+        let input = |col, value| {
+            (
+                CellRef::new(id, Coord::new(1, col, true, true)),
+                LiteralValue::Number(value),
+            )
+        };
+        let trial = DataTableTrial {
+            inputs: smallvec::smallvec![input(1, 20.), input(2, 30.)],
+            parent: None,
+            values: Mutex::default(),
+            snapshots: Mutex::default(),
+            depth: 0,
+            active_reads: AtomicUsize::default(),
+        };
+        let range = |col| {
+            trial
+                .range(&engine, base.range_view(1, col, 1, col))
+                .unwrap()
+        };
+        let first = range(2);
+        assert_eq!(first.get_cell(0, 0), LiteralValue::Number(30.));
+        // The next narrow range may expand into the previous override.
+        let backing = first.sheet().columns.as_ptr();
+        drop(first);
+        let token = CancelToken::new();
+        let second = trial
+            .range(
+                &engine,
+                base.range_view(1, 1, 1, 1)
+                    .with_cell_budget(1)
+                    .with_cancel_token(Some(token.clone())),
+            )
+            .unwrap();
+        assert_eq!(second.sheet().columns.as_ptr(), backing);
+        let widened = second.sub_view(0, 0, 1, 1).expand_to(1, 99);
+        drop(second);
+        assert_eq!((widened.start_row(), widened.start_col()), (1, 1));
+        assert!(widened.is_sheet_backed());
+        assert!(widened.materialization_error().is_some());
+        assert_eq!(widened.sheet().format_id(1, 99), Some(FormatId::DATE));
+        assert_eq!(widened.get_cell(0, 98), LiteralValue::Number(100.));
+        // The widened view still pins its snapshot when the next range runs.
+        let third = range(2);
+        assert_eq!(third.get_cell(0, 0), LiteralValue::Number(30.));
+        assert_eq!(widened.get_cell(0, 0), LiteralValue::Number(20.));
+        assert_eq!(widened.get_cell(0, 1), LiteralValue::Number(3.));
+        assert_eq!(
+            base.range_view(1, 1, 1, 2).get_cell(0, 0),
+            LiteralValue::Number(2.)
+        );
+        token.cancel();
+        assert!(
+            matches!(widened.numbers_slices().next(), Some(Err(e)) if e.kind==ExcelErrorKind::Cancelled)
+        );
     }
 }

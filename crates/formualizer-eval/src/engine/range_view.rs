@@ -966,8 +966,8 @@ impl<'a> RangeView<'a> {
         Ok(())
     }
 
-    pub(crate) fn with_owned_sheet(mut self, sheet: arrow_store::ArrowSheet) -> Self {
-        self.backing = RangeBacking::Owned(Arc::new(sheet));
+    pub(crate) fn with_owned_sheet(mut self, sheet: Arc<arrow_store::ArrowSheet>) -> Self {
+        self.backing = RangeBacking::Owned(sheet);
         self
     }
 
