@@ -2358,3 +2358,79 @@ fn cancelled_requests_keep_their_graph_build_progress() {
     assert_eq!(engine.staged_formula_count(), 0);
     assert_slow_values(&engine);
 }
+
+#[test]
+fn delimiter_search_charges_scans_in_both_modes() {
+    for mode in [0, 1] {
+        // The input arrays fit. Each of 1,000 numeric delimiters must scan
+        // all 32,767 bytes before we can decide that none matches.
+        let formula = format!(r#"=TEXTBEFORE(REPT("a",32767),SEQUENCE(1000),1,{mode},0,"miss")"#);
+        let mut engine = engine_with(work(100_000), &formula);
+        let error = engine
+            .evaluate_all()
+            .expect_err("search exceeded work budget");
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::WorkUnits)
+        );
+        assert_eq!(eval_a1(&formula), LiteralValue::Text("miss".into()));
+    }
+}
+
+#[test]
+fn delimiter_search_observes_deadlines_and_cancellation() {
+    for mode in [0, 1] {
+        // Many short matches force the next-match cache to advance on
+        // each step. The arrays are cheap enough to reach the scan itself.
+        let formula = format!(r#"=TEXTAFTER(REPT("xa",16383),IF(SEQUENCE(20000),"a"),-1,{mode})"#);
+        let mut engine = engine_with(deadline(Duration::from_millis(150)), &formula);
+        let started = Instant::now();
+        let error = engine.evaluate_all().expect_err("deadline");
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::Deadline)
+        );
+        assert!(started.elapsed() < PROMPT, "{formula}");
+
+        let mut engine = engine_with(EvaluationBudgets::default(), &formula);
+        let token = CancelToken::new();
+        let remote = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            remote.cancel();
+        });
+        let started = Instant::now();
+        let error = engine
+            .evaluate_all_cancellable(token)
+            .expect_err("cancelled");
+        canceller.join().unwrap();
+        assert_eq!(error.kind, ExcelErrorKind::Cancelled, "{formula}");
+        assert!(started.elapsed() < PROMPT, "{formula}");
+    }
+}
+
+#[test]
+fn delimiter_lists_respect_materialization_limits() {
+    for (formula, expected) in [
+        (r#"=TEXTBEFORE("a1",C1:C10)"#, "a"),
+        (r#"=TEXTSPLIT("a1",C1:C10)"#, "a"),
+        (r#"=TEXTJOIN(C1:C10,TRUE,"a","b")"#, "a1b"),
+    ] {
+        // The ten numeric cells use eleven bytes when converted to delimiters.
+        let run = |bytes| {
+            let mut engine = engine_with(text_budget(Some(bytes)), formula);
+            for row in 1..=10 {
+                engine
+                    .set_cell_value("Sheet1", row, 3, LiteralValue::Number(f64::from(row)))
+                    .unwrap();
+            }
+            engine.evaluate_all().unwrap();
+            engine.get_cell_value("Sheet1", 1, 1).unwrap()
+        };
+        assert!(is_error(&run(9), ExcelErrorKind::Num), "{formula}");
+        assert_eq!(run(11), LiteralValue::Text(expected.into()), "{formula}");
+    }
+    // This shape overflows usize on wasm32. Reject it before iterating.
+    let formula = r#"=TEXTJOIN(B1:XFD1048576,TRUE,"a","b")"#;
+    assert!(is_error(&eval_a1(formula), ExcelErrorKind::Num));
+}

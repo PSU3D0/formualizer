@@ -423,3 +423,25 @@ fn callback_panic_is_typed_and_incomplete() {
         );
     }
 }
+
+#[test]
+fn logged_edit_cannot_infer_builtin_geometry_from_the_global_registry() {
+    let config = formualizer_workbook::WorkbookConfig::ephemeral().with_changelog(true);
+    let mut wb = Workbook::new_with_config(config);
+    wb.add_sheet("Sheet1").unwrap();
+    wb.register_custom_function(
+        "ROW",
+        CustomFnOptions {
+            allow_override_builtin: true,
+            ..Default::default()
+        },
+        Arc::new(
+            |args: &[LiteralValue]| -> Result<LiteralValue, ExcelError> { Ok(args[0].clone()) },
+        ),
+    )
+    .unwrap();
+    let error = wb.set_formula("Sheet1", 1, 1, "=ROW(A1)").unwrap_err();
+    assert!(
+        matches!(error, formualizer_workbook::IoError::Engine(e) if e.kind == ExcelErrorKind::Circ)
+    );
+}

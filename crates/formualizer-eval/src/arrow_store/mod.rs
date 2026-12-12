@@ -12,6 +12,9 @@ use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
+mod overlay_patch;
+use overlay_patch::{BooleanPatch, LanePatch, PrimitivePatch};
+
 /// Compact type tag per row (UInt8 backing)
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2017,6 +2020,36 @@ impl OverlayFragmentPayload {
         }
     }
 
+    /// Sparse removals can leave almost all the text in a single row.
+    /// Apportion only fixed costs by row count. Copy if a slice would pin
+    /// disproportionate text storage, including after repeated cuts.
+    fn sparse_slice(&self, offset: usize, len: usize) -> Self {
+        if len == self.len() || !Self::shares(self.root_len, len) {
+            return self.slice(offset, len);
+        }
+        if self.panic_errors.is_some() {
+            return Self::from_values(self.values_slice(offset, len));
+        }
+        let Some(text) = &self.text else {
+            return self.slice(offset, len);
+        };
+        let text = text
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("UTF-8 payload");
+        let offsets = text.value_offsets();
+        let live = (offsets[offset + len] - offsets[offset]) as usize;
+        let root_bytes = text.values().len();
+        if root_bytes > 4096 && live.saturating_mul(Self::SHARE_MIN_FRACTION) < root_bytes {
+            return Self::from_values(self.values_slice(offset, len));
+        }
+        let parent_live = (offsets[self.len()] - offsets[0]) as usize;
+        let fixed = self.estimated_bytes.saturating_sub(parent_live);
+        let mut slice = self.slice(offset, len);
+        slice.estimated_bytes = live.saturating_add(fixed.saturating_mul(len) / self.len());
+        slice
+    }
+
     fn from_values(values: Vec<OverlayValue>) -> Self {
         let len = values.len();
         let mut tag_b = UInt8Builder::with_capacity(len);
@@ -2176,7 +2209,8 @@ impl OverlayFragmentPayload {
 #[derive(Debug, Clone)]
 pub(crate) enum OverlayFragment {
     SparseOffsets {
-        offsets: Vec<u32>,
+        /// Strictly ascending; shared between the pieces of a split.
+        offsets: arrow_buffer::ScalarBuffer<u32>,
         payload: OverlayFragmentPayload,
     },
     DenseRange {
@@ -2256,6 +2290,8 @@ impl RunEnds {
 
 impl OverlayFragment {
     const MAX_SPLIT_SEGMENTS_BEFORE_SPARSE_FALLBACK: usize = 128;
+    /// A sparse fragment left with more pieces than this is copied into one.
+    const MAX_SPARSE_SPLIT_SEGMENTS: usize = 4;
 
     pub(crate) fn sparse_offsets(items: Vec<(usize, OverlayValue)>) -> Option<Self> {
         let mut by_offset: BTreeMap<usize, OverlayValue> = BTreeMap::new();
@@ -2274,7 +2310,7 @@ impl OverlayFragment {
         }
 
         Some(Self::SparseOffsets {
-            offsets,
+            offsets: offsets.into(),
             payload: OverlayFragmentPayload::from_values(values),
         })
     }
@@ -2416,7 +2452,7 @@ impl OverlayFragment {
 
     fn sparse_offsets_slice(&self) -> Option<&[u32]> {
         match self {
-            OverlayFragment::SparseOffsets { offsets, .. } => Some(offsets.as_slice()),
+            OverlayFragment::SparseOffsets { offsets, .. } => Some(offsets),
             _ => None,
         }
     }
@@ -2488,16 +2524,34 @@ impl OverlayFragment {
     }
 
     fn sorted_offsets_intersect(a: &[u32], b: &[u32]) -> bool {
-        let mut ai = 0usize;
-        let mut bi = 0usize;
-        while ai < a.len() && bi < b.len() {
-            match a[ai].cmp(&b[bi]) {
-                core::cmp::Ordering::Equal => return true,
-                core::cmp::Ordering::Less => ai += 1,
-                core::cmp::Ordering::Greater => bi += 1,
+        Self::sorted_offset_matches(a, b).next().is_some()
+    }
+
+    /// Positions in `offsets` of the values also in `others`; both are strictly
+    /// ascending. Walks the shorter list and gallops through the longer one, so
+    /// finding one offset among many is a binary search.
+    fn sorted_offset_matches<'a>(
+        offsets: &'a [u32],
+        others: &'a [u32],
+    ) -> impl Iterator<Item = usize> + 'a {
+        let walk_others = others.len() < offsets.len();
+        let (short, long) = if walk_others {
+            (others, offsets)
+        } else {
+            (offsets, others)
+        };
+        let mut next = 0usize;
+        short.iter().enumerate().filter_map(move |(idx, off)| {
+            let mut probe = next;
+            let mut step = 1usize;
+            while long.get(probe).is_some_and(|candidate| candidate < off) {
+                next = probe + 1;
+                probe += step;
+                step *= 2;
             }
-        }
-        false
+            next += long[next..probe.min(long.len())].partition_point(|candidate| candidate < off);
+            (long.get(next) == Some(off)).then_some(if walk_others { next } else { idx })
+        })
     }
 
     fn covers_offset(&self, off: usize) -> bool {
@@ -2645,17 +2699,10 @@ impl OverlayFragment {
         }
 
         match self {
-            OverlayFragment::SparseOffsets { offsets, payload } => {
-                let cells: Vec<_> = offsets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, off)| {
-                        let off_usize = *off as usize;
-                        (!replacement.contains(&off_usize))
-                            .then(|| payload.overlay_value(idx).map(|value| (off_usize, value)))?
-                    })
-                    .collect();
-                OverlayFragment::sparse_offsets(cells).into_iter().collect()
+            OverlayFragment::SparseOffsets { offsets, .. } => {
+                let lo = offsets.partition_point(|off| (*off as usize) < replacement.start);
+                let hi = offsets.partition_point(|off| (*off as usize) < replacement.end);
+                self.sparse_segments(&[0..lo, hi..offsets.len()])
             }
             OverlayFragment::DenseRange { .. } => {
                 let Some(own) = self.interval_coverage() else {
@@ -2711,19 +2758,15 @@ impl OverlayFragment {
         }
 
         match self {
-            OverlayFragment::SparseOffsets { offsets, payload } => {
-                let cells: Vec<_> = offsets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, off)| {
-                        replacement_offsets.binary_search(off).is_err().then(|| {
-                            payload
-                                .overlay_value(idx)
-                                .map(|value| (*off as usize, value))
-                        })?
-                    })
-                    .collect();
-                OverlayFragment::sparse_offsets(cells).into_iter().collect()
+            OverlayFragment::SparseOffsets { offsets, .. } => {
+                let mut kept = Vec::new();
+                let mut start = 0usize;
+                for hole in Self::sorted_offset_matches(offsets, replacement_offsets) {
+                    kept.push(start..hole);
+                    start = hole + 1;
+                }
+                kept.push(start..offsets.len());
+                self.sparse_segments(&kept)
             }
             OverlayFragment::DenseRange { .. } => {
                 self.subtract_sparse_offsets_from_dense(replacement_offsets)
@@ -2732,6 +2775,36 @@ impl OverlayFragment {
                 self.subtract_sparse_offsets_from_run(replacement_offsets)
             }
         }
+    }
+
+    /// The entries of a sparse fragment at the ascending index ranges `kept`.
+    /// A few ranges become zero-copy pieces (see `OverlayFragmentPayload::slice`);
+    /// many are copied into one fragment.
+    fn sparse_segments(&self, kept: &[core::ops::Range<usize>]) -> Vec<OverlayFragment> {
+        let OverlayFragment::SparseOffsets { offsets, payload } = self else {
+            return vec![self.clone()];
+        };
+        let kept = kept.iter().filter(|range| !range.is_empty()).cloned();
+        if kept.clone().count() > Self::MAX_SPARSE_SPLIT_SEGMENTS {
+            let (offsets, values): (Vec<u32>, Vec<_>) = kept
+                .flatten()
+                .filter_map(|idx| Some((offsets[idx], payload.overlay_value(idx)?)))
+                .unzip();
+            return vec![OverlayFragment::SparseOffsets {
+                offsets: offsets.into(),
+                payload: OverlayFragmentPayload::from_values(values),
+            }];
+        }
+        kept.map(|range| {
+            let payload = payload.sparse_slice(range.start, range.len());
+            let offsets = if payload.root_len == range.len() && range.len() < offsets.len() {
+                offsets[range].to_vec().into()
+            } else {
+                offsets.slice(range.start, range.len())
+            };
+            OverlayFragment::SparseOffsets { offsets, payload }
+        })
+        .collect()
     }
 
     fn sparse_holes_in_interval(offsets: &[u32], range: core::ops::Range<usize>) -> Vec<usize> {
@@ -3110,9 +3183,9 @@ impl Overlay {
 
     /// Set one offset. Points are read before fragments and applied after
     /// them, so the point shadows any fragment covering `off`: the fragment is
-    /// left as it is (a split would copy it, O(fragment) per point write, and
-    /// add a fragment per write). Its shadowed value stays counted in
-    /// `estimated_bytes` until a fragment write or removal covers it.
+    /// left as it is (a split would add a fragment per write). Its shadowed
+    /// value stays counted in `estimated_bytes` until a fragment write or
+    /// removal covers it.
     #[inline]
     pub(crate) fn set_scalar(&mut self, off: usize, v: OverlayValue) -> isize {
         self.epoch = next_overlay_epoch();
@@ -3192,9 +3265,9 @@ impl Overlay {
     pub(crate) fn apply_fragment(&mut self, fragment: OverlayFragment) -> isize {
         self.epoch = next_overlay_epoch();
         // A write that is small next to the existing fragments goes in as
-        // points: carving it out of them would cost O(fragments) scans and
-        // O(fragment) sparse rewrites per write, and add fragments that every
-        // later read scans. The points fold back in at the shadow threshold.
+        // points: carving it out of them would scan every fragment and split
+        // them into more pieces that every later read scans. The points fold
+        // back in at the shadow threshold.
         if fragment
             .coverage_len()
             .saturating_mul(Self::SHADOW_FOLD_DEN)
@@ -3292,6 +3365,38 @@ impl Overlay {
         self.fragments = fragments;
         self.refresh_fragment_coverage();
         self.adjust_estimated_bytes(delta);
+        delta.saturating_add(self.compact_sparse_fragments())
+    }
+
+    /// Reads scan every fragment, so hole-punching may not leave an unbounded
+    /// number of sparse pieces: once more than this many sparse fragments
+    /// accumulate, they are merged back into one. `remove`/`remove_range` add
+    /// at most one piece per cut fragment, while a sparse replacement can add
+    /// more and `apply_fragment` pushes its new fragment after compacting (so
+    /// up to `MAX_SPARSE_FRAGMENTS + 1` sparse fragments may coexist).
+    const MAX_SPARSE_FRAGMENTS: usize = 16;
+
+    /// Merge the sparse fragments once there are too many. Returns the
+    /// estimated-bytes delta.
+    fn compact_sparse_fragments(&mut self) -> isize {
+        let is_sparse = |f: &OverlayFragment| f.sparse_offsets_slice().is_some();
+        if self.fragments.iter().filter(|f| is_sparse(f)).count() <= Self::MAX_SPARSE_FRAGMENTS {
+            return 0;
+        }
+        let mut delta = 0isize;
+        let mut cells = Vec::new();
+        self.fragments.retain(|fragment| {
+            if is_sparse(fragment) {
+                delta = delta.saturating_sub(fragment.estimated_bytes() as isize);
+                cells.extend(fragment.cells());
+            }
+            !is_sparse(fragment)
+        });
+        if let Some(merged) = OverlayFragment::sparse_offsets(cells) {
+            delta = delta.saturating_add(merged.estimated_bytes() as isize);
+            self.fragments.push(merged);
+        }
+        self.adjust_estimated_bytes(delta);
         delta
     }
 
@@ -3333,7 +3438,9 @@ impl Overlay {
             self.fragments = fragments;
             self.refresh_fragment_coverage();
             self.adjust_estimated_bytes(fragment_delta);
-            delta = delta.saturating_add(fragment_delta);
+            delta = delta
+                .saturating_add(fragment_delta)
+                .saturating_add(self.compact_sparse_fragments());
         }
 
         delta
@@ -3376,7 +3483,9 @@ impl Overlay {
             self.fragments = fragments;
             self.refresh_fragment_coverage();
             self.adjust_estimated_bytes(fragment_delta);
-            delta = delta.saturating_add(fragment_delta);
+            delta = delta
+                .saturating_add(fragment_delta)
+                .saturating_add(self.compact_sparse_fragments());
         }
 
         delta
@@ -3636,6 +3745,13 @@ impl<T> OverlaySlots<T> {
     }
 
     #[inline]
+    fn any_present(&self) -> bool {
+        self.any_present
+    }
+}
+
+impl<T> LanePatch<T> for OverlaySlots<T> {
+    #[inline]
     fn set(&mut self, idx: usize, value: Option<T>) {
         if idx >= self.present.len() {
             return;
@@ -3643,11 +3759,6 @@ impl<T> OverlaySlots<T> {
         self.present[idx] = true;
         self.values[idx] = value;
         self.any_present = true;
-    }
-
-    #[inline]
-    fn any_present(&self) -> bool {
-        self.any_present
     }
 }
 
@@ -3712,79 +3823,14 @@ impl<'a> OverlayCascade<'a> {
         }))
     }
 
-    /// For a range that no fragment of either layer touches: the base lane
-    /// (aligned to `range`) copied and patched at each point (computed, then
-    /// user), the per-slot layering below without slot vectors, builders or
-    /// zip. A point whose lane value is absent becomes null with a default
-    /// value slot (as a null appended to the zip's value builder). `None` when
-    /// a fragment intersects the range; `Some(base)` when no point does.
-    fn points_only_patch<T: arrow_array::ArrowPrimitiveType>(
-        &self,
-        range: core::ops::Range<usize>,
-        base: &arrow_array::PrimitiveArray<T>,
-        lane: impl Fn(&OverlayValue) -> Option<T::Native>,
-    ) -> Option<Arc<arrow_array::PrimitiveArray<T>>> {
-        if self
-            .user
-            .fragments
-            .iter()
-            .chain(self.computed.fragments.iter())
-            .any(|f| f.has_any_in_range(range.clone()))
-        {
-            return None;
-        }
-        let len = range.len();
-        debug_assert_eq!(base.len(), len);
-        let mut values: Option<Vec<T::Native>> = None;
-        let mut validity: Option<arrow_buffer::BooleanBufferBuilder> = None;
-        for layer in [self.computed, self.user] {
-            layer.for_each_point_in_range(range.clone(), |off, value| {
-                record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
-                let i = off - range.start;
-                let values = values.get_or_insert_with(|| {
-                    // A null base keeps its validity from the first point on
-                    // (a later point may make a null slot valid); an all-valid
-                    // one needs a bitmap only once a point is null.
-                    if let Some(nulls) = base.nulls() {
-                        let mut bits = arrow_buffer::BooleanBufferBuilder::new(len);
-                        bits.append_buffer(nulls.inner());
-                        validity = Some(bits);
-                    }
-                    base.values().to_vec()
-                });
-                match lane(value) {
-                    Some(v) => {
-                        values[i] = v;
-                        if let Some(bits) = validity.as_mut() {
-                            bits.set_bit(i, true);
-                        }
-                    }
-                    None => {
-                        values[i] = T::Native::default();
-                        validity
-                            .get_or_insert_with(|| {
-                                let mut bits = arrow_buffer::BooleanBufferBuilder::new(len);
-                                bits.append_n(len, true);
-                                bits
-                            })
-                            .set_bit(i, false);
-                    }
-                }
-            });
-        }
-        let Some(values) = values else {
-            return Some(Arc::new(base.clone()));
-        };
-        record_overlay_select_stats(|stats| stats.point_patch_selects += 1);
-        let nulls = match validity {
-            Some(mut bits) => Some(arrow_buffer::NullBuffer::new(bits.finish())),
-            None => base.nulls().cloned(),
-        }
-        .filter(|nulls| nulls.null_count() > 0);
-        Some(Arc::new(arrow_array::PrimitiveArray::<T>::new(
-            values.into(),
-            nulls,
-        )))
+    fn record_primitive_patch(&self) {
+        record_overlay_select_stats(|stats| {
+            if self.user.fragments.is_empty() && self.computed.fragments.is_empty() {
+                stats.point_patch_selects += 1;
+            } else {
+                stats.partial_overlay_builds += 1;
+            }
+        });
     }
 
     pub(crate) fn select_numbers(
@@ -3817,7 +3863,7 @@ impl<'a> OverlayCascade<'a> {
         if let Some(small) = self.small_points_only(range.clone()) {
             record_overlay_select_stats(|stats| stats.small_point_selects += 1);
             // Per offset: user point, else computed point, else base (the
-            // layering below, without the builders and zip).
+            // layering below, without copying the lane).
             let values: Vec<Option<f64>> = small
                 .map(|(i, user, computed)| match user.or(computed) {
                     Some(v) => {
@@ -3829,42 +3875,12 @@ impl<'a> OverlayCascade<'a> {
                 .collect();
             return Arc::new(Float64Array::from(values));
         }
-        if let Some(patched) =
-            self.points_only_patch(range.clone(), base, OverlayValue::numeric_lane_value)
-        {
-            return patched;
-        }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<f64>::new(len);
-        Self::apply_number_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_number_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = Float64Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip numeric overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("numeric overlay zip type")
-                .clone(),
-        )
+        self.record_primitive_patch();
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_number_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_number_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_booleans(
@@ -3895,36 +3911,11 @@ impl<'a> OverlayCascade<'a> {
             return Arc::new(base.clone());
         }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<bool>::new(len);
-        Self::apply_boolean_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_boolean_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = BooleanBuilder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip boolean overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("boolean overlay zip type")
-                .clone(),
-        )
+        self.record_primitive_patch();
+        let mut patch = BooleanPatch::new(base);
+        Self::apply_boolean_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_boolean_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_text(
@@ -4019,42 +4010,12 @@ impl<'a> OverlayCascade<'a> {
                 .collect();
             return Arc::new(UInt8Array::from(values));
         }
-        if let Some(patched) =
-            self.points_only_patch(range.clone(), base, OverlayValue::error_lane_value)
-        {
-            return patched;
-        }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<u8>::new(len);
-        Self::apply_error_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_error_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = UInt8Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip error overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("error overlay zip type")
-                .clone(),
-        )
+        self.record_primitive_patch();
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_error_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_error_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_type_tags(
@@ -4085,36 +4046,11 @@ impl<'a> OverlayCascade<'a> {
             return Arc::new(base.clone());
         }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<u8>::new(len);
-        Self::apply_type_tag_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_type_tag_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = UInt8Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip type-tag overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("type-tag overlay zip type")
-                .clone(),
-        )
+        self.record_primitive_patch();
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_type_tag_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_type_tag_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_lowered_text(
@@ -4507,13 +4443,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_number_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<f64>,
+        patch: &mut impl LanePatch<f64>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.number_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.numeric_lane_value());
+            patch.set(off - range.start, value.numeric_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4521,13 +4457,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_boolean_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<bool>,
+        patch: &mut impl LanePatch<bool>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.boolean_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.boolean_lane_value());
+            patch.set(off - range.start, value.boolean_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4552,13 +4488,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_error_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<u8>,
+        patch: &mut impl LanePatch<u8>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.error_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.error_lane_value());
+            patch.set(off - range.start, value.error_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4566,13 +4502,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_type_tag_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<u8>,
+        patch: &mut impl LanePatch<u8>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.type_tag_at(idx).map(|tag| tag as u8)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, Some(value.type_tag() as u8));
+            patch.set(off - range.start, Some(value.type_tag() as u8));
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4592,7 +4528,7 @@ impl<'a> OverlayCascade<'a> {
     fn apply_fragment_layer<T>(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<T>,
+        patch: &mut impl LanePatch<T>,
         mut value_at: impl FnMut(&OverlayFragmentPayload, usize) -> Option<T>,
     ) {
         for fragment in &layer.fragments {
@@ -4604,7 +4540,7 @@ impl<'a> OverlayCascade<'a> {
                 fragment,
                 range.clone(),
                 |out_idx, payload, payload_idx| {
-                    slots.set(out_idx, value_at(payload, payload_idx));
+                    patch.set(out_idx, value_at(payload, payload_idx));
                 },
             );
         }
@@ -7715,6 +7651,219 @@ mod tests {
         }
     }
 
+    /// A value of every lane type, distinguishable by `i`.
+    fn mixed_overlay_value(i: usize) -> OverlayValue {
+        match i % 5 {
+            0 => OverlayValue::Text(Arc::from(format!("text {i}"))),
+            1 => OverlayValue::Boolean(i.is_multiple_of(2)),
+            2 => OverlayValue::Error(map_error_code(ExcelErrorKind::Na)),
+            3 => OverlayValue::Empty,
+            _ => OverlayValue::Number(i as f64),
+        }
+    }
+
+    /// `len` entries at every third offset, with their reference map.
+    fn sparse_overlay(len: usize) -> (Overlay, BTreeMap<usize, OverlayValue>) {
+        let cells: BTreeMap<_, _> = (0..len).map(|i| (i * 3, mixed_overlay_value(i))).collect();
+        let mut overlay = Overlay::new();
+        overlay.apply_fragment(
+            OverlayFragment::sparse_offsets(cells.clone().into_iter().collect()).unwrap(),
+        );
+        (overlay, cells)
+    }
+
+    #[track_caller]
+    fn assert_overlay_matches(overlay: &Overlay, expected: &BTreeMap<usize, OverlayValue>) {
+        assert!(overlay.debug_is_normalized());
+        assert_eq!(overlay.len(), expected.len());
+        assert!(overlay.iter().eq(expected.clone()));
+        assert_eq!(
+            overlay.estimated_bytes(),
+            overlay.debug_recomputed_estimated_bytes()
+        );
+    }
+
+    /// Entries in the buffers each sparse fragment keeps alive, next to its own
+    /// entry count.
+    fn sparse_fragment_sizes(overlay: &Overlay) -> Vec<(usize, usize)> {
+        overlay
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                OverlayFragment::SparseOffsets { offsets, payload } => {
+                    assert_eq!(offsets.len(), payload.len());
+                    Some((payload.root_len, offsets.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlay_sparse_skewed_text_is_charged_or_released() {
+        let big: Arc<str> = Arc::from("x".repeat(1 << 20));
+        for n in [64, 65] {
+            for keep in [true, false] {
+                let mut layer = Overlay::new();
+                let mut items = vec![(0, OverlayValue::Text(big.clone()))];
+                items.extend((1..n).map(|i| (i * 3, OverlayValue::Number(i as f64))));
+                layer.apply_fragment(OverlayFragment::sparse_offsets(items).unwrap());
+                let before = layer.estimated_bytes();
+                let delta = layer.remove_range(if keep { 3..n * 3 } else { 0..(n - 1) * 3 });
+                assert_eq!(delta, layer.estimated_bytes() as isize - before as isize);
+                let [OverlayFragment::SparseOffsets { payload, .. }] = layer.fragments.as_slice()
+                else {
+                    panic!("expected one sparse remainder");
+                };
+                assert_eq!(payload.len(), 1);
+                if keep {
+                    assert!(layer.estimated_bytes() >= big.len());
+                    assert_eq!(payload.text_at(0), Some(big.as_ref()));
+                } else {
+                    assert!(payload.text.is_none());
+                    assert!(layer.estimated_bytes() < 4096);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_overlay_text_releases_overwritten_bytes() {
+        let big = "Z".repeat(1 << 20);
+        let base = StringArray::from(vec!["prefix", &big, "tail"]).slice(1, 2);
+        let mut user = Overlay::new();
+        user.apply_fragment(OverlayFragment::dense_range(1, vec![OverlayValue::Empty]).unwrap());
+        let computed = Overlay::new();
+        let layers = OverlayCascade::new(&user, &computed);
+        let text = layers.select_text(1..3, &base);
+        let lowered = layers.select_lowered_text(1..3, &base);
+        for lane in [
+            text.as_any().downcast_ref::<StringArray>().unwrap(),
+            lowered.as_ref(),
+        ] {
+            assert!(lane.is_null(0));
+            assert_eq!(lane.value(1), "tail");
+            assert!(lane.values().capacity() < 4096);
+        }
+    }
+
+    #[test]
+    fn overlay_sparse_removal_splits_zero_copy() {
+        let len = 3_000;
+        // First, last and middle entry, and an offset between two entries.
+        for (off, pieces) in [
+            (0, vec![(len, len - 1)]),
+            ((len - 1) * 3, vec![(len, len - 1)]),
+            (1_500 * 3, vec![(len, 1_500), (len, 1_499)]),
+            (1_500 * 3 + 1, vec![(len, len)]),
+        ] {
+            let (mut overlay, mut expected) = sparse_overlay(len);
+            let before = overlay.estimated_bytes();
+            let delta = overlay.remove(off);
+            expected.remove(&off);
+            assert_eq!(sparse_fragment_sizes(&overlay), pieces, "offset {off}");
+            assert_overlay_matches(&overlay, &expected);
+            // Pieces divide the estimate of the shared buffers between them.
+            assert!(overlay.estimated_bytes() <= before + OVERLAY_FRAGMENT_BASE_BYTES);
+            assert_eq!(overlay.estimated_bytes() as isize - before as isize, delta);
+        }
+    }
+
+    #[test]
+    fn overlay_sparse_range_removal_copies_only_small_remainders() {
+        let len = 3_000;
+        let (mut overlay, mut expected) = sparse_overlay(len);
+        // Neither end of the range is a stored offset.
+        overlay.remove_range(1_000 * 3 - 1..1_100 * 3 - 1);
+        expected.retain(|off, _| !(2_999..3_299).contains(off));
+        assert_eq!(
+            sparse_fragment_sizes(&overlay),
+            vec![(len, 1_000), (len, 1_900)]
+        );
+        assert_overlay_matches(&overlay, &expected);
+
+        // Ten remaining entries must not keep 3000 alive.
+        overlay.remove_range(30..usize::MAX);
+        expected.retain(|off, _| *off < 30);
+        assert_eq!(sparse_fragment_sizes(&overlay), vec![(10, 10)]);
+        assert_overlay_matches(&overlay, &expected);
+
+        overlay.remove_range(0..30);
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn overlay_sparse_fragment_splits_at_a_few_holes_and_compacts_many() {
+        let len = 4_000;
+        let source = {
+            let cells = (0..len).map(|i| (i * 3, mixed_overlay_value(i))).collect();
+            OverlayFragment::sparse_offsets(cells).unwrap()
+        };
+        let hole_at = |entries: &[usize]| -> Vec<u32> {
+            // Also ask for an offset that the fragment does not hold.
+            let mut offsets: Vec<u32> = entries.iter().map(|i| *i as u32 * 3).collect();
+            offsets.push(len as u32 * 3 + 1);
+            offsets
+        };
+        let cases: [(Vec<usize>, usize); 4] = [
+            (vec![], 1),
+            (vec![0, 1, len - 1], 1),
+            (vec![1_000, 2_000, 3_000], 4),
+            ((0..len).step_by(100).collect(), 1),
+        ];
+        for (holes, pieces) in cases {
+            let split = source.subtract_sparse_offsets(&hole_at(&holes));
+            assert_eq!(split.len(), pieces, "holes {holes:?}");
+            let kept: Vec<_> = split.iter().flat_map(OverlayFragment::cells).collect();
+            let expected: Vec<_> = (0..len)
+                .filter(|i| holes.binary_search(i).is_err())
+                .map(|i| (i * 3, mixed_overlay_value(i)))
+                .collect();
+            assert_eq!(kept, expected, "holes {holes:?}");
+        }
+        let all: Vec<usize> = (0..len).collect();
+        assert!(source.subtract_sparse_offsets(&hole_at(&all)).is_empty());
+    }
+
+    #[test]
+    fn overlay_scattered_sparse_removals_keep_few_fragments() {
+        let len = 2_000;
+        let (mut overlay, mut expected) = sparse_overlay(len);
+        for i in 0..1_500 {
+            let off = (i * 7 % len) * 3;
+            overlay.remove(off);
+            expected.remove(&off);
+            assert!(overlay.debug_stats().sparse_fragments <= Overlay::MAX_SPARSE_FRAGMENTS);
+            if i % 50 == 0 {
+                assert_overlay_matches(&overlay, &expected);
+            }
+        }
+        assert_overlay_matches(&overlay, &expected);
+    }
+
+    #[test]
+    fn sorted_offset_matches_agrees_with_a_set_lookup() {
+        let multiples = |step: usize, len: u32| -> Vec<u32> { (0..len).step_by(step).collect() };
+        let lists = [
+            vec![],
+            vec![0],
+            vec![299],
+            vec![1_000],
+            multiples(1, 300),
+            multiples(2, 300),
+            multiples(7, 300),
+            multiples(97, 2_000),
+        ];
+        for a in &lists {
+            for b in &lists {
+                let expected: Vec<usize> = (0..a.len()).filter(|i| b.contains(&a[*i])).collect();
+                let got: Vec<usize> = OverlayFragment::sorted_offset_matches(a, b).collect();
+                assert_eq!(got, expected, "{a:?} in {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn overlay_shadowed_points_fold_into_fragments() {
         for run in [false, true] {
@@ -8365,7 +8514,8 @@ mod tests {
         assert_eq!(numbers.value(4), 14.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 0);
-        assert_eq!(stats.zip_select_calls, 1);
+        assert_eq!(stats.partial_overlay_builds, 1);
+        assert_eq!(stats.zip_select_calls, 0);
         assert_eq!(stats.partial_dense_intersections, 2);
     }
 
@@ -8503,6 +8653,127 @@ mod tests {
         assert_eq!(stats.zip_select_calls, 0);
     }
 
+    /// Every lane read over random points and fragments in both layers, on
+    /// sliced bases with and without nulls, equals the per-cell cascade.
+    #[test]
+    fn partial_overlay_selects_match_per_offset_layering() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        const TEXTS: [&str; 5] = ["", "Ab", "ÜNÏ", "五", "A longer Text value"];
+        let pick = |rng: &mut SmallRng| match rng.random_range(0..9) {
+            0 => OverlayValue::Number(rng.random_range(-5.0..5.0)),
+            1 => OverlayValue::DateTime(rng.random_range(0.0..5.0)),
+            2 => OverlayValue::Duration(0.25),
+            3 => OverlayValue::Empty,
+            4 => OverlayValue::Error(rng.random_range(1..8)),
+            5 => OverlayValue::Boolean(rng.random_bool(0.5)),
+            6 => OverlayValue::Pending,
+            _ => OverlayValue::Text(Arc::from(TEXTS[rng.random_range(0..TEXTS.len())])),
+        };
+        let mut rng = SmallRng::seed_from_u64(0x0f_5e1ec7);
+        reset_overlay_select_stats();
+        for case in 0..400 {
+            let n = rng.random_range(1..200);
+            let total = n + 10;
+            let start = rng.random_range(0..10);
+            let range = start..start + n;
+            let nulls = case % 2 == 0;
+            let mut keep = |_: &usize| !nulls || rng.random_bool(0.7);
+            let nums: Float64Array = (0..total)
+                .map(|i| keep(&i).then_some(i as f64 + 0.5))
+                .collect();
+            let bools: BooleanArray = (0..total).map(|i| keep(&i).then_some(i % 3 == 0)).collect();
+            let bytes: UInt8Array = (0..total)
+                .map(|i| keep(&i).then_some((i % 7) as u8 + 1))
+                .collect();
+            let texts: StringArray = (0..total)
+                .map(|i| keep(&i).then_some(TEXTS[i % TEXTS.len()]))
+                .collect();
+
+            let (mut user, mut computed) = (Overlay::new(), Overlay::new());
+            for _ in 0..rng.random_range(1..12) {
+                let at = rng.random_range(0..total);
+                let len = rng.random_range(1..=(total - at).min(40));
+                let layer = if rng.random_bool(0.5) {
+                    &mut user
+                } else {
+                    &mut computed
+                };
+                let fragment = match rng.random_range(0..4) {
+                    0 => {
+                        layer.set_scalar(at, pick(&mut rng));
+                        continue;
+                    }
+                    1 => {
+                        OverlayFragment::dense_range(at, (0..len).map(|_| pick(&mut rng)).collect())
+                    }
+                    2 => OverlayFragment::sparse_offsets(
+                        (at..at + len)
+                            .step_by(3)
+                            .map(|off| (off, pick(&mut rng)))
+                            .collect(),
+                    ),
+                    _ => {
+                        let mut run = vec![pick(&mut rng); len.div_ceil(2)];
+                        run.resize(len, pick(&mut rng));
+                        OverlayFragment::run_range(at, run)
+                    }
+                };
+                if let Some(fragment) = fragment {
+                    layer.apply_fragment(fragment);
+                }
+            }
+
+            let cascade = OverlayCascade::new(&user, &computed);
+            let overlaid = |i: usize| cascade.get_scalar(start + i);
+            macro_rules! check {
+                ($select:ident, $base:expr, $lane:expr) => {{
+                    let base = $base.slice(start, n);
+                    let got = cascade.$select(range.clone(), &base);
+                    assert_eq!(got.len(), n);
+                    for i in 0..n {
+                        let want = match overlaid(i) {
+                            Some(value) => $lane(value),
+                            None => base.is_valid(i).then(|| base.value(i).to_owned()),
+                        };
+                        let have = got.is_valid(i).then(|| got.value(i).to_owned());
+                        assert_eq!(have, want, "{} case {case} row {i}", stringify!($select));
+                    }
+                }};
+            }
+            check!(select_numbers, nums, |v: OverlayScalar<'_>| v
+                .numeric_lane_value());
+            check!(select_booleans, bools, |v: OverlayScalar<'_>| v
+                .boolean_lane_value());
+            check!(select_errors, bytes, |v: OverlayScalar<'_>| v
+                .error_lane_value());
+            check!(select_type_tags, bytes, |v: OverlayScalar<'_>| Some(
+                v.type_tag() as u8
+            ));
+            check!(select_lowered_text, texts, |v: OverlayScalar<'_>| v
+                .lowered_text_value());
+
+            let base = texts.slice(start, n);
+            let got = cascade.select_text(range.clone(), &base);
+            let got = got.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(got.len(), n);
+            for i in 0..n {
+                let want = match overlaid(i) {
+                    Some(value) => value.text_lane_value().map(str::to_owned),
+                    None => base.is_valid(i).then(|| base.value(i).to_owned()),
+                };
+                let have = got.is_valid(i).then(|| got.value(i).to_owned());
+                assert_eq!(have, want, "select_text case {case} row {i}");
+            }
+        }
+        let stats = snapshot_overlay_select_stats();
+        assert!(stats.partial_overlay_builds > 1_000, "{stats:?}");
+        assert!(stats.partial_sparse_intersections > 100, "{stats:?}");
+        assert!(stats.partial_dense_intersections > 100, "{stats:?}");
+        assert!(stats.partial_run_intersections > 100, "{stats:?}");
+        assert!(stats.point_entries_applied > 100, "{stats:?}");
+    }
+
     #[test]
     fn rangeview_multi_fragment_full_union_does_not_use_direct_path() {
         let mut sheet = numeric_sheet(4);
@@ -8522,7 +8793,8 @@ mod tests {
         assert_eq!(numbers.value(3), 20.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 0);
-        assert_eq!(stats.zip_select_calls, 1);
+        assert_eq!(stats.partial_overlay_builds, 1);
+        assert_eq!(stats.zip_select_calls, 0);
         assert_eq!(stats.partial_dense_intersections, 2);
     }
 

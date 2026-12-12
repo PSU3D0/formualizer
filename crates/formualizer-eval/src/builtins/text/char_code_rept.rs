@@ -2,7 +2,7 @@
 
 use super::{
     super::utils::{ARG_ANY_ONE, ARG_ANY_TWO, coerce_num},
-    scalar_text_value,
+    scalar_text_value, value_text,
 };
 use crate::args::ArgSchema;
 use crate::function::Function;
@@ -212,7 +212,7 @@ impl Function for CodeFn {
             }
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
 
         if s.is_empty() {
@@ -315,7 +315,7 @@ impl Function for AscFn {
             LiteralValue::Empty => String::new(),
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
         Ok(CalcValue::Scalar(LiteralValue::Text(s)))
     }
@@ -389,7 +389,7 @@ impl Function for ReptFn {
             LiteralValue::Empty => String::new(),
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
 
         let count = match count_val {

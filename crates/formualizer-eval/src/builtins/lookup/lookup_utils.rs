@@ -6,6 +6,7 @@ use crate::engine::{DateSystem, range_view::RangeView};
 use arrow_array::Array;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::ReferenceType;
+use std::sync::Arc;
 
 /// The `(rows, cols)` a cell or range reference declares: an open row bound
 /// reaches row 1 or row 1,048,576, an open column bound column 1 or column
@@ -1107,6 +1108,126 @@ fn find_exact_boolean_in_view(
     Ok(None)
 }
 
+/// Cells read one by one from the end of a lookup vector before its lanes are
+/// scanned. A lane costs up to a whole chunk to prepare, which a match near the
+/// end (the newest row of a log, say) does not need.
+const REVERSE_PROBE_CELLS: usize = 32;
+
+/// Find the last exact (or wildcard) match in a 1D `RangeView`.
+///
+/// A vertical view is scanned lane by lane from its last row segment, so the
+/// segments before the match are never read. Every hit is confirmed against the
+/// cell itself, and the result is that of testing each cell from the end.
+pub(crate) fn find_last_exact_index_in_view(
+    view: &RangeView<'_>,
+    needle: &LiteralValue,
+    wildcard: bool,
+    date_system: DateSystem,
+) -> Result<Option<usize>, ExcelError> {
+    view.poll_axis_cancelled(0)?;
+    let matcher = PreparedLookupMatcher::new(needle, wildcard, date_system);
+    let (mut rows, cols) = view.dims();
+    let scalar_search = |len: usize| {
+        for (step, i) in (0..len).rev().enumerate() {
+            view.poll_axis_cancelled(step)?;
+            let cell = if cols == 1 {
+                view.get_cell(i, 0)
+            } else {
+                view.get_cell(0, i)
+            };
+            if matcher.matches(&cell) {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    };
+    if cols != 1 {
+        return scalar_search(cols);
+    }
+
+    let matches_row = |row: usize| matcher.matches(&view.get_cell(row, 0));
+    if let Some(tail) = view.tail() {
+        // All rows below the core have the same value in this column.
+        if rows > tail.active_rows {
+            if matches_row(rows - 1) {
+                return Ok(Some(rows - 1));
+            }
+            rows = tail.active_rows;
+        }
+        // A right tail has one scalar per row and no underlying column.
+        if tail.active_cols == 0 {
+            return scalar_search(rows);
+        }
+    }
+    let unprobed = rows.saturating_sub(REVERSE_PROBE_CELLS);
+    if let Some(row) = (unprobed..rows).rev().find(|&row| matches_row(row)) {
+        return Ok(Some(row));
+    }
+    if unprobed == 0 {
+        return Ok(None);
+    }
+
+    match (needle, &matcher.text) {
+        (LiteralValue::Text(_), Some(text)) => last_lane_hit(
+            view,
+            view.lowered_text_core_slices_rev(),
+            matches_row,
+            |lane, i| {
+                !lane.is_null(i)
+                    && match text {
+                        PreparedTextMatcher::Exact { folded_needle } => {
+                            lane.value(i) == folded_needle
+                        }
+                        PreparedTextMatcher::Wildcard { compiled } => {
+                            compiled.matches_folded(lane.value(i))
+                        }
+                    }
+            },
+        ),
+        (LiteralValue::Boolean(b), _) => last_lane_hit(
+            view,
+            view.booleans_core_slices_rev(),
+            matches_row,
+            |lane, i| !lane.is_null(i) && lane.value(i) == *b,
+        ),
+        _ if matches!(needle, LiteralValue::Empty) || is_numeric_exact_value(needle) => {
+            let Some(n) = value_to_f64_lenient(needle, date_system) else {
+                return Ok(None);
+            };
+            last_lane_hit(
+                view,
+                view.numbers_core_slices_rev(),
+                matches_row,
+                |lane, i| !lane.is_null(i) && lane.value(i) == n,
+            )
+        }
+        _ => scalar_search(unprobed),
+    }
+}
+
+/// The last row of a one-column view whose lane entry passes `hit` and whose
+/// cell passes `confirm`, given the view's lanes from the last segment back.
+fn last_lane_hit<A>(
+    view: &RangeView<'_>,
+    segments: impl Iterator<Item = Result<(usize, usize, Vec<Arc<A>>), ExcelError>>,
+    confirm: impl Fn(usize) -> bool,
+    hit: impl Fn(&A, usize) -> bool,
+) -> Result<Option<usize>, ExcelError> {
+    for segment in segments {
+        let (row_start, row_len, cols) = segment?;
+        let Some(lane) = cols.first() else {
+            continue;
+        };
+        for (step, i) in (0..row_len).rev().enumerate() {
+            view.poll_axis_cancelled(step)?;
+            if hit(lane, i) && confirm(row_start + i) {
+                return Ok(Some(row_start + i));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1395,269 @@ mod tests {
             find_exact_index_in_view(&view, &wildcard, true, DateSystem::Excel1900).unwrap(),
             Some(1)
         );
+    }
+
+    /// The reverse search before lanes: test every cell from the end.
+    fn last_match_cell_by_cell(
+        view: &RangeView<'_>,
+        needle: &LiteralValue,
+        wildcard: bool,
+    ) -> Option<usize> {
+        let matcher = PreparedLookupMatcher::new(needle, wildcard, DateSystem::Excel1900);
+        let (rows, cols) = view.dims();
+        if cols == 1 {
+            (0..rows)
+                .rev()
+                .find(|&r| matcher.matches(&view.get_cell(r, 0)))
+        } else {
+            (0..cols)
+                .rev()
+                .find(|&c| matcher.matches(&view.get_cell(0, c)))
+        }
+    }
+
+    fn reverse_search_values() -> Vec<LiteralValue> {
+        let text = |s: &str| LiteralValue::Text(s.into());
+        vec![
+            text("Apple"),
+            LiteralValue::Number(1.0),
+            LiteralValue::Boolean(true),
+            LiteralValue::Empty,
+            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+            text("1"),
+            text("TRUE"),
+            LiteralValue::Int(0),
+            text("ИВАН"),
+            LiteralValue::Boolean(false),
+            text(""),
+            text("a*b"),
+            LiteralValue::Date(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()),
+            LiteralValue::Number(-2.5),
+            text("ΟΔΟΣ"),
+            text("pineapple"),
+        ]
+    }
+
+    fn reverse_search_needles() -> Vec<LiteralValue> {
+        let mut needles = reverse_search_values();
+        needles.extend([
+            LiteralValue::Text("APPLE".into()),
+            LiteralValue::Text("*apple".into()),
+            LiteralValue::Text("?*".into()),
+            LiteralValue::Text("a~*b".into()),
+            LiteralValue::Text("ив?н".into()),
+            LiteralValue::Text("missing".into()),
+            LiteralValue::Number(-0.0),
+            LiteralValue::Number(45_306.0),
+            LiteralValue::Number(f64::NAN),
+            LiteralValue::Number(77.0),
+            LiteralValue::Time(chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap()),
+            LiteralValue::Duration(chrono::Duration::days(1)),
+        ]);
+        needles
+    }
+
+    fn assert_reverse_search_agrees(view: &RangeView<'_>, what: &str) {
+        for needle in reverse_search_needles() {
+            for wildcard in [false, true] {
+                assert_eq!(
+                    find_last_exact_index_in_view(view, &needle, wildcard, DateSystem::Excel1900)
+                        .unwrap(),
+                    last_match_cell_by_cell(view, &needle, wildcard),
+                    "{what}: needle {needle:?}, wildcard {wildcard}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_search_agrees_with_testing_each_cell() {
+        // One copy of the mixed values sits at the top, far from the rows
+        // probed one by one, or is repeated through the column.
+        let mixed = reverse_search_values();
+        let mut top_only = mixed.clone();
+        top_only.resize(150, LiteralValue::Number(9.0));
+        let repeated: Vec<_> = mixed.iter().cycle().take(150).cloned().collect();
+        let column = |first: u32, last: u32| {
+            ReferenceType::range(
+                Some("Sheet1".to_string()),
+                Some(first),
+                Some(1),
+                Some(last),
+                Some(1),
+            )
+        };
+
+        for values in [&top_only, &repeated] {
+            for chunk_rows in [1, 7, 64, 1024] {
+                let mut engine = build_vertical_text_engine(values, chunk_rows);
+                for edited in [false, true] {
+                    if edited {
+                        // Edits that hide, change and add matches.
+                        for (row, value) in [
+                            (1, LiteralValue::Empty),
+                            (2, LiteralValue::Text("apple".into())),
+                            (20, LiteralValue::Number(1.0)),
+                            (21, LiteralValue::Boolean(true)),
+                            (22, LiteralValue::Text("ив1н".into())),
+                            (90, LiteralValue::Number(0.5)),
+                            (91, LiteralValue::Text("x".into())),
+                        ] {
+                            engine.set_cell_value("Sheet1", row, 1, value).unwrap();
+                        }
+                    }
+                    // Whole column, a sub-range cut inside chunks, and a
+                    // range running past the data.
+                    for (first, last) in [(1, 150), (4, 101), (1, 400)] {
+                        let view = engine
+                            .resolve_range_view(&column(first, last), "Sheet1")
+                            .unwrap();
+                        assert_reverse_search_agrees(
+                            &view,
+                            &format!(
+                                "rows {first}..={last}, chunks of {chunk_rows}, edited {edited}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let engine = build_horizontal_text_engine(&repeated, 4);
+        let row = ReferenceType::range(
+            Some("Sheet1".to_string()),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(150),
+        );
+        let view = engine.resolve_range_view(&row, "Sheet1").unwrap();
+        assert_reverse_search_agrees(&view, "one row");
+    }
+
+    #[test]
+    fn reverse_search_agrees_on_a_column_with_a_uniform_tail() {
+        let mixed = reverse_search_values();
+        for tail in &mixed {
+            let mut core =
+                crate::arrow_store::IngestBuilder::new("__tmp", 1, 5, DateSystem::Excel1900);
+            for value in &mixed {
+                core.append_row(std::slice::from_ref(value)).unwrap();
+            }
+            let view = RangeView::from_core_and_tail(
+                200,
+                1,
+                mixed.len(),
+                1,
+                Arc::new(core.finish()),
+                Vec::new(),
+                vec![tail.clone()],
+                LiteralValue::Empty,
+                None,
+                u64::MAX,
+            );
+            assert_reverse_search_agrees(&view, &format!("tail {tail:?}"));
+        }
+    }
+
+    #[test]
+    fn reverse_search_skips_uniform_text_expansion_and_checks_cancellation() {
+        use crate::engine::{CancelToken, range_view::range_work};
+        let token = CancelToken::new();
+        let mut core = crate::arrow_store::IngestBuilder::new("S", 1, 64, DateSystem::Excel1900);
+        for i in 0..64 {
+            core.append_row(&[LiteralValue::Text(
+                if i == 0 { "Head" } else { "other" }.into(),
+            )])
+            .unwrap();
+        }
+        let tail = LiteralValue::Text("界".repeat(256));
+        let view = RangeView::from_core_and_tail(
+            64 + 4096,
+            1,
+            64,
+            1,
+            Arc::new(core.finish()),
+            Vec::new(),
+            vec![tail.clone()],
+            LiteralValue::Empty,
+            Some(token.clone()),
+            u64::MAX,
+        );
+        let search = |key: &LiteralValue| {
+            find_last_exact_index_in_view(&view, key, false, DateSystem::Excel1900)
+        };
+        range_work::begin();
+        assert_eq!(search(&tail).unwrap(), Some(4159));
+        assert_eq!(search(&LiteralValue::Text("HEAD".into())).unwrap(), Some(0));
+        assert_eq!(search(&LiteralValue::Text("missing".into())).unwrap(), None);
+        let work = range_work::take();
+        assert_eq!(work.tail_arrays, 0);
+        assert_eq!(work.segments, 2);
+        token.cancel();
+        assert_eq!(search(&tail).unwrap_err().kind, ExcelErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn reverse_search_reads_only_the_segments_after_the_match() {
+        use crate::engine::range_view::range_work;
+
+        // 20 chunks of 100 rows; the only matches are in the 17th and the 3rd.
+        for (needle, other) in [
+            (LiteralValue::Number(5.0), LiteralValue::Number(1.0)),
+            (
+                LiteralValue::Text("KEY".into()),
+                LiteralValue::Text("other".into()),
+            ),
+            (LiteralValue::Boolean(true), LiteralValue::Boolean(false)),
+        ] {
+            let mut values = vec![other; 2000];
+            values[250] = needle.clone();
+            values[1650] = needle.clone();
+            let engine = build_vertical_text_engine(&values, 100);
+            let range = ReferenceType::range(
+                Some("Sheet1".to_string()),
+                Some(1),
+                Some(1),
+                Some(2000),
+                Some(1),
+            );
+            let view = engine.resolve_range_view(&range, "Sheet1").unwrap();
+            range_work::begin();
+            let found = find_last_exact_index_in_view(&view, &needle, false, DateSystem::Excel1900);
+            let work = range_work::take();
+            assert_eq!(found.unwrap(), Some(1650));
+            assert_eq!(work.segments, 4, "{needle:?}");
+        }
+    }
+
+    #[test]
+    fn reverse_blank_needle_uses_numeric_segments_but_skips_blank_cells() {
+        use crate::engine::range_view::range_work;
+
+        let mut values = vec![LiteralValue::Number(1.0); 2000];
+        values[250] = LiteralValue::Number(0.0);
+        values[1650] = LiteralValue::Number(0.0);
+        values[1999] = LiteralValue::Empty;
+        let engine = build_vertical_text_engine(&values, 100);
+        let range = ReferenceType::range(
+            Some("Sheet1".to_string()),
+            Some(1),
+            Some(1),
+            Some(1_048_576),
+            Some(1),
+        );
+        let view = engine.resolve_range_view(&range, "Sheet1").unwrap();
+        range_work::begin();
+        let found = find_last_exact_index_in_view(
+            &view,
+            &LiteralValue::Empty,
+            false,
+            DateSystem::Excel1900,
+        );
+        let work = range_work::take();
+        assert_eq!(found.unwrap(), Some(1650));
+        assert_eq!(work.segments, 4);
     }
 
     #[test]

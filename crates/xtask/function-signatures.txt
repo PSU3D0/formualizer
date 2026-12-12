@@ -5,7 +5,8 @@ DAVERAGE DCOUNT DCOUNTA DGET DMAX DMIN DPRODUCT DSTDEV DSTDEVP DSUM DVAR DVARP: 
 DATE: year, month, day
 DATEDIF: start_date, end_date, unit
 DATEVALUE: date_text
-DAY HOUR ISOWEEKNUM MINUTE MONTH SECOND YEAR: serial_number
+DAY HOUR MINUTE MONTH SECOND YEAR: serial_number
+ISOWEEKNUM: date
 DAYS: end_date, start_date
 DAYS360: start_date, end_date, [method]
 EDATE EOMONTH: start_date, months
@@ -74,7 +75,7 @@ ISOMITTED: argument
 BYROW BYCOL: array, lambda
 MAP: array1, [array2, ...], lambda
 REDUCE SCAN: [initial_value], array, lambda
-MAKEARRAY: rows, columns, lambda
+MAKEARRAY: rows, cols, lambda
 WRAPROWS WRAPCOLS: vector, wrap_count, [pad_with]
 EXPAND: array, rows, [columns], [pad_with]
 LET: name1, name_value1, [name2, name_value2, ...], calculation
@@ -142,7 +143,8 @@ SUM: number1, [number2], ...
 SUMIF: range, criteria, [sum_range]
 SUMIFS: sum_range, criteria_range1, criteria1, [(criteria_range2, criteria2), ...]
 SUMPRODUCT: array1, [array2], ...
-SUMX2MY2 SUMX2PY2 SUMXMY2 CORREL COVARIANCE.P COVARIANCE.S F.TEST PEARSON: array1, array2
+CORREL COVARIANCE.P COVARIANCE.S F.TEST PEARSON: array1, array2
+SUMX2MY2 SUMX2PY2 SUMXMY2: array_x, array_y
 TRUNC: number, [num_digits]
 RANDBETWEEN: bottom, top
 ANCHORARRAY: anchor

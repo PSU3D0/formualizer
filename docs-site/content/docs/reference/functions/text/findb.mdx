@@ -1,13 +1,14 @@
 ---
 title: "FINDB"
 seoTitle: "FINDB function: formula syntax and examples"
-description: "Finds text within text using non-DBCS byte-compatible semantics. =FINDB(find_text, within_text, [start_num])"
+description: "Finds text within text using 1-based UTF-16 code unit positions. =FINDB(find_text, within_text, [start_num])"
 ---
 
-Finds text within text using non-DBCS byte-compatible semantics.
+Finds text within text using 1-based UTF-16 code unit positions.
 
-In Formualizer's invariant locale, FINDB delegates to FIND and counts Unicode
- scalar characters rather than double-byte locale bytes.
+In a non-DBCS locale, `FINDB` matches case-sensitively and counts UTF-16 code
+ units (measured in Excel 16.0 build 20625, en-GB), so a supplementary
+ character such as `😀` occupies two positions.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -25,7 +26,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to FIND in Formualizer’s invariant locale. It returns 1 plus the number of Unicode scalar characters before the case-sensitive match. An out-of-range start or absent match returns an error.
+Returns 1 plus the number of UTF-16 code units before the case-sensitive match in a non-DBCS locale (a supplementary character such as an emoji counts as two units). An out-of-range start or absent match returns `#VALUE!`.
 
 ## Examples
 
@@ -72,8 +73,8 @@ Delegates to FIND in Formualizer’s invariant locale. It returns 1 plus the num
 
 ## FAQ
 
-### Does FINDB use DBCS byte counts?
-Not currently. In the invariant locale it delegates to FIND.
+### What unit does FINDB count in a non-DBCS locale?
+FINDB counts UTF-16 code units, so BMP characters count as 1 and supplementary characters like emoji count as 2. DBCS locale byte weighting is not currently applied.
 
 ## Implementation
 

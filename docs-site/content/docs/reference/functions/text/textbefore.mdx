@@ -31,6 +31,8 @@ Text
  - Delimiter matching is case-sensitive by default. Set `match_mode` to 1 to ignore case.
  - `instance_num` defaults to `1`; negative instances search from the end.
  - Set `match_end` to 1 to count the edge of the text as a delimiter.
+ - The delimiter may be a range or array; any of its non-empty values matches.
+ - A range or array of texts, instances or modes returns one result per element.
  - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 
 ## Error cases

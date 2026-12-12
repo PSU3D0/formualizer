@@ -1,12 +1,15 @@
 ---
 title: "MIDB"
 seoTitle: "MIDB function: formula syntax and examples"
-description: "Extracts text from the middle using non-DBCS byte-compatible semantics. =MIDB(text, start_num, num_bytes)"
+description: "Extracts a substring by 1-based UTF-16 code unit position and length. =MIDB(text, start_num, num_bytes)"
 ---
 
-Extracts text from the middle using non-DBCS byte-compatible semantics.
+Extracts a substring by 1-based UTF-16 code unit position and length.
 
-In Formualizer's invariant locale, MIDB delegates to MID.
+In a non-DBCS locale, `MIDB` indexes UTF-16 code units (measured in Excel
+ 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+ two units. Cutting through the middle of a supplementary character produces
+ `U+FFFD` in Formualizer's UTF-8 strings.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -24,7 +27,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## How it works
 
-Delegates to MID. Starting at a one-based character index, takes up to the requested count of Unicode scalar characters. A nonpositive starting position or negative count is invalid.
+Starting at a 1-based UTF-16 code unit index in a non-DBCS locale, takes up to the requested count of UTF-16 units (a supplementary character occupies two units). Cutting through a supplementary character produces U+FFFD. A nonpositive start or negative count returns `#VALUE!`.
 
 ## Examples
 
@@ -71,8 +74,8 @@ Delegates to MID. Starting at a one-based character index, takes up to the reque
 
 ## FAQ
 
-### How are byte positions interpreted?
-In the invariant locale, positions are character positions matching MID.
+### How are positions and lengths interpreted in MIDB?
+In a non-DBCS locale, start_num and num_bytes count UTF-16 code units, so an emoji takes two units. A slice that splits a surrogate pair yields U+FFFD.
 
 ## Implementation
 

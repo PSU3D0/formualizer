@@ -621,6 +621,17 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         self.as_reference_or_eval().ok()
     }
 
+    pub(crate) fn is_static_reference(&self) -> bool {
+        match self.expr {
+            ArgumentExpr::Ast(node) => crate::engine::refs::is_static_tree_reference(node),
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => crate::engine::refs::is_static_arena_reference(id, data_store, sheet_registry),
+        }
+    }
+
     pub(crate) fn has_reference_operator(&self) -> bool {
         use crate::engine::arena::AstNodeData;
         use formualizer_parse::BinaryOperator::{Intersection, Union};
@@ -1087,10 +1098,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// Only syntactic reference expressions qualify: a computed value has no
     /// reference to preserve, and a reference-returning function is left to the
     /// ordinary by-ref path rather than evaluated a second time at bind time.
-    pub(crate) fn bound_reference_in_env(
-        &self,
-        env: &crate::interpreter::LocalEnv,
-    ) -> Option<ReferenceType> {
+    fn direct_reference_in_env(&self, env: &crate::interpreter::LocalEnv) -> Option<ReferenceType> {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
@@ -1107,26 +1115,6 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         };
                     }
                     self.interp.reference_for_current_offset(reference).ok()
-                }
-                ASTNodeType::BinaryOp { op, .. }
-                    if matches!(
-                        *op,
-                        formualizer_parse::BinaryOperator::Range
-                            | formualizer_parse::BinaryOperator::Intersection
-                    ) =>
-                {
-                    self.interp
-                        .with_local_env(env.clone())
-                        .evaluate_ast_as_reference(node)
-                        .ok()
-                }
-                ASTNodeType::UnaryOp { op, expr }
-                    if *op == formualizer_parse::UnaryOperator::Spill =>
-                {
-                    self.interp
-                        .with_local_env(env.clone())
-                        .ast_spill_reference(expr)
-                        .ok()
                 }
                 _ => None,
             },
@@ -1152,29 +1140,152 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         data_store.reconstruct_reference_type_for_eval(ref_type, sheet_registry);
                     self.interp.reference_for_current_offset(&reference).ok()
                 }
-                Some(crate::engine::arena::AstNodeData::BinaryOp { operator, .. })
-                    if matches!(
-                        *operator,
-                        formualizer_parse::BinaryOperator::Range
-                            | formualizer_parse::BinaryOperator::Intersection
-                    ) =>
-                {
-                    self.interp
-                        .with_local_env(env.clone())
-                        .evaluate_arena_ast_as_reference(*id, data_store, sheet_registry)
-                        .ok()
-                }
-                Some(crate::engine::arena::AstNodeData::UnaryOp { operator, expr_id })
-                    if *operator == formualizer_parse::UnaryOperator::Spill =>
-                {
-                    self.interp
-                        .with_local_env(env.clone())
-                        .arena_spill_reference(*expr_id, data_store, sheet_registry)
-                        .ok()
-                }
                 _ => None,
             },
         }
+    }
+
+    /// None means the ordinary value path applies. Once a reference
+    /// operator has run, its result (including failure) is final.
+    fn reference_operator_in_env(
+        &self,
+        env: &crate::interpreter::LocalEnv,
+    ) -> Option<Result<crate::interpreter::BindingReference, ExcelError>> {
+        use crate::engine::arena::AstNodeData;
+        use crate::interpreter::BindingReference;
+        use formualizer_parse::{BinaryOperator, UnaryOperator};
+
+        let scoped = || self.interp.with_local_env(env.clone());
+        match self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::BinaryOp {
+                    op: BinaryOperator::Range,
+                    left,
+                    right,
+                } => {
+                    let interp = scoped();
+                    Some(interp.binding_range(|| {
+                        Ok((
+                            interp.evaluate_ast_as_reference(left)?,
+                            interp.evaluate_ast_as_reference(right)?,
+                        ))
+                    }))
+                }
+                ASTNodeType::BinaryOp {
+                    op: BinaryOperator::Intersection,
+                    ..
+                }
+                | ASTNodeType::UnaryOp {
+                    op: UnaryOperator::Spill,
+                    ..
+                } => Some(
+                    scoped()
+                        .evaluate_ast_as_reference(node)
+                        .map(BindingReference::Reference),
+                ),
+                _ => None,
+            },
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => match data_store.get_node(id)? {
+                AstNodeData::BinaryOp {
+                    operator: BinaryOperator::Range,
+                    left_id,
+                    right_id,
+                } => {
+                    let interp = scoped();
+                    Some(interp.binding_range(|| {
+                        Ok((
+                            interp.evaluate_arena_ast_as_reference(
+                                *left_id,
+                                data_store,
+                                sheet_registry,
+                            )?,
+                            interp.evaluate_arena_ast_as_reference(
+                                *right_id,
+                                data_store,
+                                sheet_registry,
+                            )?,
+                        ))
+                    }))
+                }
+                AstNodeData::BinaryOp {
+                    operator: BinaryOperator::Intersection,
+                    ..
+                }
+                | AstNodeData::UnaryOp {
+                    operator: UnaryOperator::Spill,
+                    ..
+                } => Some(
+                    scoped()
+                        .evaluate_arena_ast_as_reference(id, data_store, sheet_registry)
+                        .map(BindingReference::Reference),
+                ),
+                _ => None,
+            },
+        }
+    }
+
+    /// This argument's value ([`Self::value`]) together with its bound
+    /// reference under the current local environment.
+    ///
+    /// Asking for the two separately evaluates a reference-operator
+    /// expression (`A1:INDEX(A1:A3,n)`, `A1:A3 A2:B2`, `A1#`) twice: every
+    /// function in its operands runs twice, and a volatile operand can bind
+    /// a reference and a value that disagree. Here the reference is
+    /// resolved once and the value read from it. Other expressions keep
+    /// their ordinary value evaluation.
+    pub(crate) fn value_and_bound_reference(
+        &self,
+    ) -> Result<(crate::traits::CalcValue<'b>, Option<ReferenceType>), ExcelError> {
+        self.value_and_bound_reference_with(
+            self.interp.local_env(),
+            |reference| self.interp.eval_reference_to_calc(reference),
+            || self.value(),
+        )
+    }
+
+    /// [`Self::value_and_bound_reference`] under `env`, for a LET binding:
+    /// the value is [`Self::value_with_env`]'s.
+    pub(crate) fn value_and_bound_reference_in_env(
+        &self,
+        env: &crate::interpreter::LocalEnv,
+    ) -> Result<(crate::traits::CalcValue<'b>, Option<ReferenceType>), ExcelError> {
+        self.value_and_bound_reference_with(
+            env,
+            |reference| {
+                self.interp
+                    .with_local_env(env.clone())
+                    .eval_reference_to_calc(reference)
+            },
+            || self.value_with_env(env.clone()),
+        )
+    }
+
+    fn value_and_bound_reference_with(
+        &self,
+        env: &crate::interpreter::LocalEnv,
+        read_reference: impl FnOnce(&ReferenceType) -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+        evaluate: impl FnOnce() -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+    ) -> Result<(crate::traits::CalcValue<'b>, Option<ReferenceType>), ExcelError> {
+        use crate::interpreter::BindingReference;
+        let Some(attempt) = self.reference_operator_in_env(env) else {
+            let reference = self.direct_reference_in_env(env);
+            return Ok((evaluate()?, reference));
+        };
+        let (result, reference) = match attempt {
+            Ok(BindingReference::Reference(r)) => (read_reference(&r), Some(r)),
+            Ok(BindingReference::ErrorValue(e)) => {
+                (Ok(CalcValue::Scalar(LiteralValue::Error(e))), None)
+            }
+            Err(e) => (Err(e), None),
+        };
+        if let Some(collector) = self.interp.diagnostics {
+            collector.input(&result);
+        }
+        Ok((result?, reference))
     }
 
     pub fn inline_array_literal(&self) -> Result<Option<Vec<Vec<LiteralValue>>>, ExcelError> {

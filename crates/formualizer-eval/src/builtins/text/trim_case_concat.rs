@@ -1,4 +1,4 @@
-use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
+use super::{super::utils::ARG_ANY_ONE, scalar_text_value, value_text};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, ResolvedArgument};
@@ -53,7 +53,7 @@ fn literal_to_text(v: &LiteralValue) -> Result<String, ExcelError> {
         LiteralValue::Int(i) => i.to_string(),
         LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
         LiteralValue::Error(e) => return Err(e.clone()),
-        other => other.to_string(),
+        other => value_text(other),
     })
 }
 
@@ -573,6 +573,7 @@ pub struct TextJoinFn;
 /// - `ignore_empty=FALSE` includes empty items, which can produce adjacent delimiters.
 /// - Text ranges and arrays are flattened in row-major order.
 /// - Delimiter and values are coerced to text.
+/// - A delimiter range or array supplies one delimiter per join, used in turn and then repeated.
 /// - Any error in inputs propagates immediately.
 /// - Results longer than 32,767 characters return `#VALUE!`.
 ///
@@ -626,7 +627,7 @@ impl Function for TextJoinFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.len() < 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -635,7 +636,12 @@ impl Function for TextJoinFn {
         }
 
         // Get delimiter
-        let delimiter = to_text(&args[0])?;
+        let mut poll = super::super::utils::WorkPoll::new(ctx.cancellation_token());
+        let delimiters = super::delimiter_texts(&args[0], ctx, true)?;
+        let mut cycle = delimiters.iter().cycle();
+        let mut append_delimiter = |out: &mut String, out_chars: &mut usize| {
+            append_with_limit(out, out_chars, cycle.next().map_or("", String::as_str))
+        };
 
         // Get ignore_empty flag (Excel defaults an omitted 2nd argument `,,` to TRUE,
         // whereas an explicit reference to a blank cell evaluates to Empty -> FALSE).
@@ -661,6 +667,7 @@ impl Function for TextJoinFn {
         for arg in args.iter().skip(2) {
             let mut cell_error = None;
             let visit_result = for_each_expanded_value(arg, &mut |value| {
+                poll.tick()?;
                 match value {
                     LiteralValue::Error(e) => {
                         cell_error = Some(e.clone());
@@ -669,7 +676,7 @@ impl Function for TextJoinFn {
                     LiteralValue::Empty => {
                         if !ignore_empty {
                             if has_item {
-                                append_with_limit(&mut out, &mut out_chars, &delimiter)?;
+                                append_delimiter(&mut out, &mut out_chars)?;
                             }
                             has_item = true;
                         }
@@ -686,11 +693,11 @@ impl Function for TextJoinFn {
                             }
                             LiteralValue::Int(i) => i.to_string(),
                             LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
-                            _ => value.to_string(),
+                            _ => value_text(value),
                         };
                         if !ignore_empty || !s.is_empty() {
                             if has_item {
-                                append_with_limit(&mut out, &mut out_chars, &delimiter)?;
+                                append_delimiter(&mut out, &mut out_chars)?;
                             }
                             append_with_limit(&mut out, &mut out_chars, &s)?;
                             has_item = true;

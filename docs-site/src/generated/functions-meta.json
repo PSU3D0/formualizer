@@ -1207,7 +1207,7 @@
     "variadic": false
   },
   "datetime/isoweeknum": {
-    "argSchema": "serial_number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}",
+    "argSchema": "date{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -1218,7 +1218,7 @@
           "number"
         ],
         "max": null,
-        "name": "serial_number",
+        "name": "date",
         "repeating": null,
         "required": true,
         "shape": "scalar"
@@ -1236,7 +1236,7 @@
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/datetime/date_parts.rs",
     "shortSummary": "Returns the ISO 8601 week number (`1` to `53`) for a date serial.",
-    "signature": "=ISOWEEKNUM(serial_number)",
+    "signature": "=ISOWEEKNUM(date)",
     "typeName": "IsoWeekNumFn",
     "uniqueShare": 0.6153846153846154,
     "variadic": false
@@ -5220,7 +5220,7 @@
     "shortSummary": "Calculates periodic internal rate of return for regularly spaced cash flows.",
     "signature": "=IRR(values, [guess])",
     "typeName": "IrrFn",
-    "uniqueShare": 0.7094017094017094,
+    "uniqueShare": 0.7269076305220884,
     "variadic": false
   },
   "financial/ispmt": {
@@ -5294,10 +5294,10 @@
     "name": "ISPMT",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
-    "shortSummary": "Returns the interest paid on the outstanding principal for a specific period of an investment with even principal payments. Calculates interest paid in a period for a loan repa…",
+    "shortSummary": "Returns the interest paid in one period of a loan repaid in equal principal installments.",
     "signature": "=ISPMT(rate, per, nper, pv)",
     "typeName": "IspmtFn",
-    "uniqueShare": 0.7155555555555555,
+    "uniqueShare": 0.6966824644549763,
     "variadic": false
   },
   "financial/mirr": {
@@ -5359,7 +5359,7 @@
     "shortSummary": "Calculates modified internal rate of return with separate finance and reinvest rates.",
     "signature": "=MIRR(values, finance_rate, reinvest_rate)",
     "typeName": "MirrFn",
-    "uniqueShare": 0.7272727272727273,
+    "uniqueShare": 0.7455357142857143,
     "variadic": false
   },
   "financial/nominal": {
@@ -6193,10 +6193,10 @@
     "name": "RRI",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/financial/tvm.rs",
-    "shortSummary": "RRI(nper, pv, fv) — equivalent interest rate for growth of an investment. Returns (fv/pv)^(1/nper) - 1 (i.e. CAGR).",
+    "shortSummary": "Returns the equivalent interest rate per period for an investment to grow from `pv` to `fv` over `nper` periods.",
     "signature": "=RRI(nper, pv, fv)",
     "typeName": "RriFn",
-    "uniqueShare": 0.6896551724137931,
+    "uniqueShare": 0.7352941176470589,
     "variadic": false
   },
   "financial/sln": {
@@ -7761,7 +7761,7 @@
     "variadic": true
   },
   "lambda/makearray": {
-    "argSchema": "rows{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; columns{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "argSchema": "rows{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; cols{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lambda{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -7786,7 +7786,7 @@
           "any"
         ],
         "max": null,
-        "name": "columns",
+        "name": "cols",
         "repeating": null,
         "required": true,
         "shape": "scalar"
@@ -7817,7 +7817,7 @@
     "noindex": true,
     "registrationSource": "crates/formualizer-eval/src/builtins/lambda/higher_order.rs",
     "shortSummary": "Builds an array by calling a LAMBDA with each one-based row and column index.",
-    "signature": "=MAKEARRAY(rows, columns, lambda)",
+    "signature": "=MAKEARRAY(rows, cols, lambda)",
     "typeName": "MakeArrayFn",
     "uniqueShare": 0.6029411764705882,
     "variadic": false
@@ -12887,7 +12887,7 @@
     "name": "LCM",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/combinatorics.rs",
-    "shortSummary": "Excel returns #NUM! when the least common multiple reaches 2^53. Returns the least common multiple of integers supplied as values or ranges.",
+    "shortSummary": "Returns the least common multiple of integers supplied as values or ranges.",
     "signature": "=LCM(number1, [number2], ...)",
     "typeName": "LcmFn",
     "uniqueShare": 0.484375,
@@ -14071,10 +14071,10 @@
     "name": "SUBTOTAL",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/aggregate.rs",
-    "shortSummary": "Reference for the SUBTOTAL function.",
+    "shortSummary": "Aggregates references with the operation a function number selects, skipping nested subtotals.",
     "signature": "=SUBTOTAL(function_num, ref1, [ref2], ...)",
     "typeName": "SubtotalFn",
-    "uniqueShare": 0.5342465753424658,
+    "uniqueShare": 0.75,
     "variadic": true
   },
   "math/sum": {
@@ -14391,7 +14391,7 @@
     "variadic": true
   },
   "math/sumx2my2": {
-    "argSchema": "array1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array2{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "array_x{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array_y{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -14402,7 +14402,7 @@
           "number"
         ],
         "max": null,
-        "name": "array1",
+        "name": "array_x",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14416,7 +14416,7 @@
           "number"
         ],
         "max": null,
-        "name": "array2",
+        "name": "array_y",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14433,13 +14433,13 @@
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Returns the sum of squares of values in one array minus the squares in another.",
-    "signature": "=SUMX2MY2(array1, array2)",
+    "signature": "=SUMX2MY2(array_x, array_y)",
     "typeName": "SumX2MY2Fn",
     "uniqueShare": 0.35714285714285715,
     "variadic": false
   },
   "math/sumx2py2": {
-    "argSchema": "array1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array2{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "array_x{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array_y{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -14450,7 +14450,7 @@
           "number"
         ],
         "max": null,
-        "name": "array1",
+        "name": "array_x",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14464,7 +14464,7 @@
           "number"
         ],
         "max": null,
-        "name": "array2",
+        "name": "array_y",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14481,13 +14481,13 @@
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Returns the sum of squares of corresponding values from two arrays.",
-    "signature": "=SUMX2PY2(array1, array2)",
+    "signature": "=SUMX2PY2(array_x, array_y)",
     "typeName": "SumX2PY2Fn",
     "uniqueShare": 0.34146341463414637,
     "variadic": false
   },
   "math/sumxmy2": {
-    "argSchema": "array1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array2{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "argSchema": "array_x{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array_y{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -14498,7 +14498,7 @@
           "number"
         ],
         "max": null,
-        "name": "array1",
+        "name": "array_x",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14512,7 +14512,7 @@
           "number"
         ],
         "max": null,
-        "name": "array2",
+        "name": "array_y",
         "repeating": null,
         "required": true,
         "shape": "range"
@@ -14529,7 +14529,7 @@
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/math/numeric.rs",
     "shortSummary": "Returns the sum of squared differences between corresponding values.",
-    "signature": "=SUMXMY2(array1, array2)",
+    "signature": "=SUMXMY2(array_x, array_y)",
     "typeName": "SumXMY2Fn",
     "uniqueShare": 0.2905982905982906,
     "variadic": false
@@ -14785,10 +14785,10 @@
     "name": "AREAS",
     "noindex": true,
     "registrationSource": "crates/formualizer-eval/src/builtins/reference_fns.rs",
-    "shortSummary": "Reference for the AREAS function.",
+    "shortSummary": "Returns the number of areas in a reference, counting each part of a union separately.",
     "signature": "=AREAS(reference)",
     "typeName": "AreasFn",
-    "uniqueShare": 0.5846153846153846,
+    "uniqueShare": 0.6625,
     "variadic": false
   },
   "reference-fns/hyperlink": {
@@ -21742,10 +21742,10 @@
     "name": "FINDB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Finds text within text using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Finds text within text using 1-based UTF-16 code unit positions.",
     "signature": "=FINDB(find_text, within_text, [start_num])",
     "typeName": "FindBFn",
-    "uniqueShare": 0.7383720930232558,
+    "uniqueShare": 0.7815533980582524,
     "variadic": false
   },
   "text/fixed": {
@@ -21903,10 +21903,10 @@
     "name": "LEFTB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Returns the leftmost characters using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Returns the leftmost characters in a non-DBCS locale.",
     "signature": "=LEFTB(text, [num_bytes])",
     "typeName": "LeftBFn",
-    "uniqueShare": 0.6530612244897959,
+    "uniqueShare": 0.6852791878172588,
     "variadic": false
   },
   "text/len": {
@@ -21941,7 +21941,7 @@
     "shortSummary": "Returns the number of characters in a text value.",
     "signature": "=LEN(text)",
     "typeName": "LenFn",
-    "uniqueShare": 0.6187050359712231,
+    "uniqueShare": 0.6624203821656051,
     "variadic": false
   },
   "text/lenb": {
@@ -21973,10 +21973,10 @@
     "name": "LENB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Returns a numeric value for the character count in a non-DBCS locale.",
+    "shortSummary": "Returns a numeric value for the UTF-16 code unit length of text in a non-DBCS locale.",
     "signature": "=LENB(text)",
     "typeName": "LenBFn",
-    "uniqueShare": 0.6582278481012658,
+    "uniqueShare": 0.7440758293838863,
     "variadic": false
   },
   "text/lower": {
@@ -22071,10 +22071,10 @@
     "name": "MID",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/mid_sub_replace.rs",
-    "shortSummary": "Returns a substring starting at a 1-based position.",
+    "shortSummary": "Returns text extracted from a string starting at a 1-based position.",
     "signature": "=MID(text, start_num, num_chars)",
     "typeName": "MidFn",
-    "uniqueShare": 0.5808383233532934,
+    "uniqueShare": 0.5952380952380952,
     "variadic": false
   },
   "text/midb": {
@@ -22134,10 +22134,10 @@
     "name": "MIDB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Extracts text from the middle using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Extracts a substring by 1-based UTF-16 code unit position and length.",
     "signature": "=MIDB(text, start_num, num_bytes)",
     "typeName": "MidBFn",
-    "uniqueShare": 0.6688311688311688,
+    "uniqueShare": 0.7188940092165899,
     "variadic": false
   },
   "text/numbervalue": {
@@ -22309,10 +22309,10 @@
     "name": "REPLACE",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/mid_sub_replace.rs",
-    "shortSummary": "Replaces part of a text string by position.",
+    "shortSummary": "Returns text with part of a string replaced by 1-based position.",
     "signature": "=REPLACE(old_text, start_num, num_chars, new_text)",
     "typeName": "ReplaceFn",
-    "uniqueShare": 0.5365853658536586,
+    "uniqueShare": 0.6046511627906976,
     "variadic": false
   },
   "text/replaceb": {
@@ -22386,10 +22386,10 @@
     "name": "REPLACEB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Replaces text using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Replaces part of a text string by 1-based UTF-16 code unit position and length.",
     "signature": "=REPLACEB(old_text, start_num, num_bytes, new_text)",
     "typeName": "ReplaceBFn",
-    "uniqueShare": 0.6832298136645962,
+    "uniqueShare": 0.7723880597014925,
     "variadic": false
   },
   "text/rept": {
@@ -22533,10 +22533,10 @@
     "name": "RIGHTB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Returns the rightmost characters using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Returns the rightmost characters in a non-DBCS locale.",
     "signature": "=RIGHTB(text, [num_bytes])",
     "typeName": "RightBFn",
-    "uniqueShare": 0.66,
+    "uniqueShare": 0.7033492822966507,
     "variadic": false
   },
   "text/search": {
@@ -22659,10 +22659,10 @@
     "name": "SEARCHB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Searches text using non-DBCS byte-compatible semantics.",
+    "shortSummary": "Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.",
     "signature": "=SEARCHB(find_text, within_text, [start_num])",
     "typeName": "SearchBFn",
-    "uniqueShare": 0.6890243902439024,
+    "uniqueShare": 0.726457399103139,
     "variadic": false
   },
   "text/substitute": {
@@ -22893,7 +22893,7 @@
     "shortSummary": "Returns text that appears after a delimiter.",
     "signature": "=TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextAfterFn",
-    "uniqueShare": 0.16304347826086957,
+    "uniqueShare": 0.14084507042253522,
     "variadic": false
   },
   "text/textbefore": {
@@ -22998,7 +22998,7 @@
     "shortSummary": "Returns text that appears before a delimiter.",
     "signature": "=TEXTBEFORE(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextBeforeFn",
-    "uniqueShare": 0.193717277486911,
+    "uniqueShare": 0.16818181818181818,
     "variadic": false
   },
   "text/textjoin": {
@@ -23074,7 +23074,7 @@
     "shortSummary": "Joins text values using a delimiter, with optional empty-value filtering.",
     "signature": "=TEXTJOIN(delimiter, ignore_empty, text1, [text2], ...)",
     "typeName": "TextJoinFn",
-    "uniqueShare": 0.5617977528089888,
+    "uniqueShare": 0.5979381443298969,
     "variadic": true
   },
   "text/textsplit": {
@@ -23178,7 +23178,7 @@
     "shortSummary": "Splits text into a dynamic 2D array by column and optional row delimiters.",
     "signature": "=TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with])",
     "typeName": "TextSplitFn",
-    "uniqueShare": 0.7151162790697675,
+    "uniqueShare": 0.7574257425742574,
     "variadic": false
   },
   "text/trim": {

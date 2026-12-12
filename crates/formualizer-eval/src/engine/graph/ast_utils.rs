@@ -122,6 +122,17 @@ pub(super) fn update_internal_sheet_references(
     let _ = (source_id, new_id);
 
     match &ast.node_type {
+        // Reuse the parser's case folding and quoting for qualified names,
+        // including those inside an immediately invoked LAMBDA.
+        ASTNodeType::Reference {
+            reference: ReferenceType::NamedRange(_),
+            ..
+        }
+        | ASTNodeType::Call { .. } => {
+            let mut copy = ast.clone();
+            copy.update_sheet_references(Some(source_name), new_name);
+            copy
+        }
         ASTNodeType::Reference { reference, .. } => {
             let updated_ref = match reference {
                 ReferenceType::Cell {

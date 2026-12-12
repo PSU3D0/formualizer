@@ -889,3 +889,59 @@ fn formula_that_does_not_parse_is_exported_as_its_value() {
         );
     }
 }
+
+#[test]
+fn qualified_names_survive_rename_copy_and_reload() {
+    use formualizer_common::RangeAddress;
+    use formualizer_workbook::traits::NamedRangeScope;
+    let mut wb = Workbook::new();
+    wb.add_sheet("Src").unwrap();
+    wb.add_sheet("Reader").unwrap();
+    wb.set_value("Src", 1, 1, LiteralValue::Number(3.0))
+        .unwrap();
+    wb.define_named_range(
+        "Rate",
+        &RangeAddress::new("Src", 1, 1, 1, 1).unwrap(),
+        NamedRangeScope::Sheet,
+    )
+    .unwrap();
+    wb.set_formula("Src", 1, 2, "=SUM(Src!Rate)").unwrap();
+    wb.set_formula("Reader", 1, 1, "=SUM(Src!Rate)").unwrap();
+    wb.evaluate_all().unwrap();
+    wb.rename_sheet("Src", "SRC").unwrap();
+    let mut wb = reopen_native(wb.to_xlsx_bytes().unwrap());
+    assert_eq!(
+        wb.get_formula("Reader", 1, 1).as_deref(),
+        Some("SUM(SRC!Rate)")
+    );
+    assert_eq!(
+        wb.evaluate_cell("Reader", 1, 1).unwrap(),
+        LiteralValue::Number(3.0)
+    );
+    wb.evaluate_all().unwrap();
+    wb.duplicate_sheet("SRC", "Copy Sheet").unwrap();
+    wb.rename_sheet("SRC", "O'Brien").unwrap();
+    wb.evaluate_all().unwrap();
+    let mut wb = reopen_native(wb.to_xlsx_bytes().unwrap());
+    assert_eq!(
+        wb.get_formula("Reader", 1, 1).as_deref(),
+        Some("SUM('O''Brien'!Rate)")
+    );
+    assert_eq!(
+        wb.get_formula("Copy Sheet", 1, 2).as_deref(),
+        Some("SUM('Copy Sheet'!Rate)")
+    );
+    wb.set_value("Copy Sheet", 1, 1, LiteralValue::Number(8.0))
+        .unwrap();
+    wb.set_value("O'Brien", 1, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Reader", 1, 1),
+        Some(LiteralValue::Number(5.0))
+    );
+    assert_eq!(
+        wb.get_value("Copy Sheet", 1, 2),
+        Some(LiteralValue::Number(8.0))
+    );
+}

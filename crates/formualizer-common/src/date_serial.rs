@@ -495,13 +495,36 @@ pub fn parse_excel_datetime_text(input: &str) -> Option<NaiveDateTime> {
 /// locale parameter. Date-bearing results honor the selected workbook date
 /// system; time-only results are fractional days in either system.
 pub fn parse_excel_datetime_text_to_serial_for(system: DateSystem, input: &str) -> Option<f64> {
+    parse_excel_date_or_datetime_serial_for(system, input)
+        .or_else(|| parse_excel_time_text(input).map(|time| time_to_fraction(&time)))
+}
+
+/// Parse a date with an optional time, excluding time-only inputs such as
+/// "12:00". DATEVALUE needs the date portion of this same serial.
+pub fn parse_excel_date_or_datetime_serial_for(system: DateSystem, input: &str) -> Option<f64> {
     if let Some(datetime) = parse_excel_datetime_text(input) {
         return Some(datetime_to_serial_for(system, &datetime));
     }
     if let Some(date) = parse_excel_date_text(input) {
         return Some(date_to_serial_for(system, &date));
     }
-    parse_excel_time_text(input).map(|time| time_to_fraction(&time))
+    if system != DateSystem::Excel1900 {
+        return None;
+    }
+
+    // chrono cannot represent 1900-02-29. Validate the complete input with
+    // the same parsers in a leap year, replacing only a whole year token.
+    let (before, after) = input.split_once("1900")?;
+    let is_digit = |c: char| c.is_ascii_digit();
+    if before.ends_with(is_digit) || after.starts_with(is_digit) {
+        return None;
+    }
+    let mut leap_text = format!("{before}1904{after}");
+    leap_text.make_ascii_uppercase();
+    let datetime = parse_excel_datetime_text(&leap_text)
+        .or_else(|| Some(parse_excel_date_text(&leap_text)?.and_time(NaiveTime::MIN)))?;
+    (datetime.date() == NaiveDate::from_ymd_opt(1904, 2, 29)?)
+        .then(|| 60.0 + time_to_fraction(&datetime.time()))
 }
 
 /// Return the final whole-day serial supported by Excel's calendar.
@@ -1041,6 +1064,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phantom_text_requires_a_valid_date_and_optional_time_in_the_1900_system() {
+        use DateSystem::{Excel1900, Excel1904};
+        for (text, expected) in [
+            ("2/29/1900", 60.0),
+            ("1900-02-29t12:00", 60.5),
+            ("29 Feb 1900 6:00 PM", 60.75),
+        ] {
+            assert_eq!(
+                parse_excel_datetime_text_to_serial_for(Excel1900, text),
+                Some(expected)
+            );
+            assert_eq!(
+                parse_excel_datetime_text_to_serial_for(Excel1904, text),
+                None
+            );
+        }
+        for text in ["1900-02-30", "2/29/19000", "2/29/1900 12:60", "12:00"] {
+            assert_eq!(
+                parse_excel_date_or_datetime_serial_for(Excel1900, text),
+                None
+            );
+        }
+        assert_eq!(parse_excel_date_text("2/29/1900"), None);
     }
 
     #[test]

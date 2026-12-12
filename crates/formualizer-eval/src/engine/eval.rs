@@ -15692,8 +15692,7 @@ where
             col,
             ingested.ast_id,
             &ingested.dep_plan,
-            ingested.dep_plan.volatile,
-            ingested.dep_plan.dynamic,
+            Some(&self.resolver),
         )?;
         self.source_iteration_seeds.remove(&placement);
         for table in self.graph.empty_tables_at(placement) {
