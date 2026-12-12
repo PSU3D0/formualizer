@@ -246,3 +246,137 @@ fn formula_seeds_create_edit_and_multi_source_match_legacy_dirty() {
     assert_eq!(mine, legacy);
     assert!(!mine.contains(&(sid, 0, 2)));
 }
+
+#[test]
+fn vertical_recurrence_routes_the_suffix_in_one_piece() {
+    use super::super::store::TagFilter;
+    let mut m = Model::default();
+    let step = super::support::Formula {
+        refs: vec![rel(-1, 0, 0), rel(0, -1, 0)],
+        l: 1,
+        literal: 1,
+    };
+    for r in 1..=256 {
+        m.cells.insert((0, r, 1), step.clone());
+    }
+    let s = build_from(&m);
+    let seed = Rect::cell(10, 1);
+    let mut hits = Vec::new();
+    let first = s.direct_dependents(0, &seed, TagFilter::All, &mut hits);
+    assert_eq!(hits, vec![(0, Rect::cell(11, 1))]);
+    let suffix = Rect::new(11, 1, 256, 1);
+    let next = s.direct_dependents(0, &suffix, TagFilter::All, &mut hits);
+    let (cover, work) = s.dependents(&[(0, seed)], TagFilter::All);
+    assert_eq!(cover.cells(), m.dependents((0, 10, 1)));
+    assert!(work <= first + next, "{work} index work for the chain");
+}
+
+#[test]
+fn recurrence_closure_matches_cell_walk_through_cycles_holes_and_refills() {
+    use super::support::{Formula, abs};
+    let formula = |p| Formula {
+        refs: vec![p],
+        l: 1,
+        literal: 1,
+    };
+    let mut m = Model::default();
+    let step = formula(rel(-1, 0, 0));
+    for row in 1..=64 {
+        m.cells.insert((0, row, 1), step.clone());
+        // Same offsets on a different sheet do not imply a recurrence.
+        m.cells.insert((1, row, 1), step.clone());
+    }
+    // Feed a middle row back to the head and route an interior reader
+    // through another sheet. No seed is included unless reached by an edge.
+    m.cells.insert((0, 0, 1), formula(abs(16, 1, 0)));
+    m.cells.insert((1, 0, 3), formula(abs(12, 1, 0)));
+    m.cells.insert((1, 1, 3), formula(rel(-1, 0, 1)));
+    let mut s = build_from(&m);
+    let check = |m: &Model, s: &super::super::store::Store| {
+        for row in [0, 10, 16, 22, 31, 32, 33, 63, 64] {
+            let q = (0, row, 1);
+            assert_eq!(store_direct(s, q), m.direct_dependents(q));
+            assert_eq!(store_closure(s, q), m.dependents(q), "seed {q:?}");
+        }
+    };
+    check(&m, &s);
+    let cut = (0, 32, 1);
+    let old = s.ids().lookup(cut).unwrap().0;
+    s.clear_cell(cut).unwrap();
+    m.cells.remove(&cut);
+    check(&m, &s);
+    for replacement in [formula(abs(0, 7, 0)), step] {
+        s.set_formula(cut, &replacement.facts()).unwrap();
+        m.cells.insert(cut, replacement);
+        assert_ne!(s.ids().lookup(cut).unwrap().0, old);
+        check(&m, &s);
+    }
+}
+
+#[test]
+fn partial_evaluation_keeps_named_and_observed_recurrence_readers_dirty() {
+    use crate::engine::named_range::{NameScope, NamedDefinition};
+    crate::builtins::load_builtins();
+    for observed in [false, true] {
+        let mut e = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        e.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(1.))
+            .unwrap();
+        for r in 1..=64 {
+            let expr = if r == 1 {
+                "=A1".to_string()
+            } else {
+                format!("=B{}+1", r - 1)
+            };
+            e.set_cell_formula("Sheet1", r, 2, parse(expr).unwrap())
+                .unwrap();
+        }
+        e.define_name(
+            "MiddleValue",
+            NamedDefinition::Formula {
+                ast: parse("=Sheet1!$B$32*2").unwrap(),
+                dependencies: vec![],
+                range_deps: vec![],
+            },
+            NameScope::Workbook,
+        )
+        .unwrap();
+        e.set_cell_formula("Sheet1", 1, 3, parse("=MiddleValue").unwrap())
+            .unwrap();
+        let expr = if observed {
+            r#"=INDIRECT("B48")"#
+        } else {
+            "=B48"
+        };
+        e.set_cell_formula("Sheet1", 1, 4, parse(expr).unwrap())
+            .unwrap();
+        e.evaluate_all().unwrap();
+        let sheet = e.graph.sheet_id("Sheet1").unwrap();
+        let affected = e
+            .graph
+            .authority_closure_of_rects(&[(sheet, Rect::cell(0, 0))]);
+        for col in [3, 4] {
+            let cell = e.graph.make_cell_ref("Sheet1", 1, col);
+            assert!(affected.contains(&e.graph.get_vertex_id_for_address(&cell).unwrap()));
+        }
+        e.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(2.))
+            .unwrap();
+        e.evaluate_cell("Sheet1", 5, 2).unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 5, 2),
+            Some(LiteralValue::Number(6.))
+        );
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 1, 3),
+            Some(LiteralValue::Number(66.))
+        );
+        assert_eq!(
+            e.get_cell_value("Sheet1", 1, 4),
+            Some(LiteralValue::Number(49.))
+        );
+        assert_eq!(
+            e.get_cell_value("Sheet1", 64, 2),
+            Some(LiteralValue::Number(65.))
+        );
+    }
+}
