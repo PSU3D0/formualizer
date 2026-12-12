@@ -44,6 +44,17 @@ impl<'a, R: EvaluationContext> DynamicRefCollector<'a, R> {
         let Some(sheet_id) = self.engine.graph.sheet_id(sheet_name) else {
             return;
         };
+        self.collect_formula_vertices_in_sheet_rect(sheet_id, sr, sc, er, ec);
+    }
+
+    fn collect_formula_vertices_in_sheet_rect(
+        &self,
+        sheet_id: crate::SheetId,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+    ) {
         let sr0 = sr.saturating_sub(1);
         let er0 = er.saturating_sub(1);
         let sc0 = sc.saturating_sub(1);
@@ -216,6 +227,10 @@ impl<'a, R: EvaluationContext> FunctionProvider for DynamicRefCollector<'a, R> {
 }
 
 impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> {
+    fn is_fixed_array_formula(&self, cell: crate::CellRef) -> bool {
+        self.engine.is_fixed_array_formula(cell)
+    }
+
     fn contextual_formula_name(
         &self,
         name: &str,
@@ -270,12 +285,62 @@ impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> 
             .record_cell_derived_format(sheet, row, col, format)
     }
 
+    fn resolve_cell_reference_value(
+        &self,
+        sheet: Option<&str>,
+        row: u32,
+        col: u32,
+        current_sheet: &str,
+    ) -> Result<LiteralValue, ExcelError> {
+        let current_id = self
+            .engine
+            .graph
+            .sheet_id(current_sheet)
+            .ok_or_else(|| ExcelError::new(formualizer_common::ExcelErrorKind::Ref))?;
+        let sheet_id = if let Some(sheet) = sheet {
+            self.engine
+                .graph
+                .sheet_id(sheet)
+                .ok_or_else(|| ExcelError::new(formualizer_common::ExcelErrorKind::Ref))?
+        } else {
+            current_id
+        };
+        self.collect_formula_vertices_in_sheet_rect(sheet_id, row, col, row, col);
+        if row == 0 || col == 0 {
+            return Err(ExcelError::new(formualizer_common::ExcelErrorKind::Ref));
+        }
+        let value = self
+            .engine
+            .read_cell_value(self.engine.graph.sheet_name(sheet_id), row, col)
+            .unwrap_or(LiteralValue::Empty);
+        Ok(value)
+    }
+
+    fn resolve_bound_cell_reference_value(
+        &self,
+        sheet: crate::SheetId,
+        row: u32,
+        col: u32,
+    ) -> Option<(LiteralValue, Option<crate::format::FormatId>)> {
+        let value = self.engine.read_bound_cell_formatted(sheet, row, col)?;
+        self.collect_formula_vertices_in_sheet_rect(sheet, row, col, row, col);
+        Some(value)
+    }
+
     fn resolve_range_view<'c>(
         &'c self,
         reference: &ReferenceType,
         current_sheet: &str,
     ) -> Result<crate::engine::range_view::RangeView<'c>, ExcelError> {
-        // Collect vertices directly
+        self.resolve_range_view_at(reference, current_sheet, None)
+    }
+
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<crate::engine::range_view::RangeView<'c>, ExcelError> {
         match reference {
             ReferenceType::Cell {
                 sheet, row, col, ..
@@ -311,16 +376,6 @@ impl<'a, R: EvaluationContext> EvaluationContext for DynamicRefCollector<'a, R> 
             _ => {}
         }
 
-        self.engine.resolve_range_view(reference, current_sheet)
-    }
-
-    fn resolve_range_view_at<'c>(
-        &'c self,
-        reference: &ReferenceType,
-        current_sheet: &str,
-        current_cell: Option<crate::reference::CellRef>,
-    ) -> Result<crate::engine::range_view::RangeView<'c>, ExcelError> {
-        let _ = self.resolve_range_view(reference, current_sheet);
         self.engine
             .resolve_range_view_at(reference, current_sheet, current_cell)
     }

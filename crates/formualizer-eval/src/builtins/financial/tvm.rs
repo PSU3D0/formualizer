@@ -8,7 +8,7 @@ use crate::args::ArgSchema;
 use crate::coercion::to_serial_strict;
 use crate::engine::cancel::{CancelToken, checkpoint};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, is_spreadsheet_error};
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -2255,7 +2255,8 @@ fn xirr_solve(
 /// - Output is an annualized rate.
 /// - Cash-flow sign convention requires at least one negative and one positive value.
 /// - `guess` defaults to `0.1` and can materially affect convergence.
-/// - Non-numeric entries in value/date arrays are ignored; callable inputs return `#CALC!`.
+/// - Text entries in value/date arrays are ignored. An error in either array or range returns `#VALUE!`.
+/// - Callable inputs return `#CALC!`.
 /// - Returns `#NUM!` for mismatched lengths, insufficient valid points, missing sign change, derivative failure, or non-convergence.
 ///
 /// # Examples

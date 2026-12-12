@@ -197,6 +197,25 @@ fn eval_sum_impl<'a, 'b, 'c>(
     for arg in args {
         match resolve_aggregate_argument(arg, ctx)? {
             AggregateArgument::Range(view) => {
+                let (rows, cols) = view.dims();
+                // A short column or a single row costs more to project into Arrow
+                // slices than to visit directly. Long columns retain bulk lane reads.
+                if (rows == 1 || (cols == 1 && rows <= 16)) && view.tail().is_none() {
+                    let error = view.visit_sum_axis(|number| {
+                        if snap_to_zero {
+                            if let Some(number) = number {
+                                last_step = (total, number);
+                                total += number;
+                            }
+                        } else {
+                            total += number.unwrap_or(0.0);
+                        }
+                    })?;
+                    if let Some(error) = error {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
+                    continue;
+                }
                 let core = view.core_sub_view();
                 // Propagate errors from core first, then uniform tails
                 for res in core.errors_slices() {

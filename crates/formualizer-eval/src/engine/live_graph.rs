@@ -33,6 +33,7 @@ pub(crate) struct LiveGraphAnalysis {
 
 impl LiveGraphAnalysis {
     /// `pos[i]` = position of member `i` in `topo` (for ordering subsets).
+    #[cfg(test)]
     pub fn topo_positions(&self) -> Vec<u32> {
         let mut pos = vec![0u32; self.topo.len()];
         for (p, &i) in self.topo.iter().enumerate() {

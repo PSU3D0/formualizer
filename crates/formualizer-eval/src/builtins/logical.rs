@@ -318,6 +318,18 @@ impl Function for OrFn {
 pub(crate) fn scan_logical_args(
     args: &[ArgumentHandle<'_, '_>],
     name: &'static str,
+    on_logical: impl FnMut(bool, u64),
+) -> Result<Option<LiteralValue>, ExcelError> {
+    scan_logical_values(
+        args.iter().map(ArgumentHandle::resolve_once),
+        name,
+        on_logical,
+    )
+}
+
+pub(crate) fn scan_logical_values<'b>(
+    args: impl Iterator<Item = Result<crate::traits::ResolvedArgument<'b>, ExcelError>>,
+    name: &'static str,
     mut on_logical: impl FnMut(bool, u64),
 ) -> Result<Option<LiteralValue>, ExcelError> {
     use crate::traits::{CalcValue, ResolvedArgument};
@@ -325,7 +337,7 @@ pub(crate) fn scan_logical_args(
     let mut first_error: Option<ExcelError> = None;
     let mut seen_logical = false;
     for arg in args {
-        let resolved = match arg.resolve_once() {
+        let resolved = match arg {
             Ok(resolved) => resolved,
             Err(error) if super::logical_ext::is_live_fault(&error) => return Err(error),
             Err(error) => ResolvedArgument::ReferenceError(error),
@@ -539,7 +551,7 @@ impl Function for IfFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Option<Result<formualizer_parse::parser::ReferenceType, ExcelError>> {
-        match try_resolve_if_reference_or_value(args, _ctx) {
+        match try_resolve_if_reference_or_value(args, _ctx, |_| Ok(None)) {
             Ok(Some(result)) => resolution_to_reference(Ok(result)),
             Ok(None) => None,
             Err(error) => Some(Err(error)),
@@ -552,7 +564,9 @@ impl Function for IfFn {
         _ctx: &dyn FunctionContext<'b>,
         value_fallback: &dyn Fn() -> Result<crate::traits::CalcValue<'b>, ExcelError>,
     ) -> Result<FunctionResolution<'b>, ExcelError> {
-        match try_resolve_if_reference_or_value(args, _ctx)? {
+        match try_resolve_if_reference_or_value(args, _ctx, |condition| {
+            eval_array_if(args, _ctx, condition).map(|value| Some(FunctionResolution::Value(value)))
+        })? {
             Some(result) => Ok(result),
             None => value_fallback().map(FunctionResolution::Value),
         }
@@ -570,37 +584,43 @@ impl Function for IfFn {
             )));
         }
 
-        // A single-cell condition (1×1 range or array) selects exactly like a
-        // scalar; only a multi-cell condition takes the elementwise path.
-        let condition = match args[0].value()? {
-            crate::traits::CalcValue::Range(view) if view.dims() == (1, 1) => view.get_cell(0, 0),
-            crate::traits::CalcValue::Range(view) => {
-                return eval_array_if(args, _ctx, crate::traits::CalcValue::Range(view));
-            }
-            other => other.into_literal(),
-        };
-        let condition = match single_cell_condition(condition) {
-            Ok(condition) => condition,
-            Err(array) => {
-                return eval_array_if(args, _ctx, crate::traits::CalcValue::Scalar(array));
-            }
-        };
-        let b = match crate::coercion::to_logical(&condition) {
-            Ok(b) => b,
-            Err(error) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
-        };
+        select_if_value(
+            args[0].value()?,
+            args.len(),
+            |condition| eval_array_if(args, _ctx, condition),
+            |index| {
+                report_if_selected_function_reference(&args[index], _ctx);
+                args[index].value()
+            },
+        )
+    }
+}
 
-        if b {
-            report_if_selected_function_reference(&args[1], _ctx);
-            args[1].value()
-        } else if let Some(arg) = args.get(2) {
-            report_if_selected_function_reference(arg, _ctx);
-            arg.value()
-        } else {
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
-                false,
-            )))
-        }
+/// Scalar IF evaluates exactly one branch. Array IF can select both and
+/// receives the condition already evaluated by the caller.
+pub(crate) fn select_if_value<'b>(
+    condition: crate::traits::CalcValue<'b>,
+    arity: usize,
+    array_if: impl FnOnce(
+        crate::traits::CalcValue<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+    branch: impl FnOnce(usize) -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    use crate::traits::CalcValue;
+    let condition = match condition {
+        CalcValue::Range(view) if view.dims() == (1, 1) => view.get_cell(0, 0),
+        CalcValue::Range(view) => return array_if(CalcValue::Range(view)),
+        other => other.into_literal(),
+    };
+    let condition = match single_cell_condition(condition) {
+        Ok(condition) => condition,
+        Err(array) => return array_if(CalcValue::Scalar(array)),
+    };
+    match crate::coercion::to_logical(&condition) {
+        Ok(true) => branch(1),
+        Ok(false) if arity == 3 => branch(2),
+        Ok(false) => Ok(CalcValue::Scalar(LiteralValue::Boolean(false))),
+        Err(error) => Ok(CalcValue::Scalar(LiteralValue::Error(error))),
     }
 }
 
@@ -608,7 +628,7 @@ impl Function for IfFn {
 /// metadata-only and respects real names/locals; unknown binding presence is
 /// uncertainty, never absence proof. Raw Callable values are not bare
 /// function references and continue through their existing value path.
-fn report_if_selected_function_reference<'b>(
+pub(crate) fn report_if_selected_function_reference<'b>(
     arg: &ArgumentHandle<'_, 'b>,
     ctx: &dyn FunctionContext<'b>,
 ) {
@@ -625,6 +645,9 @@ fn report_if_selected_function_reference<'b>(
 fn try_resolve_if_reference_or_value<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
+    array_condition: impl FnOnce(
+        crate::traits::CalcValue<'b>,
+    ) -> Result<Option<FunctionResolution<'b>>, ExcelError>,
 ) -> Result<Option<FunctionResolution<'b>>, ExcelError> {
     if args.len() < 2 || args.len() > 3 {
         return Ok(Some(FunctionResolution::Value(
@@ -639,11 +662,14 @@ fn try_resolve_if_reference_or_value<'b>(
     // discover this; a single-cell condition selects like a scalar.
     let condition = match args[0].value()? {
         crate::traits::CalcValue::Range(view) if view.dims() == (1, 1) => view.get_cell(0, 0),
-        crate::traits::CalcValue::Range(_) => return Ok(None),
+        crate::traits::CalcValue::Range(view) => {
+            return array_condition(crate::traits::CalcValue::Range(view));
+        }
         other => other.into_literal(),
     };
-    let Ok(condition) = single_cell_condition(condition) else {
-        return Ok(None);
+    let condition = match single_cell_condition(condition) {
+        Ok(condition) => condition,
+        Err(array) => return array_condition(crate::traits::CalcValue::Scalar(array)),
     };
     let selected = match crate::coercion::to_logical(&condition) {
         Ok(b) => b,
@@ -682,7 +708,7 @@ fn single_cell_condition(condition: LiteralValue) -> Result<LiteralValue, Litera
 /// Array-only IF path. Keeping this out of line leaves the scalar coercion,
 /// reference selection and family kernel independent of materialization.
 #[inline(never)]
-fn eval_array_if<'b>(
+pub(crate) fn eval_array_if<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
     condition: crate::traits::CalcValue<'b>,
@@ -1014,6 +1040,29 @@ mod tests {
         let result = evaluate_formula("=IF({TRUE;FALSE;TRUE}, COUNTING(), COUNTING())", &wb);
         assert!(matches!(result, LiteralValue::Array(_)), "{result:?}");
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn reference_or_value_evaluates_array_if_condition_once() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::new()
+            .with_function(Arc::new(IfFn))
+            .with_function(Arc::new(CountFn(counter.clone())));
+        let ast = parse("=IF({TRUE;FALSE}=COUNTING(),1,0)").unwrap();
+        let interpreter = wb.interpreter();
+        let argument = ArgumentHandle::new(&ast, &interpreter);
+        let FunctionResolution::Value(value) = argument.resolve_reference_or_value().unwrap()
+        else {
+            panic!("array IF must resolve to a value");
+        };
+        assert_eq!(
+            value.into_literal(),
+            LiteralValue::Array(vec![
+                vec![LiteralValue::Number(1.0)],
+                vec![LiteralValue::Number(0.0)]
+            ])
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
     #[test]

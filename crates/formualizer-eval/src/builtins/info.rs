@@ -53,6 +53,18 @@ fn type_test<'b>(
     }))
 }
 
+fn is_numeric_value(value: &LiteralValue) -> bool {
+    matches!(
+        value,
+        LiteralValue::Int(_)
+            | LiteralValue::Number(_)
+            | LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_)
+    )
+}
+
 #[derive(Debug)]
 pub struct IsNumberFn;
 /// Returns TRUE when the value is numeric.
@@ -114,6 +126,68 @@ impl Function for IsNumberFn {
     fn arg_schema(&self) -> &'static [ArgSchema] {
         &ARG_ANY_ONE[..]
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        if let [argument] = args
+            && let Ok(
+                CalcValue::Scalar(LiteralValue::Array(mut rows))
+                | CalcValue::AnnotatedScalar(LiteralValue::Array(mut rows), _),
+            ) = argument.value()
+        {
+            let cols = rows.first().map_or(0, Vec::len);
+            if rows.len().saturating_mul(cols) > 1
+                && rows
+                    .iter()
+                    .flat_map(|row| row.iter().take(cols))
+                    .all(|value| !matches!(value, LiteralValue::Array(_)))
+            {
+                if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+                    rows.len(),
+                    cols,
+                    ctx.materialized_array_cells(),
+                ) {
+                    return Ok(scalar(LiteralValue::Error(error)));
+                }
+                // Match the generic lift's shape and operation-error handling.
+                // A computed array needs only one pass over its cells.
+                for row in &mut rows {
+                    row.resize(cols, LiteralValue::Empty);
+                    for value in row {
+                        if !matches!(value, LiteralValue::Error(error) if !crate::traits::is_spreadsheet_error(error))
+                        {
+                            *value = LiteralValue::Boolean(is_numeric_value(value));
+                        }
+                    }
+                }
+                return Ok(CalcValue::Range(
+                    crate::engine::range_view::RangeView::from_owned_rows(rows, ctx.date_system()),
+                ));
+            }
+        }
+
+        use crate::args::{ValidationOptions, validate_and_prepare_inline};
+        let schema = self.arg_schema();
+        if let Some(result) =
+            crate::lift::lift_scalar_arguments(self, self.caps(), args, schema, ctx)
+        {
+            return result;
+        }
+        if let Err(error) = validate_and_prepare_inline(
+            args,
+            schema,
+            ValidationOptions {
+                warn_only: false,
+                min_args: self.min_args(),
+            },
+        ) {
+            return Ok(scalar(LiteralValue::Error(error)));
+        }
+        self.eval(args, ctx)
+            .map(|value| self.apply_format_propagation(value))
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -124,17 +198,7 @@ impl Function for IsNumberFn {
                 ExcelError::new_value(),
             )));
         }
-        type_test(&args[0], |v| {
-            matches!(
-                v,
-                LiteralValue::Int(_)
-                    | LiteralValue::Number(_)
-                    | LiteralValue::Date(_)
-                    | LiteralValue::DateTime(_)
-                    | LiteralValue::Time(_)
-                    | LiteralValue::Duration(_)
-            )
-        })
+        type_test(&args[0], is_numeric_value)
     }
 }
 
