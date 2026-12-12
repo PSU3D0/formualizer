@@ -12700,11 +12700,19 @@ where
     }
 
     fn observe_function_semantic_epoch(&mut self) -> Result<bool, ExcelError> {
+        // Every cell write lands here. Compare the epoch counters before
+        // collecting change keys, which walks and clones the registry's
+        // retained change log.
+        let provider_revision = self.resolver.planning_semantic_revision();
+        let provider_changed = provider_revision != self.function_provider_revision_seen;
+        if !provider_changed
+            && crate::function_registry::semantic_epoch() == self.function_semantic_epoch_seen
+        {
+            return Ok(false);
+        }
         let changes =
             crate::function_registry::semantic_changes_since(self.function_semantic_epoch_seen);
         let global_changed = changes.epoch != self.function_semantic_epoch_seen;
-        let provider_revision = self.resolver.planning_semantic_revision();
-        let provider_changed = provider_revision != self.function_provider_revision_seen;
         if !global_changed && !provider_changed {
             return Ok(false);
         }
