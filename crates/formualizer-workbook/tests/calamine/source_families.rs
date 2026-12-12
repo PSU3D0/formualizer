@@ -580,7 +580,10 @@ fn nonadjacent_recurring_ordinary_templates_skip_parsing_and_match_oracle() {
         on.evaluate_all().unwrap();
         oracle.evaluate_all().unwrap();
 
-        for (sheet, cols) in [("Sheet1", [2u32, 3, 5].as_slice()), ("Sheet2", [2u32].as_slice())] {
+        for (sheet, cols) in [
+            ("Sheet1", [2u32, 3, 5].as_slice()),
+            ("Sheet2", [2u32].as_slice()),
+        ] {
             for row in 1..=rows {
                 for &col in cols {
                     assert_eq!(

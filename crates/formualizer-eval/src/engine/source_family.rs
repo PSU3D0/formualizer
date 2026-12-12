@@ -275,7 +275,10 @@ pub(crate) fn relocation_fingerprint(text: &str, row0: u32, col0: u32) -> u64 {
                 i = i.saturating_add(1);
             }
             b'$' | b'A'..=b'Z'
-                if i == 0 || !bytes.get(i.saturating_sub(1)).is_some_and(|&p| is_ident_byte(p)) =>
+                if i == 0
+                    || !bytes
+                        .get(i.saturating_sub(1))
+                        .is_some_and(|&p| is_ident_byte(p)) =>
             {
                 if let Some((end, r, c, row_abs, col_abs)) = parse_canonical_a1_at(bytes, i) {
                     if let Some(lit) = bytes.get(lit_start..i) {
@@ -669,8 +672,8 @@ impl<R: EvaluationContext> Engine<R> {
                     let lexical = Arc::new(lexical);
                     grouper.attach_lexical(row0, col0, Arc::clone(&lexical));
                     if cache_recent {
-                        let fp = cached_fp
-                            .unwrap_or_else(|| relocation_fingerprint(text, row0, col0));
+                        let fp =
+                            cached_fp.unwrap_or_else(|| relocation_fingerprint(text, row0, col0));
                         grouper.recent.insert(
                             fp,
                             GroupedFamily {
@@ -781,7 +784,10 @@ mod tests {
             (("=A1*$D$1+16", 0, 1), ("=C100*$D$1+16", 99, 3)),
             (("=SUM($A$1:A1)", 0, 5), ("=SUM($A$1:A13)", 12, 5)),
             (("=SUM(A$1:B2)", 2, 2), ("=SUM(C$1:D10)", 10, 4)),
-            (("=Sheet2!A1+'Sheet 2'!$B2", 0, 0), ("=Sheet2!A5+'Sheet 2'!$B6", 4, 0)),
+            (
+                ("=Sheet2!A1+'Sheet 2'!$B2", 0, 0),
+                ("=Sheet2!A5+'Sheet 2'!$B6", 4, 0),
+            ),
             (("=S1!A1+1", 0, 1), ("=S1!A9+1", 8, 1)),
             (
                 ("=IF(A1=\"B2\",\"C3\"\"D4\",A1)", 0, 1),
@@ -789,7 +795,10 @@ mod tests {
             ),
             (("=Rate*A1 + B1", 0, 2), ("=Rate*A10 + B10", 9, 2)),
             (("=TAX2024(1)+TAX2024", 0, 0), ("=TAX2024(1)+TAX2025", 1, 0)),
-            (("=DATE(2024,1,15)+A1", 0, 1), ("=DATE(2024,1,15)+A50", 49, 1)),
+            (
+                ("=DATE(2024,1,15)+A1", 0, 1),
+                ("=DATE(2024,1,15)+A50", 49, 1),
+            ),
             (("='O''Brien'!A1", 0, 1), ("='O''Brien'!A7", 6, 1)),
         ];
         for ((a, ra, ca), (b, rb, cb)) in pairs {
@@ -803,15 +812,15 @@ mod tests {
         // Distinct spelling, literals, whitespace, case, reference modes, or offsets must differ.
         let base = relocation_fingerprint("=A1*$D$1+1", 0, 1);
         for (other, r, c) in [
-            ("=A1*$D$1+2", 0, 1),     // numeric literal
-            ("=A1*$D$1+1.0", 0, 1),   // literal spelling
-            ("=A1 * $D$1+1", 0, 1),   // whitespace
-            ("=$A1*$D$1+1", 0, 1),    // col_abs mode
-            ("=A$1*$D$1+1", 0, 1),    // row_abs mode
-            ("=A1*$D$2+1", 0, 1),     // absolute target
-            ("=B1*$D$1+1", 0, 1),     // relative col offset
-            ("=A2*$D$1+1", 0, 1),     // relative row offset
-            ("=A1*$D$1+1", 1, 1),     // same text at different row (different relative offset)
+            ("=A1*$D$1+2", 0, 1),   // numeric literal
+            ("=A1*$D$1+1.0", 0, 1), // literal spelling
+            ("=A1 * $D$1+1", 0, 1), // whitespace
+            ("=$A1*$D$1+1", 0, 1),  // col_abs mode
+            ("=A$1*$D$1+1", 0, 1),  // row_abs mode
+            ("=A1*$D$2+1", 0, 1),   // absolute target
+            ("=B1*$D$1+1", 0, 1),   // relative col offset
+            ("=A2*$D$1+1", 0, 1),   // relative row offset
+            ("=A1*$D$1+1", 1, 1),   // same text at different row (different relative offset)
             ("=Sheet2!A1*$D$1+1", 0, 1),
         ] {
             assert_ne!(

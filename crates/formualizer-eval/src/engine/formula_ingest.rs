@@ -170,7 +170,10 @@ impl RecentTemplates {
         self.cooldown = 0;
         self.next_cooldown = 0;
         if let Some(&idx) = self.index.get(&fingerprint)
-            && let Some(entry) = self.entries.get_mut(usize::from(idx)).and_then(Option::as_mut)
+            && let Some(entry) = self
+                .entries
+                .get_mut(usize::from(idx))
+                .and_then(Option::as_mut)
         {
             entry.referenced = true;
         }
@@ -187,7 +190,10 @@ impl RecentTemplates {
                 .get(idx)
                 .and_then(Option::as_ref)
                 .map_or(0, |entry| entry.bytes);
-            while self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes)
+            while self
+                .bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(entry_bytes)
                 > MAX_RECENT_TEMPLATE_BYTES
             {
                 if !self.evict_one(Some(idx)) {
