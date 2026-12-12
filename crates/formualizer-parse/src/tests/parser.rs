@@ -4947,3 +4947,94 @@ mod double_ref_error_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod range_operator_operands {
+    //! The range operator's left end is never glued into a function name or a
+    //! 3-D sheet span: `A1:(C3)` and `A1:'Sheet 1'!B2` are `A1`, `:` and the
+    //! right end, as in Excel (a sheet named like a cell must be quoted).
+
+    use crate::parser::{ASTNode, ASTNodeType, ReferenceType, parse};
+
+    fn range_operands(ast: &ASTNode) -> (&ReferenceType, &ASTNode) {
+        let ASTNodeType::Function { args, .. } = &ast.node_type else {
+            panic!("expected a call, got {ast:?}");
+        };
+        let ASTNodeType::BinaryOp { op, left, right } = &args[0].node_type else {
+            panic!("expected a range operator, got {:?}", args[0]);
+        };
+        assert_eq!(*op, crate::parser::BinaryOperator::Range);
+        let ASTNodeType::Reference { reference, .. } = &left.node_type else {
+            panic!("expected a reference, got {left:?}");
+        };
+        (reference, right)
+    }
+
+    #[test]
+    fn a_parenthesized_right_end_is_not_a_function_call() {
+        for formula in ["=SUM(A1:(C3))", "=SUM($A$1:(C3))", "=SUM(Sheet1!A1:(C3))"] {
+            let ast = parse(formula).unwrap_or_else(|e| panic!("{formula}: {e}"));
+            let (left, right) = range_operands(&ast);
+            assert!(
+                matches!(left, ReferenceType::Cell { row: 1, col: 1, .. }),
+                "{formula}: {left:?}"
+            );
+            assert!(
+                matches!(
+                    &right.node_type,
+                    ASTNodeType::Reference {
+                        reference: ReferenceType::Cell { row: 3, col: 3, .. },
+                        ..
+                    }
+                ),
+                "{formula}: {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_before_a_quoted_sheet_is_not_a_3d_span() {
+        let ast = parse("=SUM(A1:'Sheet 1'!B2)").unwrap();
+        let (left, right) = range_operands(&ast);
+        assert!(
+            matches!(
+                left,
+                ReferenceType::Cell {
+                    sheet: None,
+                    row: 1,
+                    col: 1,
+                    ..
+                }
+            ),
+            "{left:?}"
+        );
+        assert!(
+            matches!(&right.node_type, ASTNodeType::Reference { reference: ReferenceType::Cell { sheet: Some(s), row: 2, col: 2, .. }, .. } if s == "Sheet 1"),
+            "{right:?}"
+        );
+        // sheet spans themselves still parse as 3-D references (including
+        // unquoted sheet names like `Q3:Q1!A1` that resemble cell addresses)
+        for formula in [
+            "=SUM(Sheet1:Sheet3!A1)",
+            "=SUM('Sheet 1:Sheet 3'!A1:B2)",
+            "=SUM(Jan:Mar!B2)",
+            "=SUM(Q3:Q1!A1)",
+        ] {
+            let ast = parse(formula).unwrap();
+            let ASTNodeType::Function { args, .. } = &ast.node_type else {
+                panic!()
+            };
+            assert!(
+                matches!(
+                    &args[0].node_type,
+                    ASTNodeType::Reference {
+                        reference: ReferenceType::Cell3D { .. } | ReferenceType::Range3D { .. },
+                        ..
+                    }
+                ),
+                "{formula}: {:?}",
+                args[0]
+            );
+        }
+    }
+}
