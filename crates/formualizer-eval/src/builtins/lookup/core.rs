@@ -39,7 +39,7 @@ use formualizer_macros::func_caps;
 /// is not. This keeps the array-literal MATCH branch consistent with the
 /// reference branch and with VLOOKUP/HLOOKUP, all of which refuse unsorted
 /// approximate data rather than returning a silently wrong row. (#283)
-fn binary_search_match(
+pub(crate) fn binary_search_match(
     slice: &[LiteralValue],
     needle: &LiteralValue,
     mode: i32,
@@ -73,6 +73,46 @@ fn binary_search_searched(
 ) -> Option<usize> {
     if mode == 0 || searched.is_empty() {
         return None;
+    }
+    if let LiteralValue::Text(needle_text) = needle {
+        let cmp = crate::text_collation::CompareTo::new(needle_text);
+        let cmp_at = |idx: usize| match searched.get(idx) {
+            LiteralValue::Text(cell_text) => cmp.compare(cell_text),
+            _ => unreachable!("SearchedVector for a text needle contains only text entries"),
+        };
+        return if mode == 1 {
+            let mut lo = 0usize;
+            let mut hi = searched.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if cmp_at(mid) == std::cmp::Ordering::Greater {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if lo == 0 { None } else { Some(lo - 1) }
+        } else if mode == -1 {
+            let mut lo = 0usize;
+            let mut hi = searched.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if cmp_at(mid) == std::cmp::Ordering::Greater {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < searched.len() && cmp_at(lo) == std::cmp::Ordering::Equal {
+                Some(lo)
+            } else if lo > 0 {
+                Some(lo - 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     }
     if mode == 1 {
         // largest <= needle

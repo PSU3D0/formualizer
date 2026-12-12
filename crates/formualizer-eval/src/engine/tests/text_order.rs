@@ -510,3 +510,1043 @@ fn blast_radius_controls_stay_green() {
         assert!(matches, "control {f}: got {got:?}, want {want:?}");
     }
 }
+
+fn excel_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn assert_val_eq(got: Option<LiteralValue>, want: LiteralValue, ctx: &str) {
+    let ok = match (&got, &want) {
+        (Some(LiteralValue::Number(a)), LiteralValue::Int(b)) => *a == (*b as f64),
+        (Some(LiteralValue::Int(a)), LiteralValue::Number(b)) => (*a as f64) == *b,
+        (Some(a), b) => a == b,
+        _ => false,
+    };
+    assert!(ok, "{ctx}: got {got:?}, want {want:?}");
+}
+
+/// 82 strictly increasing words straight from `text-order-592-probe_computed.xlsx`
+/// sheet `Chars` column I (symbols, digits, ASCII letters, apostrophe, hyphen,
+/// Latin accents, ø, Greek, Cyrillic).
+const CHARS_ORDER_WORDS: &[&str] = &[
+    "a b", "a!b", "a\"b", "a#b", "a$b", "a%b", "a&b", "a(b", "a)b", "a*b", "a,b", "a.b", "a/b",
+    "a:b", "a;b", "a?b", "a@b", "a[b", "a\\b", "a]b", "a^b", "a_b", "a`b", "a{b", "a|b", "a}b",
+    "a~b", "a+b", "a<b", "a=b", "a>b", "a0b", "a1b", "a2b", "a3b", "a4b", "a5b", "a6b", "a7b",
+    "a8b", "a9b", "aab", "aáb", "aàb", "aäb", "a'b", "a-b", "abb", "acb", "açb", "adb", "aeb",
+    "aéb", "aèb", "afb", "agb", "ahb", "aib", "ajb", "akb", "alb", "amb", "anb", "añb", "aob",
+    "aöb", "aøb", "apb", "aqb", "arb", "asb", "atb", "aub", "aüb", "avb", "awb", "axb", "ayb",
+    "azb", "aαb", "aβb", "aяb",
+];
+
+#[test]
+fn probe_pairs_approx_lookups_match_excel_on_arrays_and_ranges() {
+    let mut e = new_engine();
+    for &(num, _group, left, right, _excel) in PROBE_PAIRS {
+        let r = num as u32;
+        let ls = excel_str(left);
+        let rs = excel_str(right);
+
+        // Small ranges: A{r}=left, B{r}=right, C{r}="hit_l", D{r}="hit_r"
+        e.set_cell_value("Sheet1", r, 1, LiteralValue::Text(left.into()))
+            .unwrap();
+        e.set_cell_value("Sheet1", r, 2, LiteralValue::Text(right.into()))
+            .unwrap();
+        e.set_cell_value("Sheet1", r, 3, LiteralValue::Text("hit_l".into()))
+            .unwrap();
+        e.set_cell_value("Sheet1", r, 4, LiteralValue::Text("hit_r".into()))
+            .unwrap();
+        // Horizontal range pair in row 200+r: A=left, B=right; row 300+r: A="hit_l", B="hit_r"
+        // Use a dedicated 2-row block per pair on SheetH so HLOOKUP ranges don't overlap.
+        let hr = (r - 1) * 2 + 1;
+        e.set_cell_value("SheetH", hr, 1, LiteralValue::Text(left.into()))
+            .unwrap();
+        e.set_cell_value("SheetH", hr, 2, LiteralValue::Text(right.into()))
+            .unwrap();
+        e.set_cell_value("SheetH", hr + 1, 1, LiteralValue::Text("hit_l".into()))
+            .unwrap();
+        e.set_cell_value("SheetH", hr + 1, 2, LiteralValue::Text("hit_r".into()))
+            .unwrap();
+
+        // Single-element probe formulas over ARRAYS:
+        // col 5: MATCH(left, {right}, 1) -> 1 iff right <= left (i.e. left >= right)
+        // col 6: MATCH(right, {left}, 1) -> 1 iff left <= right
+        // col 7: MATCH(left, {right}, -1) -> 1 iff right >= left (i.e. left <= right)
+        // col 8: MATCH(right, {left}, -1) -> 1 iff left >= right
+        // col 9: VLOOKUP(right, {left, "hit_l"}, 2, TRUE) -> "hit_l" iff left <= right
+        // col 10: HLOOKUP(right, {left; "hit_l"}, 2, TRUE) -> "hit_l" iff left <= right
+        eval_formula(&mut e, r, 5, &format!("=MATCH({ls},{{{rs}}},1)"));
+        eval_formula(&mut e, r, 6, &format!("=MATCH({rs},{{{ls}}},1)"));
+        eval_formula(&mut e, r, 7, &format!("=MATCH({ls},{{{rs}}},-1)"));
+        eval_formula(&mut e, r, 8, &format!("=MATCH({rs},{{{ls}}},-1)"));
+        eval_formula(
+            &mut e,
+            r,
+            9,
+            &format!("=VLOOKUP({rs},{{{ls},\"hit_l\"}},2,TRUE)"),
+        );
+        eval_formula(
+            &mut e,
+            r,
+            10,
+            &format!("=HLOOKUP({rs},{{{ls};\"hit_l\"}},2,TRUE)"),
+        );
+
+        // Same over SMALL RANGES:
+        eval_formula(&mut e, r, 11, &format!("=MATCH(A{r},B{r}:B{r},1)"));
+        eval_formula(&mut e, r, 12, &format!("=MATCH(B{r},A{r}:A{r},1)"));
+        eval_formula(&mut e, r, 13, &format!("=MATCH(A{r},B{r}:B{r},-1)"));
+        eval_formula(&mut e, r, 14, &format!("=MATCH(B{r},A{r}:A{r},-1)"));
+        eval_formula(&mut e, r, 15, &format!("=VLOOKUP(B{r},A{r}:C{r},3,TRUE)"));
+        eval_formula(
+            &mut e,
+            r,
+            16,
+            &format!("=HLOOKUP(B{r},SheetH!A{hr}:A{},2,TRUE)", hr + 1),
+        );
+
+        // 2-element sorted pairs (ascending and descending) for non-equal pairs:
+        let expected = if num == 96 { Ordering::Greater } else { _excel };
+        let (lo, hi) = if expected == Ordering::Greater {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let los = excel_str(lo);
+        let his = excel_str(hi);
+        let vr = (r - 1) * 2 + 1;
+        e.set_cell_value("SheetV", vr, 1, LiteralValue::Text(lo.into()))
+            .unwrap();
+        e.set_cell_value("SheetV", vr + 1, 1, LiteralValue::Text(hi.into()))
+            .unwrap();
+        e.set_cell_value("SheetV", vr, 2, LiteralValue::Text("lo_lbl".into()))
+            .unwrap();
+        e.set_cell_value("SheetV", vr + 1, 2, LiteralValue::Text("hi_lbl".into()))
+            .unwrap();
+        // Descending in cols 3..=4
+        e.set_cell_value("SheetV", vr, 3, LiteralValue::Text(hi.into()))
+            .unwrap();
+        e.set_cell_value("SheetV", vr + 1, 3, LiteralValue::Text(lo.into()))
+            .unwrap();
+
+        // col 17: MATCH(hi, {lo, hi}, 1) -> 2
+        // col 18: MATCH(hi, SheetV!A{vr}:A{vr+1}, 1) -> 2
+        // col 19: MATCH(lo, {hi, lo}, -1) -> 2 (or 1 when lo == hi)
+        // col 20: MATCH(lo, SheetV!C{vr}:C{vr+1}, -1) -> 2 (or 1 when lo == hi)
+        // col 21: VLOOKUP(hi, SheetV!A{vr}:B{vr+1}, 2, TRUE) -> "hi_lbl"
+        eval_formula(&mut e, r, 17, &format!("=MATCH({his},{{{los},{his}}},1)"));
+        eval_formula(
+            &mut e,
+            r,
+            18,
+            &format!("=MATCH({his},SheetV!A{vr}:A{},1)", vr + 1),
+        );
+        eval_formula(&mut e, r, 19, &format!("=MATCH({los},{{{his},{los}}},-1)"));
+        eval_formula(
+            &mut e,
+            r,
+            20,
+            &format!("=MATCH({los},SheetV!C{vr}:C{},-1)", vr + 1),
+        );
+        eval_formula(
+            &mut e,
+            r,
+            21,
+            &format!("=VLOOKUP({his},SheetV!A{vr}:B{},2,TRUE)", vr + 1),
+        );
+    }
+
+    e.evaluate_all().unwrap();
+
+    let na = LiteralValue::Error(ExcelErrorKind::Na.into());
+    for &(num, group, left, right, excel) in PROBE_PAIRS {
+        let r = num as u32;
+        let expected = if num == 96 { Ordering::Greater } else { excel };
+        let want_ge = if expected != Ordering::Less {
+            LiteralValue::Number(1.0)
+        } else {
+            na.clone()
+        };
+        let want_le = if expected != Ordering::Greater {
+            LiteralValue::Number(1.0)
+        } else {
+            na.clone()
+        };
+        let want_hit_le = if expected != Ordering::Greater {
+            LiteralValue::Text("hit_l".into())
+        } else {
+            na.clone()
+        };
+
+        for (col, want, desc) in [
+            (5, want_ge.clone(), "array MATCH(a,{b},1)"),
+            (6, want_le.clone(), "array MATCH(b,{a},1)"),
+            (7, want_le.clone(), "array MATCH(a,{b},-1)"),
+            (8, want_ge.clone(), "array MATCH(b,{a},-1)"),
+            (9, want_hit_le.clone(), "array VLOOKUP"),
+            (10, want_hit_le.clone(), "array HLOOKUP"),
+            (11, want_ge.clone(), "range MATCH(a,b,1)"),
+            (12, want_le.clone(), "range MATCH(b,a,1)"),
+            (13, want_le.clone(), "range MATCH(a,b,-1)"),
+            (14, want_ge.clone(), "range MATCH(b,a,-1)"),
+            (15, want_hit_le.clone(), "range VLOOKUP"),
+            (16, want_hit_le.clone(), "range HLOOKUP"),
+        ] {
+            assert_val_eq(
+                e.get_cell_value("Sheet1", r, col),
+                want,
+                &format!("pair #{num} ({group}) {left:?} vs {right:?} {desc}"),
+            );
+        }
+
+        // 2-element sorted pair checks:
+        // Ascending mode=1 on [lo, hi] searching hi always returns 2 (last of duplicates if equal).
+        assert_val_eq(
+            e.get_cell_value("Sheet1", r, 17),
+            LiteralValue::Number(2.0),
+            &format!("pair #{num} array 2-el asc"),
+        );
+        assert_val_eq(
+            e.get_cell_value("Sheet1", r, 18),
+            LiteralValue::Number(2.0),
+            &format!("pair #{num} range 2-el asc"),
+        );
+        // Descending mode=-1 on [hi, lo] searching lo returns 1 if equal (first match), else 2.
+        let want_desc = if expected == Ordering::Equal {
+            1.0
+        } else {
+            2.0
+        };
+        assert_val_eq(
+            e.get_cell_value("Sheet1", r, 19),
+            LiteralValue::Number(want_desc),
+            &format!("pair #{num} array 2-el desc"),
+        );
+        assert_val_eq(
+            e.get_cell_value("Sheet1", r, 20),
+            LiteralValue::Number(want_desc),
+            &format!("pair #{num} range 2-el desc"),
+        );
+        assert_val_eq(
+            e.get_cell_value("Sheet1", r, 21),
+            LiteralValue::Text("hi_lbl".into()),
+            &format!("pair #{num} range 2-el VLOOKUP"),
+        );
+    }
+}
+
+#[test]
+fn cyclic_cases_and_blast_radius_typing_and_streamed_rows() {
+    use crate::engine::lookup_index_cache::take_approx_text_path_counts;
+
+    let na = LiteralValue::Error(ExcelErrorKind::Na.into());
+
+    // 1. Typing rows + streamed range rows + cyclic array/small-range cases.
+    let mut e = new_engine();
+    // E2:E4 = aa, ab, ac
+    e.set_cell_value("Sheet1", 2, 5, LiteralValue::Text("aa".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 5, LiteralValue::Text("ab".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 4, 5, LiteralValue::Text("ac".into()))
+        .unwrap();
+    // E6:G6 = aa, ab, ac (horizontal)
+    e.set_cell_value("Sheet1", 6, 5, LiteralValue::Text("aa".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 6, 6, LiteralValue::Text("ab".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 6, 7, LiteralValue::Text("ac".into()))
+        .unwrap();
+    // F2:F4 = e, é, f
+    e.set_cell_value("Sheet1", 2, 6, LiteralValue::Text("e".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 6, LiteralValue::Text("é".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 4, 6, LiteralValue::Text("f".into()))
+        .unwrap();
+    // I2:I4 = ac, ab, aa
+    e.set_cell_value("Sheet1", 2, 9, LiteralValue::Text("ac".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 9, LiteralValue::Text("ab".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 4, 9, LiteralValue::Text("aa".into()))
+        .unwrap();
+    // J1:J4 = {"10","1-0","2","10"} and K1:K4 = {"10","2","1-0","10"}
+    for (idx, s) in ["10", "1-0", "2", "10"].iter().enumerate() {
+        e.set_cell_value(
+            "Sheet1",
+            (idx + 1) as u32,
+            10,
+            LiteralValue::Text((*s).into()),
+        )
+        .unwrap();
+    }
+    for (idx, s) in ["10", "2", "1-0", "10"].iter().enumerate() {
+        e.set_cell_value(
+            "Sheet1",
+            (idx + 1) as u32,
+            11,
+            LiteralValue::Text((*s).into()),
+        )
+        .unwrap();
+    }
+
+    let cases: &[(&str, LiteralValue)] = &[
+        // Typing rows from blast radius (all match Excel)
+        ("=MATCH(\"10\",{\"9\",\"10\"},1)", na.clone()),
+        ("=MATCH(\"2\",{\"10\",\"2\"},1)", LiteralValue::Number(2.0)),
+        ("=MATCH(\"5\",{1,10},1)", na.clone()),
+        (
+            "=VLOOKUP(\"60\",{1,\"a\";60,\"b\";90,\"c\"},2,TRUE)",
+            na.clone(),
+        ),
+        (
+            "=HLOOKUP(\"60\",{1,60,90;\"a\",\"b\",\"c\"},2,TRUE)",
+            na.clone(),
+        ),
+        ("=MATCH(\"02\",{\"2\",\"10\"},1)", na.clone()),
+        ("=MATCH(\"b\",{\"a\",5,\"c\"},1)", LiteralValue::Number(1.0)),
+        // Streamed range rows from blast radius
+        ("=MATCH(\"a-b\",E2:E4,1)", LiteralValue::Number(2.0)),
+        (
+            "=VLOOKUP(\"a-b\",E2:E4,1,TRUE)",
+            LiteralValue::Text("ab".into()),
+        ),
+        (
+            "=HLOOKUP(\"a-b\",E6:G6,1,TRUE)",
+            LiteralValue::Text("ab".into()),
+        ),
+        ("=MATCH(\"a-b\",I2:I4,-1)", LiteralValue::Number(1.0)),
+        ("=MATCH(\"f\",F2:F4,1)", LiteralValue::Number(3.0)),
+        // Cyclic cases in both shapes and both directions: #N/A everywhere.
+        // Note: Excel returns 2 for MATCH("1-0",{"10","1-0","2","10"},1) because
+        // it binary-searches unsorted data without checking (tracked by task xwzh).
+        (
+            "=MATCH(\"1-0\",{\"10\",\"1-0\",\"2\",\"10\"},1)",
+            na.clone(),
+        ),
+        (
+            "=MATCH(\"1-0\",{\"10\",\"1-0\",\"2\",\"10\"},-1)",
+            na.clone(),
+        ),
+        (
+            "=MATCH(\"1-0\",{\"10\",\"2\",\"1-0\",\"10\"},1)",
+            na.clone(),
+        ),
+        (
+            "=MATCH(\"1-0\",{\"10\",\"2\",\"1-0\",\"10\"},-1)",
+            na.clone(),
+        ),
+        ("=MATCH(\"1-0\",J1:J4,1)", na.clone()),
+        ("=MATCH(\"1-0\",J1:J4,-1)", na.clone()),
+        ("=MATCH(\"1-0\",K1:K4,1)", na.clone()),
+        ("=MATCH(\"1-0\",K1:K4,-1)", na.clone()),
+    ];
+    for (i, (f, _)) in cases.iter().enumerate() {
+        eval_formula(&mut e, (i + 1) as u32, 1, f);
+    }
+    e.evaluate_all().unwrap();
+    for (i, (f, want)) in cases.iter().enumerate() {
+        assert_val_eq(
+            e.get_cell_value("Sheet1", (i + 1) as u32, 1),
+            want.clone(),
+            f,
+        );
+    }
+
+    // 2. Cyclic cases across all three range paths (streamed, admitted projection,
+    // and over-budget indexed fallback): check both the exact 4-cell sequences on
+    // LookupIndex and 64-cell cyclic ranges end-to-end through Engine.
+    for (label, seq, mode) in [
+        ("cyc_asc", ["10", "1-0", "2", "10"], 1),
+        ("cyc_desc", ["10", "2", "1-0", "10"], -1),
+    ] {
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+        use crate::engine::DateSystem;
+        use crate::engine::lookup_index_cache::{
+            BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexKey, estimate_bytes,
+        };
+        use crate::engine::range_view::RangeView;
+
+        // Exact 4-cell range: streamed, admitted projection, and over-budget fallback.
+        let small_rows: Vec<Vec<LiteralValue>> = seq
+            .iter()
+            .map(|s| vec![LiteralValue::Text((*s).into())])
+            .collect();
+        let small_view = RangeView::from_owned_rows(small_rows, DateSystem::Excel1900);
+        let BuildOutcome::Built(small_proj) = LookupIndex::build(
+            &small_view,
+            LookupAxis::ColumnInView(0),
+            DateSystem::Excel1900,
+        )
+        .unwrap() else {
+            panic!("{label}: expected built small index");
+        };
+        let BuildOutcome::Built(small_fb_base) = LookupIndex::build(
+            &small_view,
+            LookupAxis::ColumnInView(0),
+            DateSystem::Excel1900,
+        )
+        .unwrap() else {
+            panic!("{label}: expected built small fallback index");
+        };
+        let small_fb_cache = LookupIndexCache::new(small_fb_base.bytes + 16);
+        let small_fb = small_fb_cache
+            .insert_if_room(
+                LookupIndexKey {
+                    snapshot_id: 1,
+                    sheet_id: 0,
+                    start_row: 0,
+                    start_col: 0,
+                    end_row: 3,
+                    end_col: 0,
+                    axis: LookupAxis::ColumnInView(0),
+                },
+                small_fb_base,
+            )
+            .expect("small base index fits");
+        let needle_10 = LiteralValue::Text("1-0".into());
+        assert_eq!(
+            approximate_search_in_view(
+                &small_view,
+                LookupAxis::ColumnInView(0),
+                &needle_10,
+                mode,
+                DateSystem::Excel1900,
+            )
+            .unwrap(),
+            None,
+            "{label}: exact 4-cell streamed"
+        );
+        assert_eq!(
+            small_proj.find_approximate(&needle_10, mode),
+            None,
+            "{label}: exact 4-cell projection"
+        );
+        assert_eq!(
+            small_fb.find_approximate(&needle_10, mode),
+            None,
+            "{label}: exact 4-cell fallback"
+        );
+
+        // 64-cell cyclic range end-to-end through Engine (4 cyclic cells + 60 "10"s
+        // so the projection is ~1.1 KiB, larger than estimate_bytes - base_bytes).
+        let mut rows: Vec<Vec<LiteralValue>> = seq
+            .iter()
+            .map(|s| vec![LiteralValue::Text((*s).into())])
+            .collect();
+        for _ in 5..=64u32 {
+            rows.push(vec![LiteralValue::Text("10".into())]);
+        }
+        let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+        let BuildOutcome::Built(base_idx) =
+            LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900).unwrap()
+        else {
+            panic!("{label}: expected built base index");
+        };
+        let fallback_budget = base_idx.bytes.max(estimate_bytes(64, 0)) + 16;
+
+        for (path_name, budget) in [
+            (
+                "admitted_proj",
+                EvalConfig::default().lookup_index_cache_max_bytes,
+            ),
+            ("over_budget_fallback", fallback_budget),
+        ] {
+            let mut eng = Engine::new(
+                TestWorkbook::default(),
+                EvalConfig {
+                    enable_parallel: false,
+                    family_execution: false,
+                    lookup_index_cache_max_bytes: budget,
+                    ..super::common::arrow_eval_config()
+                },
+            );
+            for (i, s) in seq.iter().enumerate() {
+                eng.set_cell_value("S", (i + 1) as u32, 1, LiteralValue::Text((*s).into()))
+                    .unwrap();
+            }
+            for r in 5..=64u32 {
+                eng.set_cell_value("S", r, 1, LiteralValue::Text("10".into()))
+                    .unwrap();
+            }
+            // 6 distinct needles so calls 1..=3 stream and calls 4..=6 hit built index
+            let needles = ["1-0", "1-0a", "1-0b", "1-0c", "1-0d", "1-0e"];
+            for (i, n) in needles.iter().enumerate() {
+                eng.set_cell_formula(
+                    "S",
+                    (i + 1) as u32,
+                    2,
+                    parse(format!("=MATCH({},{},{mode})", excel_str(n), "$A$1:$A$64")).unwrap(),
+                )
+                .unwrap();
+            }
+            let _ = take_approx_text_path_counts();
+            eng.evaluate_all().unwrap();
+            let counts = take_approx_text_path_counts();
+            assert_eq!(
+                counts.streamed_searches, 3,
+                "{label}/{path_name}: {counts:?}"
+            );
+            assert_eq!(
+                counts.projection_builds, 1,
+                "{label}/{path_name}: {counts:?}"
+            );
+            if path_name == "admitted_proj" {
+                assert_eq!(
+                    counts.projection_admitted, 1,
+                    "{label}/{path_name}: {counts:?}"
+                );
+                assert_eq!(
+                    counts.projection_searches, 3,
+                    "{label}/{path_name}: {counts:?}"
+                );
+                assert_eq!(
+                    counts.indexed_fallbacks, 0,
+                    "{label}/{path_name}: {counts:?}"
+                );
+            } else {
+                assert_eq!(
+                    counts.projection_rejected, 1,
+                    "{label}/{path_name}: {counts:?}"
+                );
+                assert_eq!(
+                    counts.projection_searches, 0,
+                    "{label}/{path_name}: {counts:?}"
+                );
+                assert_eq!(
+                    counts.indexed_fallbacks, 3,
+                    "{label}/{path_name}: {counts:?}"
+                );
+            }
+            for i in 1..=6u32 {
+                assert_val_eq(
+                    eng.get_cell_value("S", i, 2),
+                    na.clone(),
+                    &format!("{label}/{path_name} call {i}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_ranges_exercise_streamed_projection_and_fallback_with_counters() {
+    use crate::engine::DateSystem;
+    use crate::engine::lookup_index_cache::{
+        BuildOutcome, LookupAxis, LookupIndex, estimate_bytes, take_approx_text_path_counts,
+    };
+    use crate::engine::range_view::RangeView;
+
+    // Dataset 1: 101-cell ["a_x", "a00", ..., "a99"]
+    let mut set_a: Vec<String> = Vec::with_capacity(101);
+    set_a.push("a_x".to_string());
+    for i in 0..100 {
+        set_a.push(format!("a{i:02}"));
+    }
+    let set_a_desc: Vec<String> = set_a.iter().rev().cloned().collect();
+
+    // Dataset 2: 82-word Chars-order set
+    let set_chars: Vec<String> = CHARS_ORDER_WORDS.iter().map(|s| (*s).to_string()).collect();
+    let set_chars_desc: Vec<String> = set_chars.iter().rev().cloned().collect();
+
+    // Helper: column letter for 1-based col index (1 -> A, 27 -> AA, ...)
+    fn col_name(mut col: u32) -> String {
+        let mut s = Vec::new();
+        while col > 0 {
+            let rem = (col - 1) % 26;
+            s.push((b'A' + rem as u8) as char);
+            col = (col - 1) / 26;
+        }
+        s.into_iter().rev().collect()
+    }
+
+    struct LargeRangeCase<'a> {
+        name: &'a str,
+        items: &'a [String],
+        mode: i32,
+        is_row: bool,
+        use_formulas: bool,
+        use_vh_lookup: bool,
+        queries: Vec<(&'a str, u32)>,
+    }
+
+    let configs = vec![
+        LargeRangeCase {
+            name: "a101_asc_col_loaded_match",
+            items: &set_a,
+            mode: 1,
+            is_row: false,
+            use_formulas: false,
+            use_vh_lookup: false,
+            queries: vec![
+                ("a_x", 1),
+                ("a00", 2),
+                ("a25", 27),
+                ("a50", 52),
+                ("a75", 77),
+                ("a99", 101),
+            ],
+        },
+        LargeRangeCase {
+            name: "a101_desc_col_loaded_match",
+            items: &set_a_desc,
+            mode: -1,
+            is_row: false,
+            use_formulas: false,
+            use_vh_lookup: false,
+            queries: vec![
+                ("a99", 1),
+                ("a75", 25),
+                ("a50", 50),
+                ("a25", 75),
+                ("a00", 100),
+                ("a_x", 101),
+            ],
+        },
+        LargeRangeCase {
+            name: "a101_asc_row_formula_hlookup",
+            items: &set_a,
+            mode: 1,
+            is_row: true,
+            use_formulas: true,
+            use_vh_lookup: true,
+            queries: vec![
+                ("a_x", 1),
+                ("a10", 12),
+                ("a30", 32),
+                ("a50", 52),
+                ("a80", 82),
+                ("a99", 101),
+            ],
+        },
+        LargeRangeCase {
+            name: "a101_desc_row_loaded_match",
+            items: &set_a_desc,
+            mode: -1,
+            is_row: true,
+            use_formulas: false,
+            use_vh_lookup: false,
+            queries: vec![
+                ("a98", 2),
+                ("a60", 40),
+                ("a40", 60),
+                ("a20", 80),
+                ("a01", 99),
+                ("a_x", 101),
+            ],
+        },
+        LargeRangeCase {
+            name: "chars82_asc_col_formula_vlookup",
+            items: &set_chars,
+            mode: 1,
+            is_row: false,
+            use_formulas: true,
+            use_vh_lookup: true,
+            queries: vec![
+                ("a b", 1),
+                ("a_b", 22),
+                ("a1b", 33),
+                ("a'b", 46),
+                ("a-b", 47),
+                ("aéb", 53),
+            ],
+        },
+        LargeRangeCase {
+            name: "chars82_desc_row_loaded_match",
+            items: &set_chars_desc,
+            mode: -1,
+            is_row: true,
+            use_formulas: false,
+            use_vh_lookup: false,
+            queries: vec![
+                ("aяb", 1),
+                ("aéb", 30),
+                ("a-b", 36),
+                ("a'b", 37),
+                ("a1b", 50),
+                ("a b", 82),
+            ],
+        },
+    ];
+
+    for LargeRangeCase {
+        name,
+        items,
+        mode,
+        is_row,
+        use_formulas,
+        use_vh_lookup,
+        queries,
+    } in &configs
+    {
+        let len = items.len() as u32;
+        let range_ref = if *is_row {
+            format!("Data!$A$1:${}$1", col_name(len))
+        } else {
+            format!("Data!$A$1:$A${len}")
+        };
+        let table_ref = if *is_row {
+            format!("Data!$A$1:${}$2", col_name(len))
+        } else {
+            format!("Data!$A$1:$B${len}")
+        };
+
+        let populate = |eng: &mut Engine<TestWorkbook>| {
+            for (i, item) in items.iter().enumerate() {
+                let pos = (i + 1) as u32;
+                let (r, c, lr, lc) = if *is_row {
+                    (1, pos, 2, pos)
+                } else {
+                    (pos, 1, pos, 2)
+                };
+                if *use_formulas {
+                    let f = format!("={}&\"\"", excel_str(item));
+                    eng.set_cell_formula("Data", r, c, parse(&f).unwrap())
+                        .unwrap();
+                } else {
+                    eng.set_cell_value("Data", r, c, LiteralValue::Text(item.clone()))
+                        .unwrap();
+                }
+                eng.set_cell_value("Data", lr, lc, LiteralValue::Text(format!("lbl_{pos}")))
+                    .unwrap();
+            }
+        };
+
+        // Measure exact base LookupIndex bytes and size the fallback cap above
+        // `estimate_bytes(len, 0)` (so the base index is built and admitted)
+        // yet below `base_bytes + projection_bytes` (so the projection falls back).
+        let base_bytes = {
+            let rows: Vec<Vec<LiteralValue>> = items
+                .iter()
+                .map(|s| vec![LiteralValue::Text(s.clone())])
+                .collect();
+            let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+            let BuildOutcome::Built(idx) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("{name}: expected built base index");
+            };
+            idx.bytes
+        };
+        let fallback_budget = base_bytes.max(estimate_bytes(items.len(), 0)) + 64;
+
+        // Test 1: Admitted projection (calls 1..=3 stream, call 4 builds + searches, calls 5..=6 search)
+        // Test 2: Over-budget indexed fallback
+        for (path, budget) in [
+            (
+                "admitted",
+                EvalConfig::default().lookup_index_cache_max_bytes,
+            ),
+            ("fallback", fallback_budget),
+        ] {
+            let mut eng = Engine::new(
+                TestWorkbook::default(),
+                EvalConfig {
+                    enable_parallel: false,
+                    family_execution: false,
+                    lookup_index_cache_max_bytes: budget,
+                    ..super::common::arrow_eval_config()
+                },
+            );
+            populate(&mut eng);
+            for (idx, (needle, _want)) in queries.iter().enumerate() {
+                let row = (idx + 1) as u32;
+                let expr = if *use_vh_lookup {
+                    if *is_row {
+                        format!("=HLOOKUP({},{table_ref},2,TRUE)", excel_str(needle))
+                    } else {
+                        format!("=VLOOKUP({},{table_ref},2,TRUE)", excel_str(needle))
+                    }
+                } else {
+                    format!("=MATCH({},{range_ref},{mode})", excel_str(needle))
+                };
+                eng.set_cell_formula("Out", row, 1, parse(&expr).unwrap())
+                    .unwrap();
+            }
+
+            let _ = take_approx_text_path_counts();
+            eng.evaluate_all().unwrap();
+            let counts = take_approx_text_path_counts();
+
+            assert_eq!(counts.streamed_searches, 3, "{name}/{path}: {counts:?}");
+            assert_eq!(counts.projection_builds, 1, "{name}/{path}: {counts:?}");
+            if path == "admitted" {
+                assert_eq!(counts.projection_admitted, 1, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.projection_rejected, 0, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.projection_searches, 3, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.indexed_fallbacks, 0, "{name}/{path}: {counts:?}");
+            } else {
+                assert_eq!(counts.projection_admitted, 0, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.projection_rejected, 1, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.projection_searches, 0, "{name}/{path}: {counts:?}");
+                assert_eq!(counts.indexed_fallbacks, 3, "{name}/{path}: {counts:?}");
+            }
+
+            for (idx, (needle, want)) in queries.iter().enumerate() {
+                let row = (idx + 1) as u32;
+                let expected_val = if *use_vh_lookup {
+                    LiteralValue::Text(format!("lbl_{want}"))
+                } else {
+                    LiteralValue::Number(*want as f64)
+                };
+                assert_val_eq(
+                    eng.get_cell_value("Out", row, 1),
+                    expected_val,
+                    &format!("{name}/{path} needle={needle:?}"),
+                );
+            }
+        }
+    }
+
+    // Plus one family_execution = true run (10 calls of MATCH("a50", A1:A101, 1) -> 52).
+    let mut fam = Engine::new(
+        TestWorkbook::default(),
+        EvalConfig {
+            enable_parallel: false,
+            family_execution: true,
+            ..super::common::arrow_eval_config()
+        },
+    );
+    for (i, item) in set_a.iter().enumerate() {
+        fam.set_cell_value(
+            "Sheet1",
+            (i + 1) as u32,
+            1,
+            LiteralValue::Text(item.clone()),
+        )
+        .unwrap();
+    }
+    for row in 1..=10u32 {
+        eval_formula(&mut fam, row, 2, "=MATCH(\"a50\",$A$1:$A$101,1)");
+    }
+    fam.evaluate_all().unwrap();
+    for row in 1..=10u32 {
+        assert_val_eq(
+            fam.get_cell_value("Sheet1", row, 2),
+            LiteralValue::Number(52.0),
+            &format!("family_on call {row}"),
+        );
+    }
+}
+
+#[test]
+fn approx_text_selection_edge_cases() {
+    use crate::builtins::lookup::core::binary_search_match;
+    use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+    use crate::engine::DateSystem;
+    use crate::engine::lookup_index_cache::{
+        BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexKey,
+    };
+    use crate::engine::range_view::RangeView;
+
+    // 1. Formula `=""` (empty text) is kept and true blanks are skipped, as in Excel.
+    //    Duplicate runs separated by skipped cells return last match for mode=1 and first for mode=-1.
+    let mut e = new_engine();
+    // Row 1: true blank (skipped)
+    // Row 2: formula ="" (kept! "" < "a")
+    eval_formula(&mut e, 2, 1, "=\"\"");
+    // Row 3: number 42 (skipped)
+    e.set_cell_value("Sheet1", 3, 1, LiteralValue::Number(42.0))
+        .unwrap();
+    // Row 4: "ab" (first of duplicate run)
+    e.set_cell_value("Sheet1", 4, 1, LiteralValue::Text("ab".into()))
+        .unwrap();
+    // Row 5: true blank (skipped inside duplicate run)
+    // Row 6: boolean TRUE (skipped inside duplicate run)
+    e.set_cell_value("Sheet1", 6, 1, LiteralValue::Boolean(true))
+        .unwrap();
+    // Row 7: "AB" (second of duplicate run; equal to "ab" in Excel order)
+    e.set_cell_value("Sheet1", 7, 1, LiteralValue::Text("AB".into()))
+        .unwrap();
+    // Row 8: "ac"
+    e.set_cell_value("Sheet1", 8, 1, LiteralValue::Text("ac".into()))
+        .unwrap();
+    // Distinct labels in column B
+    for r in 1..=8u32 {
+        e.set_cell_value("Sheet1", r, 2, LiteralValue::Text(format!("row_{r}")))
+            .unwrap();
+    }
+
+    // Horizontal mirror in SheetH (rows 1..=2, cols 1..=8)
+    e.set_cell_formula("SheetH", 1, 2, parse("=\"\"").unwrap())
+        .unwrap();
+    e.set_cell_value("SheetH", 1, 3, LiteralValue::Number(42.0))
+        .unwrap();
+    e.set_cell_value("SheetH", 1, 4, LiteralValue::Text("ab".into()))
+        .unwrap();
+    e.set_cell_value("SheetH", 1, 6, LiteralValue::Boolean(true))
+        .unwrap();
+    e.set_cell_value("SheetH", 1, 7, LiteralValue::Text("AB".into()))
+        .unwrap();
+    e.set_cell_value("SheetH", 1, 8, LiteralValue::Text("ac".into()))
+        .unwrap();
+    for c in 1..=8u32 {
+        e.set_cell_value("SheetH", 2, c, LiteralValue::Text(format!("col_{c}")))
+            .unwrap();
+    }
+
+    eval_formula(&mut e, 1, 4, "=MATCH(\"\",A1:A8,1)");
+    eval_formula(&mut e, 2, 4, "=MATCH(\"ab\",A1:A8,1)");
+    eval_formula(&mut e, 3, 4, "=VLOOKUP(\"\",A1:B8,2,TRUE)");
+    eval_formula(&mut e, 4, 4, "=VLOOKUP(\"ab\",A1:B8,2,TRUE)");
+    eval_formula(&mut e, 5, 4, "=HLOOKUP(\"\",SheetH!A1:H2,2,TRUE)");
+    eval_formula(&mut e, 6, 4, "=HLOOKUP(\"ab\",SheetH!A1:H2,2,TRUE)");
+
+    // Descending duplicate run separated by skipped cells: ["ac", "AB", 99, "ab", =""]
+    e.set_cell_value("Sheet1", 1, 6, LiteralValue::Text("ac".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 2, 6, LiteralValue::Text("AB".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 6, LiteralValue::Number(99.0))
+        .unwrap();
+    e.set_cell_value("Sheet1", 4, 6, LiteralValue::Text("ab".into()))
+        .unwrap();
+    eval_formula(&mut e, 5, 6, "=\"\"");
+    eval_formula(&mut e, 7, 4, "=MATCH(\"ab\",F1:F5,-1)");
+    eval_formula(&mut e, 8, 4, "=MATCH(\"\",F1:F5,-1)");
+
+    // Errors skipped on array and streamed paths (and an axis with an error is never indexed).
+    e.set_cell_value("ErrS", 1, 1, LiteralValue::Text("aa".into()))
+        .unwrap();
+    eval_formula(&mut e, 1, 8, "=MATCH(\"ab\",{\"aa\",1/0,\"ab\",\"ac\"},1)");
+    e.set_cell_formula("ErrS", 2, 1, parse("=1/0").unwrap())
+        .unwrap();
+    e.set_cell_value("ErrS", 3, 1, LiteralValue::Text("ab".into()))
+        .unwrap();
+    for r in 4..=68u32 {
+        e.set_cell_value("ErrS", r, 1, LiteralValue::Text(format!("b{r:02}")))
+            .unwrap();
+    }
+    let err_needles = ["ab", "ac", "ad", "ae", "af", "ag"];
+    for (i, needle) in err_needles.iter().enumerate() {
+        e.set_cell_formula(
+            "ErrS",
+            (i + 1) as u32,
+            2,
+            parse(format!("=MATCH(\"{needle}\",$A$1:$A$68,1)")).unwrap(),
+        )
+        .unwrap();
+    }
+
+    e.evaluate_all().unwrap();
+
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 1, 4),
+        LiteralValue::Number(2.0),
+        "MATCH \"\" asc",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 2, 4),
+        LiteralValue::Number(7.0),
+        "MATCH ab dup asc",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 3, 4),
+        LiteralValue::Text("row_2".into()),
+        "VLOOKUP \"\" label",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 4, 4),
+        LiteralValue::Text("row_7".into()),
+        "VLOOKUP ab dup label",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 5, 4),
+        LiteralValue::Text("col_2".into()),
+        "HLOOKUP \"\" label",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 6, 4),
+        LiteralValue::Text("col_7".into()),
+        "HLOOKUP ab dup label",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 7, 4),
+        LiteralValue::Number(2.0),
+        "MATCH ab dup desc",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 8, 4),
+        LiteralValue::Number(5.0),
+        "MATCH \"\" desc",
+    );
+    assert_val_eq(
+        e.get_cell_value("Sheet1", 1, 8),
+        LiteralValue::Number(3.0),
+        "array skips error",
+    );
+    for (i, needle) in err_needles.iter().enumerate() {
+        assert_val_eq(
+            e.get_cell_value("ErrS", (i + 1) as u32, 2),
+            LiteralValue::Number(3.0),
+            &format!("streamed skips error call {} ({needle})", i + 1),
+        );
+    }
+    // Axis with an error crosses the build threshold and is explicitly refused.
+    let err_report = e.last_lookup_index_cache_report();
+    assert_eq!(err_report.builds, 0, "{err_report:?}");
+    assert!(err_report.skipped_error > 0, "{err_report:?}");
+
+    // Also verify all 4 paths agree on empty text + duplicate run separated by blanks/numbers.
+    let vals = vec![
+        LiteralValue::Empty,
+        LiteralValue::Text(String::new()),
+        LiteralValue::Number(42.0),
+        LiteralValue::Text("ab".into()),
+        LiteralValue::Empty,
+        LiteralValue::Boolean(true),
+        LiteralValue::Text("AB".into()),
+        LiteralValue::Text("ac".into()),
+    ];
+    let view = RangeView::from_owned_rows(
+        vals.iter().cloned().map(|v| vec![v]).collect(),
+        DateSystem::Excel1900,
+    );
+    let build = || {
+        let BuildOutcome::Built(idx) =
+            LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900).unwrap()
+        else {
+            panic!("expected built index");
+        };
+        idx
+    };
+    let proj_idx = build();
+    let fb_base = build();
+    let fb_cache = LookupIndexCache::new(fb_base.bytes);
+    let fb_idx = fb_cache
+        .insert_if_room(
+            LookupIndexKey {
+                snapshot_id: 1,
+                sheet_id: 0,
+                start_row: 0,
+                start_col: 0,
+                end_row: 7,
+                end_col: 0,
+                axis: LookupAxis::ColumnInView(0),
+            },
+            fb_base,
+        )
+        .unwrap();
+
+    for (needle_str, want) in [("", Some(1)), ("ab", Some(6)), ("ac", Some(7))] {
+        let needle = LiteralValue::Text(needle_str.into());
+        assert_eq!(
+            binary_search_match(&vals, &needle, 1, DateSystem::Excel1900).unwrap(),
+            want
+        );
+        assert_eq!(
+            approximate_search_in_view(
+                &view,
+                LookupAxis::ColumnInView(0),
+                &needle,
+                1,
+                DateSystem::Excel1900,
+            )
+            .unwrap(),
+            want
+        );
+        assert_eq!(proj_idx.find_approximate(&needle, 1), want);
+        assert_eq!(fb_idx.find_approximate(&needle, 1), want);
+    }
+}

@@ -166,22 +166,6 @@ pub(crate) fn fold_text_boxed(s: &str) -> Box<str> {
     }
 }
 
-/// Lowercase `src` into a reusable UTF-8 byte buffer without per-call heap allocations.
-#[inline]
-pub(crate) fn fold_into_bytes(src: &str, dst: &mut Vec<u8>) {
-    dst.clear();
-    if src.is_ascii() {
-        dst.extend(src.bytes().map(|b| b.to_ascii_lowercase()));
-    } else {
-        for ch in src.chars() {
-            let mut utf8 = [0u8; 4];
-            for lc in ch.to_lowercase() {
-                dst.extend_from_slice(lc.encode_utf8(&mut utf8).as_bytes());
-            }
-        }
-    }
-}
-
 /// Binary search over a sorted numeric slice for approximate `MATCH`/`VLOOKUP`/`HLOOKUP`.
 ///
 /// - `mode == 1` (ascending): largest value `<= needle` (last index among ties).
@@ -227,22 +211,22 @@ pub(crate) fn binary_search_f64_slice(values: &[f64], needle: f64, mode: i32) ->
     }
 }
 
-/// Binary search over a sorted, pre-lowercased text slice for approximate lookups.
+/// Binary search over a sorted slice of Excel text sort keys for approximate lookups.
 #[inline]
 pub(crate) fn binary_search_text_slice(
-    folded: &[Box<str>],
-    needle_folded: &str,
+    keys: &[crate::text_collation::TextSortKey],
+    needle_key: &[u8],
     mode: i32,
 ) -> Option<usize> {
-    if folded.is_empty() {
+    if keys.is_empty() {
         return None;
     }
     if mode == 1 {
         let mut lo = 0usize;
-        let mut hi = folded.len();
+        let mut hi = keys.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
+            if keys[mid].as_bytes() > needle_key {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -251,16 +235,16 @@ pub(crate) fn binary_search_text_slice(
         if lo == 0 { None } else { Some(lo - 1) }
     } else if mode == -1 {
         let mut lo = 0usize;
-        let mut hi = folded.len();
+        let mut hi = keys.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if folded[mid].as_ref() > needle_folded {
+            if keys[mid].as_bytes() > needle_key {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < folded.len() && folded[lo].as_ref() == needle_folded {
+        if lo < keys.len() && keys[lo].as_bytes() == needle_key {
             Some(lo)
         } else if lo > 0 {
             Some(lo - 1)
@@ -336,99 +320,51 @@ pub(crate) fn approximate_search_in_view(
         LiteralValue::Text(s) => {
             #[cfg(test)]
             crate::engine::lookup_index_cache::note_streamed_approx_text_search();
-            if try_parse_f64_fast(s).is_none() {
-                // Non-numeric text needle: only text cells are comparable.
-                let mut needle_folded = Vec::with_capacity(s.len());
-                fold_into_bytes(s, &mut needle_folded);
-                let mut prev_folded: Vec<u8> = Vec::new();
-                let mut curr_folded: Vec<u8> = Vec::new();
-                let mut has_prev = false;
-                let mut prev_num: Option<f64> = None;
-                let mut best: Option<usize> = None;
-                let mut found_exact_desc = false;
-                let mut unsorted = false;
+            // A text needle compares with text cells only, by Excel's sort key;
+            // text is never parsed as a number.
+            let mut scratch = crate::text_collation::KeyScratch::default();
+            let mut needle_key = Vec::with_capacity(s.len());
+            crate::text_collation::write_sort_key(s, &mut needle_key, &mut scratch);
+            let mut prev_key: Vec<u8> = Vec::new();
+            let mut curr_key: Vec<u8> = Vec::new();
+            let mut has_prev = false;
+            let mut best: Option<usize> = None;
+            let mut found_exact_desc = false;
+            let mut unsorted = false;
 
-                view.visit_axis_approx_text(axis, &mut |idx, text| {
-                    fold_into_bytes(text, &mut curr_folded);
-                    let curr_num = try_parse_f64_fast(text);
-                    if has_prev {
-                        let c = match (prev_num, curr_num) {
-                            (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                            _ => match prev_folded.cmp(&curr_folded) {
-                                std::cmp::Ordering::Less => -1,
-                                std::cmp::Ordering::Equal => 0,
-                                std::cmp::Ordering::Greater => 1,
-                            },
-                        };
-                        if (mode == 1 && c > 0) || (mode == -1 && c < 0) {
-                            unsorted = true;
-                            return ControlFlow::Break(());
-                        }
+            view.visit_axis_approx_text(axis, &mut |idx, text| {
+                crate::text_collation::write_sort_key(text, &mut curr_key, &mut scratch);
+                if has_prev {
+                    let ord = prev_key.cmp(&curr_key);
+                    if (mode == 1 && ord == std::cmp::Ordering::Greater)
+                        || (mode == -1 && ord == std::cmp::Ordering::Less)
+                    {
+                        unsorted = true;
+                        return ControlFlow::Break(());
                     }
-                    if mode == 1 {
-                        if curr_folded.as_slice() <= needle_folded.as_slice() {
+                }
+                if mode == 1 {
+                    if curr_key.as_slice() <= needle_key.as_slice() {
+                        best = Some(idx);
+                    }
+                } else if !found_exact_desc {
+                    match curr_key.as_slice().cmp(needle_key.as_slice()) {
+                        std::cmp::Ordering::Equal => {
+                            best = Some(idx);
+                            found_exact_desc = true;
+                        }
+                        std::cmp::Ordering::Greater => {
                             best = Some(idx);
                         }
-                    } else if !found_exact_desc {
-                        match curr_folded.as_slice().cmp(needle_folded.as_slice()) {
-                            std::cmp::Ordering::Equal => {
-                                best = Some(idx);
-                                found_exact_desc = true;
-                            }
-                            std::cmp::Ordering::Greater => {
-                                best = Some(idx);
-                            }
-                            std::cmp::Ordering::Less => {}
-                        }
+                        std::cmp::Ordering::Less => {}
                     }
-                    std::mem::swap(&mut prev_folded, &mut curr_folded);
-                    prev_num = curr_num;
-                    has_prev = true;
-                    ControlFlow::Continue(())
-                })?;
+                }
+                std::mem::swap(&mut prev_key, &mut curr_key);
+                has_prev = true;
+                ControlFlow::Continue(())
+            })?;
 
-                if unsorted { Ok(None) } else { Ok(best) }
-            } else {
-                // Rare numeric-text needle (e.g. "42"): compares numerically against
-                // numeric-lenient cells and lexicographically against non-numeric text.
-                // Stream directly without materializing a column Vec.
-                let mut prev: Option<LiteralValue> = None;
-                let mut best: Option<usize> = None;
-                let mut found_exact_desc = false;
-                let mut unsorted = false;
-
-                view.visit_axis_values(axis, &mut |idx, val| {
-                    if !is_searchable_for_approximate(&val, needle, date_system) {
-                        return ControlFlow::Continue(());
-                    }
-                    if let Some(p) = prev.as_ref() {
-                        let ok = cmp_for_lookup(p, &val, date_system)
-                            .is_some_and(|c| if mode == 1 { c <= 0 } else { c >= 0 });
-                        if !ok {
-                            unsorted = true;
-                            return ControlFlow::Break(());
-                        }
-                    }
-                    if let Some(c) = cmp_for_lookup(&val, needle, date_system) {
-                        if mode == 1 {
-                            if c <= 0 {
-                                best = Some(idx);
-                            }
-                        } else if !found_exact_desc {
-                            if c == 0 {
-                                best = Some(idx);
-                                found_exact_desc = true;
-                            } else if c > 0 {
-                                best = Some(idx);
-                            }
-                        }
-                    }
-                    prev = Some(val);
-                    ControlFlow::Continue(())
-                })?;
-
-                if unsorted { Ok(None) } else { Ok(best) }
-            }
+            if unsorted { Ok(None) } else { Ok(best) }
         }
         _ => Ok(None),
     }
@@ -647,7 +583,13 @@ pub fn is_searchable_for_approximate(
     needle: &LiteralValue,
     date_system: DateSystem,
 ) -> bool {
-    !matches!(value, LiteralValue::Empty) && cmp_for_lookup(value, needle, date_system).is_some()
+    match needle {
+        LiteralValue::Text(_) => matches!(value, LiteralValue::Text(_)),
+        _ => {
+            !matches!(value, LiteralValue::Empty)
+                && cmp_for_lookup(value, needle, date_system).is_some()
+        }
+    }
 }
 
 /// A lookup vector projected onto the entries an approximate search visits.
@@ -661,6 +603,7 @@ pub struct SearchedVector<'a> {
     values: &'a [LiteralValue],
     positions: Option<Vec<usize>>,
     date_system: DateSystem,
+    text_only: bool,
 }
 
 impl<'a> SearchedVector<'a> {
@@ -669,6 +612,7 @@ impl<'a> SearchedVector<'a> {
         needle: &LiteralValue,
         date_system: DateSystem,
     ) -> Result<Self, ExcelError> {
+        let text_only = matches!(needle, LiteralValue::Text(_));
         let first_skipped = values
             .iter()
             .position(|v| !is_searchable_for_approximate(v, needle, date_system));
@@ -684,6 +628,7 @@ impl<'a> SearchedVector<'a> {
             values,
             positions,
             date_system,
+            text_only,
         })
     }
 
@@ -711,12 +656,28 @@ impl<'a> SearchedVector<'a> {
     }
 
     pub fn is_sorted_ascending(&self) -> bool {
+        if self.text_only {
+            return (1..self.len()).all(|i| match (self.get(i - 1), self.get(i)) {
+                (LiteralValue::Text(a), LiteralValue::Text(b)) => {
+                    crate::text_collation::compare(a, b) != std::cmp::Ordering::Greater
+                }
+                _ => false,
+            });
+        }
         (1..self.len()).all(|i| {
             cmp_for_lookup(self.get(i - 1), self.get(i), self.date_system).is_some_and(|c| c <= 0)
         })
     }
 
     pub fn is_sorted_descending(&self) -> bool {
+        if self.text_only {
+            return (1..self.len()).all(|i| match (self.get(i - 1), self.get(i)) {
+                (LiteralValue::Text(a), LiteralValue::Text(b)) => {
+                    crate::text_collation::compare(a, b) != std::cmp::Ordering::Less
+                }
+                _ => false,
+            });
+        }
         (1..self.len()).all(|i| {
             cmp_for_lookup(self.get(i - 1), self.get(i), self.date_system).is_some_and(|c| c >= 0)
         })

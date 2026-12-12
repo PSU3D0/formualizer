@@ -257,6 +257,15 @@ impl TextSortKey {
         write_sort_key(text, &mut key, &mut KeyScratch::default());
         Self(key.into_boxed_slice())
     }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self(Box::from(bytes))
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// `a` against `b` in Excel's order, as their keys compare.

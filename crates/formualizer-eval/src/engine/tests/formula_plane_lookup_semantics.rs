@@ -2371,18 +2371,49 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         text(&mut engine, "Sheet1", 67, 6, "2");
         text(&mut engine, "Sheet1", 68, 6, "0");
 
+        // Ascending mixed column G1:G68 sorted in Excel text order:
+        // ["10", 99, "2", "3", "4", "z", ...] (numeric 99 is skipped for text needles).
+        text(&mut engine, "Sheet1", 1, 7, "10");
+        engine
+            .set_cell_value("Sheet1", 2, 7, LiteralValue::Number(99.0))
+            .unwrap();
+        text(&mut engine, "Sheet1", 3, 7, "2");
+        text(&mut engine, "Sheet1", 4, 7, "3");
+        text(&mut engine, "Sheet1", 5, 7, "4");
+        for row in 6..=68u32 {
+            text(&mut engine, "Sheet1", row, 7, "z");
+        }
+
+        // Descending mixed column H1:H68 sorted in Excel text order:
+        // ["z", ..., "z", "4", "3", "2", 99, "10"].
+        for row in 1..=63u32 {
+            text(&mut engine, "Sheet1", row, 8, "z");
+        }
+        text(&mut engine, "Sheet1", 64, 8, "4");
+        text(&mut engine, "Sheet1", 65, 8, "3");
+        text(&mut engine, "Sheet1", 66, 8, "2");
+        engine
+            .set_cell_value("Sheet1", 67, 8, LiteralValue::Number(99.0))
+            .unwrap();
+        text(&mut engine, "Sheet1", 68, 8, "10");
+
         let queries = [
-            // Non-numeric-text needles (calls 1..=6 warm ApproxTextProjection on call 4+)
+            // Columns D/E/F are sorted numerically ("2"<"3"<"4"<"10"), NOT as text
+            // ("10"<"2" in Excel's text order), so #283 sortedness check returns #N/A.
             "=MATCH(\"1a\", Sheet1!$D$1:$D$68, 1)",
-            // Numeric-text needles on ascending range
             "=MATCH(\"5\", Sheet1!$D$1:$D$68, 1)",
             "=MATCH(\"10\", Sheet1!$D$1:$D$68, 1)",
-            // Non-numeric-text needles on descending mirror
             "=MATCH(\"1a\", Sheet1!$E$1:$E$68, -1)",
-            // Numeric-text needles on descending mirror
             "=MATCH(\"5\", Sheet1!$E$1:$E$68, -1)",
-            // Non-numeric-text needle on descending mixed column where "10" < "1a" < "2"
             "=MATCH(\"1a\", Sheet1!$F$1:$F$68, -1)",
+            // Columns G/H are mixed numeric+text sorted in Excel text order -> positive answers.
+            "=MATCH(\"1a\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"5\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"10\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"2\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"1a\", Sheet1!$H$1:$H$68, -1)",
+            "=MATCH(\"5\", Sheet1!$H$1:$H$68, -1)",
+            "=MATCH(\"10\", Sheet1!$H$1:$H$68, -1)",
         ];
 
         for (q_idx, expr) in queries.iter().enumerate() {
@@ -2395,8 +2426,8 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         engine.evaluate_all().unwrap();
         if max_bytes > 0 {
             let report = engine.last_lookup_index_cache_report();
-            assert!(report.builds >= 3, "expected warmed caches: {report:?}");
-            assert!(report.hits >= 3, "expected cache hits: {report:?}");
+            assert!(report.builds >= 5, "expected warmed caches: {report:?}");
+            assert!(report.hits >= 5, "expected cache hits: {report:?}");
         }
 
         (0..queries.len())
@@ -2425,19 +2456,31 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         }
     }
 
-    // Verify expected semantics for key cases:
-    // "1a" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
-    assert_eq!(cached[0][0], Some(LiteralValue::Number(4.0)));
-    // "5" on ["2","3","4","10","z",...] -> "4" is at 1-based position 3.
-    assert_eq!(cached[1][0], Some(LiteralValue::Number(3.0)));
-    // "10" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
-    assert_eq!(cached[2][0], Some(LiteralValue::Number(4.0)));
-    // "1a" on ["z", ..., "z", "10", "4", "3", "2"] -> "2" is at 1-based position 68.
-    assert_eq!(cached[3][0], Some(LiteralValue::Number(68.0)));
-    // "5" on ["z", ..., "z", "10", "4", "3", "2"] -> "10" is at 1-based position 65.
-    assert_eq!(cached[4][0], Some(LiteralValue::Number(65.0)));
-    // "1a" on ["z", ..., "z", "20", "10", "2", "0"] -> "2" is at 1-based position 67.
-    assert_eq!(cached[5][0], Some(LiteralValue::Number(67.0)));
+    // D/E/F are not sorted in Excel text order ("10" < "2"), so all six return #N/A.
+    // (In Excel, MATCH("10",{"9","10"},1) is also #N/A; Excel's unsorted binary search
+    // on longer arrays can return arbitrary rows, see task xwzh.)
+    let na = Some(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)));
+    for (q_idx, calls) in cached.iter().enumerate().take(6) {
+        assert_eq!(calls[0], na, "unsorted text query {q_idx}");
+    }
+
+    // Positive answers on mixed numeric+text columns G (asc) and H (desc) sorted as text:
+    // G = ["10", 99, "2", "3", "4", "z", ...]
+    // "1a": "10" < "1a" < "2" -> position 1 ("10")
+    assert_eq!(cached[6][0], Some(LiteralValue::Number(1.0)));
+    // "5": "4" < "5" < "z" -> position 5 ("4")
+    assert_eq!(cached[7][0], Some(LiteralValue::Number(5.0)));
+    // "10": exact match at position 1
+    assert_eq!(cached[8][0], Some(LiteralValue::Number(1.0)));
+    // "2": exact match at position 3 (skipping numeric 99 at position 2)
+    assert_eq!(cached[9][0], Some(LiteralValue::Number(3.0)));
+    // H = ["z", ..., "z", "4", "3", "2", 99, "10"]
+    // "1a": smallest >= "1a" is "2" at position 66
+    assert_eq!(cached[10][0], Some(LiteralValue::Number(66.0)));
+    // "5": smallest >= "5" is "z" (last "z" at position 63)
+    assert_eq!(cached[11][0], Some(LiteralValue::Number(63.0)));
+    // "10": exact match at position 68 (skipping numeric 99 at position 67)
+    assert_eq!(cached[12][0], Some(LiteralValue::Number(68.0)));
 }
 
 #[test]
