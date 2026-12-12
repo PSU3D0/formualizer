@@ -1097,10 +1097,8 @@ impl LookupIndex {
                         };
                         let mut curr_key_valid = false;
                         if let Some(prev) = prev_text {
-                            let ord = match crate::text_collation::compare_ascii_opt(
-                                prev.as_bytes(),
-                                cell_str.as_bytes(),
-                            ) {
+                            let ord = match crate::text_collation::compare_ascii_opt(prev, cell_str)
+                            {
                                 Some(ord) => ord,
                                 None => {
                                     if !prev_key_valid {
@@ -1118,10 +1116,7 @@ impl LookupIndex {
                             }
                         }
                         if mode == 1 {
-                            let ord = match crate::text_collation::compare_ascii_opt(
-                                cell_str.as_bytes(),
-                                s.as_bytes(),
-                            ) {
+                            let ord = match crate::text_collation::compare_ascii_opt(cell_str, s) {
                                 Some(ord) => ord,
                                 None => {
                                     if !curr_key_valid {
@@ -1140,10 +1135,7 @@ impl LookupIndex {
                                 best = Some(idx);
                             }
                         } else if !found_exact_desc {
-                            let ord = match crate::text_collation::compare_ascii_opt(
-                                cell_str.as_bytes(),
-                                s.as_bytes(),
-                            ) {
+                            let ord = match crate::text_collation::compare_ascii_opt(cell_str, s) {
                                 Some(ord) => ord,
                                 None => {
                                     if !curr_key_valid {

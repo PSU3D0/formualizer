@@ -27,10 +27,7 @@ const ORDER: &str = concat!(
     "0123456789abcdefghijklmnopqrstŧuvwxyz",
 );
 
-/// The weight of each ASCII byte, ignoring case. 0 stands for the ASCII
-/// characters not in `ORDER`, which only break ties, and for the bytes of
-/// other characters.
-static WEIGHTS: [u8; 256] = {
+const fn build_weights() -> [u8; 256] {
     let order = ORDER.as_bytes();
     let mut weights = [0; 256];
     let mut weight = 0;
@@ -49,7 +46,12 @@ static WEIGHTS: [u8; 256] = {
     // A weight must stay below the first byte of any other character.
     assert!(weight < 0x80);
     weights
-};
+}
+
+/// The weight of each ASCII byte, ignoring case. 0 stands for the ASCII
+/// characters not in `ORDER`, which only break ties, and for the bytes of
+/// other characters.
+static WEIGHTS: [u8; 256] = build_weights();
 
 /// Accents in Excel's order. The probe does not compare the cedilla with the
 /// ring, the ogonek or the double acute: its place among them is Windows'.
@@ -76,6 +78,257 @@ const ACCENTS: [char; 13] = [
 const DOTLESS: u32 = 0;
 const STROKE: u32 = char::MAX as u32 + 1;
 const ETH: u32 = STROKE + 1;
+
+const LATIN1_STROKE: u8 = 0xFE;
+const LATIN1_ETH: u8 = 0xFF;
+
+/// Precomputed sort-key emission for a single Latin-1 code point in
+/// `U+0080..=U+00FF` (after lowercasing and canonical decomposition).
+///
+/// Every code point in `U+0080..=U+00FF` has canonical combining class 0,
+/// emits 0, 1, or 2 primary bytes, at most 1 accent tie-break, and 0 hyphen
+/// tie-breaks.
+#[derive(Clone, Copy)]
+struct Latin1Entry {
+    /// First primary byte (0 only for U+00AD soft hyphen, which emits nothing).
+    b0: u8,
+    /// Optional second primary byte (0 if only 1 byte; non-zero for `ß`, `æ`,
+    /// `þ`, and non-`ORDER` characters emitted as 2-byte UTF-8).
+    b1: u8,
+    /// Accent tie-break: 0 = none, 1..=13 = 1-based index in `ACCENTS`,
+    /// `LATIN1_STROKE` = `STROKE`, `LATIN1_ETH` = `ETH`.
+    accent: u8,
+}
+
+const fn order_weight_latin1(cp: u8) -> u8 {
+    let lead = 0xC0 | (cp >> 6);
+    let cont = 0x80 | (cp & 0x3F);
+    let order = ORDER.as_bytes();
+    let mut weight = 0u8;
+    let mut i = 0;
+    while i < order.len() {
+        if order[i] & 0xC0 != 0x80 {
+            weight += 1;
+        }
+        if order[i] == lead && i + 1 < order.len() && order[i + 1] == cont {
+            return weight;
+        }
+        i += 1;
+    }
+    0
+}
+
+const fn build_latin1_high() -> [Latin1Entry; 128] {
+    const ACUTE: u8 = 1;
+    const GRAVE: u8 = 2;
+    const CIRCUMFLEX: u8 = 4;
+    const DIAERESIS: u8 = 5;
+    const TILDE: u8 = 9;
+    const RING: u8 = 10;
+    const CEDILLA: u8 = 12;
+
+    let w = build_weights();
+    let mut table = [Latin1Entry {
+        b0: 0,
+        b1: 0,
+        accent: 0,
+    }; 128];
+    let mut idx = 0usize;
+    while idx < 128 {
+        let cp = (idx + 0x80) as u8;
+        let lo = match cp {
+            0xC0..=0xD6 | 0xD8..=0xDE => cp + 0x20,
+            _ => cp,
+        };
+        table[idx] = match lo {
+            0xAD => Latin1Entry {
+                b0: 0,
+                b1: 0,
+                accent: 0,
+            },
+            0xDF => Latin1Entry {
+                b0: w[b's' as usize],
+                b1: w[b's' as usize],
+                accent: 0,
+            },
+            0xE0 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: GRAVE,
+            },
+            0xE1 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xE2 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: CIRCUMFLEX,
+            },
+            0xE3 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: TILDE,
+            },
+            0xE4 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            0xE5 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: 0,
+                accent: RING,
+            },
+            0xE6 => Latin1Entry {
+                b0: w[b'a' as usize],
+                b1: w[b'e' as usize],
+                accent: 0,
+            },
+            0xE7 => Latin1Entry {
+                b0: w[b'c' as usize],
+                b1: 0,
+                accent: CEDILLA,
+            },
+            0xE8 => Latin1Entry {
+                b0: w[b'e' as usize],
+                b1: 0,
+                accent: GRAVE,
+            },
+            0xE9 => Latin1Entry {
+                b0: w[b'e' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xEA => Latin1Entry {
+                b0: w[b'e' as usize],
+                b1: 0,
+                accent: CIRCUMFLEX,
+            },
+            0xEB => Latin1Entry {
+                b0: w[b'e' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            0xEC => Latin1Entry {
+                b0: w[b'i' as usize],
+                b1: 0,
+                accent: GRAVE,
+            },
+            0xED => Latin1Entry {
+                b0: w[b'i' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xEE => Latin1Entry {
+                b0: w[b'i' as usize],
+                b1: 0,
+                accent: CIRCUMFLEX,
+            },
+            0xEF => Latin1Entry {
+                b0: w[b'i' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            0xF0 => Latin1Entry {
+                b0: w[b'd' as usize],
+                b1: 0,
+                accent: LATIN1_ETH,
+            },
+            0xF1 => Latin1Entry {
+                b0: w[b'n' as usize],
+                b1: 0,
+                accent: TILDE,
+            },
+            0xF2 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: GRAVE,
+            },
+            0xF3 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xF4 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: CIRCUMFLEX,
+            },
+            0xF5 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: TILDE,
+            },
+            0xF6 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            0xF8 => Latin1Entry {
+                b0: w[b'o' as usize],
+                b1: 0,
+                accent: LATIN1_STROKE,
+            },
+            0xF9 => Latin1Entry {
+                b0: w[b'u' as usize],
+                b1: 0,
+                accent: GRAVE,
+            },
+            0xFA => Latin1Entry {
+                b0: w[b'u' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xFB => Latin1Entry {
+                b0: w[b'u' as usize],
+                b1: 0,
+                accent: CIRCUMFLEX,
+            },
+            0xFC => Latin1Entry {
+                b0: w[b'u' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            0xFD => Latin1Entry {
+                b0: w[b'y' as usize],
+                b1: 0,
+                accent: ACUTE,
+            },
+            0xFE => Latin1Entry {
+                b0: w[b't' as usize],
+                b1: w[b'h' as usize],
+                accent: 0,
+            },
+            0xFF => Latin1Entry {
+                b0: w[b'y' as usize],
+                b1: 0,
+                accent: DIAERESIS,
+            },
+            _ => {
+                let sw = order_weight_latin1(lo);
+                if sw != 0 {
+                    Latin1Entry {
+                        b0: sw,
+                        b1: 0,
+                        accent: 0,
+                    }
+                } else {
+                    Latin1Entry {
+                        b0: 0xC0 | (lo >> 6),
+                        b1: 0x80 | (lo & 0x3F),
+                        accent: 0,
+                    }
+                }
+            }
+        };
+        idx += 1;
+    }
+    table
+}
+
+static LATIN1_HIGH: [Latin1Entry; 128] = build_latin1_high();
 
 fn accent_weight(mark: char) -> u32 {
     match ACCENTS.iter().position(|&accent| accent == mark) {
@@ -263,58 +516,40 @@ fn for_each_nfd(text: &str, marks: &mut Marks, mut f: impl FnMut(char)) {
     marks.drain(..).for_each(|(.., mark)| f(mark));
 }
 
-fn write_sort_key_buf<B: KeyBuf>(text: &str, key: &mut B, scratch: &mut KeyScratch) {
-    key.clear();
-    // Single-pass ASCII fast path: map every byte through `WEIGHTS` in one
-    // tight loop (auto-vectorisable), then scan for 0 (a tie-break or non-ASCII
-    // byte). Plain ASCII strings without tie-breaks finish right here.
-    key.extend_weights(text.as_bytes());
-    let Some(first_zero) = key.as_slice().iter().position(|&b| b == 0) else {
-        return;
-    };
-    // Every byte before `first_zero` was a plain ASCII primary character (ccc 0,
-    // 1-to-1 lowercase, no NFD decomposition, no ties), so its weights are
-    // already in `key[..first_zero]` and `first_zero` is a UTF-8 char boundary.
-    key.truncate(first_zero);
-
-    let KeyScratch {
-        accents,
-        hyphens,
-        marks,
-    } = scratch;
-    accents.clear();
-    hyphens.clear();
-    let rest = &text[first_zero..];
-    if rest.is_ascii() {
-        for &byte in rest.as_bytes() {
-            push_ascii(byte, key, hyphens);
+fn write_sort_key_nfd<B: KeyBuf>(
+    rest: &str,
+    key: &mut B,
+    accents: &mut Ties,
+    hyphens: &mut Ties,
+    marks: &mut Marks,
+) {
+    for_each_nfd(rest, marks, |ch| match ch {
+        '\0'..='\x7F' => push_ascii(ch as u8, key, hyphens),
+        // The soft hyphen and zero-width no-break space add nothing to
+        // the key. They are still there for `for_each_nfd`, so marks on
+        // their two sides are not put in order together.
+        '\u{ad}' | '\u{feff}' => {}
+        '\u{2010}'..='\u{2014}' => push_tie(hyphens, key.len(), ch as u32),
+        'ς' => key.extend_from_slice("σ".as_bytes()),
+        _ if is_combining_mark(ch) => {
+            push_tie(accents, key.len(), accent_weight(ch));
         }
-    } else {
-        for_each_nfd(rest, marks, |ch| match ch {
-            '\0'..='\x7F' => push_ascii(ch as u8, key, hyphens),
-            // The soft hyphen and zero-width no-break space add nothing to
-            // the key. They are still there for `for_each_nfd`, so marks on
-            // their two sides are not put in order together.
-            '\u{ad}' | '\u{feff}' => {}
-            '\u{2010}'..='\u{2014}' => push_tie(hyphens, key.len(), ch as u32),
-            'ς' => key.extend_from_slice("σ".as_bytes()),
-            _ if is_combining_mark(ch) => {
-                push_tie(accents, key.len(), accent_weight(ch));
-            }
-            _ => {
-                if let Some((letters, accent)) = special_letter(ch) {
-                    key.extend_weights(letters.as_bytes());
-                    if let Some(weight) = accent {
-                        push_tie(accents, key.len(), weight);
-                    }
-                } else if let Some(weight) = symbol_weight(ch) {
-                    key.push(weight);
-                } else {
-                    key.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        _ => {
+            if let Some((letters, accent)) = special_letter(ch) {
+                key.extend_weights(letters.as_bytes());
+                if let Some(weight) = accent {
+                    push_tie(accents, key.len(), weight);
                 }
+            } else if let Some(weight) = symbol_weight(ch) {
+                key.push(weight);
+            } else {
+                key.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
             }
-        });
-    }
+        }
+    });
+}
+
+fn finish_sort_key_buf<B: KeyBuf>(key: &mut B, accents: &Ties, hyphens: &Ties) {
     // Grow the buffer once for the last two parts.
     key.reserve(match (accents.len(), hyphens.len()) {
         (0, 0) => return,
@@ -327,6 +562,85 @@ fn write_sort_key_buf<B: KeyBuf>(text: &str, key: &mut B, scratch: &mut KeyScrat
         key.push(0);
         key.extend_from_slice(hyphens);
     }
+}
+
+fn write_sort_key_buf<B: KeyBuf>(text: &str, key: &mut B, scratch: &mut KeyScratch) {
+    key.clear();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    // Single-pass ASCII fast path: when the first byte is a plain ASCII primary
+    // character, map every byte through `WEIGHTS` in one tight loop
+    // (auto-vectorisable), then scan for 0 (a tie-break or non-ASCII byte).
+    // Plain ASCII strings without tie-breaks finish right here.
+    let first_zero = if WEIGHTS[bytes[0] as usize] != 0 {
+        key.extend_weights(bytes);
+        let Some(pos) = key.as_slice().iter().position(|&b| b == 0) else {
+            return;
+        };
+        // Every byte before `pos` was a plain ASCII primary character (ccc 0,
+        // 1-to-1 lowercase, no NFD decomposition, no ties), so its weights are
+        // already in `key[..pos]` and `pos` is a UTF-8 char boundary.
+        key.truncate(pos);
+        pos
+    } else {
+        key.reserve(bytes.len());
+        0
+    };
+
+    let KeyScratch {
+        accents,
+        hyphens,
+        marks,
+    } = scratch;
+    accents.clear();
+    hyphens.clear();
+    let rest = &text[first_zero..];
+    let rest_bytes = rest.as_bytes();
+    if rest.is_ascii() {
+        for &byte in rest_bytes {
+            push_ascii(byte, key, hyphens);
+        }
+    } else if !rest_bytes.iter().any(|&b| b >= 0xC4) {
+        // Every character in `rest` is in U+0000..=U+00FF (UTF-8 bytes < 0xC4),
+        // so there are no combining marks anywhere in `rest` (all combining
+        // marks are >= U+0300, lead byte >= 0xCC) and no NFD reordering.
+        let mut i = 0;
+        while i < rest_bytes.len() {
+            let b = rest_bytes[i];
+            if b < 0x80 {
+                push_ascii(b, key, hyphens);
+                i += 1;
+            } else {
+                // Valid UTF-8 with all bytes < 0xC4 guarantees `b` is 0xC2 or
+                // 0xC3 followed by a continuation byte 0x80..=0xBF.
+                let Some(&next) = rest_bytes.get(i + 1) else {
+                    break;
+                };
+                let cp = ((b & 3) << 6) | (next & 0x3F);
+                i += 2;
+                let entry = LATIN1_HIGH[(cp - 0x80) as usize];
+                if entry.b0 != 0 {
+                    key.push(entry.b0);
+                    if entry.b1 != 0 {
+                        key.push(entry.b1);
+                    }
+                    if entry.accent != 0 {
+                        let weight = match entry.accent {
+                            LATIN1_STROKE => STROKE,
+                            LATIN1_ETH => ETH,
+                            other => u32::from(other),
+                        };
+                        push_tie(accents, key.len(), weight);
+                    }
+                }
+            }
+        }
+    } else {
+        write_sort_key_nfd(rest, key, accents, hyphens, marks);
+    }
+    finish_sort_key_buf(key, accents, hyphens);
 }
 
 /// Write the key of `text` into `key`, reusing its buffer and `scratch`.
@@ -387,23 +701,85 @@ fn ascii_tie_weight(byte: u8) -> u8 {
     if byte == 0x7F { b' ' } else { byte }
 }
 
-/// Fast-path comparison for ASCII bytes, including ASCII tie-breaks (`-`, `'`,
-/// and control characters) without allocating or writing keys.
-///
-/// Also returns `Some(Ordering::Equal)` in a single pass for byte-identical
-/// non-ASCII strings. Returns `None` if a non-ASCII byte (`>= 0x80`) is
-/// encountered before the comparison can be decided, so the caller can fall
-/// back to full sort-key collation on the whole strings.
+/// First primary sort-key byte for the UTF-8 character starting at `pos` when
+/// it lies in `U+0000..=U+00FF` and emits a non-zero primary byte; returns 0
+/// otherwise (ASCII tie-break, U+00AD soft hyphen, non-Latin-1 character, or
+/// continuation byte).
 #[inline]
-pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
+fn latin1_first_primary(bytes: &[u8], pos: usize) -> u8 {
+    let b = bytes[pos];
+    if b < 0x80 {
+        WEIGHTS[b as usize]
+    } else if b == 0xC2 || b == 0xC3 {
+        let Some(&next) = bytes.get(pos + 1) else {
+            return 0;
+        };
+        let cp = ((b & 3) << 6) | (next & 0x3F);
+        LATIN1_HIGH[(cp - 0x80) as usize].b0
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `a[start..]` and `b[start..]` (from equal-length valid
+/// UTF-8 strings whose prefixes `a[..start]` and `b[..start]` already matched
+/// up to case) differ only in ASCII or Latin-1 letter case.
+///
+/// A `true` result guarantees identical `char::to_lowercase()` streams and
+/// therefore `Ordering::Equal` in Excel's order. A `false` result is
+/// conservative and falls back to full collation.
+#[inline]
+fn eq_ignore_latin1_case_from(a: &[u8], b: &[u8], start: usize) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let mut i = start;
+    while i < a.len() {
+        let ba = a[i];
+        let bb = b[i];
+        if ba != bb {
+            if ba < 0x80 {
+                if !ba.eq_ignore_ascii_case(&bb) {
+                    return false;
+                }
+            } else if i > 0 && a[i - 1] == 0xC3 && b[i - 1] == 0xC3 && (ba ^ bb) == 0x20 {
+                // In valid UTF-8, `0xC3` is exclusively the lead byte of
+                // U+00C0..=U+00FF; exclude `0x97`/`0xB7` (`×`/`÷`) and
+                // `0x9F`/`0xBF` (`ß`/`ÿ`).
+                let upper = ba & !0x20;
+                if !matches!(upper, 0x80..=0x96 | 0x98..=0x9E) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Fast-path comparison without allocating or writing sort keys.
+///
+/// Decides:
+/// - all ASCII strings (including `-`, `'`, and control-char tie-breaks),
+/// - byte-identical or Latin-1 case-only equal strings (of any script), and
+/// - any pair whose first differing character after an identical prefix is in
+///   `U+0000..=U+00FF` on both sides with distinct non-zero first primary
+///   weights.
+///
+/// Returns `None` otherwise so the caller can fall back to full sort-key
+/// collation on the whole strings.
+#[inline]
+pub(crate) fn compare_ascii_opt(a: &str, b: &str) -> Option<Ordering> {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
     // Skip identical prefix (8 bytes at a time, then byte-by-byte), tracking
     // whether any skipped byte was non-ASCII.
-    let min_len = a.len().min(b.len());
+    let min_len = ab.len().min(bb.len());
     let mut prefix = 0usize;
     let mut non_ascii = 0u64;
     while prefix + 8 <= min_len {
-        let wa = u64::from_ne_bytes(a[prefix..prefix + 8].try_into().unwrap());
-        let wb = u64::from_ne_bytes(b[prefix..prefix + 8].try_into().unwrap());
+        let wa = u64::from_ne_bytes(ab[prefix..prefix + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(bb[prefix..prefix + 8].try_into().unwrap());
         if wa != wb {
             break;
         }
@@ -411,58 +787,114 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
         prefix += 8;
     }
     while prefix < min_len {
-        let ba = a[prefix];
-        if ba != b[prefix] {
+        let ba = ab[prefix];
+        if ba != bb[prefix] {
             break;
         }
         non_ascii |= u64::from(ba & 0x80);
         prefix += 1;
     }
 
-    if prefix == a.len() && prefix == b.len() {
+    if prefix == ab.len() && prefix == bb.len() {
         return Some(Ordering::Equal);
-    }
-    if non_ascii != 0 {
-        return None;
     }
 
     // Fast path for the common case where the first differing byte on both
-    // sides is a primary ASCII character with distinct weights.
+    // sides is a plain ASCII primary character with distinct weights. Because
+    // every ASCII byte (< 0x80) is a UTF-8 char boundary with ccc 0, this is
+    // sound even when `ab[..prefix]` contained identical non-ASCII bytes.
     if prefix < min_len {
-        let wa = WEIGHTS[a[prefix] as usize];
-        let wb = WEIGHTS[b[prefix] as usize];
+        let wa = WEIGHTS[ab[prefix] as usize];
+        let wb = WEIGHTS[bb[prefix] as usize];
         if wa != 0 && wb != 0 && wa != wb {
             return Some(wa.cmp(&wb));
         }
     }
 
+    if non_ascii != 0 {
+        return compare_non_ascii_opt(ab, bb, prefix);
+    }
+
+    compare_ascii_slow(ab, bb, prefix)
+}
+
+#[inline(never)]
+fn compare_non_ascii_opt(ab: &[u8], bb: &[u8], prefix: usize) -> Option<Ordering> {
+    // `ab[..prefix] == bb[..prefix]` byte-for-byte (with `prefix > 0`).
+    // If both sides start a U+0000..=U+00FF character at the same char
+    // boundary (stepping back 1 byte if we matched a `0xC2`/`0xC3` lead
+    // byte), distinct non-zero primary first bytes decide the comparison
+    // immediately because every U+0000..=U+00FF character has ccc 0 and
+    // flushes any identical preceding combining marks.
+    let min_len = ab.len().min(bb.len());
+    if prefix < min_len {
+        let start = if ab[prefix - 1] == 0xC2 || ab[prefix - 1] == 0xC3 {
+            prefix - 1
+        } else {
+            prefix
+        };
+        let la = latin1_first_primary(ab, start);
+        let lb = latin1_first_primary(bb, start);
+        if la != 0 && lb != 0 && la != lb {
+            return Some(la.cmp(&lb));
+        }
+    }
+    if ab.len() == bb.len() && eq_ignore_latin1_case_from(ab, bb, prefix) {
+        return Some(Ordering::Equal);
+    }
+    None
+}
+
+#[inline(never)]
+fn compare_ascii_slow(ab: &[u8], bb: &[u8], prefix: usize) -> Option<Ordering> {
+    let min_len = ab.len().min(bb.len());
+    if prefix < min_len && (ab[prefix] | bb[prefix]) >= 0x80 {
+        let la = latin1_first_primary(ab, prefix);
+        let lb = latin1_first_primary(bb, prefix);
+        if la != 0 && lb != 0 && la != lb {
+            return Some(la.cmp(&lb));
+        }
+        if ab.len() == bb.len() && eq_ignore_latin1_case_from(ab, bb, prefix) {
+            return Some(Ordering::Equal);
+        }
+        return None;
+    }
+
     // Pass 1: compare primary weights from `prefix`, skipping ASCII tie-breaks
-    // (WEIGHTS[byte] == 0 && byte < 0x80). Any byte >= 0x80 bails out.
+    // (WEIGHTS[byte] == 0 && byte < 0x80). Any byte >= 0x80 bails out (after
+    // checking Latin-1 case-only equality when prefixes matched up to ASCII case).
     let mut i = prefix;
     let mut j = prefix;
     let mut saw_tie = false;
     loop {
         let wa = loop {
-            if i == a.len() {
+            if i == ab.len() {
                 break 0u8;
             }
-            let byte = a[i];
+            let byte = ab[i];
             let w = WEIGHTS[byte as usize];
             if w != 0 {
                 i += 1;
                 break w;
             }
             if byte >= 0x80 {
+                if !saw_tie
+                    && i == j
+                    && ab.len() == bb.len()
+                    && eq_ignore_latin1_case_from(ab, bb, i)
+                {
+                    return Some(Ordering::Equal);
+                }
                 return None;
             }
             saw_tie = true;
             i += 1;
         };
         let wb = loop {
-            if j == b.len() {
+            if j == bb.len() {
                 break 0u8;
             }
-            let byte = b[j];
+            let byte = bb[j];
             let w = WEIGHTS[byte as usize];
             if w != 0 {
                 j += 1;
@@ -493,7 +925,7 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
     // If both lengths are <= MAX_POSITION, ties in the identical ASCII prefix
     // are identical and cannot saturate, so we can start Pass 2 at `prefix`.
     // Otherwise start from 0 so saturation at MAX_POSITION matches `write_sort_key`.
-    let start = if a.len() <= MAX_POSITION && b.len() <= MAX_POSITION {
+    let start = if ab.len() <= MAX_POSITION && bb.len() <= MAX_POSITION {
         prefix
     } else {
         0
@@ -504,10 +936,10 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
     let mut base_b = 0usize;
     loop {
         let tie_a = loop {
-            if ia == a.len() {
+            if ia == ab.len() {
                 break None;
             }
-            let byte = a[ia];
+            let byte = ab[ia];
             ia += 1;
             if WEIGHTS[byte as usize] != 0 {
                 base_a += 1;
@@ -516,10 +948,10 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
             }
         };
         let tie_b = loop {
-            if ib == b.len() {
+            if ib == bb.len() {
                 break None;
             }
-            let byte = b[ib];
+            let byte = bb[ib];
             ib += 1;
             if WEIGHTS[byte as usize] != 0 {
                 base_b += 1;
@@ -545,7 +977,7 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
 
 /// `a` against `b` in Excel's order, as their keys compare.
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
-    if let Some(ord) = compare_ascii_opt(a.as_bytes(), b.as_bytes()) {
+    if let Some(ord) = compare_ascii_opt(a, b) {
         return ord;
     }
     with_sort_key(a, |ka| with_sort_key(b, |kb| ka.cmp(kb)))
@@ -569,7 +1001,7 @@ impl<'b> CompareTo<'b> {
 
     /// The same ordering as `compare(text, operand)`.
     pub(crate) fn compare(&self, text: &str) -> Ordering {
-        if let Some(ord) = compare_ascii_opt(text.as_bytes(), self.operand.as_bytes()) {
+        if let Some(ord) = compare_ascii_opt(text, self.operand) {
             return ord;
         }
         with_sort_key(text, |k| k.cmp(self.key.as_bytes()))
@@ -592,7 +1024,7 @@ pub(crate) fn equal(a: &str, b: &str) -> bool {
         if a.len() <= MAX_POSITION {
             return a.eq_ignore_ascii_case(b);
         }
-        return compare_ascii_opt(a.as_bytes(), b.as_bytes())
+        return compare_ascii_opt(a, b)
             .expect("both inputs are ASCII")
             .is_eq();
     }
@@ -1196,10 +1628,168 @@ mod tests {
         ) {
             let a = format!("{prefix}{a_tail}");
             let b = format!("{prefix}{b_tail}");
-            let fast = compare_ascii_opt(a.as_bytes(), b.as_bytes());
+            let fast = compare_ascii_opt(&a, &b);
             let keys = TextSortKey::new(&a).cmp(&TextSortKey::new(&b));
             prop_assert_eq!(fast, Some(keys), "{:?} {:?}", a, b);
             prop_assert_eq!(order(&a, &b), keys);
+        }
+
+        #[test]
+        fn latin1_and_combining_marks_match_nfd_keys(
+            a in proptest::collection::vec(
+                prop_oneof![
+                    (0..=0xFF_u8).prop_map(char::from),
+                    proptest::sample::select(vec![
+                        '\u{301}', '\u{300}', '\u{327}', '\u{308}', '\u{316}',
+                        '\u{2014}', '\u{feff}', 'œ', 'đ', 'ł', 'σ', 'ς', '日',
+                    ]),
+                ],
+                0..=16,
+            ).prop_map(String::from_iter),
+            b in proptest::collection::vec(
+                prop_oneof![
+                    (0..=0xFF_u8).prop_map(char::from),
+                    proptest::sample::select(vec![
+                        '\u{301}', '\u{300}', '\u{327}', '\u{308}', '\u{316}',
+                        '\u{2014}', '\u{feff}', 'œ', 'đ', 'ł', 'σ', 'ς', '日',
+                    ]),
+                ],
+                0..=16,
+            ).prop_map(String::from_iter),
+        ) {
+            let nfd_a = sort_key_via_nfd(&a);
+            let nfd_b = sort_key_via_nfd(&b);
+            let ka = TextSortKey::new(&a);
+            let kb = TextSortKey::new(&b);
+            prop_assert_eq!(ka.as_bytes(), nfd_a.as_slice(), "key {:?}", a);
+            prop_assert_eq!(kb.as_bytes(), nfd_b.as_slice(), "key {:?}", b);
+            if let Some(fast) = compare_ascii_opt(&a, &b) {
+                prop_assert_eq!(fast, nfd_a.cmp(&nfd_b), "fast {:?} {:?}", a, b);
+            }
+            prop_assert_eq!(order(&a, &b), nfd_a.cmp(&nfd_b));
+        }
+
+        #[test]
+        fn pure_latin1_with_shared_prefix_matches_nfd_keys(
+            prefix in proptest::collection::vec((0..=0xFF_u8).prop_map(char::from), 0..=12)
+                .prop_map(String::from_iter),
+            a_tail in proptest::collection::vec((0..=0xFF_u8).prop_map(char::from), 0..=8)
+                .prop_map(String::from_iter),
+            b_tail in proptest::collection::vec((0..=0xFF_u8).prop_map(char::from), 0..=8)
+                .prop_map(String::from_iter),
+        ) {
+            let a = format!("{prefix}{a_tail}");
+            let b = format!("{prefix}{b_tail}");
+            let nfd_a = sort_key_via_nfd(&a);
+            let nfd_b = sort_key_via_nfd(&b);
+            let ka = TextSortKey::new(&a);
+            let kb = TextSortKey::new(&b);
+            prop_assert_eq!(ka.as_bytes(), nfd_a.as_slice(), "key {:?}", a);
+            prop_assert_eq!(kb.as_bytes(), nfd_b.as_slice(), "key {:?}", b);
+            if let Some(fast) = compare_ascii_opt(&a, &b) {
+                prop_assert_eq!(fast, nfd_a.cmp(&nfd_b), "fast {:?} {:?}", a, b);
+            }
+            prop_assert_eq!(order(&a, &b), nfd_a.cmp(&nfd_b));
+        }
+    }
+
+    fn sort_key_via_nfd(text: &str) -> Vec<u8> {
+        let mut key = Vec::with_capacity(text.len());
+        let mut scratch = KeyScratch::default();
+        write_sort_key_nfd(
+            text,
+            &mut key,
+            &mut scratch.accents,
+            &mut scratch.hyphens,
+            &mut scratch.marks,
+        );
+        finish_sort_key_buf(&mut key, &scratch.accents, &scratch.hyphens);
+        key
+    }
+
+    #[test]
+    fn latin1_fast_path_matches_nfd_for_every_code_point() {
+        for cp in 0x00_u8..=0xFF_u8 {
+            let ch = char::from(cp);
+            for sample in [
+                format!("{ch}"),
+                format!("a{ch}b"),
+                format!("-{ch}'"),
+                format!("{ch}\u{301}"),
+                format!("{ch}\u{327}"),
+                format!("a\u{301}{ch}\u{327}"),
+                format!("é{ch}ö"),
+            ] {
+                let fast = TextSortKey::new(&sample);
+                let nfd = sort_key_via_nfd(&sample);
+                assert_eq!(fast.as_bytes(), nfd.as_slice(), "cp=0x{cp:02X} {sample:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn latin1_compare_fast_opt_matches_keys_for_all_pairs() {
+        let keys: Vec<(String, Vec<u8>)> = (0x00_u8..=0xFF_u8)
+            .map(|cp| {
+                let s = char::from(cp).to_string();
+                let k = sort_key_via_nfd(&s);
+                (s, k)
+            })
+            .collect();
+        for (a, ka) in &keys {
+            for (b, kb) in &keys {
+                let want = ka.cmp(kb);
+                if let Some(got) = compare_ascii_opt(a, b) {
+                    assert_eq!(got, want, "single {a:?} {b:?}");
+                }
+                assert_eq!(compare(a, b), want, "compare {a:?} {b:?}");
+                assert_eq!(equal(a, b), want.is_eq(), "equal {a:?} {b:?}");
+            }
+        }
+        // Also verify pairs sharing an accented non-ASCII prefix and pairs with
+        // combining marks following a Latin-1 character.
+        for a in [
+            "Àlbert Çaron 0000001",
+            "àlbert çaron 0000001",
+            "Älbert Çaron 0000001",
+            "Élodie Lefèvre 0000001",
+            "Ëmilie Çaron 0000001",
+            "Lefèvre 0000001",
+            "lefèvre 0000001",
+            "Lefevre 0000001",
+            "é\u{327}a",
+            "é\u{327}b",
+            "×",
+            "÷",
+            "ß",
+            "ÿ",
+            "ª",
+            "µ",
+        ] {
+            for b in [
+                "Àlbert Çaron 0000002",
+                "àlbert çaron 0000001",
+                "Älbert Çaron 0000001",
+                "Élodie Lefèvre 0000001",
+                "Ëmilie Çaron 0000001",
+                "Lefèvre 0000002",
+                "lefèvre 0000001",
+                "Lefevre 0000001",
+                "é\u{327}a",
+                "é\u{327}b",
+                "×",
+                "÷",
+                "ß",
+                "ÿ",
+                "ª",
+                "µ",
+            ] {
+                let want = sort_key_via_nfd(a).cmp(&sort_key_via_nfd(b));
+                if let Some(got) = compare_ascii_opt(a, b) {
+                    assert_eq!(got, want, "fast {a:?} {b:?}");
+                }
+                assert_eq!(order(a, b), want, "order {a:?} {b:?}");
+            }
         }
     }
 
@@ -1217,11 +1807,21 @@ mod tests {
             ("0123456789-abcdef", "0123456789-abcde-f"),
             ("n0000001 Émilie Lefèvre", "n0000001 Émilie Lefèvre"),
             ("n0000001 Émilie Lefèvre", "n0000002 Émilie Lefèvre"),
+            ("Àlbert Çaron 0000001", "Élodie Lefèvre 0050000"),
+            ("Àlbert Çaron 0000001", "àlbert çaron 0000001"),
+            ("Àlbert Çaron 0000001", "Àlbert Çaron 0000002"),
+            ("Àlbert Çaron 0000002", "Älbert Çaron 0000002"),
+            ("Lefèvre 0000001", "Lefèvre 0000002"),
+            ("Lefèvre 0000001", "lefèvre 0000001"),
+            ("Lefevre 0000001", "Lefèvre 0000001"),
         ] {
             let want = TextSortKey::new(a).cmp(&TextSortKey::new(b));
             let (got, used) = measure(None, || compare(a, b));
             assert_eq!(got, want, "{a:?} {b:?}");
             assert_eq!(used.allocs, 0, "compare({a:?}, {b:?}) allocated");
+            let (eq_got, eq_used) = measure(None, || equal(a, b));
+            assert_eq!(eq_got, want.is_eq(), "equal {a:?} {b:?}");
+            assert_eq!(eq_used.allocs, 0, "equal({a:?}, {b:?}) allocated");
             let cmp_to = CompareTo::new(b);
             let (got2, used2) = measure(None, || cmp_to.compare(a));
             assert_eq!(got2, want, "CompareTo {a:?} {b:?}");
@@ -1238,6 +1838,8 @@ mod tests {
             "Item 0000001 Bx",
             "AB-0000001",
             "n0000001 Émilie Lefèvre",
+            "Àlbert Çaron 0000001",
+            "Lefèvre 0000001",
             "straße",
         ] {
             let mut vec_key = Vec::new();

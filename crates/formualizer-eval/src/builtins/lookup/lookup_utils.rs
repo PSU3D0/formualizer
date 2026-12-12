@@ -346,10 +346,7 @@ pub(crate) fn approximate_search_in_view(
             view.visit_axis_approx_text(axis, &mut |idx, text| {
                 let mut curr_key_valid = false;
                 if has_prev {
-                    let ord = match crate::text_collation::compare_ascii_opt(
-                        prev_text.as_bytes(),
-                        text.as_bytes(),
-                    ) {
+                    let ord = match crate::text_collation::compare_ascii_opt(&prev_text, text) {
                         Some(ord) => ord,
                         None => {
                             if !prev_key_valid {
@@ -376,10 +373,7 @@ pub(crate) fn approximate_search_in_view(
                     }
                 }
                 if mode == 1 {
-                    let ord = match crate::text_collation::compare_ascii_opt(
-                        text.as_bytes(),
-                        s.as_bytes(),
-                    ) {
+                    let ord = match crate::text_collation::compare_ascii_opt(text, s) {
                         Some(ord) => ord,
                         None => {
                             if !curr_key_valid {
@@ -402,10 +396,7 @@ pub(crate) fn approximate_search_in_view(
                         best = Some(idx);
                     }
                 } else if !found_exact_desc {
-                    let ord = match crate::text_collation::compare_ascii_opt(
-                        text.as_bytes(),
-                        s.as_bytes(),
-                    ) {
+                    let ord = match crate::text_collation::compare_ascii_opt(text, s) {
                         Some(ord) => ord,
                         None => {
                             if !curr_key_valid {
