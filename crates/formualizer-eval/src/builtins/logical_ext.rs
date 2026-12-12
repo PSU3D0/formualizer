@@ -1,5 +1,5 @@
 use super::utils::{
-    ARG_ANY_ONE, CANCEL_POLL_CELLS, CancelPoll, Grid, materialized_shape_too_large,
+    ARG_ANY_ONE, CANCEL_POLL_CELLS, CancelPoll, Grid, materialized_shape_too_large, text_equal,
 };
 use crate::args::ArgSchema;
 use crate::arrow_store::map_error_code;
@@ -959,7 +959,10 @@ fn switch_values_equal(a: &LiteralValue, b: &LiteralValue) -> bool {
         (LiteralValue::Number(x), LiteralValue::Int(y)) => (x - *y as f64).abs() < 1e-12,
         (LiteralValue::Int(x), LiteralValue::Number(y)) => (*x as f64 - y).abs() < 1e-12,
         (LiteralValue::Boolean(x), LiteralValue::Boolean(y)) => x == y,
-        (LiteralValue::Text(x), LiteralValue::Text(y)) => x.eq_ignore_ascii_case(y),
+        // Literal Unicode case-insensitive text equality with an ASCII fast path
+        // and sharp S -> SS folding (matches Excel's measured SWITCH("É","é",1,2) = 1
+        // and SWITCH("Strasse","Straße",1,2) = 1, without wildcard/criteria parsing).
+        (LiteralValue::Text(x), LiteralValue::Text(y)) => text_equal(x, y),
         (LiteralValue::Empty, LiteralValue::Empty) => true,
         // A blank on either side is numeric zero, as in Excel: a blank
         // selector matches a `0` case and a blank case matches a `0` selector.
@@ -1282,6 +1285,41 @@ mod tests {
                 .into_literal(),
             LiteralValue::Text("b".into())
         );
+    }
+
+    #[test]
+    fn switch_text_unicode_case_and_ascii_fast_path() {
+        crate::builtins::utils::fold_test_hooks::reset();
+        assert!(switch_values_equal(
+            &LiteralValue::Text("abc".into()),
+            &LiteralValue::Text("ABC".into())
+        ));
+        assert!(!switch_values_equal(
+            &LiteralValue::Text("abc".into()),
+            &LiteralValue::Text("abd".into())
+        ));
+        assert_eq!(
+            crate::builtins::utils::fold_test_hooks::folds(),
+            0,
+            "ASCII SWITCH comparisons must stay on the ASCII fast path"
+        );
+
+        assert!(switch_values_equal(
+            &LiteralValue::Text("É".into()),
+            &LiteralValue::Text("é".into())
+        ));
+        assert!(switch_values_equal(
+            &LiteralValue::Text("Strasse".into()),
+            &LiteralValue::Text("Straße".into())
+        ));
+        assert!(!switch_values_equal(
+            &LiteralValue::Text("É".into()),
+            &LiteralValue::Text("e".into())
+        ));
+        assert!(!switch_values_equal(
+            &LiteralValue::Text("a".into()),
+            &LiteralValue::Text("*".into())
+        ));
     }
 
     #[test]
