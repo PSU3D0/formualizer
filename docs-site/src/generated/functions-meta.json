@@ -22893,7 +22893,7 @@
     "shortSummary": "Returns text that appears after a delimiter.",
     "signature": "=TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextAfterFn",
-    "uniqueShare": 0.16304347826086957,
+    "uniqueShare": 0.14084507042253522,
     "variadic": false
   },
   "text/textbefore": {
@@ -22998,7 +22998,7 @@
     "shortSummary": "Returns text that appears before a delimiter.",
     "signature": "=TEXTBEFORE(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])",
     "typeName": "TextBeforeFn",
-    "uniqueShare": 0.193717277486911,
+    "uniqueShare": 0.16818181818181818,
     "variadic": false
   },
   "text/textjoin": {
@@ -23074,7 +23074,7 @@
     "shortSummary": "Joins text values using a delimiter, with optional empty-value filtering.",
     "signature": "=TEXTJOIN(delimiter, ignore_empty, text1, [text2], ...)",
     "typeName": "TextJoinFn",
-    "uniqueShare": 0.5617977528089888,
+    "uniqueShare": 0.5979381443298969,
     "variadic": true
   },
   "text/textsplit": {
@@ -23178,7 +23178,7 @@
     "shortSummary": "Splits text into a dynamic 2D array by column and optional row delimiters.",
     "signature": "=TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with])",
     "typeName": "TextSplitFn",
-    "uniqueShare": 0.7151162790697675,
+    "uniqueShare": 0.7574257425742574,
     "variadic": false
   },
   "text/trim": {

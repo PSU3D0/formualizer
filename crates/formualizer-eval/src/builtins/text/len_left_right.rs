@@ -1,5 +1,5 @@
 use super::units::TextUnit;
-use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
+use super::{super::utils::ARG_ANY_ONE, scalar_text_value, value_text};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -91,7 +91,7 @@ pub(super) fn eval_len<'a, 'b, T: TextUnit>(
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         LiteralValue::Number(f) => T::count(&crate::coercion::number_to_text(f)) as i64,
-        other => T::count(&other.to_string()) as i64,
+        other => T::count(&value_text(&other)) as i64,
     };
     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(count)))
 }
@@ -171,7 +171,7 @@ impl Function for LeftFn {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
         let n: i64 = if args.len() == 2 {
             number_like(&args[1])?
@@ -266,7 +266,7 @@ impl Function for RightFn {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
             LiteralValue::Number(f) => crate::coercion::number_to_text(f),
-            other => other.to_string(),
+            other => value_text(&other),
         };
         let n: i64 = if args.len() == 2 {
             number_like(&args[1])?

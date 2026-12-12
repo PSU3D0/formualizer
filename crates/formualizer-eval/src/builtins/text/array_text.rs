@@ -6,7 +6,7 @@
 
 use super::{
     super::utils::{WorkPoll, collapse_if_scalar},
-    scalar_text_value,
+    delimiter_texts, delimiters_value, first_element, scalar_text_value, value_text,
 };
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
@@ -16,68 +16,14 @@ use formualizer_macros::func_caps;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
+        CalcValue::Scalar(LiteralValue::Array(rows))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => first_element(rows),
         CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
         CalcValue::Range(rv) => rv.get_cell(0, 0),
         CalcValue::Callable(_) => LiteralValue::Error(
             ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
         ),
     })
-}
-
-/// Coerce a LiteralValue to text
-fn coerce_text(v: &LiteralValue) -> String {
-    match v {
-        LiteralValue::Text(s) => s.clone(),
-        LiteralValue::Empty => String::new(),
-        LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
-        other => other.to_string(),
-    }
-}
-
-/// Get delimiters from an argument (can be single value or array)
-fn get_delimiters(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<String>, ExcelError> {
-    let cv = arg.value_for_text()?;
-    match cv {
-        CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => match v {
-            LiteralValue::Error(e) => Err(e),
-            LiteralValue::Array(arr) => {
-                let mut delims = Vec::new();
-                for row in arr {
-                    for cell in row {
-                        let s = coerce_text(&cell);
-                        if !s.is_empty() {
-                            delims.push(s);
-                        }
-                    }
-                }
-                Ok(delims)
-            }
-            other => {
-                let s = coerce_text(&other);
-                if s.is_empty() {
-                    Ok(vec![])
-                } else {
-                    Ok(vec![s])
-                }
-            }
-        },
-        CalcValue::Range(rv) => {
-            let mut delims = Vec::new();
-            rv.for_each_cell(&mut |cell| {
-                let s = coerce_text(cell);
-                if !s.is_empty() {
-                    delims.push(s);
-                }
-                Ok(())
-            })?;
-            Ok(delims)
-        }
-        CalcValue::Callable(_) => {
-            Err(ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"))
-        }
-    }
 }
 
 // ============================================================================
@@ -221,20 +167,38 @@ fn split_by_delimiters(
         return Ok(vec![text.to_string()]);
     }
 
-    let haystack = Haystack::new(text, case_insensitive);
-
     let mut result = Vec::new();
-    // Offsets in the searched text and in the original.
-    let mut current = (0usize, 0usize);
-    let mut ended_on_delimiter = false;
+    let mut cursor = 0;
+    visit_matches(text, delimiters, case_insensitive, poll, |start, end| {
+        result.push(text[cursor..start].to_owned());
+        cursor = end;
+        true
+    })?;
+    if !text.is_empty() {
+        result.push(text[cursor..].to_owned());
+    }
+    Ok(result)
+}
 
+/// Visit non-overlapping matches in the original text. Stop when the
+/// visitor returns false, e.g. after the requested positive instance.
+pub(super) fn visit_matches(
+    text: &str,
+    delimiters: &[String],
+    case_insensitive: bool,
+    poll: &mut WorkPoll,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> Result<(), ExcelError> {
+    poll.tick_and_poll()?;
+    let haystack = Haystack::new(text, case_insensitive);
+    let mut cursor = 0;
     // Each delimiter's next whole-character match at or after the cursor, or
     // `Some(None)` when there is none in the rest of the text. A delimiter is
     // searched for again only once the cursor has passed its cached match, so
     // each one scans the text about once whatever the order of the list.
     let mut next: Vec<Option<Option<Match>>> = vec![None; delimiters.len()];
 
-    while current.1 < text.len() {
+    while cursor < haystack.searched().len() {
         // (start, end) in the searched text; (start, end) in the original.
         let mut earliest: Option<Match> = None;
 
@@ -244,10 +208,10 @@ fn split_by_delimiters(
                 continue;
             }
             let found = match next[index] {
-                Some(Some(found)) if found.0.0 >= current.0 => Some(found),
+                Some(Some(found)) if found.0.0 >= cursor => Some(found),
                 Some(None) => None,
                 _ => {
-                    let found = find_from(&haystack, current.0, delim, poll)?;
+                    let found = find_from(&haystack, cursor, delim, poll)?;
                     next[index] = Some(found);
                     found
                 }
@@ -257,29 +221,35 @@ fn split_by_delimiters(
                 && earliest.is_none_or(|best| found.0.0 < best.0.0)
             {
                 earliest = Some(found);
+                if found.0.0 == cursor {
+                    break;
+                }
             }
         }
 
-        match earliest {
-            Some(((_, end), (original_start, original_end))) => {
-                result.push(text[current.1..original_start].to_string());
-                current = (end, original_end);
-                ended_on_delimiter = true;
-            }
-            None => {
-                result.push(text[current.1..].to_string());
-                ended_on_delimiter = false;
-                break;
-            }
+        let Some(((_, end), (original_start, original_end))) = earliest else {
+            break;
+        };
+        if !visit(original_start, original_end) {
+            break;
         }
+        cursor = end;
     }
+    Ok(())
+}
 
-    // If we ended exactly at a delimiter, add empty string at end
-    if ended_on_delimiter && current.1 == text.len() {
-        result.push(String::new());
+pub(super) fn fold_delimiters(
+    delimiters: &mut [String],
+    poll: &mut WorkPoll,
+    budget: u64,
+) -> Result<(), ExcelError> {
+    let mut meter = crate::engine::resource_ledger::ArrayTextMeter::new(budget);
+    for delimiter in delimiters {
+        poll.advance((delimiter.len() / 16) as u64 + 1)?;
+        *delimiter = fold_case(delimiter);
+        meter.charge_bytes(delimiter.len() as u64, 1)?;
     }
-
-    Ok(result)
+    Ok(())
 }
 
 /// The first match of `delim` (not empty) at or after `from` in the searched
@@ -313,6 +283,25 @@ fn find_from(
     Ok(None)
 }
 
+/// TEXTSPLIT's parameters with the delimiter arguments marked as taking
+/// arrays: a call is lifted over its other arguments only.
+static TEXTSPLIT_LIFT: std::sync::LazyLock<Vec<ArgSchema>> = std::sync::LazyLock::new(|| {
+    let mut schema = arg_textsplit();
+    schema[1].shape = ShapeKind::Range;
+    schema[2].shape = ShapeKind::Range;
+    schema
+});
+
+fn row_delimiters(
+    args: &[ArgumentHandle<'_, '_>],
+    ctx: &dyn FunctionContext<'_>,
+) -> Result<Vec<String>, ExcelError> {
+    match args.get(2) {
+        Some(arg) => delimiter_texts(arg, ctx, false),
+        None => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug)]
 pub struct TextSplitFn;
 /// Splits text into a dynamic 2D array by column and optional row delimiters.
@@ -324,6 +313,8 @@ pub struct TextSplitFn;
 /// - `match_mode=0` is case-sensitive, `match_mode=1` is case-insensitive.
 /// - `ignore_empty=TRUE` drops empty segments created by adjacent delimiters.
 /// - Rows are padded to equal width using `pad_with` (default `#N/A`).
+/// - A range or array of texts splits each element on its own and returns the first value of
+///   each split, as Excel does (it cannot return an array of arrays).
 ///
 /// # Examples
 ///
@@ -380,28 +371,41 @@ impl Function for TextSplitFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
+        // A text argument of several cells splits each cell on its own; each
+        // element contributes the first value of its split.
+        if crate::lift::has_multi_cell_scalar_argument(args, &TEXTSPLIT_LIFT) {
+            // Snapshot each delimiter list once, propagating errors without
+            // falling back to another conversion of the same argument.
+            let lifted = args
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| {
+                    let value = match index {
+                        1 | 2 => Ok(delimiters_value(arg, ctx)?),
+                        _ => arg.value(),
+                    };
+                    Ok(arg.with_fixed_value(value))
+                })
+                .collect::<Result<Vec<_>, ExcelError>>()?;
+            if let Some(result) =
+                crate::lift::lift_scalar_arguments(self, self.caps(), &lifted, &TEXTSPLIT_LIFT, ctx)
+            {
+                return result;
+            }
+        }
+
         // Get text to split
         let text_val = scalar_text_value(&args[0])?;
         let text = match text_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
+            other => value_text(&other),
         };
 
         // Get column delimiters
-        let col_delimiters = get_delimiters(&args[1])?;
+        let mut col_delimiters = delimiter_texts(&args[1], ctx, false)?;
 
         // Get optional row delimiters
-        let row_delimiters = if args.len() > 2 {
-            // Check if row_delimiter argument is provided and not omitted
-            let val = scalar_text_value(&args[2])?;
-            match val {
-                LiteralValue::Empty => vec![],
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                _ => get_delimiters(&args[2])?,
-            }
-        } else {
-            vec![]
-        };
+        let mut row_delimiters = row_delimiters(args, ctx)?;
 
         // Get ignore_empty (default FALSE)
         let ignore_empty = if args.len() > 3 {
@@ -436,14 +440,18 @@ impl Function for TextSplitFn {
         };
 
         let mut poll = WorkPoll::new(ctx.cancellation_token());
-        let fold = |delimiters: Vec<String>| -> Vec<String> {
-            if case_insensitive {
-                delimiters.iter().map(|d| fold_case(d)).collect()
-            } else {
-                delimiters
-            }
-        };
-        let (col_delimiters, row_delimiters) = (fold(col_delimiters), fold(row_delimiters));
+        if case_insensitive {
+            fold_delimiters(
+                &mut col_delimiters,
+                &mut poll,
+                ctx.materialized_array_text_bytes(),
+            )?;
+            fold_delimiters(
+                &mut row_delimiters,
+                &mut poll,
+                ctx.materialized_array_text_bytes(),
+            )?;
+        }
 
         // First, split by row delimiters (if any)
         let row_parts = if row_delimiters.is_empty() {
