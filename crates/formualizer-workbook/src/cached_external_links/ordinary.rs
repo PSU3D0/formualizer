@@ -421,12 +421,14 @@ pub(crate) fn load(
             break;
         }
     }
-    for (sheet, row, col, text) in formulas {
-        if let Some(ast) = parse_formula(text) {
-            let mut reads = Reads::default();
-            collect(&ast, &mut reads);
-            if reads.local_names().any(|n| refused_names.contains(&n)) {
-                refused_formulas.insert((sheet.clone(), *row, *col), text.clone());
+    if !refused_names.is_empty() {
+        for (sheet, row, col, text) in formulas {
+            if let Some(ast) = parse_formula(text) {
+                let mut reads = Reads::default();
+                collect(&ast, &mut reads);
+                if reads.local_names().any(|n| refused_names.contains(&n)) {
+                    refused_formulas.insert((sheet.clone(), *row, *col), text.clone());
+                }
             }
         }
     }

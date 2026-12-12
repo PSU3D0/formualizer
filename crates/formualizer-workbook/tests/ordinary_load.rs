@@ -712,3 +712,224 @@ fn cell_filename_reports_only_a_path_the_host_supplies() {
         assert_eq!(cells(&wb), [(); 4].map(|()| expected.clone()));
     }
 }
+
+fn linked_workbook_parts(
+    sheets: &[(&str, &str)],
+    defined_names: &str,
+    link_cells: &str,
+) -> BTreeMap<String, String> {
+    let mut sheet_xml = String::new();
+    let mut rels_xml = String::new();
+    let mut p = BTreeMap::from([
+        (
+            "_rels/.rels".into(),
+            format!(
+                "<Relationships xmlns=\"{RELS}\"><Relationship Id=\"r\" Type=\"{OFFICE}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            "[Content_Types].xml".into(),
+            format!(
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/{LINK}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/></Types>"
+            ),
+        ),
+        (
+            LINK.into(),
+            format!(
+                "<externalLink xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\"><externalBook r:id=\"r\"><sheetNames><sheetName val=\"Data\"/></sheetNames><sheetDataSet><sheetData sheetId=\"0\">{link_cells}</sheetData></sheetDataSet></externalBook></externalLink>"
+            ),
+        ),
+    ]);
+    for (idx, (name, body)) in sheets.iter().enumerate() {
+        let n = idx + 1;
+        sheet_xml.push_str(&format!(
+            "<sheet name=\"{name}\" sheetId=\"{n}\" r:id=\"s{n}\"/>"
+        ));
+        rels_xml.push_str(&format!(
+            "<Relationship Id=\"s{n}\" Type=\"{OFFICE}/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
+        ));
+        p.insert(
+            format!("xl/worksheets/sheet{n}.xml"),
+            format!("<worksheet xmlns=\"{MAIN}\"><sheetData>{body}</sheetData></worksheet>"),
+        );
+    }
+    let names_xml = if defined_names.is_empty() {
+        String::new()
+    } else {
+        format!("<definedNames>{defined_names}</definedNames>")
+    };
+    p.insert(
+        "xl/workbook.xml".into(),
+        format!(
+            "<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\"><sheets>{sheet_xml}</sheets><externalReferences><externalReference r:id=\"e\"/></externalReferences>{names_xml}</workbook>"
+        ),
+    );
+    p.insert(
+        "xl/_rels/workbook.xml.rels".into(),
+        format!(
+            "<Relationships xmlns=\"{RELS}\">{rels_xml}<Relationship Id=\"e\" Type=\"{OFFICE}/externalLink\" Target=\"externalLinks/externalLink1.xml\"/></Relationships>"
+        ),
+    );
+    p
+}
+
+fn load_and_eval_ordinary(bytes: Vec<u8>) -> Workbook {
+    let mut wb = Workbook::from_reader(
+        NativeXlsxAdapter::open_bytes(bytes).unwrap(),
+        formualizer_workbook::LoadStrategy::EagerAll,
+        formualizer_workbook::WorkbookConfig::ephemeral(),
+    )
+    .unwrap();
+    wb.evaluate_all().unwrap();
+    wb
+}
+
+fn is_ref_error(value: Option<formualizer_common::LiteralValue>) -> bool {
+    matches!(
+        value,
+        Some(formualizer_common::LiteralValue::Error(e))
+            if e.kind == formualizer_common::ExcelErrorKind::Ref
+    )
+}
+
+#[test]
+fn ordinary_linked_empty_refused_names_evaluates_and_preserves_local_shadowing() {
+    use formualizer_common::LiteralValue::Number;
+    let p = linked_workbook_parts(
+        &[
+            (
+                "Sheet1",
+                concat!(
+                    "<row r=\"1\"><c r=\"A1\"><f>[1]Data!A1+LocalVal</f></c><c r=\"B1\"><v>10</v></c><c r=\"C1\"><v>30</v></c></row>",
+                    "<row r=\"2\"><c r=\"A2\"><f>SafeExt</f></c></row>",
+                ),
+            ),
+            (
+                "Other",
+                concat!(
+                    "<row r=\"1\"><c r=\"A1\"><f>LocalVal</f></c><c r=\"B1\"><v>20</v></c></row>",
+                    "<row r=\"2\"><c r=\"A2\"><f>SafeExt+[1]Data!B1</f></c></row>",
+                ),
+            ),
+        ],
+        concat!(
+            "<definedName name=\"LocalVal\">Sheet1!$B$1</definedName>",
+            "<definedName name=\"LocalVal\" localSheetId=\"1\">Other!$B$1</definedName>",
+            "<definedName name=\"SafeExt\">[1]Data!$A$1</definedName>",
+            "<definedName name=\"SafeExt\" localSheetId=\"0\">Sheet1!$C$1</definedName>",
+        ),
+        "<row r=\"1\"><cell r=\"A1\"><v>7</v></cell><cell r=\"B1\"><v>11</v></cell></row>",
+    );
+    let wb = load_and_eval_ordinary(pack(&p, CompressionMethod::Deflated));
+    assert_eq!(wb.get_value("Sheet1", 1, 1), Some(Number(17.0)));
+    assert_eq!(wb.get_value("Sheet1", 2, 1), Some(Number(30.0)));
+    assert_eq!(wb.get_value("Other", 1, 1), Some(Number(20.0)));
+    assert_eq!(wb.get_value("Other", 2, 1), Some(Number(18.0)));
+}
+
+#[test]
+fn ordinary_linked_empty_refused_names_preserves_terminal_safety_and_cancel() {
+    // External range area overflow sets `safety_error` inside `serve` while
+    // `refused_names` stays empty; the empty-refused-names fast path must still
+    // surface the terminal error and poison the adapter budget.
+    let area_overflow = linked_workbook_parts(
+        &[(
+            "Sheet1",
+            "<row r=\"1\"><c r=\"A1\"><f>SUM([1]Data!$A$1:$AZ$1048576)</f></c></row>",
+        )],
+        "",
+        "<row r=\"1\"><cell r=\"A1\"><v>7</v></cell></row>",
+    );
+    let bytes = pack(&area_overflow, CompressionMethod::Deflated);
+    assert!(
+        Workbook::from_reader(
+            NativeXlsxAdapter::open_bytes(bytes.clone()).unwrap(),
+            formualizer_workbook::LoadStrategy::EagerAll,
+            formualizer_workbook::WorkbookConfig::ephemeral(),
+        )
+        .is_err()
+    );
+    let mut adapter = NativeXlsxAdapter::open_bytes(bytes).unwrap();
+    assert!(adapter.cached_external_link_values().is_none());
+    assert!(adapter.read_sheet("Sheet1").is_err());
+
+    // Cancellation on a linked workbook with empty `refused_names` remains
+    // terminal through the public Workbook entry path.
+    let ok_linked = linked_workbook_parts(
+        &[(
+            "Sheet1",
+            "<row r=\"1\"><c r=\"A1\"><f>[1]Data!A1</f></c></row>",
+        )],
+        "<definedName name=\"LocalVal\">10</definedName>",
+        "<row r=\"1\"><cell r=\"A1\"><v>7</v></cell></row>",
+    );
+    let ok_bytes = pack(&ok_linked, CompressionMethod::Deflated);
+    let cancel = CancelToken::new();
+    let adapter = NativeXlsxAdapter::open_bytes_cancellable_with_limits(
+        ok_bytes,
+        cancel.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    cancel.cancel();
+    assert!(
+        Workbook::from_reader(
+            adapter,
+            formualizer_workbook::LoadStrategy::EagerAll,
+            formualizer_workbook::WorkbookConfig::ephemeral(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ordinary_linked_refused_names_reject_direct_transitive_and_shadowed_main_semantics() {
+    use formualizer_common::LiteralValue::Number;
+    // Wrapping refused-name reads in `IFERROR(..., 99)` distinguishes cell-level
+    // refusal in the second formula pass (`#REF!`) from mere `#REF!` name
+    // masking (which `IFERROR` would catch and turn into `99`).
+    let p = linked_workbook_parts(
+        &[
+            (
+                "Sheet1",
+                concat!(
+                    "<row r=\"1\"><c r=\"A1\"><f>[1]Data!A1</f></c><c r=\"B1\"><v>10</v></c><c r=\"C1\"><v>30</v></c></row>",
+                    "<row r=\"2\"><c r=\"A2\"><f>LocalVal</f></c></row>",
+                    "<row r=\"3\"><c r=\"A3\"><f>IFERROR(BadExt,99)</f></c></row>",
+                    "<row r=\"4\"><c r=\"A4\"><f>IFERROR(DerivedExt,99)</f></c></row>",
+                    "<row r=\"5\"><c r=\"A5\"><f>IFERROR(Twin,99)</f></c></row>",
+                ),
+            ),
+            (
+                "Other",
+                concat!(
+                    "<row r=\"1\"><c r=\"B1\"><v>20</v></c></row>",
+                    "<row r=\"2\"><c r=\"A2\"><f>LocalVal</f></c></row>",
+                    "<row r=\"3\"><c r=\"A3\"><f>IFERROR(Twin,99)</f></c></row>",
+                ),
+            ),
+        ],
+        concat!(
+            "<definedName name=\"BadExt\">[1]Data!$A$1:$B$1*2</definedName>",
+            "<definedName name=\"DerivedExt\">BadExt+1</definedName>",
+            "<definedName name=\"LocalVal\">Sheet1!$B$1</definedName>",
+            "<definedName name=\"LocalVal\" localSheetId=\"1\">Other!$B$1</definedName>",
+            "<definedName name=\"Twin\">Sheet1!$C$1</definedName>",
+            "<definedName name=\"Twin\" localSheetId=\"1\">[1]Data!$A$1:$B$1*2</definedName>",
+        ),
+        "<row r=\"1\"><cell r=\"A1\"><v>7</v></cell><cell r=\"B1\"><v>11</v></cell></row>",
+    );
+    let wb = load_and_eval_ordinary(pack(&p, CompressionMethod::Deflated));
+    // Unrelated external read and locally shadowed non-refused names still evaluate.
+    assert_eq!(wb.get_value("Sheet1", 1, 1), Some(Number(7.0)));
+    assert_eq!(wb.get_value("Sheet1", 2, 1), Some(Number(10.0)));
+    assert_eq!(wb.get_value("Other", 2, 1), Some(Number(20.0)));
+    // Direct and transitive refused external names are refused at the cell level.
+    assert!(is_ref_error(wb.get_value("Sheet1", 3, 1)));
+    assert!(is_ref_error(wb.get_value("Sheet1", 4, 1)));
+    // On current main (spelling-based `refused_names` without #773), both the
+    // sheet-local refused twin on `Other` and the same-spelled workbook name on
+    // `Sheet1` are refused as `#REF!`.
+    assert!(is_ref_error(wb.get_value("Other", 3, 1)));
+    assert!(is_ref_error(wb.get_value("Sheet1", 5, 1)));
+}
