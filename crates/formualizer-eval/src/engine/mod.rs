@@ -592,6 +592,9 @@ impl<R: EvaluationContext> Engine<R> {
     pub fn finish_family_grouper(&mut self, grouper: &mut FormulaFamilyGrouper) {
         self.assert_not_poisoned();
         grouper.recent.clear();
+        grouper.mixed_by_col.clear();
+        grouper.mixed_last = None;
+        grouper.source_anchors.clear();
         grouper.last_miss_fp = None;
         let counters = std::mem::take(&mut grouper.counters);
         counters.publish();

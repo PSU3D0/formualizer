@@ -75,6 +75,16 @@ impl FormulaStaging {
                 shared.map(|index| index as u64),
             ) {
                 Some(record)
+            } else if shared.is_none()
+                && let Some(record) = engine.stage_ordinary_from_template(
+                    &mut self.grouper,
+                    excel_row,
+                    excel_col,
+                    &normalized,
+                )
+            {
+                self.parse_cache.insert(normalized, Some(record.ast_id));
+                Some(record)
             } else {
                 self.grouper.note_parse(normalized.len());
                 let parsed = formualizer_parse::parser::parse(&normalized);

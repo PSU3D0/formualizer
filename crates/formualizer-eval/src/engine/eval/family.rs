@@ -265,6 +265,14 @@ where
             .collect()
     }
 
+    // Fixed array declarations can give copies of a template different
+    // output shapes. Fit these members individually before publication.
+    fn per_cell_family_member(&self, vertex: VertexId) -> bool {
+        self.graph.is_dynamic(vertex)
+            || self.graph.fixed_single_arrays.contains(&vertex)
+            || self.graph.fixed_array_shapes.contains_key(&vertex)
+    }
+
     /// Evaluate the members of a family run (tier 1): one template, one
     /// literal plan and one sheet resolution for the run.
     pub(super) fn evaluate_run_immutable(
@@ -279,7 +287,7 @@ where
         let Ok(store) = self.graph.authority_plan_store() else {
             return Ok(Other(self.evaluate_members_per_cell(members)));
         };
-        if members.iter().any(|&v| self.graph.is_dynamic(v)) {
+        if members.iter().any(|&v| self.per_cell_family_member(v)) {
             return Ok(Other(self.evaluate_members_per_cell(members)));
         }
         let (template, anchor) = store.owner_template(run.owner);
@@ -776,7 +784,7 @@ where
         let store = self.graph.authority_plan_store().ok()?;
         if members
             .iter()
-            .any(|&v| self.graph.is_dynamic(v) || self.graph.is_volatile(v))
+            .any(|&v| self.per_cell_family_member(v) || self.graph.is_volatile(v))
         {
             return None;
         }

@@ -430,6 +430,17 @@ impl ResolvedFunctions {
         let slot = *self.slots.get(&id)?;
         Some((self.functions.get(slot)?.as_deref()?, self.reporting[slot]))
     }
+
+    pub(crate) fn pure_builtin_capabilities(
+        &self,
+        id: crate::engine::arena::StringId,
+    ) -> Option<crate::function::FnCaps> {
+        let slot = *self.slots.get(&id)?;
+        let caps = self.capabilities.get(slot).copied().flatten()?;
+        (self.reporting.get(slot) == Some(&ProviderReporting::SealedBuiltin)
+            && caps.contains(crate::function::FnCaps::PURE))
+        .then_some(caps)
+    }
 }
 
 pub(crate) enum ResolvedFunction<'a> {

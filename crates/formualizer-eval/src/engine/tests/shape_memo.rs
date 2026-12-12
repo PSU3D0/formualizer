@@ -564,6 +564,23 @@ impl crate::traits::FunctionProvider for FlipProvider {
     ) -> Option<std::sync::Arc<dyn crate::function::Function>> {
         self.flip_fn(ns, name)
     }
+    fn function_semantic_identity(
+        &self,
+        ns: &str,
+        name: &str,
+        arity: usize,
+    ) -> Option<crate::function_contract::FunctionSemanticIdentity> {
+        if name.eq_ignore_ascii_case("FORMFLIP") {
+            let mut id =
+                crate::function_registry::resolve_semantic_identity(self, ns, "SUM", arity)?;
+            if self.volatile.load(std::sync::atomic::Ordering::SeqCst) {
+                id.caps |= crate::function::FnCaps::DYNAMIC_DEPENDENCY;
+            }
+            Some(id)
+        } else {
+            crate::function_registry::resolve_semantic_identity(self, ns, name, arity)
+        }
+    }
     fn planning_semantic_revision(&self) -> Option<u64> {
         self.revision
             .as_ref()
@@ -635,6 +652,7 @@ fn unrevisioned_provider_never_reuses_memo() {
             .ingest_formula(FormulaAstInput::RawArena(ast_id), placement, None)
             .unwrap();
         assert_eq!(formula.dep_plan.volatile, i >= 12, "cell {i}");
+        assert_eq!(formula.dep_plan.dynamic, i >= 12, "cell {i}");
     }
     let counts = pipeline.memo_counts();
     assert_eq!(counts.specialization_hits, 0, "{counts:?}");
@@ -662,7 +680,8 @@ fn provider_revision_bump_invalidates_memo() {
     let mut next = 0;
     let before = loop {
         assert!(next < 250, "memo never hit");
-        assert!(!ingest(&mut pipeline, inputs[next]).dep_plan.volatile);
+        let plan = ingest(&mut pipeline, inputs[next]).dep_plan;
+        assert!(!plan.volatile && !plan.dynamic);
         next += 1;
         let counts = pipeline.memo_counts();
         if counts.specialization_hits >= 2 {
@@ -671,11 +690,8 @@ fn provider_revision_bump_invalidates_memo() {
     };
     provider.flip();
     for &input in &inputs[next..next + 10] {
-        assert!(
-            ingest(&mut pipeline, input).dep_plan.volatile,
-            "{:?}",
-            input.1
-        );
+        let plan = ingest(&mut pipeline, input).dep_plan;
+        assert!(plan.volatile && plan.dynamic, "{:?}", input.1);
     }
     let after = pipeline.memo_counts();
     assert!(
@@ -980,4 +996,85 @@ fn interleaved_families_keep_hitting_under_cutoff() {
         counts.specialization_hits >= u64::from(families * (rows - 3)),
         "{counts:?}"
     );
+}
+
+#[test]
+fn shared_members_reuse_exact_template_walk_and_relocate_dependencies() {
+    let mut engine = engine();
+    let sheet = engine.graph.sheet_id_mut("Sheet1");
+    let first = engine.intern_formula_ast(&parse("=A1+A1+Sheet2!$D$5").unwrap());
+    let second = engine.intern_formula_ast(&parse("=C1+C1+Sheet2!$D$5").unwrap());
+    let (hits, walks) = with_stable_registry(|| {
+        let mut pipeline = engine.ingest_pipeline();
+        for row in 2..80 {
+            for (col, template) in [(2, first), (4, second)] {
+                let placement = CellRef::new(sheet, Coord::from_excel(row, col, true, true));
+                let formula = pipeline
+                    .ingest_formula(
+                        FormulaAstInput::Member {
+                            template,
+                            anchor: (0, col - 1),
+                        },
+                        placement,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(formula.dep_plan.direct_cell_deps.len(), 2);
+                assert!(formula.dep_plan.direct_cell_deps.contains(&CellRef::new(
+                    sheet,
+                    Coord::from_excel(row, col - 1, true, true)
+                )));
+            }
+        }
+        let memo = pipeline.shape_memo_state().unwrap();
+        (memo.counts.specialization_hits, memo.key_walks)
+    });
+    assert!(hits > 140);
+    assert!(walks < 12, "{walks} walks for two interleaved templates");
+}
+
+#[test]
+fn horizontal_projection_preserves_extent_union_and_member_edge_counts() {
+    let mut engine = engine();
+    let sheet = engine.graph.sheet_id_mut("Sheet1");
+    let template = engine.intern_formula_ast(&parse("=B1+C1+$H1+Sheet2!D1+Sheet2!$J1+B1").unwrap());
+    with_stable_registry(|| {
+        let mut pipeline = engine.ingest_pipeline();
+        let anchor = (0, 0);
+        let cell = |col| CellRef::new(sheet, Coord::from_excel(1, col, true, true));
+        for col in 2..6 {
+            pipeline
+                .ingest_formula(
+                    FormulaAstInput::Member { template, anchor },
+                    cell(col),
+                    None,
+                )
+                .unwrap();
+        }
+        let projection = pipeline
+            .project_horizontal_members(template, anchor, cell(6), 12)
+            .unwrap();
+        let mut union = std::collections::BTreeSet::new();
+        let mut counts = Vec::new();
+        for col in 6..18 {
+            let plan = pipeline
+                .ingest_formula(
+                    FormulaAstInput::Member { template, anchor },
+                    cell(col),
+                    None,
+                )
+                .unwrap()
+                .dep_plan;
+            counts.push(plan.direct_cell_deps.len());
+            union.extend(plan.direct_cell_deps);
+        }
+        assert_eq!(counts, projection.counts);
+        assert!(counts.iter().min() < counts.iter().max());
+        assert_eq!(union, projection.cells.into_iter().collect());
+        assert!(
+            pipeline
+                .project_horizontal_members(template, anchor, cell(16_380), 12)
+                .is_none()
+        );
+    });
 }

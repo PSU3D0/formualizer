@@ -1,5 +1,8 @@
+mod offset_hints;
+
 use crate::engine::VertexId;
 use crate::engine::VertexKind;
+use crate::engine::arena::{AstNodeData, AstNodeId, CompactRefType, DataStore};
 use crate::engine::eval::Engine;
 use crate::engine::template::region::Region;
 use crate::engine::used_extent::{
@@ -11,16 +14,67 @@ use crate::traits::{
 };
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_parse::parser::{ReferenceType, TableReference};
-use rustc_hash::FxHashSet;
+use offset_hints::OffsetHints;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Mutex;
 
-use crate::interpreter::Interpreter;
+use crate::interpreter::{Interpreter, ResolvedFunctions};
+
+const PARALLEL_PROBE_BATCH: usize = 4096;
+
+fn can_probe_on_worker(
+    node: AstNodeId,
+    store: &DataStore,
+    functions: &ResolvedFunctions,
+    checked: &mut FxHashMap<AstNodeId, bool>,
+) -> bool {
+    use crate::function::FnCaps;
+    if let Some(&eligible) = checked.get(&node) {
+        return eligible;
+    }
+    let eligible = match store.get_node(node) {
+        Some(AstNodeData::Literal(_) | AstNodeData::Omitted) => true,
+        Some(AstNodeData::Reference { ref_type, .. }) => matches!(
+            store.compact_ref(*ref_type),
+            CompactRefType::Cell { .. } | CompactRefType::Range { .. }
+        ),
+        Some(AstNodeData::UnaryOp { expr_id, .. }) => {
+            can_probe_on_worker(*expr_id, store, functions, checked)
+        }
+        Some(AstNodeData::BinaryOp {
+            left_id, right_id, ..
+        }) => {
+            can_probe_on_worker(*left_id, store, functions, checked)
+                && can_probe_on_worker(*right_id, store, functions, checked)
+        }
+        Some(AstNodeData::Function { name_id, .. }) => {
+            functions
+                .pure_builtin_capabilities(*name_id)
+                .is_some_and(|caps| {
+                    !caps.contains(FnCaps::LOCAL_ENVIRONMENT)
+                    // OFFSET constructs grid references from its checked operands.
+                    // Other dynamic or volatile calls can consult unwritten
+                    // references or external state such as the clock.
+                    && (!caps.intersects(FnCaps::DYNAMIC_DEPENDENCY | FnCaps::VOLATILE)
+                        || store.resolve_ast_string(*name_id).eq_ignore_ascii_case("OFFSET"))
+                })
+                && store.get_args(node).is_some_and(|args| {
+                    args.iter()
+                        .all(|&id| can_probe_on_worker(id, store, functions, checked))
+                })
+        }
+        Some(AstNodeData::Array { .. }) | None => false,
+    };
+    checked.insert(node, eligible);
+    eligible
+}
 
 pub struct DynamicRefCollector<'a, R: EvaluationContext> {
     pub engine: &'a Engine<R>,
     pub current_sheet: &'a str,
     pub(crate) collected: Mutex<FxHashSet<VertexId>>,
     pub(crate) collected_regions: Mutex<FxHashSet<Region>>,
+    track_regions: bool,
 }
 
 impl<'a, R: EvaluationContext> DynamicRefCollector<'a, R> {
@@ -30,6 +84,7 @@ impl<'a, R: EvaluationContext> DynamicRefCollector<'a, R> {
             current_sheet,
             collected: Mutex::new(FxHashSet::default()),
             collected_regions: Mutex::new(FxHashSet::default()),
+            track_regions: true,
         }
     }
 
@@ -44,26 +99,53 @@ impl<'a, R: EvaluationContext> DynamicRefCollector<'a, R> {
         let Some(sheet_id) = self.engine.graph.sheet_id(sheet_name) else {
             return;
         };
+        self.collect_formula_vertices_in_sheet_rect(sheet_id, sr, sc, er, ec);
+    }
+
+    fn collect_formula_vertices_in_sheet_rect(
+        &self,
+        sheet_id: crate::SheetId,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+    ) {
         let sr0 = sr.saturating_sub(1);
         let er0 = er.saturating_sub(1);
         let sc0 = sc.saturating_sub(1);
         let ec0 = ec.saturating_sub(1);
-        self.collected_regions
-            .lock()
-            .unwrap()
-            .insert(Region::rect(sheet_id, sr0, er0, sc0, ec0).normalized());
+        if self.track_regions {
+            self.collected_regions
+                .lock()
+                .unwrap()
+                .insert(Region::rect(sheet_id, sr0, er0, sc0, ec0).normalized());
+        }
         if self.engine.graph.sheet_index(sheet_id).is_none() {
             return;
         }
 
-        let mut out = self.collected.lock().unwrap();
-        for u in self.engine.graph.vertices_in_cols(sheet_id, sc0, ec0) {
-            let Some(row0) = self.engine.graph.vertex_grid_addr(u).map(|addr| addr.row()) else {
-                continue;
-            };
-            if row0 < sr0 || row0 > er0 {
-                continue;
+        // Scalar references (including 1x1 OFFSET results) have at most
+        // one vertex. A column search would visit every cell in that column.
+        if sr0 == er0 && sc0 == ec0 {
+            let address = self.engine.graph.make_cell_ref_internal(sheet_id, sr0, sc0);
+            if let Some(v) = self.engine.graph.get_vertex_id_for_address(&address)
+                && matches!(
+                    self.engine.graph.get_vertex_kind(v),
+                    VertexKind::FormulaScalar | VertexKind::FormulaArray
+                )
+                && (self.engine.graph.is_dirty(v) || self.engine.graph.is_volatile(v))
+            {
+                self.collected.lock().unwrap().insert(v);
             }
+            return;
+        }
+
+        let mut out = self.collected.lock().unwrap();
+        for u in self
+            .engine
+            .graph
+            .vertices_in_region(sheet_id, sr0, er0, sc0, ec0)
+        {
             match self.engine.graph.get_vertex_kind(u) {
                 VertexKind::FormulaScalar | VertexKind::FormulaArray
                     if (self.engine.graph.is_dirty(u) || self.engine.graph.is_volatile(u)) =>
@@ -128,7 +210,9 @@ impl<'a, R: EvaluationContext> ReferenceResolver for DynamicRefCollector<'a, R> 
         col: u32,
     ) -> Result<LiteralValue, ExcelError> {
         let sheet_name = sheet.unwrap_or(self.current_sheet);
-        if let Some(sheet_id) = self.engine.graph.sheet_id(sheet_name) {
+        if self.track_regions
+            && let Some(sheet_id) = self.engine.graph.sheet_id(sheet_name)
+        {
             self.collected_regions.lock().unwrap().insert(Region::point(
                 sheet_id,
                 row.saturating_sub(1),
@@ -440,11 +524,53 @@ impl RangeVirtualDepProvider {
 
 pub struct VirtualDepBuilder<'a, R: EvaluationContext> {
     engine: &'a Engine<R>,
+    offsets: OffsetHints,
+    source_edges: Mutex<Vec<(VertexId, VertexId)>>,
 }
 
 impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
     pub fn new(engine: &'a Engine<R>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            offsets: OffsetHints::default(),
+            source_edges: Mutex::default(),
+        }
+    }
+    pub(super) fn for_schedule(engine: &'a Engine<R>, candidates: &[VertexId]) -> Self {
+        let mut builder = Self::new(engine);
+        if !engine.source_probe_hints.is_empty()
+            && engine.evaluation_resource_budgets() == &Default::default()
+            && engine.operation_diagnostic_collector().is_none()
+            && engine.cancellation_token().is_none()
+            && let Some(functions) = engine.current_resolved_functions()
+        {
+            builder.offsets = OffsetHints::build(engine, candidates, functions);
+        }
+        builder
+    }
+    pub(super) fn into_source_edges(self) -> Vec<(VertexId, VertexId)> {
+        self.source_edges.into_inner().unwrap()
+    }
+
+    fn probe(&self, reader: VertexId, functions: Option<&ResolvedFunctions>) -> Vec<VertexId> {
+        let (mut baseline, _) =
+            DynamicRefVirtualDepProvider::collect(self.engine, reader, functions, false);
+        let Some(functions) = functions else {
+            return baseline;
+        };
+        let extra = self
+            .offsets
+            .extra(self.engine, reader, functions, &baseline);
+        if extra.is_empty() {
+            return baseline;
+        }
+        self.source_edges
+            .lock()
+            .unwrap()
+            .extend(extra.iter().map(|&v| (reader, v)));
+        baseline.extend(extra);
+        baseline.sort_unstable();
+        baseline
     }
     /// Plan hints for `candidates`. Under `unified_authority` a compressed
     /// range read is an ordinary static edge of the relation (R-1), so the
@@ -460,7 +586,77 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
         rustc_hash::FxHashMap<VertexId, Vec<VertexId>>,
         Vec<VertexId>,
     ) {
+        if let Some(deps) = self.build_parallel(candidates) {
+            return (deps, Vec::new());
+        }
         self.build_inner(candidates, false)
+    }
+
+    fn build_parallel(
+        &self,
+        candidates: &[VertexId],
+    ) -> Option<FxHashMap<VertexId, Vec<VertexId>>> {
+        use rayon::prelude::*;
+
+        if candidates.len() < PARALLEL_PROBE_BATCH
+            || !self.engine.diagnostic_request_active()
+            || self.engine.operation_diagnostic_collector().is_some()
+            || self.engine.cancellation_token().is_some()
+        {
+            return None;
+        }
+        let pool = self.engine.thread_pool()?;
+        if pool.current_num_threads() < 2 {
+            return None;
+        }
+        let functions = self.engine.current_resolved_functions()?;
+        let graph = &self.engine.graph;
+        let to_probe: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|&v| graph.is_dynamic(v) && graph.authority_host().observed(v).is_none())
+            .collect();
+        if to_probe.len() < PARALLEL_PROBE_BATCH {
+            return None;
+        }
+        let mut deps = FxHashMap::default();
+        let mut checked = FxHashMap::default();
+        let probe = |v, table| {
+            let reads = self.probe(v, table);
+            (!reads.is_empty()).then_some((v, reads))
+        };
+        for batch in to_probe.chunks(PARALLEL_PROBE_BATCH) {
+            // A callback in an earlier serial batch could have changed the
+            // registry. Recheck before relying on the request snapshot.
+            if batch.len() >= PARALLEL_PROBE_BATCH / 8
+                && self.engine.current_resolved_functions().is_some()
+                && batch.iter().all(|&v| {
+                    graph.formula_view(v).is_some_and(|view| {
+                        can_probe_on_worker(
+                            view.template,
+                            graph.data_store(),
+                            functions,
+                            &mut checked,
+                        )
+                    })
+                })
+            {
+                let batch_deps: Vec<_> = pool.install(|| {
+                    batch
+                        .par_iter()
+                        .filter_map(|&v| probe(v, Some(functions)))
+                        .collect()
+                });
+                deps.extend(batch_deps);
+            } else {
+                deps.extend(
+                    batch
+                        .iter()
+                        .filter_map(|&v| probe(v, self.engine.current_resolved_functions())),
+                );
+            }
+        }
+        Some(deps)
     }
 
     /// Legacy's hints, range members included: what the legacy scheduler
@@ -485,7 +681,6 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
     ) {
         let mut vdeps: rustc_hash::FxHashMap<VertexId, Vec<VertexId>> =
             rustc_hash::FxHashMap::default();
-        let augmented_vertices: Vec<VertexId> = Vec::new(); // Will be populated in Phase 3
 
         for &v in candidates {
             // Range members are legacy's hints (its stripes carry no
@@ -501,15 +696,16 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
             // Under the authority a reader with an observed read set is
             // planned from it (rdi_dyn, rectangle hints); the pre-probe is
             // for first evaluations only (design §8.2).
-            let observed =
-                !range_members && self.engine.graph.authority_host().observed(v).is_some();
-            let dynamic_deps = if observed {
-                Vec::new()
-            } else {
-                DynamicRefVirtualDepProvider::get_virtual_deps(self.engine, v)
-            };
-
-            deps.extend(dynamic_deps);
+            if self.engine.graph.is_dynamic(v)
+                && (range_members || self.engine.graph.authority_host().observed(v).is_none())
+            {
+                let dynamic_deps = self.probe(v, self.engine.current_resolved_functions());
+                if deps.is_empty() {
+                    deps = dynamic_deps;
+                } else {
+                    deps.extend(dynamic_deps);
+                }
+            }
             deps.sort_unstable();
             deps.dedup();
 
@@ -517,8 +713,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
                 vdeps.insert(v, deps);
             }
         }
-
-        (vdeps, augmented_vertices)
+        (vdeps, Vec::new())
     }
 }
 
@@ -528,6 +723,8 @@ impl DynamicRefVirtualDepProvider {
     fn collect<R: EvaluationContext>(
         engine: &Engine<R>,
         v: VertexId,
+        functions: Option<&ResolvedFunctions>,
+        track_regions: bool,
     ) -> (Vec<VertexId>, Vec<Region>) {
         if !engine.graph.is_dynamic(v) {
             return (Vec::new(), Vec::new());
@@ -547,16 +744,15 @@ impl DynamicRefVirtualDepProvider {
                 crate::operation_diagnostics::Mode::Suppressed
             })
         });
-        let collector = DynamicRefCollector::new(engine, sheet_name);
+        let mut collector = DynamicRefCollector::new(engine, sheet_name);
+        collector.track_regions = track_regions;
         let cell_ref = engine
             .graph
             .get_cell_ref(v)
             .unwrap_or_else(|| engine.graph.make_cell_ref(sheet_name, 0, 0));
-        // This query is public and may run outside an evaluation request, when
-        // the per-request function table can be empty or stale: use it only
-        // when it is current, otherwise resolve through the provider.
+        // Public queries can run without a current request snapshot.
         let interpreter = Interpreter::new_with_cell(&collector, sheet_name, cell_ref);
-        let interpreter = match engine.current_resolved_functions() {
+        let interpreter = match functions {
             Some(table) => interpreter.with_resolved_functions(table),
             None => interpreter,
         };
@@ -567,26 +763,17 @@ impl DynamicRefVirtualDepProvider {
         );
         let mut deps = collector
             .collected
-            .lock()
+            .into_inner()
             .unwrap()
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|&dependency| dependency != v)
             .collect::<Vec<_>>();
         deps.sort_unstable();
-        deps.dedup();
-        let mut regions = collector
-            .collected_regions
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
+        let mut regions = Vec::from_iter(collector.collected_regions.into_inner().unwrap());
         regions.sort_by_key(|region| {
             let (rows, cols) = region.axis_ranges();
             (region.sheet_id(), rows.query_bounds(), cols.query_bounds())
         });
-        regions.dedup();
         (deps, regions)
     }
 
@@ -594,21 +781,21 @@ impl DynamicRefVirtualDepProvider {
         engine: &Engine<R>,
         v: VertexId,
     ) -> Vec<VertexId> {
-        Self::collect(engine, v).0
+        Self::collect(engine, v, engine.current_resolved_functions(), false).0
     }
 
     pub(crate) fn get_virtual_regions<R: EvaluationContext>(
         engine: &Engine<R>,
         v: VertexId,
     ) -> Vec<Region> {
-        Self::collect(engine, v).1
+        Self::collect(engine, v, engine.current_resolved_functions(), true).1
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DynamicRefVirtualDepProvider;
-    use crate::engine::{Engine, EvalConfig};
+    use super::{DynamicRefVirtualDepProvider, PARALLEL_PROBE_BATCH};
+    use crate::engine::{Engine, EvalConfig, FormulaIngestBatch, FormulaIngestRecord};
     use crate::test_workbook::TestWorkbook;
 
     /// The query is public and may run before any evaluation request has
@@ -638,5 +825,76 @@ mod tests {
             found > 0,
             "INDIRECT's target must be found before the first request"
         );
+    }
+
+    #[test]
+    fn scalar_offset_probe_does_not_scan_its_column() {
+        crate::builtins::load_builtins();
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine.add_sheet("S").unwrap();
+        for row in 1..=64 {
+            engine
+                .set_cell_formula("S", row, 1, formualizer_parse::parse("=42").unwrap())
+                .unwrap();
+        }
+        engine
+            .set_cell_formula(
+                "S",
+                1,
+                2,
+                formualizer_parse::parse("=OFFSET(A1,31,0)").unwrap(),
+            )
+            .unwrap();
+        let vertex = |row, col| {
+            let address = engine.graph.make_cell_ref("S", row, col);
+            engine.graph.get_vertex_id_for_address(&address).unwrap()
+        };
+        let reader = vertex(1, 2);
+        let target = vertex(32, 1);
+        engine.graph.reset_sheet_index_query_stats();
+        let (deps, regions) = DynamicRefVirtualDepProvider::collect(&engine, reader, None, true);
+        assert_eq!(deps, vec![target]);
+        assert_eq!(
+            regions,
+            vec![super::Region::point(
+                engine.graph.sheet_id("S").unwrap(),
+                31,
+                0
+            )]
+        );
+        assert_eq!(engine.graph.sheet_index_query_stats().values_visited, 0);
+    }
+
+    #[test]
+    fn parallel_offset_previews_keep_runtime_precedents() {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: true,
+                max_threads: Some(2),
+                enable_virtual_dep_telemetry: true,
+                ..EvalConfig::default()
+            },
+        );
+        engine.add_sheet("S").unwrap();
+        let parse = |formula| formualizer_parse::parse(formula).unwrap();
+        engine.set_cell_formula("S", 1, 1, parse("=42")).unwrap();
+        let template = engine.intern_formula_ast(&parse("=IF(FALSE,0,OFFSET($A$1,0,0))"));
+        let last_row = PARALLEL_PROBE_BATCH as u32;
+        let mut formulas = vec![FormulaIngestRecord::new(1, 2, template, None)];
+        formulas.extend(
+            (2..=last_row).map(|row| FormulaIngestRecord::member(row, 2, template, (0, 1))),
+        );
+        engine
+            .ingest_formula_batches(vec![FormulaIngestBatch::new("S", formulas)])
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("S", last_row, 2),
+            Some(formualizer_common::LiteralValue::Number(42.0))
+        );
+        let telemetry = engine.last_virtual_dep_telemetry();
+        assert_eq!(telemetry.vdeps_edges_total, PARALLEL_PROBE_BATCH);
+        assert_eq!(telemetry.replan_iterations, 0);
     }
 }
