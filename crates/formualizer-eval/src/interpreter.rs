@@ -2685,12 +2685,10 @@ impl<'a> Interpreter<'a> {
                         data_store,
                         sheet_registry,
                     )?;
+                    // The combined reference is read like any other: `A1:A1:A1*2`
+                    // is A1 times 2, as in Excel.
                     return match self.combine_range_operands(lref, rref) {
-                        Ok(_r) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Ref).with_message(
-                                "Reference produced by ':' cannot be used directly as a value",
-                            ),
-                        ))),
+                        Ok(reference) => self.eval_reference_to_calc(&reference),
                         Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
                     };
                 }
@@ -3319,8 +3317,7 @@ impl<'a> Interpreter<'a> {
             let left_ref = self.evaluate_ast_as_reference(left_node)?;
             let right_ref = self.evaluate_ast_as_reference(right_node)?;
             return match self.combine_range_operands(left_ref, right_ref) {
-                Ok(_) => Err(ExcelError::new(ExcelErrorKind::Ref)
-                    .with_message("Reference produced by ':' cannot be used directly as a value")),
+                Ok(reference) => self.eval_reference_to_calc(&reference),
                 Err(error) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
             };
         }
