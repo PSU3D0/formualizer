@@ -376,6 +376,11 @@ impl DependencyGraph {
             }
             if old_name != new_name {
                 self.sheet_reg.rename(sheet_id, new_name)?;
+                // Cell references use the sheet ID, but a qualified defined
+                // name stores the spelling. No alias or orphan rescue is needed.
+                self.begin_batch();
+                self.rewrite_sheet_qualifiers(&old_name, new_name);
+                self.end_batch();
             }
             return Ok(());
         }
@@ -395,12 +400,19 @@ impl DependencyGraph {
         // Rescue formulas that were waiting for this exact sheet name to reappear.
         self.heal_orphaned_formulas(new_name);
 
+        self.rewrite_sheet_qualifiers(&old_name, new_name);
+        self.resolve_pending_symbol("sheet", new_name);
+        self.end_batch();
+        Ok(())
+    }
+
+    fn rewrite_sheet_qualifiers(&mut self, old_name: &str, new_name: &str) {
         // Update still-valid references that explicitly mentioned the renamed sheet.
         let formulas_to_update: Vec<VertexId> = self.vertex_formulas.keys().collect();
         for formula_id in formulas_to_update {
             if let Some(ast) = self.get_formula(formula_id) {
                 let mut updated_ast = ast.clone();
-                updated_ast.update_sheet_references(Some(&old_name), new_name);
+                updated_ast.update_sheet_references(Some(old_name), new_name);
 
                 if ast != updated_ast {
                     self.rebuild_formula_dependencies(formula_id, &updated_ast);
@@ -409,10 +421,6 @@ impl DependencyGraph {
                 }
             }
         }
-
-        self.resolve_pending_symbol("sheet", new_name);
-        self.end_batch();
-        Ok(())
     }
 
     /// Duplicate an existing sheet.

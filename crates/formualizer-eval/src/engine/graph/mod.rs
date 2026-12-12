@@ -2930,15 +2930,7 @@ impl DependencyGraph {
             let mut pipeline = self.ingest_pipeline(&provider);
             pipeline.ingest_formula(FormulaAstInput::Tree(ast), placement, None)?
         };
-        self.set_cell_formula_with_plan(
-            sheet,
-            row,
-            col,
-            ingested.ast_id,
-            &ingested.dep_plan,
-            ingested.dep_plan.volatile,
-            ingested.dep_plan.dynamic,
-        )
+        self.set_cell_formula_with_plan(sheet, row, col, ingested.ast_id, &ingested.dep_plan, None)
     }
 
     pub(crate) fn set_cell_formula_with_plan(
@@ -2948,8 +2940,7 @@ impl DependencyGraph {
         col: u32,
         ast_id: AstNodeId,
         plan: &DependencyPlanRow,
-        volatile: bool,
-        dynamic: bool,
+        runtime_provider: Option<&dyn crate::traits::FunctionProvider>,
     ) -> Result<OperationSummary, ExcelError> {
         let dbg = std::env::var("FZ_DEBUG_LOAD")
             .ok()
@@ -3072,8 +3063,19 @@ impl DependencyGraph {
         let self_reference = new_dependencies.contains(&addr_vertex_id)
             || vertexless_deps.iter().any(|c| same_cell(c, &addr));
         if self_reference && !self.config.cycle.allows_self_dependency() {
-            return Err(ExcelError::new(ExcelErrorKind::Circ)
-                .with_message("Self-reference detected".to_string()));
+            // Only the engine knows which provider will execute the formula.
+            // Graph-only and logged edits cannot infer this from the registry.
+            // Keep all edges so runtime cycle detection observes later overrides.
+            let geometry = self.config.cycle.detection == crate::engine::CycleDetection::Runtime
+                && runtime_provider.is_some_and(|provider| {
+                    self.data_store
+                        .retrieve_ast(ast_id, &self.sheet_reg)
+                        .is_some_and(|ast| crate::engine::refs::geometry_expression(&ast, provider))
+                });
+            if !geometry {
+                return Err(ExcelError::new(ExcelErrorKind::Circ)
+                    .with_message("Self-reference detected".to_string()));
+            }
         }
 
         for &name_vertex in &named_dependencies {
@@ -3099,8 +3101,8 @@ impl DependencyGraph {
         // Clear any cached value since this is now a formula
         self.vertex_values.remove(&addr_vertex_id);
 
-        self.mark_volatile(addr_vertex_id, volatile);
-        self.store.set_dynamic(addr_vertex_id, dynamic);
+        self.mark_volatile(addr_vertex_id, plan.volatile);
+        self.store.set_dynamic(addr_vertex_id, plan.dynamic);
 
         if !named_dependencies.is_empty() {
             self.attach_vertex_to_names(addr_vertex_id, &named_dependencies);

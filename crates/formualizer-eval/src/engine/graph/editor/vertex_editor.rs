@@ -1941,8 +1941,7 @@ impl<'g> VertexEditor<'g> {
                 cell_ref.coord.col() + 1,
                 ast_id,
                 &plan,
-                plan.volatile,
-                plan.dynamic,
+                None,
             )
         } else {
             self.graph.set_cell_formula(

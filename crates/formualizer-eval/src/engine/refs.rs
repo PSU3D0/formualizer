@@ -234,6 +234,112 @@ pub(crate) fn builtin_local_binding_style(name: &str) -> LocalBindingStyle {
     }
 }
 
+/// A cell or finite range reference: its geometry is fixed by the formula
+/// text.
+fn is_static_reference(reference: &ReferenceType) -> bool {
+    matches!(
+        classify(reference),
+        SemanticReference::Cell(_) | SemanticReference::FiniteRange(_)
+    )
+}
+
+/// A direct reference or one colon joining two direct references.
+/// Keep the probe bounded, even for deep or shared expression trees.
+pub(crate) fn is_static_tree_reference(ast: &ASTNode) -> bool {
+    let direct = |node: &ASTNode| {
+        matches!(&node.node_type,
+        ASTNodeType::Reference { reference, .. } if is_static_reference(reference))
+    };
+    match &ast.node_type {
+        ASTNodeType::BinaryOp {
+            op: formualizer_parse::BinaryOperator::Range,
+            left,
+            right,
+        } => direct(left) && direct(right),
+        _ => direct(ast),
+    }
+}
+
+/// Arena form of [`is_static_tree_reference`].
+pub(crate) fn is_static_arena_reference(
+    ast_id: AstNodeId,
+    store: &DataStore,
+    sheet_registry: &SheetRegistry,
+) -> bool {
+    let direct = |id| {
+        let Some(AstNodeData::Reference { ref_type, .. }) = store.get_node(id) else {
+            return false;
+        };
+        is_static_reference(
+            &store
+                .reconstruct_reference_type_for_eval(store.compact_ref(*ref_type), sheet_registry),
+        )
+    };
+    match store.get_node(ast_id) {
+        Some(AstNodeData::BinaryOp {
+            operator: formualizer_parse::BinaryOperator::Range,
+            left_id,
+            right_id,
+        }) => direct(*left_id) && direct(*right_id),
+        _ => direct(ast_id),
+    }
+}
+
+/// Permit a self-reference at edit time only for scalar arithmetic over
+/// literal constants and proven geometry builtins. Keep every edge. Runtime
+/// cycle detection observes the actual reads even if a provider changes.
+pub(crate) fn geometry_expression(
+    ast: &ASTNode,
+    provider: &dyn crate::traits::FunctionProvider,
+) -> bool {
+    use formualizer_parse::BinaryOperator;
+    let mut pending = vec![ast];
+    while let Some(node) = pending.pop() {
+        match &node.node_type {
+            ASTNodeType::Literal(
+                formualizer_common::LiteralValue::Number(_)
+                | formualizer_common::LiteralValue::Int(_),
+            ) => {}
+            ASTNodeType::BinaryOp {
+                op:
+                    BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide,
+                left,
+                right,
+            } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ASTNodeType::Function { name, args } => {
+                if !matches!(args.as_slice(), [arg] if is_static_tree_reference(arg))
+                    || !["ROW", "COLUMN", "ROWS", "COLUMNS"]
+                        .iter()
+                        .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    return false;
+                }
+                let Some(runtime) = provider.get_function("", name) else {
+                    return false;
+                };
+                let Some(resolved) = crate::function_registry::resolve("", name) else {
+                    return false;
+                };
+                if !resolved.semantics.trusted_builtin
+                    || !resolved.namespace.is_empty()
+                    || !name.eq_ignore_ascii_case(&resolved.canonical_name)
+                    || !std::sync::Arc::ptr_eq(&runtime, &resolved.function)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(crate) fn visit_tree_references<C>(
     ast: &ASTNode,
     context: &mut C,
