@@ -325,3 +325,68 @@ fn iso_text_with_a_lowercase_t_is_a_date() {
         );
     }
 }
+
+#[test]
+fn text_naming_the_phantom_leap_day_is_serial_60() {
+    // The 1900 date system has a fictitious 1900-02-29 at serial 60.
+    let cases = [
+        ("=\"2/29/1900\"+0", 60.0),
+        ("=\"1900-02-29\"*1", 60.0),
+        ("=\"29-Feb-1900\"+0", 60.0),
+        ("=\"February 29, 1900\"+0", 60.0),
+        ("=-\"2/29/1900\"", -60.0),
+        ("=\"3/1/1900\"-\"2/29/1900\"", 1.0),
+        ("=\"2/29/1900 12:00\"+0", 60.5),
+        ("=\"1900-02-29T06:00\"+0", 60.25),
+        ("=\"1900-02-29t06:00\"+0", 60.25),
+        // `N(..=60)`, as a date-formatted 60 is read back as a calendar date.
+        ("=N(DATEVALUE(\"2/29/1900\")=60)", 1.0),
+        ("=N(DATEVALUE(\"2/29/1900 10:00 AM\")=60)", 1.0),
+        ("=YEAR(\"2/29/1900\")", 1900.0),
+        ("=MONTH(\"2/29/1900\")", 2.0),
+        ("=DAY(\"2/29/1900\")", 29.0),
+        ("=COUNTIF({59,60,61},\"2/29/1900\")", 1.0),
+        ("=COUNTIF({59,60,61},\">=2/29/1900\")", 2.0),
+        // The neighbouring days and the real leap day of 1904 are unchanged.
+        ("=\"2/28/1900\"+0", 59.0),
+        ("=\"3/1/1900\"+0", 61.0),
+        ("=\"2/29/1904\"+0", 1521.0),
+    ];
+    for (formula, expected) in cases {
+        assert_expected(
+            DateSystem::Excel1900,
+            formula,
+            "1900 date system serial 60",
+            Expected::Number(expected),
+        );
+    }
+}
+
+#[test]
+fn only_the_1900_system_has_the_phantom_leap_day() {
+    let not_dates = [
+        "=\"2/29/1901\"+0",
+        "=\"2/30/1900\"+0",
+        "=\"2/29/19000\"+0",
+        "=\"2/29/11900\"+0",
+        "=\"1900 2/29/1900\"+0",
+        "=\"2/29/1900 25:00\"+0",
+        "=DATEVALUE(\"2/30/1900\")",
+    ];
+    for formula in not_dates {
+        assert_expected(
+            DateSystem::Excel1900,
+            formula,
+            "not a day of the 1900 date system",
+            Expected::Error(ExcelErrorKind::Value),
+        );
+    }
+    for formula in ["=\"2/29/1900\"+0", "=DATEVALUE(\"2/29/1900\")"] {
+        assert_expected(
+            DateSystem::Excel1904,
+            formula,
+            "the 1904 system starts after the phantom day",
+            Expected::Error(ExcelErrorKind::Value),
+        );
+    }
+}
