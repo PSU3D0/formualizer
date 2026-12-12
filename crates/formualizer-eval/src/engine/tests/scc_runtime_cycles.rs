@@ -1475,3 +1475,102 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
         }
     }
 }
+
+/* ─────────────── transitive settle sweeps (acyclic settle) ─────────────── */
+
+/// A phantom SCC whose live dependency chain runs against member order:
+/// rows 1..=N hold the chain heads, rows N+1..=2N mirror them, and head `r`
+/// reads mirror `r-1` (a later member). Pass 1 sees stale values everywhere;
+/// one transitive settle sweep must finish the whole chain instead of
+/// advancing one hop per pass.
+#[test]
+fn backwards_ordered_phantom_chain_settles_in_one_sweep() {
+    const N: u32 = 50;
+    let mut engine = runtime_engine();
+    // A1's dead branch closes the static cycle through the last mirror.
+    set_formula(
+        &mut engine,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,1,A{})", 2 * N),
+    );
+    for r in 2..=N {
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            r,
+            1,
+            &format!("=IF(TRUE,A{}+1,0)", N + r - 1),
+        );
+    }
+    for r in N + 1..=2 * N {
+        set_formula(&mut engine, "Sheet1", r, 1, &format!("=A{}", r - N));
+    }
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(res.cycle_errors, 0);
+    for r in 1..=N {
+        assert_eq!(num(&engine, "Sheet1", r, 1), r as f64, "head A{r}");
+        assert_eq!(
+            num(&engine, "Sheet1", N + r, 1),
+            r as f64,
+            "mirror A{}",
+            N + r
+        );
+    }
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.static_sccs, 1);
+    assert_eq!(t.phantom_sccs, 1);
+    assert!(
+        t.max_passes_single_scc <= 2,
+        "pass 1 plus one settle sweep expected, got {} passes",
+        t.max_passes_single_scc
+    );
+
+    // Warm recalc through the chain start.
+    set_formula(
+        &mut engine,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,10,A{})", 2 * N),
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", N, 1), (N + 9) as f64);
+    assert_eq!(num(&engine, "Sheet1", 2 * N, 1), (N + 9) as f64);
+    assert!(engine.last_cycle_telemetry().max_passes_single_scc <= 2);
+}
+
+/// A settle sweep re-evaluation flips a branch onto a member that then
+/// reads it back: the new edges are not in the sweep's reader graph, and
+/// the next classification must still witness the live cycle.
+#[test]
+fn settle_sweep_branch_flip_into_live_cycle_is_classified() {
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A3>0,A2+1,5)");
+    set_formula(&mut engine, "Sheet1", 2, 1, "=A1");
+    set_formula(&mut engine, "Sheet1", 3, 1, "=IF(TRUE,1,A1)");
+    let res = engine.evaluate_all().unwrap();
+    assert!(is_circ(&engine, "Sheet1", 1, 1));
+    assert!(is_circ(&engine, "Sheet1", 2, 1));
+    assert_eq!(num(&engine, "Sheet1", 3, 1), 1.0);
+    assert_eq!(res.cycle_errors, 1);
+    assert_eq!(engine.last_cycle_telemetry().live_cycles_witnessed, 1);
+}
+
+/// A settle sweep re-evaluation flips a branch onto a member that is itself
+/// re-evaluated later in the same sweep (a new backwards dependency, no
+/// cycle): the next stale check must re-run the reader so values are exact.
+#[test]
+fn settle_sweep_branch_flip_into_backwards_dependency_settles_exactly() {
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A3>0,A2+1,5)");
+    set_formula(&mut engine, "Sheet1", 2, 1, "=IF(TRUE,A3*10,A1)");
+    set_formula(&mut engine, "Sheet1", 3, 1, "=IF(TRUE,1,A1)");
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(res.cycle_errors, 0);
+    assert_eq!(num(&engine, "Sheet1", 3, 1), 1.0);
+    assert_eq!(num(&engine, "Sheet1", 2, 1), 10.0);
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 11.0);
+    assert_eq!(engine.last_cycle_telemetry().phantom_sccs, 1);
+}
