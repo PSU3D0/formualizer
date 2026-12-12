@@ -484,7 +484,7 @@ where
         run: LayerRun,
         anchor: (u32, u32),
         n: usize,
-    ) -> Option<Vec<Option<Lifted>>> {
+    ) -> Option<FamilyOutput<Vec<Option<Lifted>>>> {
         let ds = self.graph.data_store();
         let reg = self.graph.sheet_reg();
         let current_sheet = self.graph.sheet_name(run.sheet);
@@ -619,7 +619,30 @@ where
             };
             columns.push(column);
         }
-        Some(columns.pop()?.into_lifted(n))
+        // Only arithmetic roots. A clean numeric lane represents precisely
+        // (Number(x), None) at every position. No errors, annotations or
+        // walk entries may be dropped when handing off the buffer.
+        let arithmetic = matches!(
+            program.nodes.last(),
+            Some(LiftNode::Binary {
+                op: BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide,
+                ..
+            })
+        );
+        Some(match columns.pop()? {
+            Column::Lane(lane)
+                if arithmetic
+                    && lane.clean_numbers()
+                    && lane.vals.iter().all(|x| x.is_finite()) =>
+            {
+                debug_assert_eq!(lane.vals.len(), n);
+                FamilyOutput::Numbers(lane.vals)
+            }
+            column => FamilyOutput::Other(column.into_lifted(n)),
+        })
     }
 
     /// The typed lane of one relative cell reference over the run: rows
@@ -1128,6 +1151,10 @@ impl<'c> Cursor<'c> {
 }
 
 impl Lane {
+    fn clean_numbers(&self) -> bool {
+        self.kind == LaneKind::Num && self.boxed.is_empty() && self.walk.is_empty()
+    }
+
     fn with_len(kind: LaneKind, n: usize) -> Self {
         Self {
             kind,

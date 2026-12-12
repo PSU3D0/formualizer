@@ -39,7 +39,7 @@ use crate::engine::used_extent::{
 };
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
-use family::{LayerUnit, layer_units, unit_members};
+use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
 
 #[path = "freshness.rs"]
 mod freshness;
@@ -1247,6 +1247,8 @@ pub struct Engine<R> {
     aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub(crate) growing_sum_rows_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) numeric_commits_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     criteria_kernel_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -3529,6 +3531,8 @@ where
             #[cfg(test)]
             growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
@@ -3725,6 +3729,8 @@ where
             aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -24163,8 +24169,21 @@ where
                 }
                 committed_unit = unit_members(layer, unit);
             }
-            let values = match (chain_values.take(), unit) {
-                (Some(chain), LayerUnit::Run(run)) => {
+            let output = match chain_values.take() {
+                Some(numbers) => FamilyOutput::Numbers(numbers),
+                None => match self.evaluate_unit_immutable(layer, unit) {
+                    Ok(values) => values,
+                    Err(error) => {
+                        self.flush_computed_write_buffer(&mut computed_writes)?;
+                        return Err(error);
+                    }
+                },
+            };
+            let values = match output {
+                FamilyOutput::Numbers(numbers) => {
+                    let LayerUnit::Run(run) = unit else {
+                        unreachable!()
+                    };
                     if let Err(e) = self.live_cancellation_after_work(UNIT_CANCELLED) {
                         self.flush_computed_write_buffer(&mut computed_writes)?;
                         return Err(e);
@@ -24175,12 +24194,12 @@ where
                     match self.commit_run_numbers(
                         run,
                         members,
-                        &chain,
+                        &numbers,
                         delta_active,
-                        Some(&mut computed_writes),
+                        buffered.then_some(&mut computed_writes),
                     ) {
                         Ok(true) => {
-                            done += chain.len();
+                            done += numbers.len();
                             continue;
                         }
                         Ok(false) => {}
@@ -24192,16 +24211,10 @@ where
                     members
                         .iter()
                         .copied()
-                        .zip(chain.into_iter().map(LiteralValue::Number))
+                        .zip(numbers.into_iter().map(LiteralValue::Number))
                         .collect()
                 }
-                (_, unit) => match self.evaluate_unit_immutable(layer, unit) {
-                    Ok(values) => values,
-                    Err(error) => {
-                        self.flush_computed_write_buffer(&mut computed_writes)?;
-                        return Err(error);
-                    }
-                },
+                FamilyOutput::Other(values) => values,
             };
             // Post-work boundary: the unit ran while (or after) the request
             // was cancelled; it is not committed and stays dirty.
@@ -24363,7 +24376,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
+            let results =
                 thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, min_chunk));
 
             // Post-work boundary: a group evaluated across a live
@@ -24485,7 +24498,7 @@ where
                 continue;
             }
             let mut computed_writes = ComputedWriteBuffer::default();
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
+            let results =
                 thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, 8));
 
             // Post-work boundary: a group evaluated across a live
@@ -24609,7 +24622,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> = thread_pool
+            let results = thread_pool
                 .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), 8));
 
             // Post-work boundary: a group evaluated across a live
