@@ -689,9 +689,10 @@ impl ApproxTextProjection {
         if !is_sorted {
             return None;
         }
-        let needle_key = TextSortKey::new(needle_str);
-        binary_search_text_slice(&self.keys, needle_key.as_bytes(), mode)
-            .map(|i| self.original_position(i))
+        crate::text_collation::with_sort_key(needle_str, |needle_key| {
+            binary_search_text_slice(&self.keys, needle_key, mode)
+                .map(|i| self.original_position(i))
+        })
     }
 }
 
@@ -2604,6 +2605,43 @@ mod tests {
                     "{label}: ASCII/codes over-budget fallback must not allocate"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn warm_projection_search_does_not_allocate_for_short_needles() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        for (label, rows, needle) in [
+            (
+                "ascii",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("Item {i:07} Bx")))
+                    .collect::<Vec<_>>(),
+                "Item 0000064 Bx",
+            ),
+            (
+                "codes",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+                    .collect::<Vec<_>>(),
+                "AB-0000064",
+            ),
+            (
+                "names",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("n{i:07} Émilie Lefèvre")))
+                    .collect::<Vec<_>>(),
+                "n0000064 Émilie Lefèvre",
+            ),
+        ] {
+            let proj = ApproxTextProjection::build(&rows, None).unwrap();
+            let (found, used) = measure(None, || proj.search(needle, 1));
+            assert_eq!(found, Some(64), "{label}");
+            assert_eq!(
+                used.allocs, 0,
+                "{label}: warm projection search should not allocate for short needle"
+            );
         }
     }
 }

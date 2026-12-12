@@ -147,7 +147,89 @@ fn push_tie(ties: &mut Ties, base_len: usize, weight: u32) {
     ties.extend_from_slice(&weight.to_be_bytes());
 }
 
-fn push_ascii(byte: u8, key: &mut Vec<u8>, hyphens: &mut Ties) {
+trait KeyBuf {
+    fn clear(&mut self);
+    fn len(&self) -> usize;
+    fn truncate(&mut self, len: usize);
+    fn reserve(&mut self, additional: usize);
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn extend_weights(&mut self, bytes: &[u8]);
+    fn as_slice(&self) -> &[u8];
+}
+
+impl KeyBuf for Vec<u8> {
+    #[inline]
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        Vec::truncate(self, len);
+    }
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+    #[inline]
+    fn extend_weights(&mut self, bytes: &[u8]) {
+        self.extend(bytes.iter().map(|&b| WEIGHTS[b as usize]));
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        Vec::as_slice(self)
+    }
+}
+
+impl<A: smallvec::Array<Item = u8>> KeyBuf for SmallVec<A> {
+    #[inline]
+    fn clear(&mut self) {
+        SmallVec::clear(self);
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        SmallVec::len(self)
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        SmallVec::truncate(self, len);
+    }
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        SmallVec::reserve(self, additional);
+    }
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        SmallVec::push(self, byte);
+    }
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        SmallVec::extend_from_slice(self, bytes);
+    }
+    #[inline]
+    fn extend_weights(&mut self, bytes: &[u8]) {
+        self.extend(bytes.iter().map(|&b| WEIGHTS[b as usize]));
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        SmallVec::as_slice(self)
+    }
+}
+
+#[inline]
+fn push_ascii<B: KeyBuf>(byte: u8, key: &mut B, hyphens: &mut Ties) {
     match (WEIGHTS[byte as usize], byte) {
         // Windows puts DEL after the other control characters, before the
         // apostrophe. No tie-break has the weight of the space (0x20).
@@ -181,17 +263,20 @@ fn for_each_nfd(text: &str, marks: &mut Marks, mut f: impl FnMut(char)) {
     marks.drain(..).for_each(|(.., mark)| f(mark));
 }
 
-/// Write the key of `text` into `key`, reusing its buffer and `scratch`.
-///
-/// Keys compare as bytes. A key has up to three parts, with a 0 before the
-/// second and the third; empty parts at the end are left out:
-///
-/// 1. the weights or UTF-8 bytes of the base letters, digits and symbols,
-///    none of them 0
-/// 2. the accents
-/// 3. the apostrophes, hyphens, dashes and ASCII control characters not in
-///    `ORDER`
-pub(crate) fn write_sort_key(text: &str, key: &mut Vec<u8>, scratch: &mut KeyScratch) {
+fn write_sort_key_buf<B: KeyBuf>(text: &str, key: &mut B, scratch: &mut KeyScratch) {
+    key.clear();
+    // Single-pass ASCII fast path: map every byte through `WEIGHTS` in one
+    // tight loop (auto-vectorisable), then scan for 0 (a tie-break or non-ASCII
+    // byte). Plain ASCII strings without tie-breaks finish right here.
+    key.extend_weights(text.as_bytes());
+    let Some(first_zero) = key.as_slice().iter().position(|&b| b == 0) else {
+        return;
+    };
+    // Every byte before `first_zero` was a plain ASCII primary character (ccc 0,
+    // 1-to-1 lowercase, no NFD decomposition, no ties), so its weights are
+    // already in `key[..first_zero]` and `first_zero` is a UTF-8 char boundary.
+    key.truncate(first_zero);
+
     let KeyScratch {
         accents,
         hyphens,
@@ -199,36 +284,33 @@ pub(crate) fn write_sort_key(text: &str, key: &mut Vec<u8>, scratch: &mut KeyScr
     } = scratch;
     accents.clear();
     hyphens.clear();
-    key.clear();
-    key.reserve(text.len());
-    if text.is_ascii() {
-        for byte in text.bytes() {
+    let rest = &text[first_zero..];
+    if rest.is_ascii() {
+        for &byte in rest.as_bytes() {
             push_ascii(byte, key, hyphens);
         }
     } else {
-        for_each_nfd(text, marks, |ch| {
-            match ch {
-                '\0'..='\x7F' => push_ascii(ch as u8, key, hyphens),
-                // The soft hyphen and zero-width no-break space add nothing to
-                // the key. They are still there for `for_each_nfd`, so marks on
-                // their two sides are not put in order together.
-                '\u{ad}' | '\u{feff}' => {}
-                '\u{2010}'..='\u{2014}' => push_tie(hyphens, key.len(), ch as u32),
-                'ς' => key.extend_from_slice("σ".as_bytes()),
-                _ if is_combining_mark(ch) => {
-                    push_tie(accents, key.len(), accent_weight(ch));
-                }
-                _ => {
-                    if let Some((letters, accent)) = special_letter(ch) {
-                        key.extend(letters.bytes().map(|b| WEIGHTS[b as usize]));
-                        if let Some(weight) = accent {
-                            push_tie(accents, key.len(), weight);
-                        }
-                    } else if let Some(weight) = symbol_weight(ch) {
-                        key.push(weight);
-                    } else {
-                        key.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        for_each_nfd(rest, marks, |ch| match ch {
+            '\0'..='\x7F' => push_ascii(ch as u8, key, hyphens),
+            // The soft hyphen and zero-width no-break space add nothing to
+            // the key. They are still there for `for_each_nfd`, so marks on
+            // their two sides are not put in order together.
+            '\u{ad}' | '\u{feff}' => {}
+            '\u{2010}'..='\u{2014}' => push_tie(hyphens, key.len(), ch as u32),
+            'ς' => key.extend_from_slice("σ".as_bytes()),
+            _ if is_combining_mark(ch) => {
+                push_tie(accents, key.len(), accent_weight(ch));
+            }
+            _ => {
+                if let Some((letters, accent)) = special_letter(ch) {
+                    key.extend_weights(letters.as_bytes());
+                    if let Some(weight) = accent {
+                        push_tie(accents, key.len(), weight);
                     }
+                } else if let Some(weight) = symbol_weight(ch) {
+                    key.push(weight);
+                } else {
+                    key.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
                 }
             }
         });
@@ -247,12 +329,44 @@ pub(crate) fn write_sort_key(text: &str, key: &mut Vec<u8>, scratch: &mut KeyScr
     }
 }
 
+/// Write the key of `text` into `key`, reusing its buffer and `scratch`.
+///
+/// Keys compare as bytes. A key has up to three parts, with a 0 before the
+/// second and the third; empty parts at the end are left out:
+///
+/// 1. the weights or UTF-8 bytes of the base letters, digits and symbols,
+///    none of them 0
+/// 2. the accents
+/// 3. the apostrophes, hyphens, dashes and ASCII control characters not in
+///    `ORDER`
+pub(crate) fn write_sort_key(text: &str, key: &mut Vec<u8>, scratch: &mut KeyScratch) {
+    write_sort_key_buf(text, key, scratch);
+}
+
+/// Build the sort key for `text` into stack-backed buffers and pass its bytes
+/// to `f`.
+///
+/// Avoids heap allocation when `text.len() <= 128`, the resulting key fits in
+/// 128 bytes, there are at most 4 accent ties, at most 4 hyphen/apostrophe/
+/// control ties, and at most 4 consecutive combining marks; inputs exceeding
+/// any of those inline limits spill the corresponding buffer to the heap.
+#[inline]
+pub(crate) fn with_sort_key<R>(text: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    let mut key = SmallVec::<[u8; 128]>::new();
+    let mut scratch = KeyScratch::default();
+    write_sort_key_buf(text, &mut key, &mut scratch);
+    f(&key)
+}
+
 /// The key of a text in Excel's order (see [`write_sort_key`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TextSortKey(Box<[u8]>);
 
 impl TextSortKey {
     pub(crate) fn new(text: &str) -> Self {
+        if text.len() <= 128 {
+            return with_sort_key(text, Self::from_bytes);
+        }
         let mut key = Vec::with_capacity(text.len());
         write_sort_key(text, &mut key, &mut KeyScratch::default());
         Self(key.into_boxed_slice())
@@ -310,6 +424,16 @@ pub(crate) fn compare_ascii_opt(a: &[u8], b: &[u8]) -> Option<Ordering> {
     }
     if non_ascii != 0 {
         return None;
+    }
+
+    // Fast path for the common case where the first differing byte on both
+    // sides is a primary ASCII character with distinct weights.
+    if prefix < min_len {
+        let wa = WEIGHTS[a[prefix] as usize];
+        let wb = WEIGHTS[b[prefix] as usize];
+        if wa != 0 && wb != 0 && wa != wb {
+            return Some(wa.cmp(&wb));
+        }
     }
 
     // Pass 1: compare primary weights from `prefix`, skipping ASCII tie-breaks
@@ -424,7 +548,7 @@ pub(crate) fn compare(a: &str, b: &str) -> Ordering {
     if let Some(ord) = compare_ascii_opt(a.as_bytes(), b.as_bytes()) {
         return ord;
     }
-    TextSortKey::new(a).cmp(&TextSortKey::new(b))
+    with_sort_key(a, |ka| with_sort_key(b, |kb| ka.cmp(kb)))
 }
 
 /// `compare(text, operand)` for many texts against one operand, whose sort
@@ -448,7 +572,7 @@ impl<'b> CompareTo<'b> {
         if let Some(ord) = compare_ascii_opt(text.as_bytes(), self.operand.as_bytes()) {
             return ord;
         }
-        TextSortKey::new(text).cmp(&self.key)
+        with_sort_key(text, |k| k.cmp(self.key.as_bytes()))
     }
 }
 
@@ -1106,6 +1230,40 @@ mod tests {
                 "CompareTo::compare({a:?}, {b:?}) allocated"
             );
         }
+    }
+
+    #[test]
+    fn with_sort_key_and_text_sort_key_avoid_extra_allocations() {
+        for text in [
+            "Item 0000001 Bx",
+            "AB-0000001",
+            "n0000001 Émilie Lefèvre",
+            "straße",
+        ] {
+            let mut vec_key = Vec::new();
+            write_sort_key(text, &mut vec_key, &mut KeyScratch::default());
+
+            let (matched, used_stack) = measure(None, || with_sort_key(text, |k| k == vec_key));
+            assert!(matched, "{text:?}");
+            assert_eq!(used_stack.allocs, 0, "with_sort_key({text:?}) allocated");
+
+            let (boxed, used_new) = measure(None, || TextSortKey::new(text));
+            assert_eq!(boxed.as_bytes(), vec_key.as_slice(), "{text:?}");
+            assert_eq!(
+                used_new.allocs, 1,
+                "TextSortKey::new({text:?}) should do exactly 1 allocation, got {}",
+                used_new.allocs
+            );
+        }
+
+        let (ord, used_cmp) = measure(None, || {
+            compare("n0000001 Émilie Lefèvre", "n0000001 Emilie Lefèvre")
+        });
+        assert_eq!(ord, Ordering::Greater);
+        assert_eq!(
+            used_cmp.allocs, 0,
+            "short non-ASCII compare should use stack key buffer"
+        );
     }
 
     proptest! {
