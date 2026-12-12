@@ -3107,7 +3107,7 @@ impl<'a> RangeView<'a> {
     }
 
     /// Build per-column concatenated lowered text arrays for this view.
-    /// Uses per-chunk lowered cache for base text and merges overlays via zip_select.
+    /// Uses per-chunk lowered cache for base text and patches overlays onto it.
     pub fn lowered_text_columns(&self) -> Vec<arrow_array::ArrayRef> {
         use crate::compute_prelude::concat_engine_arrays as concat_arrays;
 
@@ -4155,7 +4155,7 @@ mod bounded_projection_tests {
             let numeric = view.numbers_slices().next().unwrap().unwrap();
             assert_eq!(numeric.2[0].value(0), 7.0);
             let stats = arrow_store::snapshot_overlay_select_stats();
-            assert_eq!(stats.zip_select_calls, 0);
+            assert_eq!(stats.partial_merges, 0);
             assert_eq!(stats.direct_dense_slices, usize::from(!run));
             assert_eq!(stats.direct_run_materializations, usize::from(run));
             assert_projection(&view);
