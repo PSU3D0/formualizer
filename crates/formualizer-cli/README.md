@@ -54,6 +54,22 @@ Formula results such as `#DIV/0!` are calculations, not command failures. Extern
 - [CLI reference on GitHub](https://github.com/psu3d0/formualizer/blob/main/docs/cli.md) and [eligibility contract](https://github.com/psu3d0/formualizer/blob/main/docs/cache-only-xlsx.md).
 - Embedding: `formualizer_cli::run(args, stdout, stderr, cancel)` returns the exit code without exiting the process or installing signal handlers. Disable default features to drop the SIGINT handler.
 
+## Optional mimalloc allocator
+
+The `mimalloc` feature links [mimalloc](https://github.com/microsoft/mimalloc) as the
+global allocator. It is off by default, and on musl targets the existing jemalloc
+setting applies instead.
+
+```sh
+cargo install formualizer-cli --features mimalloc
+```
+
+Benchmark both elapsed time and peak memory with your workbooks before enabling this feature.
+In a Linux x86-64 comparison on three synthetic 100,000-formula files, the median time for
+`recalc --check` fell by 1–13% while peak resident memory rose by 44–51%.
+On a 529-formula example, peak memory rose from 17 to 40 MiB and the check ran more slowly.
+These results depend on the workload, allocator and host.
+
 ## License
 
 MIT OR Apache-2.0.
