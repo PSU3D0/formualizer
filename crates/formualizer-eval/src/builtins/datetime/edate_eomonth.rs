@@ -1,13 +1,10 @@
 //! EDATE and EOMONTH functions for date arithmetic
 
+use super::excel_day::ExcelDay;
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use chrono::{Datelike, NaiveDate};
-use formualizer_common::{
-    DateSystem, ExcelError, LiteralValue, date_to_serial_for, try_serial_to_date_for,
-    validate_excel_serial,
-};
+use formualizer_common::{DateSystem, ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 fn coerce_to_serial(arg: &ArgumentHandle, system: DateSystem) -> Result<f64, ExcelError> {
@@ -112,24 +109,8 @@ impl Function for EdateFn {
         let start_serial = coerce_to_serial(&args[0], system)?;
         let months = coerce_to_int(&args[1])?;
 
-        let start_date = try_serial_to_date_for(system, start_serial)?;
-
-        // Calculate target year and month using Euclidean division
-        let total_months =
-            start_date.year() as i64 * 12 + start_date.month() as i64 + months as i64;
-        let tm = total_months - 1;
-        let target_year = tm.div_euclid(12) as i32;
-        let target_month = (tm.rem_euclid(12) + 1) as u32;
-
-        // Keep the same day, but handle month-end overflow
-        let max_day = last_day_of_month(target_year, target_month);
-        let target_day = start_date.day().min(max_day);
-
-        let target_date = NaiveDate::from_ymd_opt(target_year, target_month, target_day)
-            .ok_or_else(ExcelError::new_num)?;
-
-        let serial = date_to_serial_for(system, &target_date);
-        validate_excel_serial(system, serial)?;
+        let start_date = ExcelDay::from_serial(system, start_serial)?;
+        let serial = start_date.shift_months(months, false).to_serial(system)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             serial,
         )))
@@ -212,38 +193,12 @@ impl Function for EomonthFn {
         let start_serial = coerce_to_serial(&args[0], system)?;
         let months = coerce_to_int(&args[1])?;
 
-        let start_date = try_serial_to_date_for(system, start_serial)?;
-
-        // Calculate target year and month using Euclidean division
-        let total_months =
-            start_date.year() as i64 * 12 + start_date.month() as i64 + months as i64;
-        let tm = total_months - 1;
-        let target_year = tm.div_euclid(12) as i32;
-        let target_month = (tm.rem_euclid(12) + 1) as u32;
-
-        // Get the last day of the target month
-        let last_day = last_day_of_month(target_year, target_month);
-
-        let target_date = NaiveDate::from_ymd_opt(target_year, target_month, last_day)
-            .ok_or_else(ExcelError::new_num)?;
-
-        let serial = date_to_serial_for(system, &target_date);
-        validate_excel_serial(system, serial)?;
+        let start_date = ExcelDay::from_serial(system, start_serial)?;
+        let serial = start_date.shift_months(months, true).to_serial(system)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             serial,
         )))
     }
-}
-
-/// Helper to get the last day of a month
-fn last_day_of_month(year: i32, month: u32) -> u32 {
-    // Try day 31, then 30, 29, 28
-    for day in (28..=31).rev() {
-        if NaiveDate::from_ymd_opt(year, month, day).is_some() {
-            return day;
-        }
-    }
-    28 // Fallback (should never reach here for valid months)
 }
 
 pub fn register_builtins() {

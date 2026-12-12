@@ -3,13 +3,13 @@
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use chrono::{NaiveDate, Timelike};
+use chrono::Timelike;
 use formualizer_common::{
-    ExcelError, LiteralValue, date_to_serial_for, parse_excel_date_text, parse_excel_datetime_text,
+    DateSystem, ExcelError, LiteralValue, parse_excel_date_or_datetime_serial_for,
     parse_excel_time_text, time_to_fraction,
 };
 
-fn parse_legacy_datevalue_text(input: &str) -> Option<NaiveDate> {
+fn parse_legacy_datevalue_text(system: DateSystem, input: &str) -> Option<f64> {
     let text = input.trim();
     let parts: Vec<&str> = text.split('/').collect();
     if parts.len() == 3
@@ -19,12 +19,12 @@ fn parse_legacy_datevalue_text(input: &str) -> Option<NaiveDate> {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     {
         let normalized = format!("{}-{}-{}", parts[0], parts[1], parts[2]);
-        return parse_excel_date_text(&normalized);
+        return parse_excel_date_or_datetime_serial_for(system, &normalized);
     }
 
     let (day_and_month, year) = text.rsplit_once(' ')?;
     let (day, month) = day_and_month.split_once(' ')?;
-    parse_excel_date_text(&format!("{month} {day}, {year}"))
+    parse_excel_date_or_datetime_serial_for(system, &format!("{month} {day}, {year}"))
 }
 use formualizer_macros::func_caps;
 
@@ -115,12 +115,11 @@ impl Function for DateValueFn {
         };
 
         // A time after the date is ignored (`DATEVALUE("8/22/2011 10:00 AM")`).
-        if let Some(date) = parse_excel_date_text(&date_text)
-            .or_else(|| parse_excel_datetime_text(&date_text).map(|datetime| datetime.date()))
-            .or_else(|| parse_legacy_datevalue_text(&date_text))
+        if let Some(serial) = parse_excel_date_or_datetime_serial_for(system, &date_text)
+            .or_else(|| parse_legacy_datevalue_text(system, &date_text))
         {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                date_to_serial_for(system, &date),
+                serial.floor(),
             )));
         }
 
