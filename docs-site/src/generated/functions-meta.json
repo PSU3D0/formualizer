@@ -10372,7 +10372,7 @@
     "shortSummary": "Returns distinct rows or columns from a range.",
     "signature": "=UNIQUE(array, [by_col], [exactly_once])",
     "typeName": "UniqueFn",
-    "uniqueShare": 0.7379679144385026,
+    "uniqueShare": 0.7660550458715596,
     "variadic": false
   },
   "lookup/vlookup": {
