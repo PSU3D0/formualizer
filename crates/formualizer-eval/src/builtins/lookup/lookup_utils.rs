@@ -370,8 +370,9 @@ pub(crate) fn approximate_search_in_view(
     }
 }
 
-/// Compare two values for ordering using lenient numeric coercion first, fallback to case-insensitive text.
-/// Returns Some(ordering) where ordering <0, 0, >0 similar to cmp, or None if incomparable.
+/// Compare two values for ordering using lenient numeric coercion first, falling back to
+/// Formualizer's invariant approximation of Excel's text order (`text_collation::compare`).
+/// Returns `Some(ordering)` where ordering is `< 0`, `0`, or `> 0`, or `None` if incomparable.
 pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSystem) -> Option<i32> {
     if let (Some(x), Some(y)) = (
         value_to_f64_lenient(a, date_system),
@@ -399,13 +400,14 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
 /// Precomputed key for SORT / SORTBY ordering.
 ///
 /// Excel's sort order is a total order over value classes: numbers (including
-/// dates and times, by serial) < text (case-insensitive) < FALSE < TRUE <
+/// dates and times, by serial) < text (in Formualizer's invariant approximation
+/// of Excel's text order, validated on Windows / en-GB) < FALSE < TRUE <
 /// errors, with blanks last in both directions. Keys are built once per sorted
-/// element, so a comparison never allocates: text is folded with the same
-/// collation the lookup comparison uses.
+/// element, so a comparison never allocates: text uses the same
+/// [`crate::text_collation::TextSortKey`] as ordering operators and lookups.
 ///
 /// Ties: two keys are equal when they are in the same class and have the same
-/// number (`-0` equals `0`), the same folded text or the same boolean; all
+/// number (`-0` equals `0`), the same text sort key or the same boolean; all
 /// errors are equal to each other. Callers sort stably, so tied elements keep
 /// their input order.
 #[derive(Debug, Clone, PartialEq)]

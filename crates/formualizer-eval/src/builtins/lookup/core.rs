@@ -11,8 +11,10 @@
 //! - Binary search used for approximate modes for efficiency; linear scan for exact or when data has fewer than 8 searchable elements to avoid overhead.
 //! - VLOOKUP/HLOOKUP wrap MATCH logic; VLOOKUP: vertical first column; HLOOKUP: horizontal first row.
 //! - Error handling: lookup-value errors propagate; error cells in approximate lookup vectors are skipped.
-//! - Type coercion: current simple: numbers vs numeric text coerced; text comparison case-insensitive? Excel is case-insensitive for MATCH (without wildcards). We implement case-insensitive for now.
-//!   TODO(excel-nuance): refine boolean/text/number coercion differences.
+//! - Text ordering & coercion: approximate text searches compare text cells only using Formualizer's
+//!   invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text
+//!   needles are not coerced to numbers. Approximate numeric/boolean searches keep lenient coercion, and
+//!   exact text matches compare case-insensitively with optional wildcards.
 
 use super::lookup_utils::{SearchedVector, cmp_for_lookup, find_exact_index};
 use crate::args::{
@@ -213,6 +215,7 @@ pub struct MatchFn;
 /// - `match_type=1` looks for the largest value less than or equal to the lookup value.
 /// - `match_type=-1` looks for the smallest value greater than or equal to the lookup value.
 /// - Approximate modes require sorted data. MATCH detects unsorted input and returns `#N/A`, matching the same guard applied by VLOOKUP and HLOOKUP.
+/// - Approximate text searches compare text cells only using an invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text needles are not coerced to numbers.
 /// - If no match is found, returns `#N/A`.
 ///
 /// # Examples
@@ -532,6 +535,7 @@ pub struct VLookupFn;
 /// - When `range_lookup=TRUE`, approximate match logic is used against the first column.
 /// - In exact mode, a blank candidate never matches. A blank lookup value matches a real numeric zero, but not blank, text, or boolean candidates.
 /// - Approximate matching assumes the first column is sorted ascending. Unsorted data is detected and returns `#N/A` rather than a silently wrong row, matching LibreOffice Calc (#283).
+/// - Approximate text searches compare text cells only using an invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text needles are not coerced to numbers.
 /// - Numeric `range_lookup` values use logical coercion: zero is exact and nonzero is approximate.
 /// - If the lookup value is not found, returns `#N/A`.
 /// - If `col_index_num` is invalid, returns `#REF!` (or `#VALUE!` if non-numeric).
@@ -822,6 +826,7 @@ pub struct HLookupFn;
 /// - When `range_lookup=TRUE`, approximate match logic is used against the first row.
 /// - In exact mode, a blank candidate never matches. A blank lookup value matches a real numeric zero, but not blank, text, or boolean candidates.
 /// - Approximate matching assumes the first row is sorted ascending. Unsorted data is detected and returns `#N/A` rather than a silently wrong column, matching LibreOffice Calc (#283).
+/// - Approximate text searches compare text cells only using an invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text needles are not coerced to numbers.
 /// - Numeric `range_lookup` values use logical coercion: zero is exact and nonzero is approximate.
 /// - If the lookup value is not found, returns `#N/A`.
 /// - If `row_index_num` is invalid, returns `#REF!` (or `#VALUE!` if non-numeric).
