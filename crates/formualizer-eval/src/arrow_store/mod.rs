@@ -1,6 +1,7 @@
 use arrow_array::Array;
 use arrow_array::new_null_array;
 use arrow_schema::DataType;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::builder::{BooleanBuilder, Float64Builder, StringBuilder, UInt8Builder};
@@ -11,6 +12,9 @@ use crate::format::FormatId;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
+
+mod overlay_patch;
+use overlay_patch::{BooleanPatch, LanePatch, PrimitivePatch, TextPatch};
 
 /// Compact type tag per row (UInt8 backing)
 #[repr(u8)]
@@ -3475,10 +3479,10 @@ impl Overlay {
     /// point of the chunk), else scanning the map. Each offset is visited at
     /// most once, so the visit order does not matter to callers.
     #[inline]
-    pub(crate) fn for_each_point_in_range(
-        &self,
+    pub(crate) fn for_each_point_in_range<'l>(
+        &'l self,
         range: core::ops::Range<usize>,
-        mut visit: impl FnMut(usize, &OverlayValue),
+        mut visit: impl FnMut(usize, &'l OverlayValue),
     ) {
         if self.points.is_empty() {
             return;
@@ -3572,20 +3576,17 @@ impl Overlay {
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct OverlaySelectStats {
-    pub(crate) zip_select_calls: usize,
     pub(crate) direct_dense_slices: usize,
     pub(crate) direct_run_materializations: usize,
     pub(crate) partial_sparse_intersections: usize,
     pub(crate) partial_dense_intersections: usize,
     pub(crate) partial_run_intersections: usize,
-    pub(crate) partial_overlay_builds: usize,
-    pub(crate) row_scalar_fallbacks: usize,
+    /// Partial overlays patched onto a copy of the base lane.
+    pub(crate) partial_merges: usize,
     pub(crate) point_entries_applied: usize,
     pub(crate) fragment_intersections: usize,
-    /// Short point-only ranges merged per offset (no builders or zip).
+    /// Short point-only ranges merged per offset without copying the base lane.
     pub(crate) small_point_selects: usize,
-    /// Longer point-only ranges: the base lane copied and patched per point.
-    pub(crate) point_patch_selects: usize,
 }
 
 #[cfg(test)]
@@ -3618,37 +3619,6 @@ enum OverlayFragmentShape {
     Sparse,
     Dense,
     Run,
-}
-
-struct OverlaySlots<T> {
-    present: Vec<bool>,
-    values: Vec<Option<T>>,
-    any_present: bool,
-}
-
-impl<T> OverlaySlots<T> {
-    fn new(len: usize) -> Self {
-        Self {
-            present: vec![false; len],
-            values: (0..len).map(|_| None).collect(),
-            any_present: false,
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, value: Option<T>) {
-        if idx >= self.present.len() {
-            return;
-        }
-        self.present[idx] = true;
-        self.values[idx] = value;
-        self.any_present = true;
-    }
-
-    #[inline]
-    fn any_present(&self) -> bool {
-        self.any_present
-    }
 }
 
 pub(crate) struct OverlayCascade<'a> {
@@ -3712,81 +3682,6 @@ impl<'a> OverlayCascade<'a> {
         }))
     }
 
-    /// For a range that no fragment of either layer touches: the base lane
-    /// (aligned to `range`) copied and patched at each point (computed, then
-    /// user), the per-slot layering below without slot vectors, builders or
-    /// zip. A point whose lane value is absent becomes null with a default
-    /// value slot (as a null appended to the zip's value builder). `None` when
-    /// a fragment intersects the range; `Some(base)` when no point does.
-    fn points_only_patch<T: arrow_array::ArrowPrimitiveType>(
-        &self,
-        range: core::ops::Range<usize>,
-        base: &arrow_array::PrimitiveArray<T>,
-        lane: impl Fn(&OverlayValue) -> Option<T::Native>,
-    ) -> Option<Arc<arrow_array::PrimitiveArray<T>>> {
-        if self
-            .user
-            .fragments
-            .iter()
-            .chain(self.computed.fragments.iter())
-            .any(|f| f.has_any_in_range(range.clone()))
-        {
-            return None;
-        }
-        let len = range.len();
-        debug_assert_eq!(base.len(), len);
-        let mut values: Option<Vec<T::Native>> = None;
-        let mut validity: Option<arrow_buffer::BooleanBufferBuilder> = None;
-        for layer in [self.computed, self.user] {
-            layer.for_each_point_in_range(range.clone(), |off, value| {
-                record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
-                let i = off - range.start;
-                let values = values.get_or_insert_with(|| {
-                    // A null base keeps its validity from the first point on
-                    // (a later point may make a null slot valid); an all-valid
-                    // one needs a bitmap only once a point is null.
-                    if let Some(nulls) = base.nulls() {
-                        let mut bits = arrow_buffer::BooleanBufferBuilder::new(len);
-                        bits.append_buffer(nulls.inner());
-                        validity = Some(bits);
-                    }
-                    base.values().to_vec()
-                });
-                match lane(value) {
-                    Some(v) => {
-                        values[i] = v;
-                        if let Some(bits) = validity.as_mut() {
-                            bits.set_bit(i, true);
-                        }
-                    }
-                    None => {
-                        values[i] = T::Native::default();
-                        validity
-                            .get_or_insert_with(|| {
-                                let mut bits = arrow_buffer::BooleanBufferBuilder::new(len);
-                                bits.append_n(len, true);
-                                bits
-                            })
-                            .set_bit(i, false);
-                    }
-                }
-            });
-        }
-        let Some(values) = values else {
-            return Some(Arc::new(base.clone()));
-        };
-        record_overlay_select_stats(|stats| stats.point_patch_selects += 1);
-        let nulls = match validity {
-            Some(mut bits) => Some(arrow_buffer::NullBuffer::new(bits.finish())),
-            None => base.nulls().cloned(),
-        }
-        .filter(|nulls| nulls.null_count() > 0);
-        Some(Arc::new(arrow_array::PrimitiveArray::<T>::new(
-            values.into(),
-            nulls,
-        )))
-    }
-
     pub(crate) fn select_numbers(
         &self,
         range: core::ops::Range<usize>,
@@ -3817,7 +3712,7 @@ impl<'a> OverlayCascade<'a> {
         if let Some(small) = self.small_points_only(range.clone()) {
             record_overlay_select_stats(|stats| stats.small_point_selects += 1);
             // Per offset: user point, else computed point, else base (the
-            // layering below, without the builders and zip).
+            // layering below, without copying the lane).
             let values: Vec<Option<f64>> = small
                 .map(|(i, user, computed)| match user.or(computed) {
                     Some(v) => {
@@ -3829,42 +3724,12 @@ impl<'a> OverlayCascade<'a> {
                 .collect();
             return Arc::new(Float64Array::from(values));
         }
-        if let Some(patched) =
-            self.points_only_patch(range.clone(), base, OverlayValue::numeric_lane_value)
-        {
-            return patched;
-        }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<f64>::new(len);
-        Self::apply_number_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_number_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = Float64Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip numeric overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("numeric overlay zip type")
-                .clone(),
-        )
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_number_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_number_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_booleans(
@@ -3895,36 +3760,11 @@ impl<'a> OverlayCascade<'a> {
             return Arc::new(base.clone());
         }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<bool>::new(len);
-        Self::apply_boolean_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_boolean_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = BooleanBuilder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip boolean overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("boolean overlay zip type")
-                .clone(),
-        )
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = BooleanPatch::new(base);
+        Self::apply_boolean_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_boolean_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_text(
@@ -3955,28 +3795,11 @@ impl<'a> OverlayCascade<'a> {
             return Arc::new(base.clone()) as ArrayRef;
         }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<String>::new(len);
-        Self::apply_text_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_text_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone()) as ArrayRef;
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = StringBuilder::with_capacity(len, len.saturating_mul(8));
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match &slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        crate::compute_prelude::zip_select(&mask, &values, base).expect("zip text overlay")
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = TextPatch::default();
+        Self::apply_text_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_text_layer(self.user, range, &mut patch);
+        patch.finish(base)
     }
 
     pub(crate) fn select_errors(
@@ -4019,42 +3842,12 @@ impl<'a> OverlayCascade<'a> {
                 .collect();
             return Arc::new(UInt8Array::from(values));
         }
-        if let Some(patched) =
-            self.points_only_patch(range.clone(), base, OverlayValue::error_lane_value)
-        {
-            return patched;
-        }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<u8>::new(len);
-        Self::apply_error_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_error_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = UInt8Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip error overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("error overlay zip type")
-                .clone(),
-        )
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_error_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_error_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_type_tags(
@@ -4085,36 +3878,11 @@ impl<'a> OverlayCascade<'a> {
             return Arc::new(base.clone());
         }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<u8>::new(len);
-        Self::apply_type_tag_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_type_tag_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = UInt8Builder::with_capacity(len);
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped =
-            crate::compute_prelude::zip_select(&mask, &values, base).expect("zip type-tag overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("type-tag overlay zip type")
-                .clone(),
-        )
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = PrimitivePatch::new(base);
+        Self::apply_type_tag_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_type_tag_layer(self.user, range, &mut patch);
+        patch.finish()
     }
 
     pub(crate) fn select_lowered_text(
@@ -4144,77 +3912,12 @@ impl<'a> OverlayCascade<'a> {
         if !self.has_any_in_range(range.clone()) {
             return Arc::new(base.clone());
         }
-        if self.user.fragments.is_empty() && self.computed.fragments.is_empty() {
-            return self.select_lowered_text_point_scalar(range, base);
-        }
 
-        record_overlay_select_stats(|stats| stats.partial_overlay_builds += 1);
-        let len = range.end.saturating_sub(range.start);
-        let mut slots = OverlaySlots::<String>::new(len);
-        Self::apply_lowered_text_layer(self.computed, range.clone(), &mut slots);
-        Self::apply_lowered_text_layer(self.user, range.clone(), &mut slots);
-        if !slots.any_present() {
-            return Arc::new(base.clone());
-        }
-
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = StringBuilder::with_capacity(len, len.saturating_mul(8));
-        for idx in 0..len {
-            mask_b.append_value(slots.present[idx]);
-            match &slots.values[idx] {
-                Some(value) => values_b.append_value(value),
-                None => values_b.append_null(),
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped = crate::compute_prelude::zip_select(&mask, &values, base)
-            .expect("zip lowered text overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("lowered text overlay zip type")
-                .clone(),
-        )
-    }
-
-    fn select_lowered_text_point_scalar(
-        &self,
-        range: core::ops::Range<usize>,
-        base: &StringArray,
-    ) -> Arc<StringArray> {
-        let len = range.end.saturating_sub(range.start);
-        let mut mask_b = BooleanBuilder::with_capacity(len);
-        let mut values_b = StringBuilder::with_capacity(len, len.saturating_mul(8));
-        record_overlay_select_stats(|stats| stats.row_scalar_fallbacks += len);
-        for off in range {
-            if let Some(value) = self.get_scalar(off) {
-                mask_b.append_value(true);
-                if let Some(s) = value.lowered_text_value() {
-                    values_b.append_value(&s);
-                } else {
-                    values_b.append_null();
-                }
-                record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
-            } else {
-                mask_b.append_value(false);
-                values_b.append_null();
-            }
-        }
-        record_overlay_select_stats(|stats| stats.zip_select_calls += 1);
-        let mask = mask_b.finish();
-        let values = values_b.finish();
-        let zipped = crate::compute_prelude::zip_select(&mask, &values, base)
-            .expect("zip lowered text overlay");
-        Arc::new(
-            zipped
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("lowered text overlay zip type")
-                .clone(),
-        )
+        record_overlay_select_stats(|stats| stats.partial_merges += 1);
+        let mut patch = TextPatch::default();
+        Self::apply_lowered_text_layer(self.computed, range.clone(), &mut patch);
+        Self::apply_lowered_text_layer(self.user, range, &mut patch);
+        patch.finish(base)
     }
 
     fn dense_numbers(
@@ -4507,13 +4210,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_number_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<f64>,
+        patch: &mut impl LanePatch<f64>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.number_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.numeric_lane_value());
+            patch.set(off - range.start, value.numeric_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4521,29 +4224,29 @@ impl<'a> OverlayCascade<'a> {
     fn apply_boolean_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<bool>,
+        patch: &mut impl LanePatch<bool>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.boolean_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.boolean_lane_value());
+            patch.set(off - range.start, value.boolean_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
 
-    fn apply_text_layer(
-        layer: &Overlay,
+    fn apply_text_layer<'l>(
+        layer: &'l Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<String>,
+        patch: &mut TextPatch<'l>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
-            payload.text_at(idx).map(ToString::to_string)
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
+            payload.text_at(idx).map(Cow::Borrowed)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(
+            patch.set(
                 off - range.start,
-                value.text_lane_value().map(ToString::to_string),
+                value.text_lane_value().map(Cow::Borrowed),
             );
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
@@ -4552,13 +4255,13 @@ impl<'a> OverlayCascade<'a> {
     fn apply_error_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<u8>,
+        patch: &mut impl LanePatch<u8>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.error_at(idx)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.error_lane_value());
+            patch.set(off - range.start, value.error_lane_value());
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
@@ -4566,34 +4269,39 @@ impl<'a> OverlayCascade<'a> {
     fn apply_type_tag_layer(
         layer: &Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<u8>,
+        patch: &mut impl LanePatch<u8>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, |payload, idx| {
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
             payload.type_tag_at(idx).map(|tag| tag as u8)
         });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, Some(value.type_tag() as u8));
+            patch.set(off - range.start, Some(value.type_tag() as u8));
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
 
-    fn apply_lowered_text_layer(
-        layer: &Overlay,
+    fn apply_lowered_text_layer<'l>(
+        layer: &'l Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<String>,
+        patch: &mut TextPatch<'l>,
     ) {
-        Self::apply_fragment_layer(layer, range.clone(), slots, Self::payload_lowered_text_at);
+        Self::apply_fragment_layer(layer, range.clone(), patch, |payload, idx| {
+            Self::payload_lowered_text_at(payload, idx).map(Cow::Owned)
+        });
         layer.for_each_point_in_range(range.clone(), |off, value| {
-            slots.set(off - range.start, value.lowered_text_value());
+            patch.set(
+                off - range.start,
+                value.lowered_text_value().map(Cow::Owned),
+            );
             record_overlay_select_stats(|stats| stats.point_entries_applied += 1);
         });
     }
 
-    fn apply_fragment_layer<T>(
-        layer: &Overlay,
+    fn apply_fragment_layer<'l, T>(
+        layer: &'l Overlay,
         range: core::ops::Range<usize>,
-        slots: &mut OverlaySlots<T>,
-        mut value_at: impl FnMut(&OverlayFragmentPayload, usize) -> Option<T>,
+        patch: &mut impl LanePatch<T>,
+        mut value_at: impl FnMut(&'l OverlayFragmentPayload, usize) -> Option<T>,
     ) {
         for fragment in &layer.fragments {
             if !fragment.has_any_in_range(range.clone()) {
@@ -4604,7 +4312,7 @@ impl<'a> OverlayCascade<'a> {
                 fragment,
                 range.clone(),
                 |out_idx, payload, payload_idx| {
-                    slots.set(out_idx, value_at(payload, payload_idx));
+                    patch.set(out_idx, value_at(payload, payload_idx));
                 },
             );
         }
@@ -4626,10 +4334,10 @@ impl<'a> OverlayCascade<'a> {
         });
     }
 
-    fn for_each_fragment_payload_index(
-        fragment: &OverlayFragment,
+    fn for_each_fragment_payload_index<'l>(
+        fragment: &'l OverlayFragment,
         range: core::ops::Range<usize>,
-        mut f: impl FnMut(usize, &OverlayFragmentPayload, usize),
+        mut f: impl FnMut(usize, &'l OverlayFragmentPayload, usize),
     ) {
         if range.is_empty() {
             return;
@@ -8257,7 +7965,7 @@ mod tests {
         assert_eq!(numbers.null_count(), 4);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8276,7 +7984,7 @@ mod tests {
         assert_eq!(type_tags.values(), &[TypeTag::Empty as u8; 3]);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 3);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8295,7 +8003,7 @@ mod tests {
         assert_eq!(type_tags.values(), &[TypeTag::Pending as u8; 2]);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 3);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8318,7 +8026,7 @@ mod tests {
         assert_eq!(numbers.value(4), 16.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8336,7 +8044,7 @@ mod tests {
         }
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_run_materializations, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8365,7 +8073,7 @@ mod tests {
         assert_eq!(numbers.value(4), 14.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 0);
-        assert_eq!(stats.zip_select_calls, 1);
+        assert_eq!(stats.partial_merges, 1);
         assert_eq!(stats.partial_dense_intersections, 2);
     }
 
@@ -8386,7 +8094,7 @@ mod tests {
         assert_eq!(numbers.value(4), 3.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8406,7 +8114,7 @@ mod tests {
         assert_eq!(numbers.null_count(), 4);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
@@ -8422,12 +8130,10 @@ mod tests {
         assert!(numbers.is_null(1));
         assert_eq!(numbers.value(2), 3.0);
         let stats = snapshot_overlay_select_stats();
-        // A short point-only range is merged per offset (Program 2), not
-        // through the builders and zip.
+        // A short point-only range is merged per offset, not patched.
         assert_eq!(stats.small_point_selects, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
         assert_eq!(stats.point_entries_applied, 1);
-        assert_eq!(stats.row_scalar_fallbacks, 0);
     }
 
     #[test]
@@ -8499,8 +8205,128 @@ mod tests {
             }
         }
         let stats = snapshot_overlay_select_stats();
-        assert!(stats.point_patch_selects > 400, "{stats:?}");
-        assert_eq!(stats.zip_select_calls, 0);
+        assert!(stats.partial_merges > 400, "{stats:?}");
+    }
+
+    /// Every lane read over random points and fragments in both layers, on
+    /// sliced bases with and without nulls, equals the per-cell cascade.
+    #[test]
+    fn partial_overlay_selects_match_per_offset_layering() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        const TEXTS: [&str; 5] = ["", "Ab", "ÜNÏ", "五", "A longer Text value"];
+        let pick = |rng: &mut SmallRng| match rng.random_range(0..9) {
+            0 => OverlayValue::Number(rng.random_range(-5.0..5.0)),
+            1 => OverlayValue::DateTime(rng.random_range(0.0..5.0)),
+            2 => OverlayValue::Duration(0.25),
+            3 => OverlayValue::Empty,
+            4 => OverlayValue::Error(rng.random_range(1..8)),
+            5 => OverlayValue::Boolean(rng.random_bool(0.5)),
+            6 => OverlayValue::Pending,
+            _ => OverlayValue::Text(Arc::from(TEXTS[rng.random_range(0..TEXTS.len())])),
+        };
+        let mut rng = SmallRng::seed_from_u64(0x0f_5e1ec7);
+        reset_overlay_select_stats();
+        for case in 0..400 {
+            let n = rng.random_range(1..200);
+            let total = n + 10;
+            let start = rng.random_range(0..10);
+            let range = start..start + n;
+            let nulls = case % 2 == 0;
+            let mut keep = |_: &usize| !nulls || rng.random_bool(0.7);
+            let nums: Float64Array = (0..total)
+                .map(|i| keep(&i).then_some(i as f64 + 0.5))
+                .collect();
+            let bools: BooleanArray = (0..total).map(|i| keep(&i).then_some(i % 3 == 0)).collect();
+            let bytes: UInt8Array = (0..total)
+                .map(|i| keep(&i).then_some((i % 7) as u8 + 1))
+                .collect();
+            let texts: StringArray = (0..total)
+                .map(|i| keep(&i).then_some(TEXTS[i % TEXTS.len()]))
+                .collect();
+
+            let (mut user, mut computed) = (Overlay::new(), Overlay::new());
+            for _ in 0..rng.random_range(1..12) {
+                let at = rng.random_range(0..total);
+                let len = rng.random_range(1..=(total - at).min(40));
+                let layer = if rng.random_bool(0.5) {
+                    &mut user
+                } else {
+                    &mut computed
+                };
+                let fragment = match rng.random_range(0..4) {
+                    0 => {
+                        layer.set_scalar(at, pick(&mut rng));
+                        continue;
+                    }
+                    1 => {
+                        OverlayFragment::dense_range(at, (0..len).map(|_| pick(&mut rng)).collect())
+                    }
+                    2 => OverlayFragment::sparse_offsets(
+                        (at..at + len)
+                            .step_by(3)
+                            .map(|off| (off, pick(&mut rng)))
+                            .collect(),
+                    ),
+                    _ => {
+                        let mut run = vec![pick(&mut rng); len.div_ceil(2)];
+                        run.resize(len, pick(&mut rng));
+                        OverlayFragment::run_range(at, run)
+                    }
+                };
+                if let Some(fragment) = fragment {
+                    layer.apply_fragment(fragment);
+                }
+            }
+
+            let cascade = OverlayCascade::new(&user, &computed);
+            let overlaid = |i: usize| cascade.get_scalar(start + i);
+            macro_rules! check {
+                ($select:ident, $base:expr, $lane:expr) => {{
+                    let base = $base.slice(start, n);
+                    let got = cascade.$select(range.clone(), &base);
+                    assert_eq!(got.len(), n);
+                    for i in 0..n {
+                        let want = match overlaid(i) {
+                            Some(value) => $lane(value),
+                            None => base.is_valid(i).then(|| base.value(i).to_owned()),
+                        };
+                        let have = got.is_valid(i).then(|| got.value(i).to_owned());
+                        assert_eq!(have, want, "{} case {case} row {i}", stringify!($select));
+                    }
+                }};
+            }
+            check!(select_numbers, nums, |v: OverlayScalar<'_>| v
+                .numeric_lane_value());
+            check!(select_booleans, bools, |v: OverlayScalar<'_>| v
+                .boolean_lane_value());
+            check!(select_errors, bytes, |v: OverlayScalar<'_>| v
+                .error_lane_value());
+            check!(select_type_tags, bytes, |v: OverlayScalar<'_>| Some(
+                v.type_tag() as u8
+            ));
+            check!(select_lowered_text, texts, |v: OverlayScalar<'_>| v
+                .lowered_text_value());
+
+            let base = texts.slice(start, n);
+            let got = cascade.select_text(range.clone(), &base);
+            let got = got.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(got.len(), n);
+            for i in 0..n {
+                let want = match overlaid(i) {
+                    Some(value) => value.text_lane_value().map(str::to_owned),
+                    None => base.is_valid(i).then(|| base.value(i).to_owned()),
+                };
+                let have = got.is_valid(i).then(|| got.value(i).to_owned());
+                assert_eq!(have, want, "select_text case {case} row {i}");
+            }
+        }
+        let stats = snapshot_overlay_select_stats();
+        assert!(stats.partial_merges > 1_000, "{stats:?}");
+        assert!(stats.partial_sparse_intersections > 100, "{stats:?}");
+        assert!(stats.partial_dense_intersections > 100, "{stats:?}");
+        assert!(stats.partial_run_intersections > 100, "{stats:?}");
+        assert!(stats.point_entries_applied > 100, "{stats:?}");
     }
 
     #[test]
@@ -8522,7 +8348,7 @@ mod tests {
         assert_eq!(numbers.value(3), 20.0);
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 0);
-        assert_eq!(stats.zip_select_calls, 1);
+        assert_eq!(stats.partial_merges, 1);
         assert_eq!(stats.partial_dense_intersections, 2);
     }
 
@@ -8558,7 +8384,7 @@ mod tests {
         assert!(lowered.is_null(7));
         let stats = snapshot_overlay_select_stats();
         assert_eq!(stats.direct_dense_slices, 1);
-        assert_eq!(stats.zip_select_calls, 0);
+        assert_eq!(stats.partial_merges, 0);
     }
 
     #[test]
