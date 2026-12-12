@@ -26,7 +26,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 ## Remarks
  - `finance_rate` and `reinvest_rate` are both rates per cash-flow period.
  - Cash-flow sign convention: at least one negative and one positive cash flow are required.
- - Non-numeric cells in arrays/ranges are ignored; direct scalar errors are propagated.
+ - Blank, text, and logical entries in arrays/ranges are ignored; zeros count as cash flows.
+ - The first error in the values is returned; direct scalar errors are propagated.
 
 ## Error cases
 

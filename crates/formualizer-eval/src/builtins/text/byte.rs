@@ -1,10 +1,20 @@
-//! Byte-oriented text functions for non-DBCS locales.
+//! Byte-oriented (`*B`) text functions for non-DBCS locales.
 //!
-//! Excel's `*B` functions count bytes in double-byte character set locales. Formualizer's locale
-//! layer is currently invariant/non-DBCS, so these functions delegate to their character-counting
-//! counterparts.
+//! Measured in desktop Excel 16.0 build 20625 (en-GB, non-DBCS):
+//! - `LENB`, `MIDB`, `REPLACEB`, `FINDB` and `SEARCHB` count UTF-16 code units,
+//!   so a supplementary character (such as `😀`) counts as two units and `?` in
+//!   `SEARCHB` matches one UTF-16 unit. Because Rust strings cannot hold a lone
+//!   surrogate half, a `MIDB` or `REPLACEB` cut through an emoji produces `U+FFFD`
+//!   (one UTF-16 unit).
+//! - `LEFTB` and `RIGHTB` count characters (Unicode code points) and keep
+//!   delegating to `LEFT` and `RIGHT`, matching Excel's measured behavior (for
+//!   example `LEFTB("😀ab", 1)` returns `"😀"` rather than splitting the emoji).
+//!   This difference is intentional and matches Excel, not an oversight.
 
-use super::{FindFn, LeftFn, LenFn, MidFn, ReplaceFn, RightFn, SearchFn};
+use super::find_search_exact::{eval_find, eval_search};
+use super::len_left_right::eval_len;
+use super::mid_sub_replace::{eval_mid, eval_replace};
+use super::{LeftFn, RightFn};
 use crate::args::ArgSchema;
 use crate::builtins::utils::ARG_ANY_ONE;
 use crate::function::Function;
@@ -12,10 +22,11 @@ use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::ExcelError;
 use formualizer_macros::func_caps;
 
-/// Finds text within text using non-DBCS byte-compatible semantics.
+/// Finds text within text using 1-based UTF-16 code unit positions.
 ///
-/// In Formualizer's invariant locale, FINDB delegates to FIND and counts Unicode
-/// scalar characters rather than double-byte locale bytes.
+/// In a non-DBCS locale, `FINDB` matches case-sensitively and counts UTF-16 code
+/// units (measured in Excel 16.0 build 20625, en-GB), so a supplementary
+/// character such as `😀` occupies two positions.
 ///
 /// ```yaml,sandbox
 /// title: "Find byte-compatible text"
@@ -29,8 +40,8 @@ use formualizer_macros::func_caps;
 ///   - SEARCHB
 ///   - LENB
 /// faq:
-///   - q: "Does FINDB use DBCS byte counts?"
-///     a: "Not currently. In the invariant locale it delegates to FIND."
+///   - q: "What unit does FINDB count in a non-DBCS locale?"
+///     a: "FINDB counts UTF-16 code units, so BMP characters count as 1 and supplementary characters like emoji count as 2. DBCS locale byte weighting is not currently applied."
 /// ```
 #[derive(Debug)]
 pub struct FindBFn;
@@ -63,13 +74,15 @@ impl Function for FindBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        FindFn.eval(args, ctx)
+        eval_find::<u16>(args, ctx)
     }
 }
 
-/// Returns the leftmost characters using non-DBCS byte-compatible semantics.
+/// Returns the leftmost characters in a non-DBCS locale.
 ///
-/// In Formualizer's invariant locale, LEFTB delegates to LEFT.
+/// Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `LEFTB` counts
+/// characters (Unicode code points) rather than UTF-16 code units and delegates
+/// to `LEFT`, so it never splits a supplementary character such as `😀`.
 ///
 /// ```yaml,sandbox
 /// title: "Left byte-compatible characters"
@@ -83,8 +96,8 @@ impl Function for FindBFn {
 ///   - RIGHTB
 ///   - MIDB
 /// faq:
-///   - q: "Does LEFTB split UTF-8 bytes?"
-///     a: "No. It follows the non-DBCS behavior and delegates to LEFT."
+///   - q: "Does LEFTB count UTF-16 units or split emoji?"
+///     a: "No. In a non-DBCS locale, Excel's LEFTB counts characters (code points) and matches LEFT, so an emoji counts as one character and is never split."
 /// ```
 #[derive(Debug)]
 pub struct LeftBFn;
@@ -121,9 +134,11 @@ impl Function for LeftBFn {
     }
 }
 
-/// Returns a numeric value for the character count in a non-DBCS locale.
+/// Returns a numeric value for the UTF-16 code unit length of text in a non-DBCS locale.
 ///
-/// In Formualizer's invariant locale, LENB delegates to LEN.
+/// Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `LENB` counts UTF-16
+/// code units, so a supplementary character such as `😀` counts as two while
+/// `LEN` counts it as one.
 ///
 /// ```yaml,sandbox
 /// title: "Length of text"
@@ -137,8 +152,8 @@ impl Function for LeftBFn {
 ///   - LEFTB
 ///   - RIGHTB
 /// faq:
-///   - q: "Does LENB count UTF-8 bytes?"
-///     a: "No. In the invariant locale it matches LEN."
+///   - q: "How does LENB differ from LEN in a non-DBCS locale?"
+///     a: "LENB counts UTF-16 code units (an emoji counts as 2), whereas LEN counts Unicode code points (an emoji counts as 1). Both agree on BMP characters."
 /// ```
 #[derive(Debug)]
 pub struct LenBFn;
@@ -168,13 +183,16 @@ impl Function for LenBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        LenFn.eval(args, ctx)
+        eval_len::<u16>(args, ctx)
     }
 }
 
-/// Extracts text from the middle using non-DBCS byte-compatible semantics.
+/// Extracts a substring by 1-based UTF-16 code unit position and length.
 ///
-/// In Formualizer's invariant locale, MIDB delegates to MID.
+/// In a non-DBCS locale, `MIDB` indexes UTF-16 code units (measured in Excel
+/// 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+/// two units. Cutting through the middle of a supplementary character produces
+/// `U+FFFD` in Formualizer's UTF-8 strings.
 ///
 /// ```yaml,sandbox
 /// title: "Middle byte-compatible characters"
@@ -188,8 +206,8 @@ impl Function for LenBFn {
 ///   - LEFTB
 ///   - RIGHTB
 /// faq:
-///   - q: "How are byte positions interpreted?"
-///     a: "In the invariant locale, positions are character positions matching MID."
+///   - q: "How are positions and lengths interpreted in MIDB?"
+///     a: "In a non-DBCS locale, start_num and num_bytes count UTF-16 code units, so an emoji takes two units. A slice that splits a surrogate pair yields U+FFFD."
 /// ```
 #[derive(Debug)]
 pub struct MidBFn;
@@ -219,13 +237,18 @@ impl Function for MidBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        MidFn.eval(args, ctx)
+        eval_mid::<u16>(args, ctx)
     }
 }
 
-/// Replaces text using non-DBCS byte-compatible semantics.
+/// Replaces part of a text string by 1-based UTF-16 code unit position and length.
 ///
-/// In Formualizer's invariant locale, REPLACEB delegates to REPLACE.
+/// In a non-DBCS locale, `REPLACEB` indexes UTF-16 code units (measured in Excel
+/// 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+/// two units. If `start_num` is past the end, `new_text` is appended. If a cut
+/// leaves an unpaired surrogate half in the result, it becomes `U+FFFD`; if an
+/// empty insertion splits a pair and leaves both halves adjacent, the emoji is
+/// preserved.
 ///
 /// ```yaml,sandbox
 /// title: "Replace byte-compatible text"
@@ -239,8 +262,8 @@ impl Function for MidBFn {
 ///   - MIDB
 ///   - FINDB
 /// faq:
-///   - q: "Does REPLACEB operate on raw UTF-8 bytes?"
-///     a: "No. In the invariant locale it delegates to REPLACE."
+///   - q: "What unit does REPLACEB use in a non-DBCS locale?"
+///     a: "REPLACEB counts UTF-16 code units, so an emoji counts as 2. A start past the end appends new_text, and any lone surrogate half left after splicing becomes U+FFFD."
 /// ```
 #[derive(Debug)]
 pub struct ReplaceBFn;
@@ -270,13 +293,15 @@ impl Function for ReplaceBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        ReplaceFn.eval(args, ctx)
+        eval_replace::<u16>(args, ctx)
     }
 }
 
-/// Returns the rightmost characters using non-DBCS byte-compatible semantics.
+/// Returns the rightmost characters in a non-DBCS locale.
 ///
-/// In Formualizer's invariant locale, RIGHTB delegates to RIGHT.
+/// Measured in Excel 16.0 build 20625 (en-GB, non-DBCS), `RIGHTB` counts
+/// characters (Unicode code points) rather than UTF-16 code units and delegates
+/// to `RIGHT`, so it never splits a supplementary character such as `😀`.
 ///
 /// ```yaml,sandbox
 /// title: "Right byte-compatible characters"
@@ -290,8 +315,8 @@ impl Function for ReplaceBFn {
 ///   - LEFTB
 ///   - MIDB
 /// faq:
-///   - q: "Does RIGHTB count DBCS bytes?"
-///     a: "Not currently. In the invariant locale it matches RIGHT."
+///   - q: "Does RIGHTB count UTF-16 units or split emoji?"
+///     a: "No. In a non-DBCS locale, Excel's RIGHTB counts characters (code points) and matches RIGHT, so an emoji counts as one character and is never split."
 /// ```
 #[derive(Debug)]
 pub struct RightBFn;
@@ -328,10 +353,12 @@ impl Function for RightBFn {
     }
 }
 
-/// Searches text using non-DBCS byte-compatible semantics.
+/// Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.
 ///
-/// In Formualizer's invariant locale, SEARCHB delegates to SEARCH and supports
-/// the same wildcard behavior.
+/// In a non-DBCS locale, `SEARCHB` counts UTF-16 code units (measured in Excel
+/// 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
+/// two units and `?` matches one UTF-16 unit. Case folding is ASCII-only,
+/// matching `SEARCH`.
 ///
 /// ```yaml,sandbox
 /// title: "Wildcard byte-compatible search"
@@ -345,8 +372,8 @@ impl Function for RightBFn {
 ///   - FINDB
 ///   - LENB
 /// faq:
-///   - q: "Is SEARCHB case-sensitive?"
-///     a: "No. It follows SEARCH behavior in the invariant locale."
+///   - q: "How do positions and wildcards work in SEARCHB?"
+///     a: "SEARCHB is ASCII case-insensitive and counts UTF-16 code units in a non-DBCS locale: an emoji counts as two units and ? matches a single UTF-16 unit."
 /// ```
 #[derive(Debug)]
 pub struct SearchBFn;
@@ -379,7 +406,7 @@ impl Function for SearchBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        SearchFn.eval(args, ctx)
+        eval_search::<u16>(args, ctx)
     }
 }
 
@@ -417,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_functions_delegate_in_non_dbcs_locale() {
+    fn byte_functions_match_text_functions_on_bmp_text() {
         assert_eq!(eval("=LENB(\"éx\")"), LiteralValue::Int(2));
         assert_eq!(eval("=LEFTB(\"hello\",2)"), LiteralValue::Text("he".into()));
         assert_eq!(

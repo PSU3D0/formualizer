@@ -1,3 +1,4 @@
+use super::units::TextUnit;
 use super::{super::utils::ARG_ANY_ONE, scalar_text_value};
 use crate::args::ArgSchema;
 use crate::function::Function;
@@ -18,7 +19,7 @@ fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Excel
 // MID(text, start_num, num_chars)
 #[derive(Debug)]
 pub struct MidFn;
-/// Returns a substring starting at a 1-based position.
+/// Returns text extracted from a string starting at a 1-based position.
 ///
 /// # Remarks
 /// - `start_num` is 1-based; values below `1` return `#VALUE!`.
@@ -73,35 +74,48 @@ impl Function for MidFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() != 3 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-        let s = to_text(&args[0])?;
-        let start = number_like(&args[1])?;
-        let count = number_like(&args[2])?;
-        if start < 1 || count < 0 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-        let chars: Vec<char> = s.chars().collect();
-        if (start as usize) > chars.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-                String::new(),
-            )));
-        }
-        // start >= 1 and count >= 0, so a saturating add only clamps a sum past
-        // i64::MAX, which `min(.., len)` clamps anyway.
-        let end = (start - 1).saturating_add(count) as usize;
-        let end = min(end, chars.len());
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            chars[(start as usize - 1)..end].iter().collect(),
-        )))
+        eval_mid::<char>(args, ctx)
     }
+}
+
+pub(super) fn eval_mid<'a, 'b, T: TextUnit>(
+    args: &[ArgumentHandle<'a, 'b>],
+    _ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if args.len() != 3 {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value(),
+        )));
+    }
+    let s = to_text(&args[0])?;
+    let start = number_like(&args[1])?;
+    let count = number_like(&args[2])?;
+    if start < 1 || count < 0 {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value(),
+        )));
+    }
+    let units = T::split(&s);
+    // Checked/saturating conversions prevent 32-bit (`wasm32`) truncation of
+    // large `start_num` or `num_chars` values (e.g., `2^32` wrapping to `0`).
+    let Ok(start_idx) = usize::try_from(start - 1) else {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+            String::new(),
+        )));
+    };
+    if start_idx >= units.len() {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+            String::new(),
+        )));
+    }
+    let end = start_idx
+        .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
+        .min(units.len());
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+        T::join(&units[start_idx..end]),
+    )))
 }
 
 // SUBSTITUTE(text, old_text, new_text, [instance_num]) - limited semantics
@@ -251,16 +265,16 @@ fn substituted_too_long(
 // REPLACE(old_text, start_num, num_chars, new_text)
 #[derive(Debug)]
 pub struct ReplaceFn;
-/// Replaces part of a text string by position.
+/// Returns text with part of a string replaced by 1-based position.
 ///
 /// `REPLACE(old_text, start_num, num_chars, new_text)` works by character index.
 ///
 /// # Remarks
 /// - `start_num` is 1-based and must be at least `1`.
 /// - `num_chars` must be non-negative.
-/// - If start is beyond the end, the original text is returned unchanged.
+/// - If `start_num` is past the end of `old_text`, `new_text` is appended to the end.
 /// - Non-text inputs are coerced to text.
-/// - Results longer than 32,767 characters return `#VALUE!`.
+/// - Results longer than 32,767 UTF-16 code units return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -309,54 +323,55 @@ impl Function for ReplaceFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() != 4 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-        let text = to_text(&args[0])?;
-        let start = number_like(&args[1])?;
-        let num = number_like(&args[2])?;
-        let new = to_text(&args[3])?;
-        if start < 1 || num < 0 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-        let mut chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let start_idx = (start as usize).saturating_sub(1);
-        if start_idx > len {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
-        }
-        // `num as usize` can truncate on 32-bit targets; saturate the sum.
-        let end_idx = start_idx
-            .saturating_add(usize::try_from(num).unwrap_or(usize::MAX))
-            .min(len);
-        // Excel limits the result to 32,767 UTF-16 units. The text and the
-        // replacement in bytes bound their units from above, so only a result
-        // that might pass the limit is counted.
-        if text.len().saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS {
-            let kept: usize = chars[..start_idx]
-                .iter()
-                .chain(&chars[end_idx..])
-                .map(|c| c.len_utf16())
-                .sum();
-            if kept.saturating_add(crate::text_limit::utf16_len(&new))
-                > crate::text_limit::MAX_CELL_TEXT_CHARS
-            {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    crate::text_limit::text_too_long(),
-                )));
-            }
-        }
-        chars.splice(start_idx..end_idx, new.chars());
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            chars.into_iter().collect(),
-        )))
+        eval_replace::<char>(args, ctx)
     }
+}
+
+pub(super) fn eval_replace<'a, 'b, T: TextUnit>(
+    args: &[ArgumentHandle<'a, 'b>],
+    _ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if args.len() != 4 {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value(),
+        )));
+    }
+    let text = to_text(&args[0])?;
+    let start = number_like(&args[1])?;
+    let num = number_like(&args[2])?;
+    let new = to_text(&args[3])?;
+    if start < 1 || num < 0 {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_value(),
+        )));
+    }
+    let mut units = T::split(&text);
+    let len = units.len();
+    let start_idx = usize::try_from(start - 1).unwrap_or(usize::MAX).min(len);
+    // `num as usize` can truncate on 32-bit targets; saturate the sum.
+    let end_idx = start_idx
+        .saturating_add(usize::try_from(num).unwrap_or(usize::MAX))
+        .min(len);
+    let new_units = T::split(&new);
+    // Excel limits the result to 32,767 UTF-16 units. Because UTF-8 byte
+    // length upper-bounds UTF-16 code units, exact counting runs only when the
+    // UTF-8 byte upper bound cannot rule out exceeding the limit.
+    if text.len().saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS {
+        let total = T::utf16_len(&units[..start_idx])
+            .saturating_add(T::utf16_len(&new_units))
+            .saturating_add(T::utf16_len(&units[end_idx..]));
+        if total > crate::text_limit::MAX_CELL_TEXT_CHARS {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                crate::text_limit::text_too_long(),
+            )));
+        }
+    }
+    units.splice(start_idx..end_idx, new_units);
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+        T::join(&units),
+    )))
 }
 
 fn to_text<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<String, ExcelError> {
@@ -396,8 +411,6 @@ fn number_like<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<i64, ExcelError> 
     })
 }
 
-use std::cmp::min;
-
 pub fn register_builtins() {
     use std::sync::Arc;
     crate::function_registry::register_builtin(Arc::new(MidFn));
@@ -435,6 +448,48 @@ mod tests {
             .unwrap()
             .into_literal();
         assert_eq!(out, LiteralValue::Text("ell".into()));
+    }
+    #[test]
+    fn mid_large_count_and_start_do_not_truncate() {
+        // Portability regression: 2^32 must not truncate to 0 on 32-bit targets (wasm32).
+        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(MidFn));
+        let ctx = wb.interpreter();
+        let f = ctx.context.get_function("", "MID").unwrap();
+        let eval_mid_call = |text: &str, start: LiteralValue, count: LiteralValue| {
+            let s = lit(LiteralValue::Text(text.into()));
+            let st = lit(start);
+            let cnt = lit(count);
+            f.dispatch(
+                &[
+                    ArgumentHandle::new(&s, &ctx),
+                    ArgumentHandle::new(&st, &ctx),
+                    ArgumentHandle::new(&cnt, &ctx),
+                ],
+                &ctx.function_context(None),
+            )
+            .unwrap()
+            .into_literal()
+        };
+        assert_eq!(
+            eval_mid_call(
+                "ab",
+                LiteralValue::Int(1),
+                LiteralValue::Number(4_294_967_296.0)
+            ),
+            LiteralValue::Text("ab".into())
+        );
+        assert_eq!(
+            eval_mid_call("ab", LiteralValue::Int(1), LiteralValue::Int(i64::MAX)),
+            LiteralValue::Text("ab".into())
+        );
+        assert_eq!(
+            eval_mid_call(
+                "ab",
+                LiteralValue::Number(4_294_967_297.0),
+                LiteralValue::Int(2)
+            ),
+            LiteralValue::Text(String::new())
+        );
     }
     #[test]
     fn substitute_all() {

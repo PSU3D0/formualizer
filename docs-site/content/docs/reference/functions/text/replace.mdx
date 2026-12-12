@@ -1,10 +1,10 @@
 ---
 title: "REPLACE"
 seoTitle: "REPLACE function: formula syntax and examples"
-description: "Replaces part of a text string by position. =REPLACE(old_text, start_num, num_chars, new_text)"
+description: "Returns text with part of a string replaced by 1-based position. =REPLACE(old_text, start_num, num_chars, new_text)"
 ---
 
-Replaces part of a text string by position.
+Returns text with part of a string replaced by 1-based position.
 
 `REPLACE(old_text, start_num, num_chars, new_text)` works by character index.
 
@@ -25,17 +25,17 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Return type
 
-Can return text.
+Text
 
 ## Remarks
  - `start_num` is 1-based and must be at least `1`.
  - `num_chars` must be non-negative.
- - If start is beyond the end, the original text is returned unchanged.
+ - If `start_num` is past the end of `old_text`, `new_text` is appended to the end.
  - Non-text inputs are coerced to text.
 
 ## Error cases
 
- - Results longer than 32,767 characters return `#VALUE!`.
+ - Results longer than 32,767 UTF-16 code units return `#VALUE!`.
 
 ## Examples
 
