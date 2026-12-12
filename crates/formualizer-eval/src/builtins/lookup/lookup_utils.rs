@@ -1190,7 +1190,7 @@ pub(crate) fn find_last_exact_index_in_view(
             matches_row,
             |lane, i| !lane.is_null(i) && lane.value(i) == *b,
         ),
-        _ if is_numeric_exact_value(needle) => {
+        _ if matches!(needle, LiteralValue::Empty) || is_numeric_exact_value(needle) => {
             let Some(n) = value_to_f64_lenient(needle, date_system) else {
                 return Ok(None);
             };
@@ -1629,6 +1629,35 @@ mod tests {
             assert_eq!(found.unwrap(), Some(1650));
             assert_eq!(work.segments, 4, "{needle:?}");
         }
+    }
+
+    #[test]
+    fn reverse_blank_needle_uses_numeric_segments_but_skips_blank_cells() {
+        use crate::engine::range_view::range_work;
+
+        let mut values = vec![LiteralValue::Number(1.0); 2000];
+        values[250] = LiteralValue::Number(0.0);
+        values[1650] = LiteralValue::Number(0.0);
+        values[1999] = LiteralValue::Empty;
+        let engine = build_vertical_text_engine(&values, 100);
+        let range = ReferenceType::range(
+            Some("Sheet1".to_string()),
+            Some(1),
+            Some(1),
+            Some(1_048_576),
+            Some(1),
+        );
+        let view = engine.resolve_range_view(&range, "Sheet1").unwrap();
+        range_work::begin();
+        let found = find_last_exact_index_in_view(
+            &view,
+            &LiteralValue::Empty,
+            false,
+            DateSystem::Excel1900,
+        );
+        let work = range_work::take();
+        assert_eq!(found.unwrap(), Some(1650));
+        assert_eq!(work.segments, 4);
     }
 
     #[test]
