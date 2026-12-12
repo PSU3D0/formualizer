@@ -43,15 +43,36 @@ pub fn hash_capacity_after(len: usize, capacity: usize, additional: usize) -> us
     buckets_to_capacity(capacity_to_buckets(want))
 }
 
-/// Heap bytes of a hashbrown table of entry type `T` at `capacity`
-/// (data rounded up to the 16-byte control alignment, plus control bytes).
+// Mirror hashbrown's control::group selection in std. SSE2 and LSX use
+// 16 bytes, AArch64 NEON uses 8, and the generic implementation uses
+// a 64-bit word even on wasm32, x32 and AArch64 ILP32.
+const GROUP_WIDTH: usize = if cfg!(all(
+    not(miri),
+    any(target_feature = "sse2", target_feature = "lsx")
+)) {
+    16
+} else if cfg!(any(
+    target_pointer_width = "64",
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32",
+)) {
+    8
+} else {
+    4
+};
+
+/// Heap bytes of a hashbrown table of entry type `T` at `capacity`.
+/// The aligned data is followed by one control byte per bucket and one
+/// extra group so a lookup can read across the end of the table.
 pub fn hash_table_bytes<T>(capacity: usize) -> usize {
     if capacity == 0 {
         return 0;
     }
     let buckets = capacity_to_buckets(capacity);
-    let data = (buckets * size_of::<T>()).div_ceil(16) * 16;
-    data + buckets + 16
+    let ctrl_align = align_of::<T>().max(GROUP_WIDTH);
+    let data = (buckets * size_of::<T>()).next_multiple_of(ctrl_align);
+    data + buckets + GROUP_WIDTH
 }
 
 /// An interning directory: key → dense `u32` id, append-only.
@@ -279,6 +300,22 @@ impl<K: Eq + Hash + Clone> Directory<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_table_bytes_match_allocator() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        // Three-byte entries exercise padding before the control bytes.
+        for requested in [0, 1, 4, 8, 15, 113] {
+            let mut map = FxHashMap::<u8, [u8; 2]>::default();
+            let (_, alloc) = measure(None, || map.reserve(requested));
+            assert_eq!(
+                hash_table_bytes::<(u8, [u8; 2])>(map.capacity()) as i64,
+                alloc.net,
+                "requested capacity {requested}"
+            );
+        }
+    }
 
     #[test]
     fn directory_capacity_is_predicted() {
