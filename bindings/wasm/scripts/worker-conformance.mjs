@@ -28,6 +28,8 @@ for (const mode of ['channel','thread']) {
   await client.addTable({name:'T',sheet:'S',range:[1,2,2,2],headers:['N']}); assert.equal((await client.getTables()).length,1);
   assert.ok(Array.isArray(await client.getNamedRanges())); await client.getEvalPlan([cell]); await client.lastCycleTelemetry();
   assert.ok((await client.tokenize('=1+2')).length); assert.ok(await client.parse('=1+2'));
+  const builtins=await client.listBuiltinFunctions(); assert.deepEqual(builtins,runtime.listBuiltinFunctions());
+  assert.equal(builtins.length,434); assert.deepEqual(builtins.find(f=>f.name==='SUMIFS').repeat,{start:3,len:2});
   await assert.rejects(client.getValue('missing',1,1)); assert.deepEqual(await client.sheetNames(),['Sheet1','S']);
   await client.evaluateAll(); await client.inspectCell(cell); await client.precedents(cell); await client.dependents(cell); await client.trace([cell]); await client.rangePage(rect);
   const session=await client.createSheetPortSession(manifest);

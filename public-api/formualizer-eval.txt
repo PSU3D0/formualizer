@@ -287,6 +287,56 @@ pub fn formualizer_eval::builtins::datetime::serial_to_date(f64) -> core::result
 pub fn formualizer_eval::builtins::datetime::serial_to_datetime(f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::builtins::datetime::serial_to_datetime_for(formualizer_common::value::DateSystem, f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::builtins::datetime::time_to_fraction(&chrono::naive::time::NaiveTime) -> f64
+#[non_exhaustive] pub struct formualizer_eval::builtins::BuiltinArgInfo
+pub formualizer_eval::builtins::BuiltinArgInfo::name: &'static str
+pub formualizer_eval::builtins::BuiltinArgInfo::required: bool
+impl core::clone::Clone for formualizer_eval::builtins::BuiltinArgInfo
+pub fn formualizer_eval::builtins::BuiltinArgInfo::clone(&self) -> formualizer_eval::builtins::BuiltinArgInfo
+impl core::cmp::Eq for formualizer_eval::builtins::BuiltinArgInfo
+impl core::cmp::PartialEq for formualizer_eval::builtins::BuiltinArgInfo
+pub fn formualizer_eval::builtins::BuiltinArgInfo::eq(&self, &formualizer_eval::builtins::BuiltinArgInfo) -> bool
+impl core::fmt::Debug for formualizer_eval::builtins::BuiltinArgInfo
+pub fn formualizer_eval::builtins::BuiltinArgInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_eval::builtins::BuiltinArgInfo
+impl core::marker::StructuralPartialEq for formualizer_eval::builtins::BuiltinArgInfo
+impl serde_core::ser::Serialize for formualizer_eval::builtins::BuiltinArgInfo
+pub fn formualizer_eval::builtins::BuiltinArgInfo::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+#[non_exhaustive] pub struct formualizer_eval::builtins::BuiltinArgRepeat
+pub formualizer_eval::builtins::BuiltinArgRepeat::len: usize
+pub formualizer_eval::builtins::BuiltinArgRepeat::start: usize
+impl core::clone::Clone for formualizer_eval::builtins::BuiltinArgRepeat
+pub fn formualizer_eval::builtins::BuiltinArgRepeat::clone(&self) -> formualizer_eval::builtins::BuiltinArgRepeat
+impl core::cmp::Eq for formualizer_eval::builtins::BuiltinArgRepeat
+impl core::cmp::PartialEq for formualizer_eval::builtins::BuiltinArgRepeat
+pub fn formualizer_eval::builtins::BuiltinArgRepeat::eq(&self, &formualizer_eval::builtins::BuiltinArgRepeat) -> bool
+impl core::fmt::Debug for formualizer_eval::builtins::BuiltinArgRepeat
+pub fn formualizer_eval::builtins::BuiltinArgRepeat::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_eval::builtins::BuiltinArgRepeat
+impl core::marker::StructuralPartialEq for formualizer_eval::builtins::BuiltinArgRepeat
+impl serde_core::ser::Serialize for formualizer_eval::builtins::BuiltinArgRepeat
+pub fn formualizer_eval::builtins::BuiltinArgRepeat::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+#[non_exhaustive] pub struct formualizer_eval::builtins::BuiltinFunctionInfo
+pub formualizer_eval::builtins::BuiltinFunctionInfo::aliases: &'static [&'static str]
+pub formualizer_eval::builtins::BuiltinFunctionInfo::args: &'static [formualizer_eval::builtins::BuiltinArgInfo]
+pub formualizer_eval::builtins::BuiltinFunctionInfo::description: &'static str
+pub formualizer_eval::builtins::BuiltinFunctionInfo::docs_path: &'static str
+pub formualizer_eval::builtins::BuiltinFunctionInfo::max_args: core::option::Option<usize>
+pub formualizer_eval::builtins::BuiltinFunctionInfo::min_args: usize
+pub formualizer_eval::builtins::BuiltinFunctionInfo::name: &'static str
+pub formualizer_eval::builtins::BuiltinFunctionInfo::repeat: core::option::Option<formualizer_eval::builtins::BuiltinArgRepeat>
+pub formualizer_eval::builtins::BuiltinFunctionInfo::volatile: bool
+impl core::clone::Clone for formualizer_eval::builtins::BuiltinFunctionInfo
+pub fn formualizer_eval::builtins::BuiltinFunctionInfo::clone(&self) -> formualizer_eval::builtins::BuiltinFunctionInfo
+impl core::cmp::Eq for formualizer_eval::builtins::BuiltinFunctionInfo
+impl core::cmp::PartialEq for formualizer_eval::builtins::BuiltinFunctionInfo
+pub fn formualizer_eval::builtins::BuiltinFunctionInfo::eq(&self, &formualizer_eval::builtins::BuiltinFunctionInfo) -> bool
+impl core::fmt::Debug for formualizer_eval::builtins::BuiltinFunctionInfo
+pub fn formualizer_eval::builtins::BuiltinFunctionInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for formualizer_eval::builtins::BuiltinFunctionInfo
+impl core::marker::StructuralPartialEq for formualizer_eval::builtins::BuiltinFunctionInfo
+impl serde_core::ser::Serialize for formualizer_eval::builtins::BuiltinFunctionInfo
+pub fn formualizer_eval::builtins::BuiltinFunctionInfo::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub fn formualizer_eval::builtins::catalog() -> &'static [formualizer_eval::builtins::BuiltinFunctionInfo]
 pub fn formualizer_eval::builtins::load_builtins()
 pub mod formualizer_eval::coercion
 pub fn formualizer_eval::coercion::sanitize_numeric(f64) -> core::result::Result<f64, formualizer_common::error::ExcelError>

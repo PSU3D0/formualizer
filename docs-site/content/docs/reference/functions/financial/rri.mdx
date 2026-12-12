@@ -4,7 +4,9 @@ seoTitle: "RRI function: formula syntax and examples"
 description: "Find the constant growth rate that takes a starting value to a final value over a fixed number of periods."
 ---
 
-RRI(nper, pv, fv) — equivalent interest rate for growth of an investment. Returns (fv/pv)^(1/nper) - 1 (i.e. CAGR).
+Returns the equivalent interest rate per period for an investment to grow from `pv` to `fv` over `nper` periods.
+
+The result is `(fv/pv)^(1/nper) - 1`, the compound annual growth rate when periods are years.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 

@@ -445,6 +445,30 @@ parse(formula: string, dialect?: FormulaDialect): Promise<ASTNodeData>
 | `length` | Number of tokens |
 | `getToken(index)` | Get a specific token by index |
 
+### Builtin functions
+
+Use these signatures for editor hints. The evaluator can accept other arities.
+For example, `SUM()` evaluates to zero even though the signature requires a first argument.
+Parser and evaluation limits still apply. Cache the returned array for repeated
+lookups because each call creates a fresh copy.
+
+```typescript
+listBuiltinFunctions(): BuiltinFunctionInfo[]
+```
+
+Lists every builtin function once, sorted by name, for autocomplete and signature help. It is synchronous and needs no workbook; custom functions are in `Workbook.listFunctions()`.
+
+| Field | Description |
+|---|---|
+| `name` | Canonical upper-case name, e.g. `STDEV.S` |
+| `aliases` | Other names that resolve to the function, e.g. `['STDEV']` |
+| `description` | One plain-text sentence |
+| `minArgs` / `maxArgs` | Documented arity; `maxArgs` is `null` for a repeating signature |
+| `args` | Slots in call order: `{ name, required }` |
+| `repeat` | `{ start, len }`: the slots of `args` that repeat (`SUMIFS` repeats 2 from index 3); `null` for bounded calls. Repeated names end in a number to count on from (`number2`, `number3`, ...); slots after the run come after the last repetition |
+| `volatile` | Recalculated every time: `NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET` |
+| `docsPath` | Page in the function reference, e.g. `math/sumifs` |
+
 ### Workbook
 
 | Method | Description |

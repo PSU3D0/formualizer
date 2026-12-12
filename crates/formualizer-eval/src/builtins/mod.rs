@@ -1,3 +1,4 @@
+mod catalog;
 pub(crate) mod database; // Phase 4 database functions (DSUM, DAVERAGE, etc.)
 pub mod datetime; // Phase 3 date and time functions
 pub(crate) mod engineering; // Phase 2 engineering functions (bitwise, base conversion, complex numbers, etc.)
@@ -13,6 +14,7 @@ pub(crate) mod reference_fns;
 pub(crate) mod stats; // Phase 6 statistical basics + extended stats
 pub(crate) mod text; // Phase 2 core text functions
 pub(crate) mod utils;
+pub use catalog::{BuiltinArgInfo, BuiltinArgRepeat, BuiltinFunctionInfo, catalog};
 #[cfg(test)]
 pub(crate) use utils::criteria_match;
 

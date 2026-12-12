@@ -2,7 +2,7 @@ import type {
   WorkbookApi, WorkbookLoadOptions, CellValue, CellAddress, FiniteRangeAddress, RangeArea,
   CellSnapshot, CustomFunctionOptions, RegisteredFunctionInfo, SheetPortEvaluateOptions,
   SheetPortSessionApi, XlsxBytesSource, XlsxRecalculateOptions, XlsxRecalculateResult, FormulaDialect,
-  Token, ASTNodeData,
+  Token, ASTNodeData, BuiltinFunctionInfo,
 } from './index.js';
 import type { RecalcJob, RecalcJobOptions, RecalcResult, RecalcProgress, StepReport } from './recalc.js';
 import type { FioManifest } from './manifest.js';
@@ -678,6 +678,8 @@ export class WorkbookWorkerClient {
   }
   tokenize(formula:string,dialect?:FormulaDialect,req?:RequestOptions):Promise<Token[]>{return this.request('tokenize',[formula,dialect],req);}
   parse(formula:string,dialect?:FormulaDialect,req?:RequestOptions):Promise<ASTNodeData>{return this.request('parse',[formula,dialect],req);}
+  /** The builtin function catalog of the worker's engine; see `listBuiltinFunctions`. */
+  listBuiltinFunctions(req?:RequestOptions):Promise<BuiltinFunctionInfo[]>{return this.request('listBuiltinFunctions',[],req);}
   registerFunctionModule(url:string,options?:{exportName?:string}):Promise<RegisteredFunctionInfo[]>{return this.request('registerFunctionModule',[url,options]);}
   registerFunctionFromSource(name:string,source:string,options?:CustomFunctionOptions):Promise<RegisteredFunctionInfo>{return this.request('registerFunctionFromSource',[name,source,options]);}
   async subscribeViewport(options:ViewportSubscriptionOptions):Promise<ViewportSubscription>{
@@ -1014,6 +1016,7 @@ export async function attachWorkbookWorker(endpoint:WorkerEndpoint,options:Attac
     if(method==='recalculateXlsxBytes')return runtime.recalculateXlsxBytes(a[0],a[1],a[2]);
     if(method==='tokenize'){const tokenizer=await runtime.tokenize(a[0],a[1]);return tokenizer.tokens;}
     if(method==='parse')return runtime.parse(a[0],a[1]);
+    if(method==='listBuiltinFunctions')return runtime.listBuiltinFunctions();
     if(method==='registerFunctionModule'){
       const module=await (options.importModule??(url=>import(url)))(a[0]);
       const map=module[a[1]?.exportName??'functions']??module.default??module;

@@ -4,6 +4,7 @@ use js_sys::{Object, Reflect};
 use wasm_bindgen::prelude::*;
 
 mod ast;
+mod catalog;
 mod dialect;
 mod errors;
 mod inspect;
@@ -25,6 +26,7 @@ mod utils;
 mod workbook;
 
 pub use ast::*;
+pub use catalog::*;
 pub use dialect::*;
 pub use errors::*;
 pub use parser::*;

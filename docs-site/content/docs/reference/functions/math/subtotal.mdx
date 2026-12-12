@@ -1,8 +1,10 @@
 ---
 title: "SUBTOTAL"
 seoTitle: "SUBTOTAL function: formula syntax and examples"
-description: "Reference for the SUBTOTAL function. =SUBTOTAL(function_num, ref1, [ref2], ...)"
+description: "Aggregates references with the operation a function number selects, skipping nested subtotals. =SUBTOTAL(function_num, ref1, [ref2], ...)"
 ---
+
+Aggregates references with the operation a function number selects, skipping nested subtotals.
 
 The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -19,6 +21,11 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 | `ref2` | number (range) | Optional | — |
 
 Accepts a variable number of arguments. Minimum: 2.
+
+## Remarks
+ - Function numbers 1–11 select AVERAGE, COUNT, COUNTA, MAX, MIN, PRODUCT, STDEV.S, STDEV.P, SUM, VAR.S and VAR.P.
+ - Rows hidden by a filter are always skipped; 101–111 select the same operations and also skip manually hidden rows.
+ - Referenced cells that hold SUBTOTAL or AGGREGATE results are skipped, so nested totals are not counted twice.
 
 ## Examples
 
