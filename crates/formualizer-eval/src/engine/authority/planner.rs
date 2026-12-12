@@ -3,7 +3,7 @@
 //! one scratch budget. Runtime Schedule adaptation/resources remain separate.
 
 use super::arc_sweep::{Probe, Slice};
-use super::arc_topology::{Topology, TopologyError, topology_controlled};
+use super::arc_topology::{Topology, TopologyError, plan_topology};
 use super::candidates::discover;
 use super::geom::Cover;
 use super::plan_control::PlanControl;
@@ -260,7 +260,7 @@ fn prepare_input(
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<PreparedPlan, TopologyError> {
     let held = input.heap_bytes();
-    let topology = topology_controlled(
+    let topology = plan_topology(
         &input.slices,
         &input.probes,
         remaining(scratch_limit, held)?,
@@ -272,7 +272,12 @@ fn prepare_input(
         .peak_heap_bytes
         .max(add(held, topology.peak_heap_bytes)?);
     let live = add(held, topology.heap_bytes())?;
-    let classification = classify(&input, &topology, remaining(scratch_limit, live)?)?;
+    let classification = classify(
+        &input,
+        &topology,
+        remaining(scratch_limit, live)?,
+        checkpoint,
+    )?;
     peak_heap_bytes = peak_heap_bytes.max(add(live, classification.peak_heap_bytes)?);
     Ok(PreparedPlan {
         input,
@@ -374,7 +379,7 @@ fn axis_displacement(
     Some((min, max))
 }
 
-/// Classify the assembled topology, with one global witness bucketing pass.
+/// Classify the assembled topology using just the candidate SCCs' witnesses.
 /// There is no whole-graph rescan per SCC, per-SCC allocation, or estimated BF
 /// work. Candidate-affine SCCs have at most 64 real members and no auxiliaries.
 /// Every relaxation, initialization, direction, member and witness is counted.
@@ -382,16 +387,14 @@ fn classify(
     input: &PlanningInput,
     topo: &Topology,
     scratch_limit: Option<u64>,
+    checkpoint: PlanCheckpoint<'_>,
 ) -> Result<Classification, TopologyError> {
+    let mut control = PlanControl::new(checkpoint)?;
     let count = topo.components.len();
     let real = input.slices.len();
-    let witnesses = topo.emission.pair_witnesses.len();
     let peak = add(
         add(bytes::<ComponentClass>(count)?, bytes::<i64>(real)?)?,
-        add(
-            add(bytes::<usize>(real)?, bytes::<usize>(count)?)?,
-            bytes::<Displacement>(witnesses)?,
-        )?,
+        bytes::<usize>(count)?,
     )?;
     remaining(scratch_limit, peak)?;
     let mut out = Classification {
@@ -402,15 +405,14 @@ fn classify(
         reused_cell_sccs: 0,
         peak_heap_bytes: peak,
     };
-    let mut local: Vec<usize> = reserve(real)?;
     let mut heads: Vec<usize> = reserve(count)?;
-    let mut boxes: Vec<Displacement> = reserve(witnesses)?;
     for _ in 0..real {
+        control.tick()?;
         out.work += 1;
-        local.push(NONE);
         out.sigma.push(0);
     }
     for cid in 0..count {
+        control.tick()?;
         out.work += 1;
         heads.push(NONE);
         let mut c = ComponentClass {
@@ -421,12 +423,12 @@ fn classify(
         };
         let mut selfdep = false;
         for &v in topo.components.members(cid) {
+            control.tick()?;
             out.work += 1;
             if v >= real {
                 c.aux = true;
                 continue;
             }
-            local[v] = c.real;
             c.real += 1;
             c.singletons &= input.slices[v].r0 == input.slices[v].r1;
             selfdep |= topo.emission.selfdep[v] != 0;
@@ -445,47 +447,87 @@ fn classify(
         };
         out.components.push(c);
     }
-    for witness in &topo.emission.pair_witnesses {
-        out.work += 1;
-        let q = topo.sweep.probes[witness.hit];
-        let probe = &input.probes[q];
-        let from = witness.precedent;
-        let to = probe.reader;
-        let cid = topo.components.component_of[to];
-        let c = out.components[cid];
-        if topo.components.component_of[from] != cid
-            || c.aux
-            || c.real > 64
-            || c.class != Class::Refine
-        {
-            continue;
-        }
-        let (reader, precedent) = (&input.slices[to], &input.slices[from]);
-        let proj = &input.edges[q].proj;
-        let rows = axis_displacement(
-            &proj.rows,
-            (reader.r0, reader.r1),
-            (precedent.r0, precedent.r1),
-            super::geom::MAX_ROW,
-        )
-        .ok_or(TopologyError::InvalidWitness)?;
-        let cols = axis_displacement(
-            &proj.cols,
-            (reader.col, reader.col),
-            (precedent.col, precedent.col),
-            super::geom::MAX_COL,
-        )
-        .ok_or(TopologyError::InvalidWitness)?;
-        boxes.push(Displacement {
-            next: heads[cid],
-            from: local[from],
-            to: local[to],
-            rows,
-            cols,
-        });
-        heads[cid] = boxes.len() - 1;
+    // A hit between members of a non-auxiliary SCC must be pairwise:
+    // any auxiliary on its path would itself belong to the SCC. Enumerate
+    // the (at most 64) members against just this SCC's reader projections.
+    let mut visit_witnesses =
+        |work: &mut u64,
+         visit: &mut dyn FnMut(usize, usize, usize, usize) -> Result<(), TopologyError>|
+         -> Result<(), TopologyError> {
+            for (cid, c) in out.components.iter().enumerate() {
+                control.tick()?;
+                *work += 1;
+                if c.class != Class::Refine || c.aux || c.real > 64 {
+                    continue;
+                }
+                let members = topo.components.members(cid);
+                for (to, &reader) in members.iter().enumerate() {
+                    control.tick()?;
+                    *work += 1;
+                    let id = input.identities[reader];
+                    for q in id.probe_start..id.probe_end {
+                        control.tick()?;
+                        *work += 1;
+                        let p = input.probes[q];
+                        for (from, &precedent) in members.iter().enumerate() {
+                            control.tick()?;
+                            *work += 1;
+                            let s = input.slices[precedent];
+                            if s.sheet == p.sheet
+                                && s.col >= p.image.c0
+                                && s.col <= p.image.c1
+                                && s.r0 <= p.image.r1
+                                && p.image.r0 <= s.r1
+                            {
+                                visit(cid, from, to, q)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+    let mut candidates = 0usize;
+    visit_witnesses(&mut out.work, &mut |_, _, _, _| {
+        candidates = candidates.checked_add(1).ok_or(AuthorityError::Alloc)?;
+        Ok(())
+    })?;
+    let peak = add(peak, bytes::<Displacement>(candidates)?)?;
+    remaining(scratch_limit, peak)?;
+    out.peak_heap_bytes = peak;
+    let mut boxes: Vec<Displacement> = reserve(candidates)?;
+    if candidates != 0 {
+        visit_witnesses(&mut out.work, &mut |cid, from, to, q| {
+            let members = topo.components.members(cid);
+            let (reader, precedent) = (&input.slices[members[to]], &input.slices[members[from]]);
+            let proj = &input.edges[q].proj;
+            let rows = axis_displacement(
+                &proj.rows,
+                (reader.r0, reader.r1),
+                (precedent.r0, precedent.r1),
+                super::geom::MAX_ROW,
+            )
+            .ok_or(TopologyError::InvalidWitness)?;
+            let cols = axis_displacement(
+                &proj.cols,
+                (reader.col, reader.col),
+                (precedent.col, precedent.col),
+                super::geom::MAX_COL,
+            )
+            .ok_or(TopologyError::InvalidWitness)?;
+            boxes.push(Displacement {
+                next: heads[cid],
+                from,
+                to,
+                rows,
+                cols,
+            });
+            heads[cid] = boxes.len() - 1;
+            Ok(())
+        })?;
     }
     for (cid, &head) in heads.iter().enumerate() {
+        control.tick()?;
         out.work += 1;
         let c = out.components[cid];
         if c.class != Class::Refine || c.aux || c.real > 64 {
@@ -494,14 +536,18 @@ fn classify(
         let n = c.real;
         let k = n as i64 + 1;
         'direction: for direction in DIRECTIONS {
+            control.tick()?;
             out.affine_work += 1;
             let mut sigma = [0i64; 64];
+            control.charge(64)?;
             out.affine_work += 64; // fixed stack initialization, not hidden
             for round in 0..=n {
+                control.tick()?;
                 out.affine_work += 1;
                 let mut changed = false;
                 let mut at = head;
                 while at != NONE {
+                    control.tick()?;
                     out.affine_work += 1;
                     let b = boxes[at];
                     let min_axis = |a: i64, d: (i64, i64)| a * if a >= 0 { d.0 } else { d.1 };
@@ -520,10 +566,11 @@ fn classify(
                 if !changed {
                     let mut min = i64::MAX;
                     let mut max = i64::MIN;
-                    for &v in topo.components.members(cid) {
+                    for (member, &v) in topo.components.members(cid).iter().enumerate() {
+                        control.tick()?;
                         out.affine_work += 1;
                         let s = &input.slices[v];
-                        let offset = sigma[local[v]];
+                        let offset = sigma[member];
                         out.sigma[v] = offset;
                         let at = |row: u32| {
                             k * (direction.0 * i64::from(row) + direction.1 * i64::from(s.col))
@@ -547,6 +594,7 @@ fn classify(
         }
     }
     out.work += out.affine_work;
+    control.flush()?;
     Ok(out)
 }
 
@@ -655,7 +703,9 @@ fn expand_component(
         slices: reserve(cells)?,
         identities: reserve(cells)?,
         probes: reserve(refs)?,
-        edges: reserve(refs)?,
+        // All fallback slices are single cells. Their topology needs exact
+        // images but never another affine displacement proof.
+        edges: Vec::new(),
         cells: cells as u64,
         references: refs as u64,
         work: 0,
@@ -682,7 +732,6 @@ fn expand_component(
                         sheet: edge.proj.sheet,
                         image,
                     });
-                    out.edges.push(edge);
                 }
             }
             out.identities.push(PieceIdentity {
@@ -1113,7 +1162,7 @@ fn plan_prepared(
         fallback_structural: 0,
         fallback_references: 0,
         charged: prepared.topology.emission.charged,
-        discoveries: prepared.topology.sweep.hits.len() as u64,
+        discoveries: prepared.topology.sweep.discoveries,
         prepared,
         cells: reserve(count)?,
     };
@@ -1134,7 +1183,7 @@ fn plan_prepared(
             // Existing top charges never exceed these limits (prepare checked).
             let arcs_left = arc_limit.map(|n| n - out.charged);
             let discovery_left = discovery_limit.map(|n| n - out.discoveries);
-            let topo = topology_controlled(
+            let topo = plan_topology(
                 &sub.slices,
                 &sub.probes,
                 remaining(scratch_limit, subheld)?,
@@ -1144,7 +1193,7 @@ fn plan_prepared(
             )?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(add(subheld, topo.peak_heap_bytes)?);
             out.charged = add(out.charged, topo.emission.charged)?;
-            out.discoveries = add(out.discoveries, topo.sweep.hits.len() as u64)?;
+            out.discoveries = add(out.discoveries, topo.sweep.discoveries)?;
             out.fallback_components += 1;
             out.fallback_hits = add(out.fallback_hits, topo.emission.pairwise_equivalent_hits)?;
             out.fallback_reader_arcs = add(out.fallback_reader_arcs, topo.emission.reader_arcs)?;

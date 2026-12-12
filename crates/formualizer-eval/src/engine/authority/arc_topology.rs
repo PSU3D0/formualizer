@@ -3,7 +3,7 @@
 //! fallback and levels belong to the enclosing planner. The runtime caller
 //! must supply cancellation/work charging and admit all live caller storage.
 
-use super::arc_emit::{Emission, EmitError, emit_controlled};
+use super::arc_emit::{Emission, EmitError, emit_with_shared_nodes};
 use super::arc_sweep::{Probe, Slice, Sweep, SweepError, sweep_controlled};
 use super::plan_graph::{Components, GraphError, PlanGraph};
 use super::store::AuthorityError;
@@ -35,6 +35,11 @@ impl TopologyError {
 impl From<AuthorityError> for TopologyError {
     fn from(e: AuthorityError) -> Self {
         Self::Authority(e)
+    }
+}
+impl From<ExcelError> for TopologyError {
+    fn from(e: ExcelError) -> Self {
+        Self::Runtime(e)
     }
 }
 
@@ -77,7 +82,8 @@ fn remaining(limit: Option<u64>, held: u64) -> Result<Option<u64>, AuthorityErro
 
 /// All coexisting stage outputs are charged, not merely the largest helper
 /// peak. Borrowed caller input is excluded from the supplied remaining limit.
-/// Pair/hit witnesses stay live for future affine classification. No result
+/// The diagnostic path retains sweep hits and emitted arcs; production planning
+/// releases each after its last consumer. No result
 /// (including selfdep/SCCs) escapes on allocation or admission failure.
 /// `arc_limit` covers emission/structural charges; `discovery_limit` separately
 /// bounds query-column discovery before the quadratic hit arrays can be built.
@@ -106,6 +112,24 @@ pub(crate) fn topology_controlled(
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
+    checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Topology, TopologyError> {
+    topology_impl::<true>(
+        slices,
+        probes,
+        scratch_limit,
+        arc_limit,
+        discovery_limit,
+        checkpoint,
+    )
+}
+
+fn topology_impl<const RECORD_WITNESSES: bool>(
+    slices: &[Slice],
+    probes: &[Probe],
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    discovery_limit: Option<u64>,
     mut checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<Topology, TopologyError> {
     let sweep = sweep_controlled(
@@ -116,10 +140,26 @@ pub(crate) fn topology_controlled(
         &mut checkpoint,
     )
     .map_err(TopologyError::Sweep)?;
+    finish::<RECORD_WITNESSES>(slices.len(), 0, sweep, scratch_limit, arc_limit, checkpoint)
+}
+
+fn finish<const RECORD_WITNESSES: bool>(
+    nodes: usize,
+    shared: usize,
+    mut sweep: Sweep,
+    scratch_limit: Option<u64>,
+    arc_limit: Option<u64>,
+    mut checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
+) -> Result<Topology, TopologyError> {
     let mut peak = sweep.peak_heap_bytes;
+    if !RECORD_WITNESSES {
+        // Arc emission only needs columns and hits.
+        sweep.probes = Vec::new();
+    }
     let mut held = sweep.heap_bytes();
-    let emission = emit_controlled(
-        slices.len(),
+    let mut emission = emit_with_shared_nodes::<RECORD_WITNESSES>(
+        nodes,
+        shared,
         &sweep.columns,
         &sweep.hits,
         remaining(scratch_limit, held)?,
@@ -128,7 +168,13 @@ pub(crate) fn topology_controlled(
     )
     .map_err(TopologyError::Emit)?;
     peak = peak.max(add(held, emission.peak_heap_bytes)?);
-    held = add(held, emission.heap_bytes())?;
+    if !RECORD_WITNESSES {
+        // Classification uses the retained input projections, not sweep hits.
+        // Keep only the sweep counters once emission has consumed its buffers.
+        sweep.columns = Vec::new();
+        sweep.hits = Vec::new();
+    }
+    held = add(sweep.heap_bytes(), emission.heap_bytes())?;
     let graph = PlanGraph::build_controlled(
         emission.nodes,
         &emission.arcs,
@@ -137,7 +183,15 @@ pub(crate) fn topology_controlled(
     )
     .map_err(TopologyError::Graph)?;
     peak = peak.max(add(held, graph.peak_heap_bytes)?);
-    held = add(held, graph.heap_bytes())?;
+    if !RECORD_WITNESSES {
+        // CSR preserves every arc and its order. Tarjan and scheduling need
+        // only that graph, so the original endpoint tuples can go now.
+        emission.arcs = Vec::new();
+    }
+    held = add(
+        add(sweep.heap_bytes(), emission.heap_bytes())?,
+        graph.heap_bytes(),
+    )?;
     let components = graph
         .components_controlled(remaining(scratch_limit, held)?, &mut checkpoint)
         .map_err(TopologyError::Graph)?;
@@ -150,3 +204,6 @@ pub(crate) fn topology_controlled(
         peak_heap_bytes: peak,
     })
 }
+
+mod shared_ranges;
+pub(crate) use shared_ranges::plan_topology;

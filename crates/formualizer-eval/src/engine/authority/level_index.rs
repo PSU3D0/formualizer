@@ -240,7 +240,7 @@ impl<L: Leaf> Tree<L> {
     }
 
     /// Fallible traversal, admitting misses, tombstones and stack expansion
-    /// before the work. It shares the fixed-stack layout with ordinary queries.
+    /// before the work. Children are pushed in ascending order, visited in reverse.
     fn query_bounded<M: QueryWorkBudget>(
         &self,
         q: &BoxT,
@@ -295,50 +295,35 @@ impl<L: Leaf> Tree<L> {
     /// Visit the live leaves meeting `q` until `visit` returns false;
     /// returns false when it stopped early.
     fn query(&self, q: &BoxT, work: &mut u64, visit: &mut dyn FnMut(u32) -> bool) -> bool {
-        let n = self.leaves.len();
-        if n == 0 {
-            return true;
-        }
-        let levels = self.nodes.len();
-        // Depth ≤ 8 for 2^25 leaves of fanout 16: at most 15 pending
-        // siblings per level plus one node's children, on a fixed stack
-        // (no heap).
-        let mut stack = [(0usize, 0usize); 192];
-        let mut top = 1;
-        stack[0] = if levels == 0 {
-            (usize::MAX, 0)
-        } else {
-            (levels - 1, 0)
-        };
-        while top > 0 {
-            top -= 1;
-            let (lvl, i) = stack[top];
-            *work += 1;
-            if lvl == usize::MAX {
-                if overlaps(&self.leaves[i].bbox(), q)
-                    && !self.is_dead(i)
-                    && !visit(self.leaves[i].id())
-                {
+        self.query_children(&self.nodes, 0, q, work, visit)
+    }
+
+    /// The STR tree has at most seven internal levels (fanout 16, 2^25
+    /// leaves). Visit each sibling block directly in the same order as
+    /// popping the bounded traversal's stack. Small per-column queries
+    /// avoid initializing that stack and pushing every child onto it.
+    fn query_children(
+        &self,
+        levels: &[Vec<BoxT>],
+        start: usize,
+        q: &BoxT,
+        work: &mut u64,
+        visit: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        if let Some((nodes, lower)) = levels.split_last() {
+            for i in (start..(start + FAN).min(nodes.len())).rev() {
+                *work += 1;
+                if overlaps(&nodes[i], q) && !self.query_children(lower, i * FAN, q, work, visit) {
                     return false;
                 }
-                continue;
             }
-            if !overlaps(&self.nodes[lvl][i], q) {
-                continue;
-            }
-            let child_count = if lvl == 0 {
-                n
-            } else {
-                self.nodes[lvl - 1].len()
-            };
-            let start = i * FAN;
-            for c in start..(start + FAN).min(child_count) {
-                stack[top] = if lvl == 0 {
-                    (usize::MAX, c)
-                } else {
-                    (lvl - 1, c)
-                };
-                top += 1;
+        } else {
+            for i in (start..(start + FAN).min(self.leaves.len())).rev() {
+                *work += 1;
+                let leaf = self.leaves[i];
+                if overlaps(&leaf.bbox(), q) && !self.is_dead(i) && !visit(leaf.id()) {
+                    return false;
+                }
             }
         }
         true
@@ -1196,6 +1181,47 @@ mod tests {
             .query_bounded(&[0, 0, 200, 0], &mut exact, &mut |_, _| Ok(()))
             .unwrap();
         assert_eq!(exact.used, needed);
+    }
+
+    #[test]
+    fn index_queries_preserve_bounded_visit_order_and_early_stop() {
+        let mut index = LevelIndex::default();
+        let mut loc = vec![NONE; 512];
+        for i in 0..512 {
+            let width = u32::from(i >= 257);
+            index.insert([i, 1, i, 1 + width], i, &mut loc);
+        }
+        for i in (0..512).step_by(7) {
+            index.remove(i, &mut loc);
+        }
+        for query in [[0, 0, 512, 2], [20, 1, 310, 2], [0, 2, 400, 2]] {
+            let mut expected = Vec::new();
+            let mut cap = QueryCap {
+                used: 0,
+                limit: u64::MAX,
+            };
+            index
+                .query_bounded(&query, &mut cap, &mut |id, _| {
+                    expected.push(id);
+                    Ok(())
+                })
+                .unwrap();
+            let mut hits = Vec::new();
+            let work = index.query(&query, &mut |id| hits.push(id));
+            assert_eq!(hits, expected);
+            if query == [0, 0, 512, 2] {
+                // All leaves, 17+2+1 point nodes, 16+1 box nodes.
+                assert_eq!(work, 512 + 20 + 17);
+            }
+            hits.clear();
+            let (partial, complete) = index.query_until(&query, &mut |id| {
+                hits.push(id);
+                hits.len() < 19
+            });
+            assert!(!complete);
+            assert!(partial < work);
+            assert_eq!(hits, expected[..19]);
+        }
     }
 
     #[test]

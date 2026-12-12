@@ -50,6 +50,67 @@ impl IdentifiedFacts {
     }
 }
 
+/// A row of the sorted build input. In a dense row a coordinate is one
+/// indexed read. Sparse rows use the same index with a binary search.
+struct BuildRows(FxHashMap<(u16, u32), std::ops::Range<usize>>);
+
+impl BuildRows {
+    fn new<F>(input: &[(Cell, F)]) -> Self {
+        let mut rows = FxHashMap::default();
+        let mut start = 0;
+        while start < input.len() {
+            let ((sheet, row, _), _) = &input[start];
+            let mut end = start + 1;
+            while end < input.len() && (input[end].0.0, input[end].0.1) == (*sheet, *row) {
+                end += 1;
+            }
+            rows.insert((*sheet, *row), start..end);
+            start = end;
+        }
+        Self(rows)
+    }
+
+    fn index<F>(&self, input: &[(Cell, F)], (sheet, row, col): Cell) -> usize {
+        let range = &self.0[&(sheet, row)];
+        let cells = &input[range.clone()];
+        let offset = (col - cells[0].0.2) as usize;
+        if cells.get(offset).is_some_and(|(c, _)| c.2 == col) {
+            range.start + offset
+        } else {
+            range.start
+                + cells
+                    .binary_search_by_key(&col, |(c, _)| c.2)
+                    .expect("group member")
+        }
+    }
+}
+
+/// Adjacent members of a shared formula can supply the same immutable facts.
+/// Collect their rectangle once for each dependency group.
+fn add_build_run(rects: &mut Vec<Rect>, run: Rect) {
+    if let Some(last) = rects.last_mut()
+        && last.r1.checked_add(1) == Some(run.r0)
+        && last.c0 == run.c0
+        && last.c1 == run.c1
+    {
+        last.r1 = run.r1;
+        return;
+    }
+    rects.push(run);
+}
+
+fn canon_build_runs(mut runs: Vec<Rect>, work: &mut CanonWork) -> Vec<Rect> {
+    if runs.len() == 1 {
+        work.events += 1;
+        work.emitted += 1;
+        runs
+    } else if runs.iter().all(Rect::is_cell) {
+        canon::canon_cells(&mut runs, work)
+    } else {
+        canon::canon(&runs, work)
+    }
+}
+
 impl Store {
     /// Build from scratch. Groups are canon of their cells, owners get
     /// column-major contiguous ids (one run per column), and every
@@ -106,20 +167,21 @@ impl Store {
         // them rejects without building. The full preview (legacy's
         // `preview_formula_mutations` → `preflight_graph_admission` at bulk
         // ingest) lands with the resource-ledger link (B-10, addendum B-22).
-        let input_bytes = input.capacity() * size_of::<(Cell, F)>()
-            + input
-                .iter()
-                .map(|(_, f)| f.borrow().owned_heap_bytes())
-                .sum::<usize>();
-        let gate = Store {
-            budget,
-            ..Store::new()
-        };
-        gate.admit(
-            0,
-            input_bytes as u64 + symbol_input_bytes + prior.map_or(0, Store::heap_bytes),
-        )?;
-        drop(gate);
+        if budget.scratch.is_some() {
+            let input_bytes = input.capacity() * size_of::<(Cell, F)>()
+                + input
+                    .iter()
+                    .map(|(_, f)| f.borrow().owned_heap_bytes())
+                    .sum::<usize>();
+            let gate = Store {
+                budget,
+                ..Store::new()
+            };
+            gate.admit(
+                0,
+                input_bytes as u64 + symbol_input_bytes + prior.map_or(0, Store::heap_bytes),
+            )?;
+        }
         let (mut s, scratch) =
             Self::build_keeping_with(input, prior.map(Store::ids), carried, host_ids)?;
         s.budget = budget;
@@ -206,11 +268,26 @@ impl Store {
         let mut ecells: FxHashMap<u32, Vec<Rect>> = FxHashMap::default();
         let mut ncells: FxHashMap<u32, Vec<Rect>> = FxHashMap::default();
         let mut ungrouped: Vec<usize> = Vec::new();
-        let mut by_cell: FxHashMap<Cell, usize> = FxHashMap::default();
+        let by_cell = BuildRows::new(&input);
         let mut rep_tokens: FxHashMap<u32, usize> = FxHashMap::default();
-        for (i, (cell, f)) in input.iter().enumerate() {
+        let mut next = 0;
+        while next < input.len() {
+            let i = next;
+            let (cell, f) = &input[i];
             let f: &FormulaFacts = f.borrow();
-            by_cell.insert(*cell, i);
+            next += 1;
+            let mut run = Rect::cell(cell.1, cell.2);
+            while let Some((c, other)) = input.get(next) {
+                if c.0 != cell.0
+                    || c.1 != cell.1
+                    || c.2 != run.c1 + 1
+                    || !std::ptr::eq(f, other.borrow())
+                {
+                    break;
+                }
+                run.c1 = c.2;
+                next += 1;
+            }
             for e in &f.edges {
                 let lk = match &e.origin {
                     OriginSpec::Text => NO_LK,
@@ -238,10 +315,7 @@ impl Store {
                         s.egroups.insert(key, Group::default())
                     }
                 };
-                ecells
-                    .entry(g)
-                    .or_default()
-                    .push(Rect::cell(cell.1, cell.2));
+                add_build_run(ecells.entry(g).or_default(), run);
             }
             match &f.ltokens {
                 Some(t) => {
@@ -262,15 +336,12 @@ impl Store {
                             if input[rep_tokens[&g]].1.borrow().ltokens.as_deref()
                                 == Some(&t[..]) =>
                         {
-                            ncells
-                                .entry(g)
-                                .or_default()
-                                .push(Rect::cell(cell.1, cell.2));
+                            add_build_run(ncells.entry(g).or_default(), run);
                         }
-                        _ => ungrouped.push(i),
+                        _ => ungrouped.extend(i..next),
                     }
                 }
-                None => ungrouped.push(i),
+                None => ungrouped.extend(i..next),
             }
         }
         s.egroups.shrink_entries();
@@ -301,12 +372,12 @@ impl Store {
         let mut work = CanonWork::default();
         let mut epieces: Vec<(u32, Vec<Rect>)> = ecells
             .into_iter()
-            .map(|(g, mut cells)| (g, canon::canon_cells(&mut cells, &mut work)))
+            .map(|(g, runs)| (g, canon_build_runs(runs, &mut work)))
             .collect();
         epieces.sort_unstable_by_key(|(g, _)| *g);
         let mut npieces: Vec<(u32, Vec<Rect>)> = ncells
             .into_iter()
-            .map(|(g, mut cells)| (g, canon::canon_cells(&mut cells, &mut work)))
+            .map(|(g, runs)| (g, canon_build_runs(runs, &mut work)))
             .collect();
         npieces.sort_unstable_by_key(|(g, _)| *g);
         s.stats.canon_work = work;
@@ -402,7 +473,7 @@ impl Store {
             grp.members = Members::with_capacity(pieces.len());
             for p in pieces {
                 let id = s.owners.len() as u32;
-                let f: &FormulaFacts = input[by_cell[&(sheet, p.r0, p.c0)]].1.borrow();
+                let f: &FormulaFacts = input[by_cell.index(&input, (sheet, p.r0, p.c0))].1.borrow();
                 grp.members.push(id);
                 s.owners.push(Owner {
                     dom: p,
@@ -471,9 +542,7 @@ impl Store {
         });
         let kept_id = |sheet: u16, row: u32, col: u32| {
             if given {
-                return by_cell
-                    .get(&(sheet, row, col))
-                    .and_then(|&i| input[i].1.given_id());
+                return input[by_cell.index(&input, (sheet, row, col))].1.given_id();
             }
             match carried {
                 Some(m) => m.get(&(sheet, row, col)).copied(),
@@ -517,7 +586,7 @@ impl Store {
         s.ids.check_alloc(fresh).map_err(AuthorityError::Identity)?;
         s.ids.try_reserve_for(&target).expect("build allocation");
         scratch += target.fwd.capacity() * size_of::<super::super::avl::SlabShadow>();
-        let mut rows: Vec<(Vid, usize)> = Vec::new();
+        let mut payload: Vec<(Vid, &[ValueRef])> = Vec::new();
         for &(o, c, r, len, first) in &segs {
             let w = s.owners[o as usize];
             let run_owner = if w.is_family() { FAMILY } else { o };
@@ -525,29 +594,46 @@ impl Store {
                 None => s.ids.place(w.sheet, r, c, len, run_owner),
                 Some(f) => s.ids.place_existing(w.sheet, r, c, len, f, run_owner),
             };
-            let first_id = s.ids.run(h).first_id;
-            for i in 0..len {
-                let f: &FormulaFacts = input[by_cell[&(w.sheet, r + i, c)]].1.borrow();
-                if !f.literals.is_empty() {
-                    rows.push((first_id + i, f.literals.len()));
+            if !given {
+                let first_id = s.ids.run(h).first_id;
+                for i in 0..len {
+                    let facts = input[by_cell.index(&input, (w.sheet, r + i, c))].1.borrow();
+                    if !facts.literals.is_empty() {
+                        payload.push((first_id + i, &facts.literals));
+                    }
                 }
             }
         }
+        if given {
+            // The input already pairs each literal row with its final id.
+            // Avoid resolving every coordinate back through the identity tree.
+            payload.extend(input.iter().filter_map(|(_, f)| {
+                let literals = &f.borrow().literals;
+                (!literals.is_empty())
+                    .then(|| (f.given_id().expect("host id"), literals.as_slice()))
+            }));
+            payload.sort_unstable_by_key(|&(id, _)| id);
+        }
+        let rows: Vec<_> = payload
+            .iter()
+            .map(|&(id, values)| (id, values.len()))
+            .collect();
         scratch += segs.capacity() * size_of::<(u32, u32, u32, u32, Option<Vid>)>()
             + placed.capacity() * 4
             + rows.capacity() * size_of::<(Vid, usize)>();
         let plan = s.slots.plan(&[], &rows);
         s.stats.slot_work += plan.work;
         s.slots.try_reserve(&plan).expect("build allocation");
-        let mut payload: Vec<(Vid, &[ValueRef])> = Vec::with_capacity(rows.len());
-        for &(id, _) in &rows {
-            let cell = s.ids.locate(id).expect("placed id");
-            payload.push((id, &input[by_cell[&cell]].1.borrow().literals[..]));
+        if given {
+            s.slots.fill_sorted(&payload);
+        } else {
+            s.slots.apply(&plan, &[], &payload);
         }
-        s.slots.apply(&plan, &[], &payload);
         scratch += payload.capacity() * size_of::<(Vid, &[ValueRef])>()
             + plan.scratch_bytes()
-            + super::super::dir::hash_table_bytes::<(Cell, usize)>(by_cell.capacity());
+            + super::super::dir::hash_table_bytes::<((u16, u32), std::ops::Range<usize>)>(
+                by_cell.0.capacity(),
+            );
         s.init_accounting();
         Ok((s, scratch as u64))
     }
