@@ -928,14 +928,16 @@ fn cyclic_cases_and_blast_radius_typing_and_streamed_rows() {
             "{label}: exact 4-cell fallback"
         );
 
-        // 64-cell cyclic range end-to-end through Engine (4 cyclic cells + 60 "10"s
-        // so the projection is ~1.1 KiB, larger than estimate_bytes - base_bytes).
+        // 64-cell cyclic range end-to-end through Engine (4 cyclic cells + 60
+        // 20-byte tail cells so even the compact flat-arena projection exceeds
+        // `estimate_bytes - base_bytes`).
+        let tail_cell = "10000000000000000000";
         let mut rows: Vec<Vec<LiteralValue>> = seq
             .iter()
             .map(|s| vec![LiteralValue::Text((*s).into())])
             .collect();
         for _ in 5..=64u32 {
-            rows.push(vec![LiteralValue::Text("10".into())]);
+            rows.push(vec![LiteralValue::Text(tail_cell.into())]);
         }
         let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
         let BuildOutcome::Built(base_idx) =
@@ -966,7 +968,7 @@ fn cyclic_cases_and_blast_radius_typing_and_streamed_rows() {
                     .unwrap();
             }
             for r in 5..=64u32 {
-                eng.set_cell_value("S", r, 1, LiteralValue::Text("10".into()))
+                eng.set_cell_value("S", r, 1, LiteralValue::Text(tail_cell.into()))
                     .unwrap();
             }
             // 6 distinct needles so calls 1..=3 stream and calls 4..=6 hit built index

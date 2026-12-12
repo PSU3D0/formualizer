@@ -8,11 +8,11 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::builtins::lookup::lookup_utils::{
-    binary_search_f64_slice, binary_search_text_slice, cmp_f64_lookup, cmp_for_lookup,
+    binary_search_f64_slice, binary_search_text_arena, cmp_f64_lookup, cmp_for_lookup,
     fold_text_boxed, value_to_f64_lenient,
 };
 use crate::engine::{DateSystem, range_view::RangeView};
-use crate::text_collation::{KeyScratch, TextSortKey, write_sort_key};
+use crate::text_collation::{KeyScratch, write_sort_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct LookupIndexKey {
@@ -432,27 +432,26 @@ impl BudgetReservation {
         true
     }
 
-    /// Ensure at least `need` bytes are available in `local_pool`, drawing from
-    /// the shared budget in chunks of [`PROJECTION_RESERVE_CHUNK`] with an
-    /// exact-need retry when a full chunk is refused.
-    fn consume_from_chunk(&mut self, local_pool: &mut usize, need: usize) -> bool {
-        if need > *local_pool {
-            let deficit = need - *local_pool;
-            let chunk = deficit.max(PROJECTION_RESERVE_CHUNK);
-            if self.try_reserve(chunk) {
-                *local_pool = local_pool
-                    .checked_add(chunk)
-                    .expect("BudgetReservation local pool overflow");
-            } else if chunk > deficit && self.try_reserve(deficit) {
-                *local_pool = local_pool
-                    .checked_add(deficit)
-                    .expect("BudgetReservation local pool overflow");
-            } else {
-                return false;
+    /// Reserve a capacity increase for the growing arena: try `preferred_delta`
+    /// (the geometric growth target) first, then halve down to `exact_delta`
+    /// when the shared budget cannot grant the larger growth.
+    fn try_reserve_capacity_growth(
+        &mut self,
+        preferred_delta: usize,
+        exact_delta: usize,
+    ) -> Option<usize> {
+        debug_assert!(preferred_delta >= exact_delta);
+        if self.try_reserve(preferred_delta) {
+            return Some(preferred_delta);
+        }
+        let mut delta = preferred_delta;
+        while delta > exact_delta {
+            delta = (delta / 2).max(exact_delta);
+            if self.try_reserve(delta) {
+                return Some(delta);
             }
         }
-        *local_pool -= need;
-        true
+        None
     }
 
     /// Release unused reserve and transfer `kept_bytes` into the projection's
@@ -572,9 +571,11 @@ impl ApproxNumericProjection {
 }
 
 /// Cached sortedness verdict and precomputed Excel sort keys for approximate
-/// lookups with text needles.
+/// lookups with text needles, packed into a contiguous byte arena with `u32`
+/// offsets to avoid per-cell heap allocations.
 struct ApproxTextProjection {
-    keys: Box<[TextSortKey]>,
+    arena: Box<[u8]>,
+    offsets: Box<[u32]>,
     /// Original indices into the lookup axis, or `None` when every cell was text (1:1).
     positions: Option<Box<[usize]>>,
     sorted_asc: bool,
@@ -585,14 +586,39 @@ struct ApproxTextProjection {
 
 impl ApproxTextProjection {
     fn build(cell_values: &[LiteralValue], budget: Option<&Arc<CacheBudget>>) -> Option<Self> {
-        Self::build_with_observer(cell_values, budget, |_| true)
+        Self::build_with_observer_and_limit(cell_values, budget, u32::MAX as usize, |_, _, _| true)
     }
 
+    #[cfg(test)]
     fn build_with_observer(
         cell_values: &[LiteralValue],
         budget: Option<&Arc<CacheBudget>>,
         mut on_item: impl FnMut(usize) -> bool,
     ) -> Option<Self> {
+        Self::build_with_observer_and_limit(
+            cell_values,
+            budget,
+            u32::MAX as usize,
+            |built, _, _| on_item(built),
+        )
+    }
+
+    #[cfg(test)]
+    fn build_with_capacity_observer(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        on_step: impl FnMut(usize, usize, usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_with_observer_and_limit(cell_values, budget, u32::MAX as usize, on_step)
+    }
+
+    fn build_with_observer_and_limit(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        max_arena_bytes: usize,
+        mut on_item: impl FnMut(usize, usize, usize) -> bool,
+    ) -> Option<Self> {
+        let max_arena_bytes = max_arena_bytes.min(u32::MAX as usize);
         // Pass 1 (zero allocations): count text cells and whether positions are needed.
         let mut text_count = 0usize;
         for cell in cell_values {
@@ -601,34 +627,55 @@ impl ApproxTextProjection {
             }
         }
         let needs_positions = text_count < cell_values.len() && text_count > 0;
-        let slots_bytes = text_count.checked_mul(std::mem::size_of::<TextSortKey>())?;
+        let offsets_len = if text_count == 0 {
+            0
+        } else {
+            text_count.checked_add(1)?
+        };
+        let offsets_bytes = offsets_len.checked_mul(std::mem::size_of::<u32>())?;
         let positions_bytes = if needs_positions {
             text_count.checked_mul(std::mem::size_of::<usize>())?
         } else {
             0
         };
-        let base_bytes = slots_bytes.checked_add(positions_bytes)?;
+        let base_bytes = offsets_bytes.checked_add(positions_bytes)?;
 
-        // Declared before `keys`, `positions`, and reusable scratch so on refusal,
-        // early return, or unwind those partial buffers drop (freeing heap memory)
-        // before `reservation` releases their bytes back to the shared budget.
+        // Declared before `arena`, `offsets`, `positions`, and reusable scratch so on
+        // refusal, early return, or unwind those partial buffers drop (freeing heap
+        // memory) before `reservation` releases their bytes back to the shared budget.
         let mut reservation = BudgetReservation::new(budget);
         if !reservation.try_reserve(base_bytes) {
             return None;
         }
 
-        let mut keys: Vec<TextSortKey> = Vec::with_capacity(text_count);
+        if text_count == 0 {
+            let bytes = reservation.commit(base_bytes);
+            return Some(Self {
+                arena: Box::new([]),
+                offsets: Box::new([]),
+                positions: None,
+                sorted_asc: true,
+                sorted_desc: true,
+                bytes,
+            });
+        }
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(offsets_len);
+        offsets.push(0);
         let mut positions: Option<Vec<usize>> = if needs_positions {
             Some(Vec::with_capacity(text_count))
         } else {
             None
         };
+        let mut arena: Vec<u8> = Vec::new();
         let mut key_buf: Vec<u8> = Vec::new();
         let mut scratch = KeyScratch::default();
         let mut sorted_asc = true;
         let mut sorted_desc = true;
-        let mut key_bytes = 0usize;
-        let mut local_pool = 0usize;
+        let min_arena_chunk = text_count
+            .saturating_mul(8)
+            .min(PROJECTION_RESERVE_CHUNK)
+            .min(max_arena_bytes);
 
         for (idx, cell) in cell_values.iter().enumerate() {
             let LiteralValue::Text(s) = cell else {
@@ -636,34 +683,74 @@ impl ApproxTextProjection {
             };
             write_sort_key(s, &mut key_buf, &mut scratch);
             let need = key_buf.len();
-            if !reservation.consume_from_chunk(&mut local_pool, need) {
+            let next_end = arena.len().checked_add(need)?;
+            if next_end > max_arena_bytes {
                 return None;
             }
-            let curr_key = TextSortKey::from_bytes(&key_buf);
-            key_bytes = key_bytes.checked_add(need)?;
+            let next_end_u32 = u32::try_from(next_end).ok()?;
 
-            if let Some(prev_key) = keys.last() {
-                match prev_key.as_bytes().cmp(curr_key.as_bytes()) {
+            // Reserve against the budget by capacity before growing the arena so
+            // live arena capacity never exceeds the budget reservation.
+            let old_cap = arena.capacity();
+            if next_end > old_cap {
+                let exact_delta = next_end - old_cap;
+                let geo_cap = old_cap
+                    .saturating_mul(2)
+                    .max(next_end)
+                    .max(min_arena_chunk)
+                    .min(max_arena_bytes);
+                let geo_delta = geo_cap - old_cap;
+                let reserved_delta =
+                    reservation.try_reserve_capacity_growth(geo_delta, exact_delta)?;
+                let target_cap = old_cap.checked_add(reserved_delta)?;
+                arena.reserve_exact(target_cap - arena.len());
+                let actual_cap = arena.capacity();
+                if actual_cap > target_cap && !reservation.try_reserve(actual_cap - target_cap) {
+                    return None;
+                }
+            }
+
+            if offsets.len() >= 2 {
+                let prev_start = offsets[offsets.len() - 2] as usize;
+                let prev_end = offsets[offsets.len() - 1] as usize;
+                match arena[prev_start..prev_end].cmp(&key_buf) {
                     std::cmp::Ordering::Greater => sorted_asc = false,
                     std::cmp::Ordering::Less => sorted_desc = false,
                     std::cmp::Ordering::Equal => {}
                 }
             }
+            arena.extend_from_slice(&key_buf);
+            offsets.push(next_end_u32);
             if let Some(pos) = positions.as_mut() {
                 pos.push(idx);
             }
-            keys.push(curr_key);
-            if !on_item(keys.len()) {
+            let live_cap_bytes = offsets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>())
+                .saturating_add(positions.as_ref().map_or(0, |p| {
+                    p.capacity().saturating_mul(std::mem::size_of::<usize>())
+                }))
+                .saturating_add(arena.capacity());
+            debug_assert!(
+                live_cap_bytes <= reservation.reserved,
+                "projection live capacity ({live_cap_bytes}) exceeded reserved bytes ({})",
+                reservation.reserved
+            );
+            if !on_item(offsets.len() - 1, live_cap_bytes, reservation.reserved) {
                 return None;
             }
         }
 
-        let kept_bytes = base_bytes.checked_add(key_bytes)?;
-        let keys = keys.into_boxed_slice();
+        let kept_bytes = base_bytes.checked_add(arena.len())?;
+        // Shrink the arena to its exact length before releasing unused capacity
+        // back to the shared budget, so freed bytes are never handed out early.
+        let arena = arena.into_boxed_slice();
+        let offsets = offsets.into_boxed_slice();
         let positions = positions.map(Vec::into_boxed_slice);
         let bytes = reservation.commit(kept_bytes);
         Some(Self {
-            keys,
+            arena,
+            offsets,
             positions,
             sorted_asc,
             sorted_desc,
@@ -690,7 +777,7 @@ impl ApproxTextProjection {
             return None;
         }
         crate::text_collation::with_sort_key(needle_str, |needle_key| {
-            binary_search_text_slice(&self.keys, needle_key, mode)
+            binary_search_text_arena(&self.arena, &self.offsets, needle_key, mode)
                 .map(|i| self.original_position(i))
         })
     }
@@ -2642,6 +2729,177 @@ mod tests {
                 used.allocs, 0,
                 "{label}: warm projection search should not allocate for short needle"
             );
+        }
+    }
+
+    #[test]
+    fn arena_offset_overflow_is_refused_and_releases_budget() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let rows: Vec<LiteralValue> = (0..32)
+            .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+            .collect();
+        let budget = Arc::new(CacheBudget::new(1024 * 1024));
+        // Limit smaller than total arena bytes (32 * 19 = 608) simulates u32 offset overflow.
+        let (proj, used) = measure(None, || {
+            ApproxTextProjection::build_with_observer_and_limit(
+                &rows,
+                Some(&budget),
+                256,
+                |_, _, _| true,
+            )
+        });
+        assert!(proj.is_none());
+        assert_eq!(budget.load(), 0, "budget must return to 0 on overflow");
+        assert_eq!(used.net, 0, "no heap bytes may be leaked on overflow");
+    }
+
+    #[test]
+    fn flat_key_arena_avoids_per_cell_allocations() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let rows: Vec<LiteralValue> = (0..4096)
+            .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+            .collect();
+        let (proj, used) = measure(None, || ApproxTextProjection::build(&rows, None).unwrap());
+        assert_eq!(proj.search("AB-0002048", 1), Some(2048));
+        // Flat arena + offsets grows logarithmically instead of 1 Box per cell.
+        assert!(
+            used.allocs < 40,
+            "expected flat arena to avoid per-cell allocations, got {} allocs for 4096 rows",
+            used.allocs
+        );
+        // Kept bytes for AB-0000001 (19 B key + 4 B u32 offset = 23 B/cell) stay
+        // below Box<str> (16 B fat ptr + 10 B text = 26 B/cell).
+        assert_eq!(proj.bytes, 4096 * 19 + 4097 * 4);
+    }
+
+    #[test]
+    fn arena_build_live_capacity_never_exceeds_reserved_or_budget() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        // Skewed two-cell fixtures that previously triggered 2x geometric arena
+        // doubling (60,012 B against a 30,112 B budget; 140,012 B against 70,112 B).
+        let skewed_30k = vec![
+            LiteralValue::Text("a".repeat(30_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        let skewed_70k = vec![
+            LiteralValue::Text("a".repeat(70_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        // Dense and sparse multi-cell fixtures with short (100 B) keys so the
+        // single unreserved key_buf scratch is tiny and counting-allocator peak
+        // directly proves arena capacity never doubled past the tight budget.
+        let pad = "x".repeat(92);
+        let dense_1k: Vec<LiteralValue> = (0..1_000)
+            .map(|i| LiteralValue::Text(format!("k{i:06}_{pad}")))
+            .collect();
+        let mut sparse_1k = Vec::with_capacity(2_000);
+        for (i, cell) in dense_1k.iter().enumerate() {
+            sparse_1k.push(cell.clone());
+            sparse_1k.push(if i % 2 == 0 {
+                LiteralValue::Empty
+            } else {
+                LiteralValue::Number(i as f64)
+            });
+        }
+
+        for (label, cells, max_key_scratch) in [
+            ("skewed_30k", &skewed_30k, 30_000usize),
+            ("skewed_70k", &skewed_70k, 70_000usize),
+            ("dense_1k", &dense_1k, 256usize),
+            ("sparse_1k", &sparse_1k, 256usize),
+        ] {
+            let exact_bytes = ApproxTextProjection::build(cells, None)
+                .expect("unbudgeted build succeeds")
+                .bytes;
+
+            // Exact-fit, tight (+1 KiB), and loose (4x) budgets all admit,
+            // keep live capacity <= reserved <= max_bytes on every step, and
+            // shrink + refund unused capacity back to exact_bytes on commit.
+            for (mode, cap) in [
+                ("exact", exact_bytes),
+                ("tight", exact_bytes + 1024),
+                ("loose", exact_bytes * 4),
+            ] {
+                let budget = Arc::new(CacheBudget::new(cap));
+                let mut peak_live_cap = 0usize;
+                let (proj, used) = measure(None, || {
+                    ApproxTextProjection::build_with_capacity_observer(
+                        cells,
+                        Some(&budget),
+                        |_built, live_cap, reserved| {
+                            assert!(
+                                live_cap <= reserved,
+                                "{label}/{mode}: live capacity {live_cap} exceeded reserved {reserved}"
+                            );
+                            assert!(
+                                reserved <= cap,
+                                "{label}/{mode}: reserved {reserved} exceeded budget {cap}"
+                            );
+                            assert!(
+                                budget.load() <= cap,
+                                "{label}/{mode}: budget load {} exceeded cap {cap}",
+                                budget.load()
+                            );
+                            peak_live_cap = peak_live_cap.max(live_cap);
+                            true
+                        },
+                    )
+                });
+                let proj = proj.unwrap_or_else(|| panic!("{label}/{mode} should fit in {cap}"));
+                assert_eq!(proj.bytes, exact_bytes, "{label}/{mode}: retained bytes");
+                assert_eq!(
+                    budget.load(),
+                    exact_bytes,
+                    "{label}/{mode}: unused capacity must be refunded after into_boxed_slice"
+                );
+                assert_eq!(used.net, exact_bytes as i64, "{label}/{mode}: net bytes");
+                assert!(
+                    peak_live_cap <= cap,
+                    "{label}/{mode}: peak live capacity {peak_live_cap} exceeded budget {cap}"
+                );
+                if mode == "exact" {
+                    assert_eq!(
+                        peak_live_cap, exact_bytes,
+                        "{label}/exact: peak live capacity must match exact budget"
+                    );
+                    // `alloc::Probe::realloc` counts the old and new arena
+                    // buffers simultaneously during copy-on-realloc, so peak
+                    // is bounded by `exact_bytes + exact_arena + max_key_scratch`
+                    // (while 2x geometric doubling on skewed_30k/70k would
+                    // reach `exact_bytes + 2 * first_key + max_key_scratch`).
+                    let exact_arena = proj.arena.len();
+                    assert!(
+                        used.peak <= (exact_bytes + exact_arena + max_key_scratch) as i64 + 256,
+                        "{label}/exact: allocator peak {} exceeded exact budget {exact_bytes} + realloc arena {exact_arena} + scratch {max_key_scratch}",
+                        used.peak
+                    );
+                }
+                drop(proj);
+            }
+
+            // One byte short of exact fit must refuse without exceeding budget
+            // at any point during the build and leave zero budget/heap leak.
+            let short_cap = exact_bytes - 1;
+            let short_budget = Arc::new(CacheBudget::new(short_cap));
+            let (proj, used) = measure(None, || {
+                ApproxTextProjection::build_with_capacity_observer(
+                    cells,
+                    Some(&short_budget),
+                    |_built, live_cap, reserved| {
+                        assert!(
+                            live_cap <= reserved && reserved <= short_cap,
+                            "{label}/short: live={live_cap} reserved={reserved} cap={short_cap}"
+                        );
+                        true
+                    },
+                )
+            });
+            assert!(proj.is_none(), "{label}/short must refuse at exact - 1");
+            assert_eq!(short_budget.load(), 0, "{label}/short must release budget");
+            assert_eq!(used.net, 0, "{label}/short must free all partial buffers");
         }
     }
 }

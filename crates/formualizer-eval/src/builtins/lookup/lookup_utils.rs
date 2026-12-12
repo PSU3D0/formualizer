@@ -211,22 +211,30 @@ pub(crate) fn binary_search_f64_slice(values: &[f64], needle: f64, mode: i32) ->
     }
 }
 
-/// Binary search over a sorted slice of Excel text sort keys for approximate lookups.
+/// Binary search over a flat key arena (`arena` + `offsets`) of sorted Excel
+/// text sort keys for approximate lookups.
 #[inline]
-pub(crate) fn binary_search_text_slice(
-    keys: &[crate::text_collation::TextSortKey],
+pub(crate) fn binary_search_text_arena(
+    arena: &[u8],
+    offsets: &[u32],
     needle_key: &[u8],
     mode: i32,
 ) -> Option<usize> {
-    if keys.is_empty() {
+    let len = offsets.len().saturating_sub(1);
+    if len == 0 {
         return None;
     }
+    let key_at = |i: usize| -> &[u8] {
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        &arena[start..end]
+    };
     if mode == 1 {
         let mut lo = 0usize;
-        let mut hi = keys.len();
+        let mut hi = len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if keys[mid].as_bytes() > needle_key {
+            if key_at(mid) > needle_key {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -235,16 +243,16 @@ pub(crate) fn binary_search_text_slice(
         if lo == 0 { None } else { Some(lo - 1) }
     } else if mode == -1 {
         let mut lo = 0usize;
-        let mut hi = keys.len();
+        let mut hi = len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if keys[mid].as_bytes() > needle_key {
+            if key_at(mid) > needle_key {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < keys.len() && keys[lo].as_bytes() == needle_key {
+        if lo < len && key_at(lo) == needle_key {
             Some(lo)
         } else if lo > 0 {
             Some(lo - 1)
