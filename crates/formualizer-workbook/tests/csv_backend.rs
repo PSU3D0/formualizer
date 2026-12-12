@@ -260,3 +260,29 @@ fn csv_array_export_policy_blank_exports_empty_field() {
         "unexpected csv output: {out:?}"
     );
 }
+
+#[test]
+fn csv_reads_sheets_and_ranges_in_coordinate_order() {
+    let mut adapter = CsvAdapter::open_bytes(b"1,,x\n,TRUE,\n3,4,5\n".to_vec()).unwrap();
+    let sheet = adapter.read_sheet("Sheet1").unwrap();
+    let int = LiteralValue::Int;
+    let expected = [
+        ((1, 1), int(1)),
+        ((1, 3), LiteralValue::Text("x".into())),
+        ((2, 2), LiteralValue::Boolean(true)),
+        ((3, 1), int(3)),
+        ((3, 2), int(4)),
+        ((3, 3), int(5)),
+    ];
+    assert!(sheet_value_map(&sheet).into_iter().eq(expected.clone()));
+
+    let range = adapter.read_range("Sheet1", (2, 2), (3, 3)).unwrap();
+    assert!(
+        range
+            .into_iter()
+            .map(|(coord, cell)| (coord, cell.value.unwrap()))
+            .eq(expected
+                .into_iter()
+                .filter(|((row, col), _)| *row >= 2 && *col >= 2))
+    );
+}
