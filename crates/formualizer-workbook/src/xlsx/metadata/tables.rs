@@ -226,7 +226,7 @@ pub(in crate::xlsx) fn parse(
                     return Err(unsupported("duplicate table metadata", part));
                 }
                 if xml::path_is(path, xml::MAIN, &["table", "autoFilter"]) {
-                    let r = sheet::SourceRect::parse(node.required("ref")?)?;
+                    let r = sheet::SourceRect::parse_autofilter(node.required("ref")?)?;
                     filter_ref = Some(r);
                 }
                 if path.len() == 4

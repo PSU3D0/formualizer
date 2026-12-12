@@ -331,7 +331,7 @@ fn scan_inner(
                         return Err(unsupported("duplicate worksheet autoFilter", "worksheet"));
                     }
                     filter_seen = true;
-                    filter_ref = Some(SourceRect::parse(node.required("ref")?)?);
+                    filter_ref = Some(SourceRect::parse_autofilter(node.required("ref")?)?);
                 }
                 if path.len() == 4
                     && path[1].ns == xml::MAIN

@@ -1,6 +1,6 @@
 //! Retained formula marks, scalar cache proofs and optional source geometry.
 //! All spans identify immutable authoritative bytes; evaluation text is separate.
-use super::{IoError, rect};
+use super::{IoError, rect, rect_autofilter};
 use std::borrow::Cow;
 use std::ops::{Deref, Range};
 
@@ -34,6 +34,17 @@ impl SourceRect {
     /// Parse an in-grid, non-reversed, relative A1 cell or range reference.
     pub fn parse(value: &str) -> Result<Self, IoError> {
         let (first_row, first_col, last_row, last_col) = rect(value)?;
+        Ok(Self {
+            first_row,
+            first_col,
+            last_row,
+            last_col,
+        })
+    }
+    /// Parse an in-grid, non-reversed A1 cell or range reference for strict
+    /// AutoFilter metadata, admitting valid absolute and mixed `$` markers.
+    pub fn parse_autofilter(value: &str) -> Result<Self, IoError> {
+        let (first_row, first_col, last_row, last_col) = rect_autofilter(value)?;
         Ok(Self {
             first_row,
             first_col,

@@ -58,13 +58,13 @@ fn scalar_cache_readable(kind: Option<&str>, value: Option<CacheText<'_>>, bytes
 /// `[A-Z]{1,3}[1-9][0-9]{0,6}` within the grid, which
 /// `parse_a1_1based` reads as the same relative row and column.
 pub(in crate::xlsx) use crate::xlsx::xml::plain_coord;
-fn coord(value: &str) -> Result<(u32, u32), IoError> {
+fn coord_with(value: &str, allow_abs: bool) -> Result<(u32, u32), IoError> {
     if let Some(coord) = plain_coord(value) {
         return Ok(coord);
     }
     let (r, c, ra, ca) =
         parse_a1_1based(value).map_err(|_| unsupported("invalid A1 coordinate", "worksheet"))?;
-    if ra || ca || r == 0 || r > 1_048_576 || c == 0 || c > 16_384 {
+    if (!allow_abs && (ra || ca)) || r == 0 || r > 1_048_576 || c == 0 || c > 16_384 {
         return Err(unsupported(
             "out-of-grid or absolute cell coordinate",
             "worksheet",
@@ -72,14 +72,23 @@ fn coord(value: &str) -> Result<(u32, u32), IoError> {
     }
     Ok((r, c))
 }
-fn rect(value: &str) -> Result<(u32, u32, u32, u32), IoError> {
+fn coord(value: &str) -> Result<(u32, u32), IoError> {
+    coord_with(value, false)
+}
+fn rect_with(value: &str, allow_abs: bool) -> Result<(u32, u32, u32, u32), IoError> {
     let (a, b) = value.split_once(':').unwrap_or((value, value));
-    let (r1, c1) = coord(a)?;
-    let (r2, c2) = coord(b)?;
+    let (r1, c1) = coord_with(a, allow_abs)?;
+    let (r2, c2) = coord_with(b, allow_abs)?;
     if r1 > r2 || c1 > c2 {
         return Err(unsupported("reversed shared formula range", "worksheet"));
     }
     Ok((r1, c1, r2, c2))
+}
+fn rect(value: &str) -> Result<(u32, u32, u32, u32), IoError> {
+    rect_with(value, false)
+}
+fn rect_autofilter(value: &str) -> Result<(u32, u32, u32, u32), IoError> {
+    rect_with(value, true)
 }
 fn integer(value: &str) -> Result<u32, IoError> {
     value
@@ -534,6 +543,95 @@ mod coord_tests {
                     "{input}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn autofilter_rect_admits_absolute_and_mixed_only_within_existing_rules() {
+        use super::SourceRect;
+        let expected_a1_k13 = SourceRect {
+            first_row: 1,
+            first_col: 1,
+            last_row: 13,
+            last_col: 11,
+        };
+        for valid in [
+            "A1:K13",
+            "$A$1:$K$13",
+            "$A1:K$13",
+            "A$1:$K13",
+            "$A$1:K13",
+            "A1:$K$13",
+        ] {
+            assert_eq!(
+                SourceRect::parse_autofilter(valid).unwrap(),
+                expected_a1_k13,
+                "{valid}"
+            );
+        }
+        let expected_a1 = SourceRect {
+            first_row: 1,
+            first_col: 1,
+            last_row: 1,
+            last_col: 1,
+        };
+        for valid in ["A1", "$A$1", "$A1", "A$1"] {
+            assert_eq!(
+                SourceRect::parse_autofilter(valid).unwrap(),
+                expected_a1,
+                "{valid}"
+            );
+        }
+        assert_eq!(
+            SourceRect::parse_autofilter("$A$1:$XFD$1048576").unwrap(),
+            SourceRect {
+                first_row: 1,
+                first_col: 1,
+                last_row: 1_048_576,
+                last_col: 16_384,
+            }
+        );
+
+        // Strict relative `SourceRect::parse` stays unchanged.
+        for abs in ["$A$1:$K$13", "$A1:K$13", "A$1:$K13", "$A$1", "$A1", "A$1"] {
+            assert!(SourceRect::parse(abs).is_err(), "{abs}");
+        }
+
+        // Malformed dollar signs, out-of-grid bounds, invalid or reversed endpoints stay rejected.
+        for invalid in [
+            "",
+            "$",
+            "$$A$1:$K$13",
+            "$A$$1:$K$13",
+            "$A$1$:$K$13",
+            "A1$:$K$13",
+            "$A1$",
+            "$A$1:$$K$13",
+            "$A$1:$K$$13",
+            "$A$1:$K$13$",
+            "$A$",
+            "A$",
+            "$1",
+            "A$B1:$K$13",
+            "$A:$K",
+            "$1:$13",
+            ":$K$13",
+            "$A$1:",
+            "$A$1:$B$2:$C$3",
+            "Sheet1!$A$1:$K$13",
+            " $A$1:$K$13",
+            "$A$1:$K$13 ",
+            "$A$0:$K$13",
+            "$A$1:$K$1048577",
+            "$A$1:$XFE$13",
+            "$XFE$1",
+            "$A$1048577",
+            "$K$13:$A$1",
+            "$B$1:$A$5",
+            "$A$5:$B$1",
+            "A$5:$B1",
+        ] {
+            assert!(SourceRect::parse_autofilter(invalid).is_err(), "{invalid}");
         }
     }
 }

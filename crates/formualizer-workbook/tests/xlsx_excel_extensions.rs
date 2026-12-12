@@ -313,3 +313,145 @@ fn other_table_extension_attributes_are_refused() {
         );
     }
 }
+
+#[test]
+fn autofilter_absolute_and_mixed_refs_are_admitted_and_preserved() {
+    let expected = vec![20.0, 40.0, 60.0, 80.0, 100.0, 300.0, 2.0, 10.0];
+    for reference in [
+        "$A$1:$K$13",
+        "$A1:K$13",
+        "A$1:$K13",
+        "$A$1:K13",
+        "A1:$K$13",
+        "$A$1",
+        "$A1",
+        "A$1",
+        "$A$1:$XFD$1048576",
+    ] {
+        let tag = format!("<autoFilter ref=\"{reference}\"/>");
+        let input = edit(
+            CONTROLS_PLAIN,
+            SHEET,
+            "</worksheet>",
+            &format!("{tag}</worksheet>"),
+        );
+        let out = recalc(&input);
+        assert_eq!(control_values(&out), expected, "{reference}");
+        untouched_except_sheet(&input, &out);
+        assert!(
+            text(&out, SHEET).contains(&tag),
+            "{reference}: AutoFilter metadata was not preserved"
+        );
+    }
+
+    for reference in ["$A$1:$B$4", "$A1:B$4", "A$1:$B4", "$A$1:B4", "A1:$B$4"] {
+        let tag = format!("<autoFilter ref=\"{reference}\"");
+        let input = edit(TABLES, TABLE, "<autoFilter ref=\"A1:B4\"", &tag);
+        let out = recalc(&input);
+        assert_eq!(number(&out, "Sales", (0, 3)), 9.0, "{reference}");
+        assert_eq!(number(&out, "Sales", (1, 3)), 24.5, "{reference}");
+        assert_eq!(members(&out)[TABLE], members(&input)[TABLE], "{reference}");
+        untouched_except_sheet(&input, &out);
+    }
+}
+
+#[test]
+fn autofilter_rejects_malformed_bounds_and_reversed_refs_while_other_strict_contexts_stay_relative()
+{
+    for bad in [
+        "",
+        "$$A$1:$K$13",
+        "$A$$1:$K$13",
+        "$A$1$:$K$13",
+        "A1$:$K$13",
+        "$A1$",
+        "$A$1:$$K$13",
+        "$A$1:$K$$13",
+        "$A$1:$K$13$",
+        "$A$",
+        "A$",
+        "$1",
+        "A$B1:$K$13",
+        "$A:$K",
+        "$1:$13",
+        ":$K$13",
+        "$A$1:",
+        "$A$1:$B$2:$C$3",
+        "Sheet1!$A$1:$K$13",
+        " $A$1:$K$13",
+        "$A$1:$K$13 ",
+        "$A$0:$K$13",
+        "$A$1:$K$1048577",
+        "$A$1:$XFE$13",
+        "$XFE$1",
+        "$A$1048577",
+        "$K$13:$A$1",
+        "$B$1:$A$5",
+        "$A$5:$B$1",
+        "A$5:$B1",
+    ] {
+        let ws_input = edit(
+            CONTROLS_PLAIN,
+            SHEET,
+            "</worksheet>",
+            &format!("<autoFilter ref=\"{bad}\"/></worksheet>"),
+        );
+        let _ = refusal(&ws_input);
+
+        let tbl_input = edit(
+            TABLES,
+            TABLE,
+            "<autoFilter ref=\"A1:B4\"",
+            &format!("<autoFilter ref=\"{bad}\""),
+        );
+        let _ = refusal(&tbl_input);
+    }
+
+    // Other strict contexts must continue refusing absolute/mixed A1 references.
+    for (old, new) in [
+        ("<c r=\"A1\"", "<c r=\"$A$1\""),
+        ("<c r=\"A1\"", "<c r=\"$A1\""),
+        ("<c r=\"A1\"", "<c r=\"A$1\""),
+        (
+            "</worksheet>",
+            "<mergeCells count=\"1\"><mergeCell ref=\"$A$1:$B$2\"/></mergeCells></worksheet>",
+        ),
+        ("<f>A1*2</f>", "<f t=\"array\" ref=\"$B$1:$B$1\">A1*2</f>"),
+        (
+            "<f>A1*2</f>",
+            "<f t=\"shared\" si=\"0\" ref=\"$B$1:$B$1\">A1*2</f>",
+        ),
+    ] {
+        let input = edit(CONTROLS_PLAIN, SHEET, old, new);
+        let err = refusal(&input);
+        assert!(
+            err.contains("absolute") || err.contains("invalid A1"),
+            "{new}: {err}"
+        );
+    }
+
+    // Worksheet dimension and table ref remain strictly relative.
+    let dim_sheet = edit(
+        CONTROLS_PLAIN,
+        SHEET,
+        "<dimension ref=\"A1:D5\" />",
+        "<dimension ref=\"$A$1:$D$5\" />",
+    );
+    let err = refusal(&dim_sheet);
+    assert!(
+        err.contains("absolute") || err.contains("invalid A1"),
+        "dimension: {err}"
+    );
+
+    let abs_table = edit(
+        TABLES,
+        TABLE,
+        "ref=\"A1:B4\" totalsRowShown=\"0\"",
+        "ref=\"$A$1:$B$4\" totalsRowShown=\"0\"",
+    );
+    let err = refusal(&abs_table);
+    assert!(
+        err.contains("absolute") || err.contains("invalid A1"),
+        "table ref: {err}"
+    );
+}

@@ -714,6 +714,39 @@ fn active_table_filter_reducers_refuse_without_stored_hidden_rows() {
 }
 
 #[test]
+fn table_autofilter_absolute_and_mixed_refs_enforce_visibility_and_bounds() {
+    for reference in ["$A$1:$B$3", "$A1:B$3", "A$1:$B3"] {
+        let filter = format!(
+            "<autoFilter ref=\"{reference}\"><filterColumn colId=\"0\"><filters><filter val=\"2\"/></filters></filterColumn></autoFilter><tableColumns"
+        );
+        let p = edit(
+            two_column_fixture("SUBTOTAL(109,Table1[Qty])", 1, "D", false),
+            "xl/tables/table1.xml",
+            "<tableColumns",
+            &filter,
+        );
+        let e = recalculate_xlsx_bytes(&pack(&p), Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("hidden") || e.contains("filter"),
+            "{reference}: {e}"
+        );
+    }
+    // Active table autoFilter with absolute ref outside table bounds is still refused.
+    let outside = edit(
+        two_column_fixture("SUM(Table1[Qty])", 1, "D", false),
+        "xl/tables/table1.xml",
+        "<tableColumns",
+        "<autoFilter ref=\"$A$1:$C$3\"><filterColumn colId=\"0\"><filters><filter val=\"2\"/></filters></filterColumn></autoFilter><tableColumns",
+    );
+    let e = recalculate_xlsx_bytes(&pack(&outside), Default::default())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("outside table bounds"), "{e}");
+}
+
+#[test]
 fn empty_data_body_and_zero_header_count_are_admitted() {
     let p = edit(
         fixture("SUM(A2:A3)"),
