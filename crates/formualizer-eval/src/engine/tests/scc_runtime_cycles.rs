@@ -1140,3 +1140,254 @@ fn evaluate_all_logged_handles_runtime_cycles_directly() {
     assert!(is_circ(&engine, "Sheet1", 2, 2));
     assert_eq!(res.cycle_errors, 1);
 }
+
+/* ──────────────── 1×1 array results inside an SCC are scalars ──────────── */
+
+fn define_single_cell_flag(engine: &mut Engine<TestWorkbook>, sheet: &str) {
+    let sheet_id = engine.sheet_id(sheet).unwrap();
+    let cell = CellRef::new(sheet_id, Coord::from_excel(1, 1, true, true));
+    engine
+        .define_name(
+            "Flag",
+            NamedDefinition::Range(RangeRef::new(cell, cell)),
+            NameScope::Workbook,
+        )
+        .unwrap();
+}
+
+#[test]
+fn single_cell_name_condition_in_phantom_scc_is_scalar() {
+    let mut engine = runtime_engine();
+    engine.add_sheet("S").unwrap();
+    set_value(&mut engine, "S", 1, 1, LiteralValue::Boolean(false));
+    define_single_cell_flag(&mut engine, "S");
+    set_formula(&mut engine, "S", 2, 1, "=IF(TRUE,5,B2)");
+    set_formula(&mut engine, "S", 2, 2, "=IF(Flag,1,365)+A2*0");
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "S", 2, 2), 365.0);
+    assert_eq!(num(&engine, "S", 2, 1), 5.0);
+    assert_eq!(res.cycle_errors, 0);
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.phantom_sccs, 1);
+    assert_eq!(t.circ_cells_stamped, 0);
+
+    // Warm recalcs after editing the name's cell.
+    set_value(&mut engine, "S", 1, 1, LiteralValue::Boolean(true));
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "S", 2, 2), 1.0);
+    set_value(&mut engine, "S", 1, 1, LiteralValue::Boolean(false));
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "S", 2, 2), 365.0);
+    assert_eq!(engine.last_cycle_telemetry().circ_cells_stamped, 0);
+}
+
+/// Test-only function returning its argument wrapped in a 1×1 array, so the
+/// SCC path sees a genuine `LiteralValue::Array` with a single cell.
+#[derive(Debug)]
+struct OneByOne;
+
+impl crate::function::Function for OneByOne {
+    fn name(&self) -> &'static str {
+        "ONEBYONE"
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+        _ctx: &dyn crate::traits::FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
+        let value = match args.first() {
+            Some(arg) => arg.value()?.into_literal(),
+            None => LiteralValue::Empty,
+        };
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(vec![
+            vec![value],
+        ])))
+    }
+}
+
+fn one_by_one_engine() -> Engine<TestWorkbook> {
+    Engine::new(
+        TestWorkbook::new().with_function(Arc::new(OneByOne)),
+        runtime_cfg(),
+    )
+}
+
+#[test]
+fn single_cell_array_result_in_phantom_scc_unwraps_to_scalar() {
+    let mut engine = one_by_one_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,5,B1)");
+    set_formula(&mut engine, "Sheet1", 1, 2, "=ONEBYONE(7+A1*0)");
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 7.0);
+    assert_eq!(res.cycle_errors, 0);
+    assert_eq!(engine.last_cycle_telemetry().phantom_sccs, 1);
+    assert_eq!(engine.last_cycle_telemetry().circ_cells_stamped, 0);
+
+    // Warm recalc keeps the scalar.
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,6,B1)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 7.0);
+    assert_eq!(engine.last_cycle_telemetry().circ_cells_stamped, 0);
+}
+
+#[test]
+fn existing_single_cell_array_anchor_joining_scc_is_evaluated() {
+    let mut engine = one_by_one_engine();
+    // Prime outside any cycle: B1 becomes a 1×1 array anchor.
+    set_value(&mut engine, "Sheet1", 1, 3, LiteralValue::Number(4.0));
+    set_formula(&mut engine, "Sheet1", 1, 2, "=ONEBYONE(C1)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 4.0);
+    let b1 = engine
+        .graph
+        .get_vertex_id_for_address(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+        .unwrap();
+    assert_eq!(
+        engine
+            .graph
+            .spill_cells_for_anchor(b1)
+            .map(<[CellRef]>::len),
+        Some(1),
+        "precondition: B1 is a single-cell array anchor"
+    );
+
+    // Guarded phantom SCC {B1, C1}: the 1-cell anchor must not be pre-stamped.
+    set_formula(&mut engine, "Sheet1", 1, 3, "=IF(TRUE,9,B1)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 9.0);
+    assert_eq!(num(&engine, "Sheet1", 1, 3), 9.0);
+    assert_eq!(engine.last_cycle_telemetry().circ_cells_stamped, 0);
+
+    // Warm recalc.
+    set_formula(&mut engine, "Sheet1", 1, 3, "=IF(TRUE,11,B1)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 11.0);
+    assert_eq!(engine.last_cycle_telemetry().circ_cells_stamped, 0);
+}
+
+#[test]
+fn multi_cell_array_result_in_phantom_scc_is_still_circ() {
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,5,B1)");
+    set_formula(&mut engine, "Sheet1", 1, 2, "=SEQUENCE(2)+A1*0");
+    engine.evaluate_all().unwrap();
+    assert!(is_circ(&engine, "Sheet1", 1, 2));
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 5.0);
+}
+
+#[test]
+fn if_with_single_cell_range_condition_is_scalar() {
+    let mut engine = runtime_engine();
+    set_value(&mut engine, "Sheet1", 1, 3, LiteralValue::Boolean(false));
+    set_formula(&mut engine, "Sheet1", 1, 2, "=IF(C1:C1,1,365)");
+    set_formula(&mut engine, "Sheet1", 2, 2, "=IF(C1:C2,1,365)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 365.0);
+    let b1 = engine
+        .graph
+        .get_vertex_id_for_address(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+        .unwrap();
+    assert!(
+        !engine.graph.is_spill_anchor(b1),
+        "a single-cell condition must not produce an array result"
+    );
+    // A multi-cell condition still selects elementwise and spills.
+    assert_eq!(num(&engine, "Sheet1", 2, 2), 365.0);
+    assert_eq!(num(&engine, "Sheet1", 3, 2), 365.0);
+}
+
+#[test]
+fn single_cell_array_in_scc_preserves_spill_identity_cold_warm_and_clears_on_scalar() {
+    // Cold: B1 is in a phantom SCC from the start and produces a 1×1 array.
+    let mut cold = one_by_one_engine();
+    set_value(&mut cold, "Sheet1", 1, 4, LiteralValue::Boolean(true)); // D1 = array mode
+    set_formula(&mut cold, "Sheet1", 1, 1, "=IF(TRUE,5,B1)");
+    set_formula(
+        &mut cold,
+        "Sheet1",
+        1,
+        2,
+        "=IF(D1,ONEBYONE(42+A1*0),7+A1*0)",
+    );
+    set_formula(&mut cold, "Sheet1", 1, 3, "=SUM(B1#)");
+    cold.evaluate_all().unwrap();
+    assert_eq!(num(&cold, "Sheet1", 1, 2), 42.0);
+    assert_eq!(num(&cold, "Sheet1", 1, 3), 42.0);
+
+    // Warm: B1 first evaluates outside any cycle, then joins the identical phantom SCC.
+    let mut warm = one_by_one_engine();
+    set_value(&mut warm, "Sheet1", 1, 4, LiteralValue::Boolean(true));
+    set_value(&mut warm, "Sheet1", 1, 1, LiteralValue::Number(5.0));
+    set_formula(
+        &mut warm,
+        "Sheet1",
+        1,
+        2,
+        "=IF(D1,ONEBYONE(42+A1*0),7+A1*0)",
+    );
+    set_formula(&mut warm, "Sheet1", 1, 3, "=SUM(B1#)");
+    warm.evaluate_all().unwrap();
+    assert_eq!(num(&warm, "Sheet1", 1, 3), 42.0);
+
+    set_formula(&mut warm, "Sheet1", 1, 1, "=IF(TRUE,5,B1)");
+    warm.evaluate_all().unwrap();
+    assert_eq!(num(&warm, "Sheet1", 1, 2), 42.0);
+    assert_eq!(num(&warm, "Sheet1", 1, 3), 42.0);
+
+    // Transitioning B1 from a 1×1 array to a scalar clears its spill registration
+    // in both cold and warm graphs so downstream `SUM(B1#)` reports `#REF!`.
+    for (label, engine) in [("cold", &mut cold), ("warm", &mut warm)] {
+        set_value(engine, "Sheet1", 1, 4, LiteralValue::Boolean(false));
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(engine, "Sheet1", 1, 2), 7.0, "{label} B1 scalar");
+        let b1 = engine
+            .graph
+            .get_vertex_id_for_address(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+            .unwrap();
+        assert!(
+            !engine.graph.is_spill_anchor(b1),
+            "{label}: stale 1×1 spill registration should be cleared on scalar transition"
+        );
+        match engine.get_cell_value("Sheet1", 1, 3) {
+            Some(LiteralValue::Error(e)) => {
+                assert_eq!(e.kind, ExcelErrorKind::Ref, "{label} SUM(B1#)")
+            }
+            other => panic!("{label}: expected #REF! for SUM(B1#), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn same_value_spill_identity_transition_marks_intra_scc_reader_stale() {
+    let mut engine = one_by_one_engine();
+    set_value(&mut engine, "Sheet1", 1, 4, LiteralValue::Boolean(true)); // D1 = array mode
+    // A1 is ordered before B1 in the phantom SCC and reads B1#.
+    set_formula(&mut engine, "Sheet1", 1, 1, "=SUM(B1#)");
+    set_formula(
+        &mut engine,
+        "Sheet1",
+        1,
+        2,
+        "=IF(D1,ONEBYONE(42),42)+IF(FALSE,A1,0)",
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 42.0);
+
+    // Transition 1×1 array(42) -> scalar(42): payload is unchanged, but spill
+    // identity changed, so A1 must re-evaluate to `#REF!`.
+    set_value(&mut engine, "Sheet1", 1, 4, LiteralValue::Boolean(false));
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
+    match engine.get_cell_value("Sheet1", 1, 1) {
+        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Ref),
+        other => panic!("expected #REF! after array(42)->scalar(42), got {other:?}"),
+    }
+
+    // Transition scalar(42) -> 1×1 array(42): A1 must re-evaluate back to 42.
+    set_value(&mut engine, "Sheet1", 1, 4, LiteralValue::Boolean(true));
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 42.0);
+}
