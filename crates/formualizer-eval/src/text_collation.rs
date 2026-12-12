@@ -318,7 +318,6 @@ impl<'b> CompareTo<'b> {
 }
 
 /// Whether [`compare`] finds `a` and `b` equal.
-#[allow(dead_code)] // Wired into `interpreter.rs` in the text-equality commit.
 pub(crate) fn equal(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {
         // Each ASCII byte adds one byte to the first part of the key or one

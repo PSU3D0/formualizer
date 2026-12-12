@@ -1550,3 +1550,326 @@ fn approx_text_selection_edge_cases() {
         assert_eq!(fb_idx.find_approximate(&needle, 1), want);
     }
 }
+
+#[test]
+fn probe_pairs_equality_operators_match_excel() {
+    let mut e = new_engine();
+    for &(num, _group, left, right, _excel) in PROBE_PAIRS {
+        let r = num as u32;
+        e.set_cell_value("Sheet1", r, 1, LiteralValue::Text(left.into()))
+            .unwrap();
+        e.set_cell_value("Sheet1", r, 2, LiteralValue::Text(right.into()))
+            .unwrap();
+        eval_formula(&mut e, r, 3, &format!("=A{r}=B{r}"));
+        eval_formula(&mut e, r, 4, &format!("=B{r}=A{r}"));
+        eval_formula(&mut e, r, 5, &format!("=A{r}<>B{r}"));
+        eval_formula(&mut e, r, 6, &format!("=B{r}<>A{r}"));
+    }
+
+    // Blast radius `=` rows and `<>` counterparts
+    let eq_rows: &[(&str, bool)] = &[
+        ("=\"straße\"=\"strasse\"", true),
+        ("=\"straße\"<>\"strasse\"", false),
+        ("=\"æ\"=\"ae\"", true),
+        ("=\"æ\"<>\"ae\"", false),
+        ("=UNICHAR(223)&\"-a\"=\"ss-a\"", true),
+        ("=UNICHAR(223)&\"-a\"<>\"ss-a\"", false),
+        ("=\"a\"&UNICHAR(65279)&\"b\"=\"ab\"", true),
+        ("=\"a\"&UNICHAR(65279)&\"b\"<>\"ab\"", false),
+    ];
+    for (idx, (f, _)) in eq_rows.iter().enumerate() {
+        eval_formula(&mut e, (idx + 1) as u32, 8, f);
+    }
+
+    e.evaluate_all().unwrap();
+
+    for &(num, group, left, right, excel) in PROBE_PAIRS {
+        let r = num as u32;
+        let expected = if num == 96 { Ordering::Greater } else { excel };
+        let is_eq = expected == Ordering::Equal;
+        assert_eq!(
+            e.get_cell_value("Sheet1", r, 3),
+            Some(LiteralValue::Boolean(is_eq)),
+            "pair #{num} ({group}): {left:?} = {right:?}"
+        );
+        assert_eq!(
+            e.get_cell_value("Sheet1", r, 4),
+            Some(LiteralValue::Boolean(is_eq)),
+            "pair #{num} ({group}): {right:?} = {left:?}"
+        );
+        assert_eq!(
+            e.get_cell_value("Sheet1", r, 5),
+            Some(LiteralValue::Boolean(!is_eq)),
+            "pair #{num} ({group}): {left:?} <> {right:?}"
+        );
+        assert_eq!(
+            e.get_cell_value("Sheet1", r, 6),
+            Some(LiteralValue::Boolean(!is_eq)),
+            "pair #{num} ({group}): {right:?} <> {left:?}"
+        );
+    }
+
+    for (idx, (f, want)) in eq_rows.iter().enumerate() {
+        assert_eq!(
+            e.get_cell_value("Sheet1", (idx + 1) as u32, 8),
+            Some(LiteralValue::Boolean(*want)),
+            "blast radius eq row {f}"
+        );
+    }
+}
+
+#[test]
+fn filled_down_text_eq_and_if_lt_agree_across_family_lift_modes() {
+    // Check filled-down `=A{r}=B{r}` and `=IF(A{r}<B{r},"lt","ge")` across the
+    // 100 probe pairs with family_execution off, family_lift off, and family_lift on,
+    // both sequential and parallel (like `check_lift` in `family_execution.rs`).
+    // Fill 800 rows (8 repeats of the 100 probe pairs, 1,600 formulas total) so
+    // parallel chunking keeps run chunks >= 2 members even under debug-build timing.
+    const REPEATS: usize = 8;
+    type RowResult = (Option<LiteralValue>, Option<LiteralValue>);
+    let run = |cfg: EvalConfig| -> (Vec<RowResult>, u64) {
+        let mut e = Engine::new(TestWorkbook::default(), cfg);
+        for rep in 0..REPEATS {
+            for &(num, _group, left, right, _excel) in PROBE_PAIRS {
+                let r = (rep * PROBE_PAIRS.len() + num) as u32;
+                e.set_cell_value("Sheet1", r, 1, LiteralValue::Text(left.into()))
+                    .unwrap();
+                e.set_cell_value("Sheet1", r, 2, LiteralValue::Text(right.into()))
+                    .unwrap();
+                eval_formula(&mut e, r, 3, &format!("=A{r}=B{r}"));
+                eval_formula(&mut e, r, 4, &format!("=IF(A{r}<B{r},\"lt\",\"ge\")"));
+            }
+        }
+        e.evaluate_all().unwrap();
+        let lifted = e.lifted_members_for_test();
+        let mut vals = Vec::with_capacity(REPEATS * PROBE_PAIRS.len());
+        for rep in 0..REPEATS {
+            for &(num, ..) in PROBE_PAIRS {
+                let r = (rep * PROBE_PAIRS.len() + num) as u32;
+                vals.push((
+                    e.get_cell_value("Sheet1", r, 3),
+                    e.get_cell_value("Sheet1", r, 4),
+                ));
+            }
+        }
+        (vals, lifted)
+    };
+
+    let expected: Vec<RowResult> = (0..REPEATS)
+        .flat_map(|_| {
+            PROBE_PAIRS
+                .iter()
+                .map(|&(num, _group, _left, _right, excel)| {
+                    let ord = if num == 96 { Ordering::Greater } else { excel };
+                    (
+                        Some(LiteralValue::Boolean(ord == Ordering::Equal)),
+                        Some(LiteralValue::Text(
+                            if ord == Ordering::Less { "lt" } else { "ge" }.into(),
+                        )),
+                    )
+                })
+        })
+        .collect();
+
+    for parallel in [false, true] {
+        let base = EvalConfig {
+            enable_parallel: parallel,
+            ..super::common::arrow_eval_config()
+        };
+        let (oracle_vals, oracle_lifted) = run(EvalConfig {
+            family_execution: false,
+            ..base.clone()
+        });
+        let (walk_vals, walk_lifted) = run(EvalConfig {
+            family_lift: false,
+            ..base.clone()
+        });
+        let (lift_vals, lift_lifted) = run(base);
+
+        assert_eq!(oracle_lifted, 0, "parallel={parallel}");
+        assert_eq!(walk_lifted, 0, "parallel={parallel}");
+        assert!(
+            lift_lifted > 0,
+            "expected family lift to run for filled-down = and IF(<) (parallel={parallel})"
+        );
+        assert_eq!(
+            oracle_vals, expected,
+            "oracle vs Excel, parallel={parallel}"
+        );
+        assert_eq!(
+            walk_vals, oracle_vals,
+            "walk vs oracle, parallel={parallel}"
+        );
+        assert_eq!(
+            lift_vals, oracle_vals,
+            "lift vs oracle, parallel={parallel}"
+        );
+    }
+}
+
+#[test]
+fn equality_arrays_spill_open_range_and_post_edit_recalc() {
+    let mut e = new_engine();
+
+    // Array equality / inequality
+    eval_formula(
+        &mut e,
+        1,
+        3,
+        "=INDEX({\"æ\",\"straße\"}={\"ae\",\"strasse\"},1)",
+    );
+    eval_formula(
+        &mut e,
+        2,
+        3,
+        "=INDEX({\"æ\",\"straße\"}={\"ae\",\"strasse\"},2)",
+    );
+    eval_formula(&mut e, 3, 3, "=INDEX({\"æ\",\"a\"}<>{\"ae\",\"b\"},1)");
+    eval_formula(&mut e, 4, 3, "=INDEX({\"æ\",\"a\"}<>{\"ae\",\"b\"},2)");
+
+    // Spill: ={"straße";"a"}="strasse" -> [TRUE; FALSE]
+    eval_formula(&mut e, 1, 5, "={\"straße\";\"a\"}=\"strasse\"");
+
+    // Padded open range: A1="æ", A2="ae", A3="b" -> INDEX(A:A="ae", 1..=3)
+    e.set_cell_value("Sheet1", 1, 1, LiteralValue::Text("æ".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 2, 1, LiteralValue::Text("ae".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 1, LiteralValue::Text("b".into()))
+        .unwrap();
+    eval_formula(&mut e, 1, 6, "=INDEX(A:A=\"ae\",1)");
+    eval_formula(&mut e, 2, 6, "=INDEX(A:A=\"ae\",2)");
+    eval_formula(&mut e, 3, 6, "=INDEX(A:A=\"ae\",3)");
+    // Direct scalar equality cell that we will edit
+    eval_formula(&mut e, 5, 6, "=A1=A2");
+
+    e.evaluate_all().unwrap();
+
+    assert_eq!(
+        e.get_cell_value("Sheet1", 1, 3),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 2, 3),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 3, 3),
+        Some(LiteralValue::Boolean(false))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 4, 3),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 1, 5),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 2, 5),
+        Some(LiteralValue::Boolean(false))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 1, 6),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 2, 6),
+        Some(LiteralValue::Boolean(true))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 3, 6),
+        Some(LiteralValue::Boolean(false))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 5, 6),
+        Some(LiteralValue::Boolean(true))
+    );
+
+    // Post-edit recalculation: change A1 from "æ" to "af" -> A1=A2 and INDEX(A:A="ae",1) flip to FALSE
+    e.set_cell_value("Sheet1", 1, 1, LiteralValue::Text("af".into()))
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(
+        e.get_cell_value("Sheet1", 5, 6),
+        Some(LiteralValue::Boolean(false))
+    );
+    assert_eq!(
+        e.get_cell_value("Sheet1", 1, 6),
+        Some(LiteralValue::Boolean(false))
+    );
+}
+
+#[test]
+fn pinned_intentional_disagreements_stay_unchanged() {
+    let mut e = new_engine();
+    let na = LiteralValue::Error(ExcelErrorKind::Na.into());
+
+    // H1:H2 = æ, ae
+    e.set_cell_value("Sheet1", 1, 8, LiteralValue::Text("æ".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 2, 8, LiteralValue::Text("ae".into()))
+        .unwrap();
+    // E2:E4 = aa, ab, ac
+    e.set_cell_value("Sheet1", 2, 5, LiteralValue::Text("aa".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 3, 5, LiteralValue::Text("ab".into()))
+        .unwrap();
+    e.set_cell_value("Sheet1", 4, 5, LiteralValue::Text("ac".into()))
+        .unwrap();
+
+    let pinned: &[(&str, LiteralValue)] = &[
+        // Excel = 2; criteria `=` keeps exact-match folding (task 8h5w)
+        ("=COUNTIF(H1:H2,\"ae\")", LiteralValue::Number(1.0)),
+        // Excel = 0; criteria `<>` keeps exact-match folding (task 8h5w)
+        ("=COUNTIF(H1:H2,\"<>ae\")", LiteralValue::Number(1.0)),
+        // Excel = 1; UNIQUE by rows keeps its own equality (task 8h5w)
+        (
+            "=ROWS(UNIQUE(VSTACK(UNICHAR(230),\"ae\")))",
+            LiteralValue::Number(2.0),
+        ),
+        // Excel = 1; UNIQUE by columns keeps its own equality (task 8h5w)
+        (
+            "=COLUMNS(UNIQUE(HSTACK(UNICHAR(230),\"ae\"),TRUE))",
+            LiteralValue::Number(2.0),
+        ),
+        // Excel = 1; UNIQUE case sensitivity (task 8h5w)
+        ("=ROWS(UNIQUE({\"ab\";\"AB\"}))", LiteralValue::Number(2.0)),
+        // Excel = 1; exact XMATCH keeps exact-match folding (task 8h5w)
+        ("=XMATCH(\"straße\",{\"strasse\"},0)", na.clone()),
+        // Excel = 2; XMATCH -1 text search tracked by task 5cm2
+        ("=XMATCH(\"a-b\",E2:E4,-1)", na.clone()),
+        // Excel = 3; XLOOKUP -1 text search tracked by task 5cm2
+        (
+            "=XLOOKUP(\"a-b\",{\"ac\",\"aa\",\"ab\"},{1,2,3},,-1,1)",
+            na.clone(),
+        ),
+        // Excel = #N/A; XMATCH -1 numeric-text coercion tracked by task 5cm2
+        (
+            "=XMATCH(\"10\",{\"2\",\"9\"},-1,1)",
+            LiteralValue::Number(2.0),
+        ),
+        // Excel = #N/A; numeric needle approximate lookup coercion tracked by task bp4s
+        ("=MATCH(5,{\"1\",\"10\"},1)", LiteralValue::Number(1.0)),
+        // Excel = #N/A; numeric needle vs booleans tracked by task bp4s
+        ("=MATCH(1,{FALSE,TRUE},1)", LiteralValue::Number(2.0)),
+        // Excel = "a"; numeric needle HLOOKUP lenient coercion tracked by task bp4s
+        (
+            "=HLOOKUP(5,{1,\"3\",10;\"a\",\"b\",\"c\"},2,TRUE)",
+            LiteralValue::Text("b".into()),
+        ),
+    ];
+
+    for (idx, (f, _)) in pinned.iter().enumerate() {
+        eval_formula(&mut e, (idx + 1) as u32, 1, f);
+    }
+    e.evaluate_all().unwrap();
+
+    for (idx, (f, want)) in pinned.iter().enumerate() {
+        assert_val_eq(
+            e.get_cell_value("Sheet1", (idx + 1) as u32, 1),
+            want.clone(),
+            &format!("pinned disagreement {f}"),
+        );
+    }
+}
