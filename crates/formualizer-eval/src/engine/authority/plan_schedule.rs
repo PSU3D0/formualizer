@@ -59,11 +59,6 @@ impl Entry {
             self.cell.layer,
         ]
     }
-    /// Byte `pass` of the LSD key (pass 8k + b is byte b of key k).
-    #[inline]
-    fn digit(self, pass: usize) -> usize {
-        ((self.keys()[pass / 8] >> ((pass % 8) * 8)) & 255) as usize
-    }
 }
 
 #[derive(Debug)]
@@ -191,29 +186,45 @@ fn radix_sort<C: FnMut(u64) -> Result<(), ExcelError>>(
                 differs[k] |= keys[k] ^ first[k];
             }
         }
-        for pass in 0..32 {
-            if (differs[pass / 8] >> ((pass % 8) * 8)) & 255 == 0 {
-                continue;
-            }
-            // Two bucket passes and two element passes, charged in batches.
-            work.charge(512 + 2 * n as u64)?;
-            let mut hist = [0usize; 256];
-            for entry in entries.iter() {
-                hist[entry.digit(pass)] += 1;
-            }
-            let mut start = 0;
-            for count in &mut hist {
-                let n = *count;
-                *count = start;
-                start += n;
-            }
-            for entry in entries.iter() {
-                let digit = entry.digit(pass);
-                temp[hist[digit]] = *entry;
-                hist[digit] += 1;
-            }
-            std::mem::swap(entries, &mut temp);
+        radix_passes::<0>(entries, &mut temp, differs[0], work)?;
+        radix_passes::<1>(entries, &mut temp, differs[1], work)?;
+        radix_passes::<2>(entries, &mut temp, differs[2], work)?;
+        radix_passes::<3>(entries, &mut temp, differs[3], work)?;
+    }
+    Ok(())
+}
+
+// Keep the key index constant for both loops. A runtime index would
+// compute the entire four-word key on each visit, even for the layer byte.
+fn radix_passes<const K: usize>(
+    entries: &mut Vec<Entry>,
+    temp: &mut Vec<Entry>,
+    differs: u64,
+    work: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
+) -> Result<(), ScheduleError> {
+    for shift in (0..64).step_by(8) {
+        if (differs >> shift) & 255 == 0 {
+            continue;
         }
+        // Two bucket passes and two element passes.
+        work.charge(512 + 2 * entries.len() as u64)?;
+        let digit = |e: &Entry| ((e.keys()[K] >> shift) & 255) as usize;
+        let mut hist = [0usize; 256];
+        for entry in entries.iter() {
+            hist[digit(entry)] += 1;
+        }
+        let mut start = 0;
+        for count in &mut hist {
+            let n = *count;
+            *count = start;
+            start += n;
+        }
+        for entry in entries.iter() {
+            let d = digit(entry);
+            temp[hist[d]] = *entry;
+            hist[d] += 1;
+        }
+        std::mem::swap(entries, temp);
     }
     Ok(())
 }

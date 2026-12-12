@@ -252,6 +252,96 @@ impl IntervalSet {
     }
 }
 
+/// Insert-only cover for a dependents walk. Neighboring columns share a
+/// single row set until a hit separates them. A repeated wide reader thus
+/// costs one lookup per distinct band, even across many disjoint rows.
+#[derive(Default)]
+pub(crate) struct TraversalCover {
+    // Each key starts a band beginning at that column and ending just
+    // before the next key. A final empty band terminates each sheet.
+    bands: BTreeMap<(u16, u32), IntervalSet>,
+}
+
+impl TraversalCover {
+    fn split_at(&mut self, sheet: u16, col: u32) {
+        let key = (sheet, col);
+        if !self.bands.contains_key(&key) {
+            let rows = self
+                .bands
+                .range((sheet, 0)..key)
+                .next_back()
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default();
+            self.bands.insert(key, rows);
+        }
+    }
+
+    pub(super) fn insert_rect_fresh(
+        &mut self,
+        sheet: u16,
+        r: &Rect,
+        fresh: &mut Vec<(u16, Rect)>,
+        missing: &mut Vec<(u32, u32)>,
+    ) {
+        self.split_at(sheet, r.c0);
+        self.split_at(sheet, r.c1 + 1);
+        let mut bands = self
+            .bands
+            .range_mut((sheet, r.c0)..=(sheet, r.c1 + 1))
+            .peekable();
+        while let Some((&(_, left), rows)) = bands.next() {
+            let Some(&(&(_, right), _)) = bands.peek() else {
+                break;
+            };
+            missing.clear();
+            rows.missing(r.r0, r.r1, missing);
+            if missing.is_empty() {
+                continue;
+            }
+            rows.insert(r.r0, r.r1);
+            for &(a, b) in missing.iter() {
+                if let Some((s, last)) = fresh.last_mut()
+                    && *s == sheet
+                    && last.r0 == a
+                    && last.r1 == b
+                    && last.c1 + 1 == left
+                {
+                    last.c1 = right - 1;
+                } else {
+                    fresh.push((sheet, Rect::new(a, left, b, right - 1)));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn column_intervals(&self) -> impl Iterator<Item = (u16, u32, u32, u32)> + '_ {
+        self.bands
+            .iter()
+            .zip(self.bands.keys().skip(1))
+            .filter(|((_, rows), _)| !rows.is_empty())
+            .flat_map(|((&(sheet, left), rows), &(_, right))| {
+                (left..right)
+                    .flat_map(move |col| rows.intervals().map(move |(a, b)| (sheet, col, a, b)))
+            })
+    }
+
+    pub(crate) fn into_cover(self) -> Cover {
+        let mut cols = BTreeMap::new();
+        let mut bands = self.bands.into_iter().peekable();
+        while let Some(((sheet, left), rows)) = bands.next() {
+            if rows.is_empty() {
+                continue;
+            }
+            let right = bands.peek().expect("terminating band").0.1;
+            for col in left..right - 1 {
+                cols.insert((sheet, col), rows.clone());
+            }
+            cols.insert((sheet, right - 1), rows);
+        }
+        Cover { cols }
+    }
+}
+
 /// An exact cell set, per sheet and column as row interval sets. Used for
 /// traversal coverage and for the dirty store (design §4.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -295,16 +385,28 @@ impl Cover {
         }
     }
 
-    /// Insert `r` and push the parts that were not yet covered (one rect
-    /// per column interval) to `fresh`.
+    /// Insert `r` and add newly covered cells to `fresh`. Extend its last
+    /// rectangle when the next column has the same uncovered row interval.
     pub fn insert_rect_fresh(&mut self, sheet: u16, r: &Rect, fresh: &mut Vec<(u16, Rect)>) {
         let mut miss = Vec::new();
         for c in r.c0..=r.c1 {
             let set = self.cols.entry((sheet, c)).or_default();
             miss.clear();
             set.missing(r.r0, r.r1, &mut miss);
+            if miss.is_empty() {
+                continue;
+            }
             for &(a, b) in &miss {
-                fresh.push((sheet, Rect::new(a, c, b, c)));
+                if let Some((s, last)) = fresh.last_mut()
+                    && *s == sheet
+                    && last.r0 == a
+                    && last.r1 == b
+                    && last.c1.checked_add(1) == Some(c)
+                {
+                    last.c1 = c;
+                } else {
+                    fresh.push((sheet, Rect::new(a, c, b, c)));
+                }
             }
             set.insert(r.r0, r.r1);
         }
@@ -389,6 +491,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fresh_rectangles_coalesce_adjacent_columns_without_filling_holes() {
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::cell(2, 1));
+        let mut fresh = Vec::new();
+        cover.insert_rect_fresh(0, &Rect::new(0, 0, 3, 5), &mut fresh);
+        assert_eq!(fresh.last(), Some(&(0, Rect::new(0, 2, 3, 5))));
+        assert_eq!(fresh.iter().map(|(_, r)| r.area()).sum::<u64>(), 23);
+        assert!(fresh.iter().all(|(_, r)| !r.contains(2, 1)));
+        assert_eq!(cover.cell_count(), 24);
+    }
+
+    #[test]
+    fn traversal_bands_split_only_at_hits_and_emit_exact_differences() {
+        let mut bands = TraversalCover::default();
+        let mut expected = Cover::new();
+        let mut fresh = Vec::new();
+        let mut missing = Vec::new();
+        for row in (0..256).step_by(2) {
+            let r = Rect::new(row, 2, row, 97);
+            bands.insert_rect_fresh(0, &r, &mut fresh, &mut missing);
+            expected.insert_rect(0, &r);
+        }
+        // Disjoint rows of a wide reader still share a single column band.
+        assert_eq!(bands.bands.len(), 2);
+
+        let mut seed = 41u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        let hits = (0..500).map(|_| {
+            let sheet = (random() % 3) as u16;
+            let (r, c) = (random() % 256, random() % 100);
+            (sheet, Rect::new(r, c, r + random() % 25, c + random() % 30))
+        });
+        for (sheet, rect) in hits.chain([
+            (0, Rect::new(0, 0, 280, 130)),
+            (0, Rect::new(0, 0, 280, 130)),
+            (2, Rect::cell(MAX_ROW, MAX_COL)),
+            (SYMBOL_SHEET, Rect::cell(0, 0)),
+        ]) {
+            fresh.clear();
+            bands.insert_rect_fresh(sheet, &rect, &mut fresh, &mut missing);
+            for &(s, piece) in &fresh {
+                assert_eq!(s, sheet);
+                assert!(rect.contains_rect(&piece));
+                assert!(!expected.intersects_rect(s, &piece));
+                expected.insert_rect(s, &piece);
+            }
+            // All cells in the hit must have been reported now or earlier.
+            for c in rect.c0..=rect.c1 {
+                missing.clear();
+                expected.missing_in(sheet, c, rect.r0, rect.r1, &mut missing);
+                assert!(missing.is_empty());
+            }
+        }
+        assert!(expected.column_intervals().eq(bands.column_intervals()));
+        assert_eq!(expected, bands.into_cover());
     }
 
     #[test]

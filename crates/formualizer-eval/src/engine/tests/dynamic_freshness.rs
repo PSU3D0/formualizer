@@ -52,6 +52,231 @@ fn is_circ(engine: &Engine<TestWorkbook>, row: u32, col: u32) -> bool {
 
 /// §8.5(1): first evaluation, INDIRECT to a dirty formula ordered later.
 #[test]
+fn full_replan_reuses_an_unaffected_volatile_but_next_request_refreshes_it() {
+    use crate::engine::{CancelToken, graph::editor::change_log::ChangeLog};
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, VolatileLevel};
+    use formualizer_common::ExcelError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ReplanCounter(Arc<AtomicUsize>);
+    impl Function for ReplanCounter {
+        fn name(&self) -> &'static str {
+            "REPLAN_COUNTER"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::VOLATILE
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _: &'c [ArgumentHandle<'a, 'b>],
+            _: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            let calls = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(CalcValue::Scalar(LiteralValue::Number(calls as f64)))
+        }
+    }
+
+    for route in 0..4 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            TestWorkbook::new().with_function(Arc::new(ReplanCounter(Arc::clone(&calls))));
+        let mut engine = Engine::new(
+            provider,
+            EvalConfig {
+                enable_parallel: false,
+                enable_virtual_dep_telemetry: true,
+                volatile_level: VolatileLevel::OnRecalc,
+                ..EvalConfig::default()
+            },
+        );
+        formula(&mut engine, 1, 1, "=2+2");
+        formula(&mut engine, 1, 2, "=REPLAN_COUNTER()");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 1, 4, "=RAND()");
+        let counter = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 2))
+            .unwrap();
+        assert!(engine.graph.is_volatile(counter));
+
+        engine.force_virtual_dep_changes_for_test(1);
+        match route {
+            0 => {
+                engine.evaluate_all().unwrap();
+            }
+            1 => {
+                engine.evaluate_all_with_target_delta().unwrap();
+            }
+            2 => {
+                engine.evaluate_all_cancellable(CancelToken::new()).unwrap();
+            }
+            3 => {
+                engine.evaluate_all_logged(&mut ChangeLog::new()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "route {route}");
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+        let first_rand = num(&engine, 1, 4).unwrap();
+
+        engine
+            .evaluate_targets(&[EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 1,
+                col: 3,
+            }])
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(2.0), Some(3.0))
+        );
+        assert_eq!(num(&engine, 1, 4), Some(first_rand));
+        engine.evaluate_all().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(3.0), Some(4.0))
+        );
+        assert_ne!(num(&engine, 1, 4), Some(first_rand));
+    }
+}
+
+#[test]
+fn forced_full_replan_reuses_an_unaffected_volatile_scc() {
+    use crate::engine::CycleConfig;
+
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_virtual_dep_telemetry: true,
+            ..EvalConfig::default().with_cycle(CycleConfig::iterate(1, 0.00001))
+        },
+    );
+    formula(&mut engine, 1, 1, "=2+2");
+    formula(&mut engine, 1, 2, "=B1+1+RAND()*0");
+    formula(&mut engine, 1, 3, "=B1+1");
+    engine.force_virtual_dep_changes_for_test(1);
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.last_virtual_dep_telemetry().replan_iterations, 1);
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(1.0), Some(2.0))
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        (num(&engine, 1, 2), num(&engine, 1, 3)),
+        (Some(2.0), Some(3.0))
+    );
+}
+
+#[test]
+fn full_replan_recomputes_a_volatile_when_a_spill_grows_under_its_new_read() {
+    for enable_parallel in [false, true] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel,
+                enable_virtual_dep_telemetry: true,
+                ..EvalConfig::default()
+            },
+        );
+        set(&mut engine, 1, 1, 1.0);
+        formula(&mut engine, 2, 1, "=SUM(A1,1)");
+        formula(&mut engine, 3, 1, "=A2+1");
+        formula(&mut engine, 4, 1, "=1+A3");
+        formula(&mut engine, 1, 4, "=IF(A1>1,\"G6\",\"A1\")");
+        formula(&mut engine, 1, 2, "=INDIRECT(D1)+RAND()*0");
+        formula(&mut engine, 1, 3, "=B1+1");
+        formula(&mut engine, 2, 7, "=SEQUENCE(IF(A4>4,5,2))");
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(1.0), Some(2.0))
+        );
+
+        set(&mut engine, 1, 1, 5.0);
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, 6, 7), Some(5.0));
+        assert_eq!(
+            (num(&engine, 1, 2), num(&engine, 1, 3)),
+            (Some(5.0), Some(6.0))
+        );
+        assert!(engine.last_virtual_dep_telemetry().replan_iterations > 0);
+    }
+}
+
+#[test]
+fn spill_dirties_clean_reader_before_its_dirty_dependent_runs() {
+    use crate::engine::inspect::Staleness;
+    use formualizer_common::CellAddress;
+
+    for parallel in [false, true] {
+        for targeted in [false, true] {
+            let mut engine = Engine::new(
+                TestWorkbook::new(),
+                EvalConfig {
+                    enable_parallel: parallel,
+                    ..EvalConfig::default()
+                },
+            );
+            set(&mut engine, 1, 1, 1.0);
+            formula(&mut engine, 1, 2, "=IF(A1,{0,#N/A},{0,0})");
+            formula(&mut engine, 1, 4, "=SUM(C1:C2)");
+            formula(&mut engine, 1, 5, "=SUM(C1:C2)+D1+0*A1+F1");
+            formula(&mut engine, 1, 6, "=RAND()*0");
+            engine.evaluate_all().unwrap();
+            let reader = CellAddress::new("Sheet1", 1, 4).unwrap();
+            let dependent = CellAddress::new("Sheet1", 1, 5).unwrap();
+            assert!(matches!(
+                engine.inspect_cell_result(&dependent).unwrap().value,
+                Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Na
+            ));
+
+            set(&mut engine, 1, 1, 0.0);
+            assert_eq!(
+                engine.inspect_cell_result(&reader).unwrap().staleness,
+                Staleness::Current
+            );
+            assert_eq!(
+                engine.inspect_cell_result(&dependent).unwrap().staleness,
+                Staleness::Dirty
+            );
+            if targeted {
+                engine
+                    .evaluate_targets(&[EvaluationTarget::Cell {
+                        sheet: "Sheet1".into(),
+                        row: 1,
+                        col: 5,
+                    }])
+                    .unwrap();
+            } else {
+                engine.evaluate_all_for_snapshot(None).unwrap();
+                assert_eq!(
+                    engine.inspect_cell_result(&dependent).unwrap().staleness,
+                    Staleness::Current
+                );
+            }
+            assert_eq!(num(&engine, 1, 3), Some(0.0));
+            assert_eq!(num(&engine, 1, 4), Some(0.0));
+            assert_eq!(
+                num(&engine, 1, 5),
+                Some(0.0),
+                "parallel={parallel}, targeted={targeted}"
+            );
+        }
+    }
+}
+
+#[test]
 fn indirect_to_dirty_formula_first_evaluation() {
     let mut e = engine();
     set(&mut e, 1, 1, 3.0);

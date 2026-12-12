@@ -140,7 +140,7 @@ fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
         assert!(ordered.prepared.topology.emission.reader_arcs <= top_h);
         assert!(ordered.fallback_reader_arcs <= ordered.fallback_hits);
         assert!(ordered.fallback_references <= ordered.prepared.input.references);
-        assert!(ordered.prepared.topology.sweep.hits.len() as u64 <= o3);
+        assert!(ordered.prepared.topology.sweep.discoveries <= o3);
         assert!(ordered.discoveries <= 2 * o3);
         let n = ordered.cells.len();
         let mut reach = vec![vec![false; n]; n];
@@ -252,7 +252,7 @@ fn planner_assembly_fail_every_allocation_and_exact_simultaneous_peak() {
         &cover,
         Some(out.peak_heap_bytes),
         Some(out.topology.emission.charged),
-        Some(out.topology.sweep.hits.len() as u64),
+        Some(out.topology.sweep.discoveries),
     )
     .unwrap();
     println!(

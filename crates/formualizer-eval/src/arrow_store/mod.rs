@@ -5001,6 +5001,12 @@ impl ArrowSheet {
         })
     }
 
+    #[inline]
+    fn cell_chunk(&self, row: usize, col: usize) -> Option<(&ColumnChunk, usize)> {
+        let (index, offset) = self.chunk_of_row(row)?;
+        Some((self.columns.get(col)?.chunk(index)?, offset))
+    }
+
     /// Return the effective explicit/derived format for a cell.
     pub fn format_id(&self, abs_row: usize, abs_col: usize) -> Option<FormatId> {
         let (ch_idx, in_off) = self.chunk_of_row(abs_row)?;
@@ -5015,6 +5021,42 @@ impl ArrowSheet {
             })
             .or_else(|| ch.computed_overlay.get_format(in_off))
             .filter(|id| *id != FormatId::GENERAL)
+    }
+
+    /// A spill writes only the computed value lane, leaving formats alone.
+    /// A user override (including an Empty tombstone) or absent computed
+    /// entry requires publication even if the currently visible value matches.
+    pub(crate) fn spill_value_already_installed(
+        &self,
+        row: usize,
+        col: usize,
+        value: &LiteralValue,
+    ) -> bool {
+        let Some((chunk, offset)) = self.cell_chunk(row, col) else {
+            return false;
+        };
+        if chunk.overlay.get_scalar(offset).is_some() {
+            return false;
+        }
+        let Some(old) = chunk.computed_overlay.get_scalar(offset) else {
+            return false;
+        };
+        if let LiteralValue::Text(text) = value {
+            return old.text_lane_value() == Some(text.as_str());
+        }
+        match (
+            old.to_overlay_value(),
+            OverlayValue::from_literal_value(value, self.date_system),
+        ) {
+            (OverlayValue::Number(a), OverlayValue::Number(b))
+            | (OverlayValue::DateTime(a), OverlayValue::DateTime(b))
+            | (OverlayValue::Duration(a), OverlayValue::Duration(b)) => a.to_bits() == b.to_bits(),
+            (OverlayValue::Empty, OverlayValue::Empty) => true,
+            (OverlayValue::Boolean(a), OverlayValue::Boolean(b)) => a == b,
+            (OverlayValue::Error(a), OverlayValue::Error(b)) => a == b,
+            // Publish pending or exceptional values through the normal path.
+            _ => false,
+        }
     }
 
     /// Fast single-cell read (0-based row/col) with overlay precedence.

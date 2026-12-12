@@ -30,6 +30,36 @@ fn future_spill(family: bool) -> Engine<TestWorkbook> {
 }
 
 #[test]
+fn logical_guard_reads_later_errors_and_retargets_offset() {
+    for family in [false, true] {
+        let mut e = engine(family);
+        formula(&mut e, 1, 2, "=1/0");
+        formula(&mut e, 1, 4, "=IF(OR(A1=0,B1=0),0,OFFSET(E1,0,C1))");
+        e.evaluate_all().unwrap();
+        assert!(matches!(
+            e.get_cell_value("Sheet1", 1, 4),
+            Some(LiteralValue::Error(error)) if error.kind == formualizer_common::ExcelErrorKind::Div
+        ));
+        for (col, value) in [(1, 1.), (2, 1.), (3, 0.), (5, 12.), (6, 24.)] {
+            e.set_cell_value("Sheet1", 1, col, LiteralValue::Number(value))
+                .unwrap();
+        }
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 1, 4),
+            Some(LiteralValue::Number(12.))
+        );
+        e.set_cell_value("Sheet1", 1, 3, LiteralValue::Number(1.))
+            .unwrap();
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 1, 4),
+            Some(LiteralValue::Number(24.))
+        );
+    }
+}
+
+#[test]
 fn future_spill_dirties_indirect_and_static_descendant() {
     for family in [false, true] {
         for api in 0..4 {

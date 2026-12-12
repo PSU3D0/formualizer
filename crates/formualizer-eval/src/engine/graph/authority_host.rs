@@ -1305,104 +1305,26 @@ impl DependencyGraph {
         self.authority_closure_of_rects(&rects)
     }
 
-    /// Coalesce adjacent/overlapping seed rects on grid sheets into fewer
-    /// rectangles so multi-source closures over runs/ranges issue O(runs)
-    /// store queries instead of O(cells) queries.
-    fn coalesce_seed_rects(rects: &[(u16, Rect)]) -> Vec<(u16, Rect)> {
-        let mut merged: Vec<(u16, Rect)> = rects.to_vec();
-        // Pass 1: merge vertically adjacent/overlapping rects sharing (sheet, c0, c1).
-        merged.sort_unstable_by_key(|&(s, r)| (s, r.c0, r.c1, r.r0, r.r1));
-        let mut write = 0usize;
-        for read in 0..merged.len() {
-            let cur = merged[read];
-            if write > 0 {
-                let prev = &mut merged[write - 1];
-                if prev.0 == cur.0 && prev.1 == cur.1 {
-                    continue;
-                }
-                if prev.0 != SYMBOL_SHEET
-                    && prev.0 == cur.0
-                    && prev.1.c0 == cur.1.c0
-                    && prev.1.c1 == cur.1.c1
-                    && cur.1.r0 <= prev.1.r1.saturating_add(1)
-                {
-                    prev.1.r1 = prev.1.r1.max(cur.1.r1);
-                    continue;
-                }
-            }
-            merged[write] = cur;
-            write += 1;
-        }
-        merged.truncate(write);
-
-        // Pass 2: merge horizontally adjacent/overlapping rects sharing (sheet, r0, r1).
-        merged.sort_unstable_by_key(|&(s, r)| (s, r.r0, r.r1, r.c0, r.c1));
-        let mut write = 0usize;
-        for read in 0..merged.len() {
-            let cur = merged[read];
-            if write > 0 {
-                let prev = &mut merged[write - 1];
-                if prev.0 == cur.0 && prev.1 == cur.1 {
-                    continue;
-                }
-                if prev.0 != SYMBOL_SHEET
-                    && prev.0 == cur.0
-                    && prev.1.r0 == cur.1.r0
-                    && prev.1.r1 == cur.1.r1
-                    && cur.1.c0 <= prev.1.c1.saturating_add(1)
-                {
-                    prev.1.c1 = prev.1.c1.max(cur.1.c1);
-                    continue;
-                }
-            }
-            merged[write] = cur;
-            write += 1;
-        }
-        merged.truncate(write);
-        merged
-    }
-
     /// The executor vertices of the transitive dependents of `rects`.
     pub(crate) fn authority_closure_of_rects(&self, rects: &[(u16, Rect)]) -> Vec<VertexId> {
         if rects.is_empty() {
             return Vec::new();
         }
-        let coalesced;
-        let seeds = if rects.len() > 1 {
-            coalesced = Self::coalesce_seed_rects(rects);
-            coalesced.as_slice()
-        } else {
-            rects
-        };
-        // Observations are planner hints as well as runtime reverse routes.
-        // Query their geometric index alongside static relations; a producer
-        // need not exist yet (e.g. the first publication into an empty spill
-        // child). Coverage differences bound the traversal to affected pieces.
-        let cover = if !self.authority.has_observed_routes() {
-            self.authority.store.dependents(seeds, TagFilter::All).0
-        } else {
-            let mut cover = Cover::new();
-            let mut frontier = seeds.to_vec();
-            let mut hits = Vec::new();
-            let mut readers = Vec::new();
-            while let Some((sheet, rect)) = frontier.pop() {
-                hits.clear();
-                readers.clear();
-                self.authority
-                    .store
-                    .direct_dependents(sheet, &rect, TagFilter::All, &mut hits);
-                self.authority.observed_readers(sheet, &rect, &mut readers);
-                for &reader in &readers {
-                    if let Some((s, r, c)) = self.authority_cell_of_vertex(reader) {
-                        hits.push((s, Rect::cell(r, c)));
+        let mut readers = Vec::new();
+        let routes = self.authority.has_observed_routes();
+        let (cover, _) =
+            self.authority
+                .store
+                .dependents_with(rects, TagFilter::All, |sheet, rect, hits| {
+                    if routes {
+                        readers.clear();
+                        self.authority.observed_readers(sheet, rect, &mut readers);
+                        hits.extend(readers.iter().filter_map(|&reader| {
+                            let (s, r, c) = self.authority_cell_of_vertex(reader)?;
+                            Some((s, Rect::cell(r, c)))
+                        }));
                     }
-                }
-                for &(s, r) in &hits {
-                    cover.insert_rect_fresh(s, &r, &mut frontier);
-                }
-            }
-            cover
-        };
+                });
         let ids = self.authority.store.ids();
         let mut out = Vec::new();
         let mut runs = Vec::new();

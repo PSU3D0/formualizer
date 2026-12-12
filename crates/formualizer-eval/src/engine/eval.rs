@@ -2597,10 +2597,8 @@ fn schedule_probe_retained_bytes(schedule: &crate::engine::Schedule) -> usize {
 
 #[derive(Debug, Clone)]
 struct CachedScheduleEntry {
-    topology_epoch: u64,
-    /// Authority `(store revision, rev.dyn, spill_extent_epoch)` the schedule
-    /// was planned from (design §8.4; always 0 without `unified_authority`).
-    authority_revision: (u64, u64, u64),
+    /// Topology, authority, and committed spill geometry used to plan this request.
+    revision: (u64, (u64, u64), u64),
     /// The request's vertex list as runs of consecutive ids (formula ids
     /// come in column runs, so a whole-workbook request is a few runs).
     candidate_vertices: VertexIdRuns,
@@ -4465,7 +4463,6 @@ where
         if !self.graph_admission_enabled() {
             return Ok(());
         }
-        let stats = self.graph.baseline_stats();
         let added_edges = plan.planned_edge_count().ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::NImpl).with_message("graph edge count overflow")
         })?;
@@ -4473,15 +4470,17 @@ where
             ExcelError::new(ExcelErrorKind::NImpl).with_message("graph edge count overflow")
         })?;
         self.preflight_graph_admission(crate::engine::resource_ledger::GraphAdmission {
-            final_vertices: stats
-                .graph_vertex_count
+            final_vertices: self
+                .graph
+                .vertex_count()
                 .checked_add(plan.new_vertex_count())
                 .ok_or_else(|| {
                     ExcelError::new(ExcelErrorKind::NImpl)
                         .with_message("graph vertex count overflow")
                 })?,
-            final_edges: stats
-                .graph_edge_count
+            final_edges: self
+                .graph
+                .dependency_edge_count()
                 .checked_sub(removed_edges)
                 .and_then(|count| count.checked_add(added_edges))
                 .ok_or_else(|| {
@@ -7074,12 +7073,9 @@ where
     fn retain_recent_schedule(&mut self, entry: CachedScheduleEntry) {
         const RECENT_SCHEDULES: usize = 8;
         const RECENT_SCHEDULE_VERTICES: usize = 65_536;
-        let revision = self.schedule_cache_authority_revision();
-        let epoch = self.topology_epoch;
-        self.recent_schedules
-            .retain(|e| e.topology_epoch == epoch && e.authority_revision == revision);
-        let current =
-            |e: &CachedScheduleEntry| e.topology_epoch == epoch && e.authority_revision == revision;
+        let revision = self.schedule_cache_revision();
+        let current = |e: &CachedScheduleEntry| e.revision == revision;
+        self.recent_schedules.retain(current);
         if self.base_schedule.as_ref().is_some_and(|b| !current(b)) {
             self.base_schedule = None;
         }
@@ -7098,10 +7094,7 @@ where
                 None => return,
             }
         }
-        if entry.topology_epoch != epoch
-            || entry.authority_revision != revision
-            || entry.candidate_vertices.len() > RECENT_SCHEDULE_VERTICES / 4
-        {
+        if !current(&entry) || entry.candidate_vertices.len() > RECENT_SCHEDULE_VERTICES / 4 {
             return;
         }
         self.recent_schedules.push(entry);
@@ -10987,9 +10980,9 @@ where
         let removed_edges = legacy_graph.removed_edge_count().ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::NImpl).with_message("target graph edge count overflow")
         })?;
-        let current = self.graph.baseline_stats();
-        let final_vertices = current
-            .graph_vertex_count
+        let final_vertices = self
+            .graph
+            .vertex_count()
             .checked_add(new_vertices)
             .ok_or_else(|| {
                 crate::engine::ResourceLedgerError::Exhausted(
@@ -11002,8 +10995,9 @@ where
                 )
                 .into_excel_error()
             })?;
-        let final_edges = current
-            .graph_edge_count
+        let final_edges = self
+            .graph
+            .dependency_edge_count()
             .checked_sub(removed_edges)
             .and_then(|count| count.checked_add(new_edges))
             .ok_or_else(|| {
@@ -16364,7 +16358,7 @@ where
             // Do not publish the selected result until the outer request's deadline succeeds.
             self.resource_checkpoint(0)?;
             let mut delta = delta;
-            for effect in &effects {
+            for effect in self.publication_effects(&effects, delta.is_some()) {
                 self.apply_effect_with_computed_writes(effect, delta.as_deref_mut(), None, None)?;
             }
             return Ok(value);
@@ -17269,8 +17263,14 @@ where
         let mut replans = 0usize;
         const MAX_REPLAN: usize = 5;
         self.graph.authority_sync();
+        let mut installed_volatiles = FxHashSet::<VertexId>::default();
         loop {
-            let (precedents_to_eval, old_vdeps) = self.demand_subgraph(&root_vertices)?;
+            let (mut precedents_to_eval, old_vdeps, demand) =
+                self.authority_demand_subgraph(&root_vertices)?;
+            if !installed_volatiles.is_empty() {
+                precedents_to_eval
+                    .retain(|v| self.graph.is_dirty(*v) || !installed_volatiles.contains(v));
+            }
             if precedents_to_eval.is_empty() {
                 break;
             }
@@ -17292,7 +17292,7 @@ where
                 self.active_resource_ledger = ledger;
                 result?
             };
-            self.begin_pass(&schedule);
+            self.freshness_begin_target_pass(&schedule);
             for (unit_index, &unit) in schedule.units.iter().enumerate() {
                 self.cancellation_checkpoint("Evaluation cancelled before target schedule unit")?;
                 match unit {
@@ -17330,9 +17330,17 @@ where
             cycle_errors = cycle_errors.saturating_add(self.freshness_take_direct_spill_cycles());
             let changed = self.changed_virtual_dep_vertices(&precedents_to_eval, &old_vdeps);
             self.resource_checkpoint(0)?;
-            if !self.finish_target_pass_dirty(&precedents_to_eval, &changed) {
+            if !self.freshness_finish_pass(&precedents_to_eval, &changed, Some(&demand)) {
                 break;
             }
+            // A retry must not resample an installed volatile while its reader
+            // stays clean. A later spill can still dirty it for another pass.
+            installed_volatiles.extend(
+                precedents_to_eval
+                    .iter()
+                    .copied()
+                    .filter(|&v| self.graph.is_volatile(v) && !self.graph.is_dirty(v)),
+            );
             if replans >= MAX_REPLAN {
                 return Err(self.replan_exhausted_error(
                     MAX_REPLAN,
@@ -17906,7 +17914,7 @@ where
             .then(|| self.start_virtual_dep_telemetry());
 
         loop {
-            let to_evaluate = self.graph.get_evaluation_vertices();
+            let to_evaluate = self.full_pass_candidates(replan_iterations);
             if to_evaluate.is_empty() {
                 if let Some(t) = telemetry.as_mut()
                     && t.bailout_reason.is_none()
@@ -18028,7 +18036,7 @@ where
             .then(|| self.start_virtual_dep_telemetry());
 
         loop {
-            let to_evaluate = self.graph.get_evaluation_vertices();
+            let to_evaluate = self.full_pass_candidates(replan_iterations);
             if to_evaluate.is_empty() {
                 if let Some(t) = telemetry.as_mut()
                     && t.bailout_reason.is_none()
@@ -18451,10 +18459,8 @@ where
         self.graph.authority_sync();
         if self.can_use_static_schedule_cache(to_evaluate) {
             // A recent schedule for the same request becomes the current one.
-            let revision = self.schedule_cache_authority_revision();
-            let current = |e: &CachedScheduleEntry| {
-                e.topology_epoch == self.topology_epoch && e.authority_revision == revision
-            };
+            let revision = self.schedule_cache_revision();
+            let current = |e: &CachedScheduleEntry| e.revision == revision;
             if !self
                 .cached_static_schedule
                 .as_ref()
@@ -18471,8 +18477,7 @@ where
                 }
             }
             if let Some(cached) = self.cached_static_schedule.as_ref()
-                && cached.topology_epoch == self.topology_epoch
-                && cached.authority_revision == self.schedule_cache_authority_revision()
+                && current(cached)
                 && cached.candidate_vertices.equals(to_evaluate)
             {
                 let meta = ScheduleBuildMeta {
@@ -18544,8 +18549,7 @@ where
                         .schedule_shared_handles += 1;
                 }
                 let entry = CachedScheduleEntry {
-                    topology_epoch: self.topology_epoch,
-                    authority_revision: self.schedule_cache_authority_revision(),
+                    revision: self.schedule_cache_revision(),
                     candidate_vertices: VertexIdRuns::from_slice(to_evaluate),
                     schedule: Arc::clone(&schedule),
                 };
@@ -18581,10 +18585,8 @@ where
         &mut self,
         to_evaluate: &[VertexId],
     ) -> Result<Option<crate::engine::scheduler::Schedule>, ExcelError> {
-        let revision = self.schedule_cache_authority_revision();
-        let current = |e: &&CachedScheduleEntry| {
-            e.topology_epoch == self.topology_epoch && e.authority_revision == revision
-        };
+        let revision = self.schedule_cache_revision();
+        let current = |e: &&CachedScheduleEntry| e.revision == revision;
         // The base, or the current schedule when larger (the first
         // evaluation's, before a later request replaces it).
         let Some(base) = [
@@ -19153,12 +19155,15 @@ where
         (host.revision(), host.rev_dyn())
     }
 
-    fn schedule_cache_authority_revision(&self) -> (u64, u64, u64) {
-        let (revision, rev_dyn) = self.authority_plan_revision();
+    fn schedule_cache_revision(&self) -> (u64, (u64, u64), u64) {
         // `spill_extent_epoch` bumps whenever a spill extent is created,
         // resized, or cleared so `freshness_extent_hints` always re-runs on
         // the next pass instead of hitting a pre-spill cached schedule.
-        (revision, rev_dyn, self.graph.spill_extent_epoch())
+        (
+            self.topology_epoch,
+            self.authority_plan_revision(),
+            self.graph.spill_extent_epoch(),
+        )
     }
 
     fn start_virtual_dep_telemetry(&self) -> VirtualDepTelemetry {
@@ -19193,22 +19198,7 @@ where
     /// Under the authority an armed pass keeps stale and unreached vertices
     /// dirty instead (design §8.2, `freshness.rs`).
     fn finish_pass_dirty(&mut self, to_evaluate: &[VertexId], changed: &[VertexId]) -> bool {
-        self.finish_pass_dirty_scoped(to_evaluate, changed, true)
-    }
-
-    /// [`Self::finish_pass_dirty`] for a targeted pass: only its candidates
-    /// decide whether to replan.
-    fn finish_target_pass_dirty(&mut self, to_evaluate: &[VertexId], changed: &[VertexId]) -> bool {
-        self.finish_pass_dirty_scoped(to_evaluate, changed, false)
-    }
-
-    fn finish_pass_dirty_scoped(
-        &mut self,
-        to_evaluate: &[VertexId],
-        changed: &[VertexId],
-        #[allow(unused_variables)] whole_workbook: bool,
-    ) -> bool {
-        self.freshness_finish_pass(to_evaluate, changed, whole_workbook)
+        self.freshness_finish_pass(to_evaluate, changed, None)
     }
 
     /// Start a pass over `schedule` (arms the freshness recorder).
@@ -19286,6 +19276,7 @@ where
         ExcelError,
     > {
         self.authority_demand_subgraph(targets)
+            .map(|(vertices, hints, _)| (vertices, hints))
     }
 
     /// Design §8.3: traverse precedents from the targets over the
@@ -19301,6 +19292,7 @@ where
         (
             Vec<VertexId>,
             rustc_hash::FxHashMap<VertexId, Vec<VertexId>>,
+            FxHashSet<crate::engine::authority::geom::Cell>,
         ),
         ExcelError,
     > {
@@ -19386,21 +19378,6 @@ where
                 probe_edges += hits.len();
             }
             for &(_, sheet, rect) in &hits {
-                // DirtyExtents: a dirty spill anchor whose extent meets this
-                // image is a demand precedent, ordered before `v` (§8.2).
-                if sheet != SYMBOL_SHEET {
-                    for anchor in self
-                        .graph
-                        .spill_anchors_in_region(sheet, rect.r0, rect.c0, rect.r1, rect.c1)
-                    {
-                        if anchor != v && self.graph.is_dirty(anchor) {
-                            vdeps.entry(v).or_default().push(anchor);
-                            if let Some(c) = self.graph.authority_cell_of_vertex(anchor) {
-                                stack.push(c, crate::engine::authority::identity::NO_VID);
-                            }
-                        }
-                    }
-                }
                 if sheet == SYMBOL_SHEET {
                     for slot in rect.r0..=rect.r1 {
                         stack.push(
@@ -19409,6 +19386,23 @@ where
                         );
                     }
                     continue;
+                }
+                // A clean anchor can itself read a child of a dirty spill.
+                // Traverse it like a clean formula, ordering dirty anchors
+                // before the reader when both are scheduled (§8.2).
+                for anchor in self
+                    .graph
+                    .spill_anchors_in_region(sheet, rect.r0, rect.c0, rect.r1, rect.c1)
+                {
+                    if anchor == v {
+                        continue;
+                    }
+                    if self.graph.is_dirty(anchor) {
+                        vdeps.entry(v).or_default().push(anchor);
+                    }
+                    if let Some(c) = self.graph.authority_cell_of_vertex(anchor) {
+                        stack.push(c, crate::engine::authority::identity::NO_VID);
+                    }
                 }
                 push_formulas(&mut stack, sheet, rect);
             }
@@ -19460,7 +19454,7 @@ where
             probe.demand_explicit_edges += probe_edges;
             probe.demand_virtual_builder_calls += probe_dynamic;
         }
-        Ok((result, vdeps))
+        Ok((result, vdeps, stack.discovered))
     }
 
     /// Helper: convert 1-based column index to Excel-style letters (1 -> A, 27 -> AA)
@@ -19521,7 +19515,7 @@ where
                     .with_message("Evaluation cancelled before scheduling".to_string()));
             }
 
-            let to_evaluate = self.graph.get_evaluation_vertices();
+            let to_evaluate = self.full_pass_candidates(replan_iterations);
             if to_evaluate.is_empty() {
                 if let Some(t) = telemetry.as_mut()
                     && t.bailout_reason.is_none()
@@ -20338,7 +20332,8 @@ impl ShimSpillManager {
         graph: &mut DependencyGraph,
         anchor_vertex: VertexId,
         targets: &[CellRef],
-        rows: Vec<Vec<LiteralValue>>,
+        rows: &[Vec<LiteralValue>],
+        changed_children: Option<&[CellRef]>,
         mut value_probe: F,
     ) -> Result<(), ExcelError>
     where
@@ -20423,12 +20418,17 @@ impl ShimSpillManager {
             }
         }
 
-        let commit_res = graph.commit_spill_region_atomic_with_fault(
-            anchor_vertex,
-            targets.to_vec(),
-            rows,
-            None,
-        );
+        let commit_res = if let Some(changed) = changed_children {
+            graph.refresh_spill_children(anchor_vertex, &rows[0][0], changed);
+            Ok(())
+        } else {
+            graph.commit_spill_region_atomic_with_fault(
+                anchor_vertex,
+                targets.to_vec(),
+                rows.to_vec(),
+                None,
+            )
+        };
         if let Some(id) = self.active_locks.remove(&anchor_vertex) {
             self.region_locks.release(id);
         }
@@ -23151,6 +23151,60 @@ where
         Ok(())
     }
 
+    /// Return the changed or unproven children of a same-footprint spill.
+    /// The normal anchor write still publishes its value and read receipt.
+    fn changed_owned_spill_children(
+        &self,
+        anchor: VertexId,
+        targets: &[CellRef],
+        rows: &[Vec<LiteralValue>],
+    ) -> Option<Vec<CellRef>> {
+        if !self.freshness_allows_spill_reuse()
+            || self.graph.value_cache_enabled()
+            || !self.config.arrow_storage_enabled
+            || !self.config.delta_overlay_enabled
+            || !self.config.write_formula_overlay_enabled
+            || self.computed_overlay_mirroring_disabled
+            || self.config.max_overlay_memory_bytes.is_some()
+            || !self.graph.can_refresh_spill_children(anchor, targets)
+        {
+            return None;
+        }
+        let first = targets.first()?;
+        let last = targets.last()?;
+        let width = rows.first()?.len();
+        if self.graph.get_cell_ref(anchor) != Some(*first)
+            || last
+                .coord
+                .col()
+                .checked_sub(first.coord.col())
+                .map(|n| n as usize + 1)
+                != Some(width)
+            || width.checked_mul(rows.len()) != Some(targets.len())
+            || rows.iter().any(|row| row.len() != width)
+        {
+            return None;
+        }
+        let sheet = self
+            .arrow_sheets
+            .sheet(self.graph.sheet_name(first.sheet_id))?;
+        Some(
+            targets
+                .iter()
+                .zip(rows.iter().flatten())
+                .skip(1)
+                .filter_map(|(cell, value)| {
+                    (!sheet.spill_value_already_installed(
+                        cell.coord.row() as usize,
+                        cell.coord.col() as usize,
+                        value,
+                    ))
+                    .then_some(*cell)
+                })
+                .collect(),
+        )
+    }
+
     /// Commit spill via shim and mirror resulting cells into Arrow overlay.
     fn commit_spill_and_mirror(
         &mut self,
@@ -23160,7 +23214,18 @@ where
         delta: Option<&mut DeltaCollector>,
     ) -> Result<(), ExcelError> {
         self.guard_pending_spill_commit(anchor_vertex, targets)?;
-        let prev_spill_cells = self.graph.spill_cells_to_clear(anchor_vertex);
+        let changed_children = if delta.is_none() {
+            self.changed_owned_spill_children(anchor_vertex, targets, &rows)
+        } else {
+            None
+        };
+        // A refresh retains the entire old footprint. Only a replacement
+        // needs a separate list of cells to clear or report.
+        let prev_spill_cells = if changed_children.is_some() {
+            Vec::new()
+        } else {
+            self.graph.spill_cells_to_clear(anchor_vertex)
+        };
 
         if let Some(delta) = delta
             && delta.mode != DeltaMode::Off
@@ -23223,7 +23288,8 @@ where
             &mut self.graph,
             anchor_vertex,
             targets,
-            rows.clone(),
+            &rows,
+            changed_children.as_deref(),
             |g, cell| {
                 let sheet_name = g.sheet_name(cell.sheet_id);
                 let asheet = arrow_sheets.sheet(sheet_name)?;
@@ -23238,7 +23304,11 @@ where
             },
         )?;
 
-        self.freshness_note_spill_change(&prev_spill_cells, targets);
+        if let Some(changed) = &changed_children {
+            self.freshness_note_spill_change(&[], changed);
+        } else {
+            self.freshness_note_spill_change(&prev_spill_cells, targets);
+        }
         self.blocked_pending_spills
             .retain(|entry| entry.0 != anchor_vertex);
         self.spill_blocker_waiters.forget(anchor_vertex);
@@ -23270,7 +23340,16 @@ where
                 }
             }
 
+            let mut changed = changed_children
+                .as_ref()
+                .map(|cells| cells.iter().peekable());
             for (idx, cell) in targets.iter().enumerate() {
+                if idx != 0
+                    && let Some(changed) = &mut changed
+                    && changed.next_if_eq(&cell).is_none()
+                {
+                    continue;
+                }
                 if rows.is_empty() || rows[0].is_empty() {
                     break;
                 }
@@ -23353,6 +23432,33 @@ where
             return Ok(effects);
         }
         self.plan_vertex_effects_unrecorded(vertex_id, computed_value)
+    }
+
+    fn publication_effects<'e>(&mut self, effects: &'e [Effect], recording: bool) -> &'e [Effect] {
+        if !recording
+            && self.resumable.is_none()
+            && let [
+                Effect::SpillClear { anchor_vertex },
+                Effect::SpillCommit {
+                    anchor_vertex: next,
+                    target_cells,
+                    ..
+                },
+                _,
+            ] = effects
+            && anchor_vertex == next
+            && !self.graph.spill_may_be_intruded(*anchor_vertex)
+            && self.graph.spill_cells_for_anchor(*anchor_vertex) == Some(target_cells.as_slice())
+        {
+            // The commit replaces every value in the same owned rectangle.
+            // Clearing first would dirty readers twice and invalidate schedule
+            // geometry even though no cell was acquired or relinquished.
+            self.graph
+                .authority_host_mut()
+                .invalidate_observed_value(*anchor_vertex);
+            return &effects[1..];
+        }
+        effects
     }
 
     fn plan_vertex_effects_unrecorded(
@@ -24278,7 +24384,7 @@ where
                         return Err(e);
                     }
                 };
-                for effect in &effects {
+                for effect in self.publication_effects(&effects, delta.is_some() || log.is_some()) {
                     if let Err(e) = self.apply_effect_with_computed_writes(
                         effect,
                         delta.as_deref_mut(),
@@ -24373,6 +24479,72 @@ where
         self.evaluate_layer_units(layer, None, None, Some(cancel), buffered)
     }
 
+    fn publish_parallel_group(
+        &mut self,
+        results: Vec<(VertexId, LiteralValue)>,
+        mut delta: Option<&mut DeltaCollector>,
+        computed_writes: &mut ComputedWriteBuffer,
+    ) -> Result<usize, ExcelError> {
+        let guarded = self.freshness_begin_batch_commit(&results);
+        // A scalar-only group can publish directly from its worker buffer.
+        // Keep both orders stable when spills must be published first.
+        let mut others = results;
+        let mut arrays = Vec::new();
+        others.retain_mut(|(vertex, value)| {
+            if matches!(value, LiteralValue::Array(_)) {
+                arrays.push((*vertex, std::mem::replace(value, LiteralValue::Empty)));
+                false
+            } else {
+                true
+            }
+        });
+        // A guarded group's values were all computed before any publication.
+        // Establish spill ownership first and propagate the union of child edits
+        // before scalar commits inspect which readers must remain dirty (FR5).
+        let batch_spills = guarded && arrays.len() > 1;
+        if batch_spills {
+            self.graph.begin_deferred_dirty();
+        }
+        let count =
+            self.apply_parallel_results(arrays, guarded, delta.as_deref_mut(), computed_writes);
+        if batch_spills {
+            self.graph.end_deferred_dirty();
+        }
+        Ok(count?.saturating_add(self.apply_parallel_results(
+            others,
+            guarded,
+            delta,
+            computed_writes,
+        )?))
+    }
+
+    fn apply_parallel_results(
+        &mut self,
+        results: Vec<(VertexId, LiteralValue)>,
+        guarded: bool,
+        mut delta: Option<&mut DeltaCollector>,
+        computed_writes: &mut ComputedWriteBuffer,
+    ) -> Result<usize, ExcelError> {
+        let count = results.len();
+        let applied = results.into_iter().try_for_each(|(vertex, result)| {
+            let redirtied = self.freshness_batch_redirtied(guarded, vertex);
+            let effects =
+                self.plan_vertex_effects_with_computed_flush(vertex, result, computed_writes)?;
+            for effect in self.publication_effects(&effects, delta.is_some()) {
+                self.apply_effect_with_computed_writes(
+                    effect,
+                    delta.as_deref_mut(),
+                    None,
+                    Some(computed_writes),
+                )?;
+            }
+            self.freshness_keep_redirtied(redirtied, vertex);
+            Ok::<(), ExcelError>(())
+        });
+        self.flush_computed_write_buffer(computed_writes)?;
+        applied.map(|()| count)
+    }
+
     /// Evaluate a layer in parallel, applying via effects pipeline.
     fn evaluate_layer_parallel_effects(
         &mut self,
@@ -24415,78 +24587,11 @@ where
                         &mut computed_writes,
                     )?;
                     applied = applied.saturating_add(committed);
-                    // Arrays first, then scalars — establishes spill regions before
-                    // scalar results that might land inside a spilled region.
-                    // FR5 (FORM-192): members evaluated together must not
-                    // clear a re-dirty from a spill committed before them.
-                    let guarded = self.freshness_begin_batch_commit(&vertex_results);
-                    let mut arrays: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    let mut others: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    for (vertex_id, result) in vertex_results {
-                        if matches!(result, LiteralValue::Array(_)) {
-                            arrays.push((vertex_id, result));
-                        } else {
-                            others.push((vertex_id, result));
-                        }
-                    }
-                    for (vertex_id, result) in arrays {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                None,
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    // Make all array spill/top-left writes visible before scalar effects in this group.
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
-                    for (vertex_id, result) in others {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                None,
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    // Flush at the group boundary; phase1 must be visible before phase2.
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
+                    applied = applied.saturating_add(self.publish_parallel_group(
+                        vertex_results,
+                        None,
+                        &mut computed_writes,
+                    )?);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;
@@ -24537,74 +24642,11 @@ where
                         &mut computed_writes,
                     )?;
                     applied = applied.saturating_add(committed);
-                    // FR5 (FORM-192): members evaluated together must not
-                    // clear a re-dirty from a spill committed before them.
-                    let guarded = self.freshness_begin_batch_commit(&vertex_results);
-                    let mut arrays: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    let mut others: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    for (vertex_id, result) in vertex_results {
-                        if matches!(result, LiteralValue::Array(_)) {
-                            arrays.push((vertex_id, result));
-                        } else {
-                            others.push((vertex_id, result));
-                        }
-                    }
-                    for (vertex_id, result) in arrays {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                Some(delta),
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
-                    for (vertex_id, result) in others {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                Some(delta),
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
+                    applied = applied.saturating_add(self.publish_parallel_group(
+                        vertex_results,
+                        Some(delta),
+                        &mut computed_writes,
+                    )?);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;
@@ -24661,74 +24703,11 @@ where
                         &mut computed_writes,
                     )?;
                     applied = applied.saturating_add(committed);
-                    // FR5 (FORM-192): members evaluated together must not
-                    // clear a re-dirty from a spill committed before them.
-                    let guarded = self.freshness_begin_batch_commit(&vertex_results);
-                    let mut arrays: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    let mut others: Vec<(VertexId, LiteralValue)> = Vec::new();
-                    for (vertex_id, result) in vertex_results {
-                        if matches!(result, LiteralValue::Array(_)) {
-                            arrays.push((vertex_id, result));
-                        } else {
-                            others.push((vertex_id, result));
-                        }
-                    }
-                    for (vertex_id, result) in arrays {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                None,
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
-                    for (vertex_id, result) in others {
-                        let redirtied = self.freshness_batch_redirtied(guarded, vertex_id);
-                        let effects = match self.plan_vertex_effects_with_computed_flush(
-                            vertex_id,
-                            result,
-                            &mut computed_writes,
-                        ) {
-                            Ok(effects) => effects,
-                            Err(e) => {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        };
-                        for effect in &effects {
-                            if let Err(e) = self.apply_effect_with_computed_writes(
-                                effect,
-                                None,
-                                None,
-                                Some(&mut computed_writes),
-                            ) {
-                                self.flush_computed_write_buffer(&mut computed_writes)?;
-                                return Err(e);
-                            }
-                        }
-                        self.freshness_keep_redirtied(redirtied, vertex_id);
-                        applied = applied.saturating_add(1);
-                    }
-                    self.flush_computed_write_buffer(&mut computed_writes)?;
+                    applied = applied.saturating_add(self.publish_parallel_group(
+                        vertex_results,
+                        None,
+                        &mut computed_writes,
+                    )?);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;
@@ -24781,7 +24760,7 @@ where
 
         let result = (|| -> Result<EvalResult, ExcelError> {
             loop {
-                let to_evaluate = self.graph.get_evaluation_vertices();
+                let to_evaluate = self.full_pass_candidates(replan_iterations);
                 if to_evaluate.is_empty() {
                     if let Some(t) = telemetry.as_mut()
                         && t.bailout_reason.is_none()
