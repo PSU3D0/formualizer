@@ -33,6 +33,7 @@ mod excel_precision_573_564;
 mod function_panics;
 mod graph_basic;
 mod graph_internal_helpers;
+mod growing_sum;
 mod issue_326_error_skip_oracle;
 mod issue_432_logged_invalidation;
 mod issue_434_private_mutation_capture;

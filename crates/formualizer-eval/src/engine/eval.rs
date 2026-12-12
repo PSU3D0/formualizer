@@ -1246,6 +1246,8 @@ pub struct Engine<R> {
     #[cfg(test)]
     aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
+    pub(crate) growing_sum_rows_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
     criteria_kernel_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     memo_hits_for_test: std::sync::atomic::AtomicU64,
@@ -3525,6 +3527,8 @@ where
             #[cfg(test)]
             aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
@@ -3719,6 +3723,8 @@ where
             lane_clean_reads_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -19834,6 +19840,23 @@ where
                 step = step.saturating_mul(2).min(fit);
             }
             let end = (pos + step).min(len);
+            // Don't bisect an ordered SUM while measuring per-cell cost.
+            // Even one probe could read a long clean prefix twice.
+            if end < len
+                && let Some(&run) = layer.runs.get(
+                    layer
+                        .runs
+                        .partition_point(|r| (r.start + r.len) as usize <= end),
+                )
+                && (run.start as usize) < end
+                && self.is_growing_sum_run(layer, run)
+            {
+                if pos == 0 {
+                    return self.evaluate_layer_parallel_effects(layer, 8);
+                }
+                let rest = layer.sub_layer(pos, len);
+                return Ok(pos + self.evaluate_layer_parallel_effects(&rest, 8)?);
+            }
             let slice = layer.sub_layer(pos, end);
             // A slice stops at the probe's end even if its members turn out
             // far more expensive than the rate so far predicted.
@@ -24172,7 +24195,13 @@ where
                         .zip(chain.into_iter().map(LiteralValue::Number))
                         .collect()
                 }
-                (_, unit) => self.evaluate_unit_immutable(layer, unit),
+                (_, unit) => match self.evaluate_unit_immutable(layer, unit) {
+                    Ok(values) => values,
+                    Err(error) => {
+                        self.flush_computed_write_buffer(&mut computed_writes)?;
+                        return Err(error);
+                    }
+                },
             };
             // Post-work boundary: the unit ran while (or after) the request
             // was cancelled; it is not committed and stays dirty.

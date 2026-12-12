@@ -89,7 +89,7 @@ where
         &self,
         layer: &Layer,
         unit: LayerUnit,
-    ) -> smallvec::SmallVec<[(VertexId, LiteralValue); 1]> {
+    ) -> Result<smallvec::SmallVec<[(VertexId, LiteralValue); 1]>, ExcelError> {
         self.evaluate_unit_immutable_memo(layer, unit, None)
     }
 
@@ -100,8 +100,8 @@ where
         layer: &Layer,
         unit: LayerUnit,
         memo: Option<&super::memo::SharedMemo>,
-    ) -> smallvec::SmallVec<[(VertexId, LiteralValue); 1]> {
-        match unit {
+    ) -> Result<smallvec::SmallVec<[(VertexId, LiteralValue); 1]>, ExcelError> {
+        Ok(match unit {
             LayerUnit::Cell(i) => {
                 let v = layer.vertices[i];
                 let value = self
@@ -111,10 +111,10 @@ where
             }
             LayerUnit::Run(run) => {
                 let members = &layer.vertices[run.start as usize..(run.start + run.len) as usize];
-                let values = self.evaluate_run_immutable(run, members, memo);
+                let values = self.evaluate_run_immutable(run, members, memo)?;
                 members.iter().copied().zip(values).collect()
             }
-        }
+        })
     }
 
     /// The two parallel phases of a layer (units that do not / do read a
@@ -163,7 +163,11 @@ where
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
         for &unit in units {
             match unit {
-                LayerUnit::Run(run) if run.len > run_chunk => {
+                // Splitting a growing SUM would rescan its entire prefix
+                // per chunk. Each independent column remains a Rayon task.
+                LayerUnit::Run(run)
+                    if run.len > run_chunk && !self.is_growing_sum_run(layer, run) =>
+                {
                     let mut memo = super::memo::SharedMemo::default();
                     memo.run_len = run.len;
                     memos.push(memo);
@@ -195,7 +199,7 @@ where
                         "Parallel evaluation cancelled during execution".to_string(),
                     ));
                 }
-                Ok(self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k])))
+                self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k]))
             })
             .collect();
         Ok(chunks?.into_iter().flatten().collect())
@@ -228,27 +232,27 @@ where
         run: LayerRun,
         members: &[VertexId],
         shared_memo: Option<&super::memo::SharedMemo>,
-    ) -> Vec<LiteralValue> {
+    ) -> Result<Vec<LiteralValue>, ExcelError> {
         if !self.config.family_execution {
-            return self.evaluate_members_per_cell(members);
+            return Ok(self.evaluate_members_per_cell(members));
         }
         let Ok(store) = self.graph.authority_plan_store() else {
-            return self.evaluate_members_per_cell(members);
+            return Ok(self.evaluate_members_per_cell(members));
         };
         if members.iter().any(|&v| self.graph.is_dynamic(v)) {
-            return self.evaluate_members_per_cell(members);
+            return Ok(self.evaluate_members_per_cell(members));
         }
         let (template, anchor) = store.owner_template(run.owner);
         let ds = self.graph.data_store();
         let reg = self.graph.sheet_reg();
-        if let Some(values) = self.try_run_kernel(run, members, ds, template, anchor) {
-            return values;
+        if let Some(values) = self.try_run_kernel(run, members, ds, template, anchor)? {
+            return Ok(values);
         }
         let literals = LiteralPlan::new(ds, template, anchor);
         if let Some(values) =
             self.try_run_lift(run, members, store, ds, template, anchor, &literals)
         {
-            return values;
+            return Ok(values);
         }
         let sheet_name = self.graph.sheet_name(run.sheet);
         let col_delta = i64::from(run.col) - i64::from(anchor.1);
@@ -301,7 +305,7 @@ where
             });
         let criteria_index = match criteria_index_result {
             Ok(index) => index,
-            Err(error) => return self.panicked_run(run, members.len(), error),
+            Err(error) => return Ok(self.panicked_run(run, members.len(), error)),
         };
         // Program 3: the template's run-invariant calls (a lookup's
         // invariant column index, a name's MATCH) are computed once, at the
@@ -413,7 +417,7 @@ where
                 Err(error) => {
                     drop(criteria_probe);
                     // No result has been installed; fail the run atomically.
-                    return self.panicked_run(run, members.len(), error);
+                    return Ok(self.panicked_run(run, members.len(), error));
                 }
             };
             let criteria_value = if criteria_probe.as_ref().is_some_and(|p| p.encountered()) {
@@ -563,7 +567,7 @@ where
                 .unwrap_or_else(LiteralValue::Error);
             out.push(value);
         }
-        out
+        Ok(out)
     }
 
     /// P2-M3: the elementwise lift for the whole run, when the template is
@@ -820,16 +824,20 @@ where
         ds: &crate::engine::arena::DataStore,
         template: AstNodeId,
         anchor: (u32, u32),
-    ) -> Option<Vec<LiteralValue>> {
+    ) -> Result<Option<Vec<LiteralValue>>, ExcelError> {
         if !self.config.family_kernels {
-            return None;
+            return Ok(None);
         }
-        let kernel = super::kernels::AggregateKernel::plan(self, ds, template, run.sheet)?;
+        let Some(kernel) = super::kernels::AggregateKernel::plan(self, ds, template, run.sheet)
+        else {
+            return Ok(None);
+        };
         let values = match crate::function::catch_function_panic(kernel.name(), || {
-            kernel.run(self, anchor, run.row0, members.len(), run.col)
+            kernel.run(self, anchor, run)
         }) {
-            Ok(values) => values?,
-            Err(error) => return Some(self.panicked_run(run, members.len(), error)),
+            Ok(Ok(Some(values))) => values,
+            Ok(other) => return other,
+            Err(error) => return Ok(Some(self.panicked_run(run, members.len(), error))),
         };
         for (i, &v) in members.iter().enumerate() {
             let cell = crate::reference::CellRef::new(
@@ -863,7 +871,7 @@ where
             self.aggregate_kernel_members_for_test
                 .fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        Some(values)
+        Ok(Some(values))
     }
 
     /// `Some(false)`: the member's literals are the template's (no binding).
