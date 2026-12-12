@@ -172,26 +172,51 @@ fn resolve_count_argument<'a, 'b>(
 }
 
 /// Whole-axis references retain their Excel shape even when a view only
-/// covers the populated extent.
+/// covers the populated extent. This applies both to bare references and to
+/// computed references (`IF`, `CHOOSE`, `OFFSET`, `INDIRECT`, ...): the
+/// declared shape comes from the reference the argument resolved to, not from
+/// the populated extent of its view.
 pub(crate) fn criteria_range_dims(
     arg: &ArgumentHandle<'_, '_>,
     view: Option<&crate::engine::range_view::RangeView<'_>>,
 ) -> (usize, usize) {
-    if let Some(formualizer_parse::parser::ReferenceType::Range {
-        start_row,
-        end_row,
-        start_col,
-        end_col,
-        ..
-    }) = arg.bare_reference()
-    {
-        return (
-            (start_row
-                .unwrap_or(1)
-                .abs_diff(end_row.unwrap_or(1_048_576))
-                + 1) as usize,
-            (start_col.unwrap_or(1).abs_diff(end_col.unwrap_or(16_384)) + 1) as usize,
-        );
+    use formualizer_parse::parser::ReferenceType;
+
+    fn declared_shape(reference: &ReferenceType) -> Option<(usize, usize)> {
+        match reference {
+            ReferenceType::Range {
+                start_row,
+                end_row,
+                start_col,
+                end_col,
+                ..
+            } => Some((
+                (start_row
+                    .unwrap_or(1)
+                    .abs_diff(end_row.unwrap_or(1_048_576))
+                    + 1) as usize,
+                (start_col.unwrap_or(1).abs_diff(end_col.unwrap_or(16_384)) + 1) as usize,
+            )),
+            ReferenceType::Cell { .. } => Some((1, 1)),
+            _ => None,
+        }
+    }
+
+    let shape = match arg.bare_reference() {
+        Some(reference) => declared_shape(&reference),
+        // A computed reference was already resolved (and memoized) by the
+        // caller's range resolution, so this reads the cached resolution and
+        // does not evaluate the argument again.
+        None if arg.may_return_reference() => match arg.resolve_reference_or_value() {
+            Ok(crate::function::FunctionResolution::Reference(reference)) => {
+                declared_shape(&reference)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some(shape) = shape {
+        return shape;
     }
     view.map_or((1, 1), |view| view.dims())
 }
@@ -1952,6 +1977,131 @@ mod tests {
             observed.load(Ordering::SeqCst),
             "expanded iteration must retain the argument's cancellation token, not just rely on a later engine checkpoint"
         );
+    }
+
+    /// `criteria_range_dims` takes the declared Excel shape from the reference
+    /// a computed argument (`IF`, `CHOOSE`, `OFFSET`, `INDIRECT`) resolved to,
+    /// not from its populated extent, so whole-column computed ranges match
+    /// whole-column criteria ranges in every criteria aggregate.
+    #[test]
+    fn computed_whole_column_ranges_keep_their_declared_shape() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_common::ExcelErrorKind;
+
+        for family_execution in [true, false] {
+            let mut engine = Engine::new(
+                TestWorkbook::new(),
+                EvalConfig {
+                    family_execution,
+                    ..EvalConfig::default()
+                },
+            );
+            let keys = ["a", "b", "a", "c", "a"];
+            for (i, key) in keys.iter().enumerate() {
+                let row = i as u32 + 1;
+                engine
+                    .set_cell_value("Sheet1", row, 1, LiteralValue::Text((*key).into()))
+                    .unwrap();
+                // T = 1..5; U = 10..50.
+                engine
+                    .set_cell_value("Sheet1", row, 20, LiteralValue::Number(row as f64))
+                    .unwrap();
+                engine
+                    .set_cell_value("Sheet1", row, 21, LiteralValue::Number(10.0 * row as f64))
+                    .unwrap();
+            }
+            let number = |n: f64| Ok(LiteralValue::Number(n));
+            let value_error = || Err(ExcelErrorKind::Value);
+            let cases: Vec<(&str, Result<LiteralValue, ExcelErrorKind>)> = vec![
+                (r#"=SUMIFS(IF(TRUE,$T:$T,$U:$U),$A:$A,"a")"#, number(9.0)),
+                (r#"=SUMIFS(IF(FALSE,$T:$T,$U:$U),$A:$A,"a")"#, number(90.0)),
+                (r#"=SUMIFS(CHOOSE(2,$T:$T,$U:$U),$A:$A,"a")"#, number(90.0)),
+                // OFFSET clamps a whole-axis base to the used region before
+                // offsetting, so it always yields a bounded reference; its
+                // declared shape is still the resolved reference's shape.
+                (
+                    r#"=SUMIFS(OFFSET($T$1:$T$5,0,1),$A$1:$A$5,"a")"#,
+                    number(90.0),
+                ),
+                (r#"=SUMIFS(INDIRECT("T:T"),$A:$A,"a")"#, number(9.0)),
+                (r#"=SUMIFS($T:$T,IF(TRUE,$A:$A,$B:$B),"a")"#, number(9.0)),
+                (
+                    r#"=AVERAGEIFS(IF(TRUE,$T:$T,$U:$U),$A:$A,"a")"#,
+                    number(3.0),
+                ),
+                (
+                    r#"=AVERAGEIFS(CHOOSE(2,$T:$T,$U:$U),$A:$A,"a")"#,
+                    number(30.0),
+                ),
+                (r#"=MAXIFS(CHOOSE(1,$T:$T,$U:$U),$A:$A,"a")"#, number(5.0)),
+                (
+                    r#"=MAXIFS(OFFSET($T$1:$T$5,0,1),$A$1:$A$5,"a")"#,
+                    number(50.0),
+                ),
+                (r#"=MINIFS(INDIRECT("U:U"),$A:$A,"a")"#, number(10.0)),
+                (
+                    r#"=COUNTIFS(INDIRECT("A:A"),"a",INDIRECT("T:T"),">2")"#,
+                    number(2.0),
+                ),
+                (r#"=MINIFS(IF(TRUE,$T:$T,$U:$U),$A:$A,"a")"#, number(1.0)),
+                (
+                    r#"=COUNTIFS($A:$A,"a",IF(TRUE,$T:$T,$U:$U),">2")"#,
+                    number(2.0),
+                ),
+                (
+                    r#"=COUNTIFS(OFFSET($A$1:$A$5,0,0),"a",$T$1:$T$5,">2")"#,
+                    number(2.0),
+                ),
+                (
+                    r#"=COUNTIFS($A:$A,"a",CHOOSE(2,$T:$T,$U:$U),">20")"#,
+                    number(2.0),
+                ),
+                // Controls: bounded computed ranges still use their own shape.
+                (
+                    r#"=SUMIFS(IF(TRUE,$T$1:$T$5,$U$1:$U$4),$A$1:$A$5,"a")"#,
+                    number(9.0),
+                ),
+                (
+                    r#"=SUMIFS(IF(FALSE,$T$1:$T$5,$U$1:$U$4),$A$1:$A$5,"a")"#,
+                    value_error(),
+                ),
+                (
+                    r#"=SUMIFS(IF(TRUE,$T:$T,$U:$U),$A$1:$A$5,"a")"#,
+                    value_error(),
+                ),
+                (
+                    r#"=MAXIFS(IF(FALSE,$T$1:$T$5,$U$1:$U$4),$A$1:$A$5,"a")"#,
+                    value_error(),
+                ),
+            ];
+            for (i, (formula, _)) in cases.iter().enumerate() {
+                engine
+                    .set_cell_formula(
+                        "Sheet1",
+                        i as u32 + 1,
+                        8,
+                        formualizer_parse::parser::parse(formula).unwrap(),
+                    )
+                    .unwrap();
+            }
+            engine.evaluate_all().unwrap();
+            for (i, (formula, expected)) in cases.iter().enumerate() {
+                let actual = engine.get_cell_value("Sheet1", i as u32 + 1, 8);
+                match (expected, &actual) {
+                    (Ok(expected), Some(actual)) => assert_eq!(
+                        actual, expected,
+                        "{formula} (family_execution={family_execution})"
+                    ),
+                    (Err(kind), Some(LiteralValue::Error(error))) => assert_eq!(
+                        error.kind, *kind,
+                        "{formula} (family_execution={family_execution})"
+                    ),
+                    _ => panic!(
+                        "{formula} (family_execution={family_execution}): expected {expected:?}, got {actual:?}"
+                    ),
+                }
+            }
+        }
     }
 
     fn interp(wb: &TestWorkbook) -> crate::interpreter::Interpreter<'_> {
