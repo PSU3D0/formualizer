@@ -883,7 +883,7 @@ fn ordinary_linked_empty_refused_names_preserves_terminal_safety_and_cancel() {
 }
 
 #[test]
-fn ordinary_linked_refused_names_reject_direct_transitive_and_shadowed_main_semantics() {
+fn ordinary_linked_refused_names_reject_refused_reads_and_preserve_shadowed_locals() {
     use formualizer_common::LiteralValue::Number;
     // Wrapping refused-name reads in `IFERROR(..., 99)` distinguishes cell-level
     // refusal in the second formula pass (`#REF!`) from mere `#REF!` name
@@ -893,11 +893,10 @@ fn ordinary_linked_refused_names_reject_direct_transitive_and_shadowed_main_sema
             (
                 "Sheet1",
                 concat!(
-                    "<row r=\"1\"><c r=\"A1\"><f>[1]Data!A1</f></c><c r=\"B1\"><v>10</v></c><c r=\"C1\"><v>30</v></c></row>",
+                    "<row r=\"1\"><c r=\"A1\"><f>[1]Data!A1</f></c><c r=\"B1\"><v>10</v></c></row>",
                     "<row r=\"2\"><c r=\"A2\"><f>LocalVal</f></c></row>",
                     "<row r=\"3\"><c r=\"A3\"><f>IFERROR(BadExt,99)</f></c></row>",
                     "<row r=\"4\"><c r=\"A4\"><f>IFERROR(DerivedExt,99)</f></c></row>",
-                    "<row r=\"5\"><c r=\"A5\"><f>IFERROR(Twin,99)</f></c></row>",
                 ),
             ),
             (
@@ -914,7 +913,7 @@ fn ordinary_linked_refused_names_reject_direct_transitive_and_shadowed_main_sema
             "<definedName name=\"DerivedExt\">BadExt+1</definedName>",
             "<definedName name=\"LocalVal\">Sheet1!$B$1</definedName>",
             "<definedName name=\"LocalVal\" localSheetId=\"1\">Other!$B$1</definedName>",
-            "<definedName name=\"Twin\">Sheet1!$C$1</definedName>",
+            "<definedName name=\"Twin\">Sheet1!$B$1</definedName>",
             "<definedName name=\"Twin\" localSheetId=\"1\">[1]Data!$A$1:$B$1*2</definedName>",
         ),
         "<row r=\"1\"><cell r=\"A1\"><v>7</v></cell><cell r=\"B1\"><v>11</v></cell></row>",
@@ -924,12 +923,9 @@ fn ordinary_linked_refused_names_reject_direct_transitive_and_shadowed_main_sema
     assert_eq!(wb.get_value("Sheet1", 1, 1), Some(Number(7.0)));
     assert_eq!(wb.get_value("Sheet1", 2, 1), Some(Number(10.0)));
     assert_eq!(wb.get_value("Other", 2, 1), Some(Number(20.0)));
-    // Direct and transitive refused external names are refused at the cell level.
+    // Direct, transitive, and sheet-local genuinely refused external names are
+    // refused at the cell level.
     assert!(is_ref_error(wb.get_value("Sheet1", 3, 1)));
     assert!(is_ref_error(wb.get_value("Sheet1", 4, 1)));
-    // On current main (spelling-based `refused_names` without #773), both the
-    // sheet-local refused twin on `Other` and the same-spelled workbook name on
-    // `Sheet1` are refused as `#REF!`.
     assert!(is_ref_error(wb.get_value("Other", 3, 1)));
-    assert!(is_ref_error(wb.get_value("Sheet1", 5, 1)));
 }
