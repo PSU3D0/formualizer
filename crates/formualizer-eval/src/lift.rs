@@ -392,7 +392,7 @@ pub(crate) fn lift_scalar_arguments<'a, 'b, F: Function + ?Sized>(
 
 /// An element's result is one value; an array result contributes its first.
 fn first_value(value: CalcValue<'_>) -> LiteralValue {
-    match value {
+    let value = match value {
         CalcValue::Range(view) => view.get_cell(0, 0),
         other => match other.into_literal() {
             LiteralValue::Array(rows) => rows
@@ -402,5 +402,6 @@ fn first_value(value: CalcValue<'_>) -> LiteralValue {
                 .unwrap_or(LiteralValue::Empty),
             scalar => scalar,
         },
-    }
+    };
+    crate::numeric_cmp::canonicalize_zero_literal(value)
 }

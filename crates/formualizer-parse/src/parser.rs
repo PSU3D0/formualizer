@@ -922,6 +922,24 @@ impl ReferenceType {
         // Extract sheet specification (none / single / 3D range) if present.
         let (sheet_spec, ref_part) = Self::extract_sheet_spec(reference);
 
+        // A name cannot contain `!` or `'`, so a qualifier with nothing after
+        // it (`Sheet1!`, `'My Sheet'!`) and a quoted operand with no `!`
+        // (`'abc'`) are not references. Without this they fell through to
+        // `NamedRange` below.
+        match &sheet_spec {
+            SheetSpec::Single(_) if ref_part.is_empty() => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "missing reference after '!' in {reference}"
+                )));
+            }
+            SheetSpec::None if ref_part.starts_with('\'') => {
+                return Err(ParsingError::InvalidReference(format!(
+                    "quoted name without '!' in {reference}"
+                )));
+            }
+            _ => {}
+        }
+
         let sheet = match sheet_spec {
             SheetSpec::None => None,
             SheetSpec::Single(name) => Some(name),
@@ -1337,6 +1355,12 @@ impl ReferenceType {
         reason = "byte offset from ASCII delimiter search: after_first, after_second and bang index ASCII `:` or `!` bytes inside reference"
     )]
     fn extract_sheet_spec(reference: &str) -> (SheetSpec, String) {
+        // A `!` inside a structured reference's brackets is part of a column
+        // name (`Table1[[#This Row],[!0-year T.Bonds]]`), not a sheet
+        // separator.
+        if !Self::has_sheet_separator(reference) {
+            return (SheetSpec::None, reference.to_string());
+        }
         let Some((first_name, after_first, first_quoted)) = Self::read_sheet_segment(reference, 0)
         else {
             // No sheet segment recognised – fall back to looking for a bare
@@ -1410,6 +1434,28 @@ impl ReferenceType {
         // The leading segment did not terminate in `!`; treat the whole input
         // as if no sheet were present and fall through to the legacy logic.
         Self::extract_sheet_spec_fallback(reference)
+    }
+
+    /// Whether `reference` holds a `!` outside quoted sheet names and
+    /// brackets. Inside brackets `'` escapes the next character, as in
+    /// structured-reference column names.
+    fn has_sheet_separator(reference: &str) -> bool {
+        let (mut depth, mut quoted, mut escaped) = (0u32, false, false);
+        for b in reference.bytes() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\'' if depth > 0 => escaped = true,
+                b'\'' => quoted = !quoted,
+                b'[' if !quoted => depth = depth.saturating_add(1),
+                b']' if !quoted => depth = depth.saturating_sub(1),
+                b'!' if !quoted && depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn extract_sheet_spec_fallback(reference: &str) -> (SheetSpec, String) {

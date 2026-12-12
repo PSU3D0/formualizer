@@ -566,6 +566,61 @@ fn family_lift_random_templates_match_per_cell() {
     });
 }
 
+#[test]
+fn family_lift_rechecks_literals_across_pages_and_formula_edits() {
+    for parallel in [false, true] {
+        let mut e = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: parallel,
+                max_threads: Some(4),
+                ..arrow_eval_config()
+            },
+        );
+        for row in 1..=193 {
+            e.set_cell_value("Sheet1", row, 1, LiteralValue::Number(row as f64))
+                .unwrap();
+            e.set_cell_formula("Sheet1", row, 2, parse(format!("=A{row}*2+1")).unwrap())
+                .unwrap();
+        }
+        e.evaluate_all().unwrap();
+        assert!(e.lifted_members_for_test() > 0, "parallel={parallel}");
+
+        // A different literal late in an otherwise uniform run must make
+        // the lift decline. Recreate those formulas and run it again.
+        let edited = [63, 64, 65, 128, 193];
+        for offset in [17, 1] {
+            for row in edited {
+                e.set_cell_formula(
+                    "Sheet1",
+                    row,
+                    2,
+                    parse(format!("=A{row}*2+{offset}")).unwrap(),
+                )
+                .unwrap();
+            }
+            for row in 1..=193 {
+                e.set_cell_value(
+                    "Sheet1",
+                    row,
+                    1,
+                    LiteralValue::Number((row + offset) as f64),
+                )
+                .unwrap();
+            }
+            e.evaluate_all().unwrap();
+            for row in 1..=193 {
+                let literal = if edited.contains(&row) { offset } else { 1 };
+                assert_eq!(
+                    e.get_cell_value("Sheet1", row, 2),
+                    Some(LiteralValue::Number((2 * (row + offset) + literal) as f64)),
+                    "parallel={parallel} row={row} offset={offset}"
+                );
+            }
+        }
+    }
+}
+
 /// Bulk-ingested formulas store each literal under its own ref: a member
 /// whose literal values equal the template's (by value, numbers by bits)
 /// needs no binding, so its run is lifted (and the walk binds nothing).

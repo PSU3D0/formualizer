@@ -61,11 +61,225 @@ impl FormulaIngestRecord {
     }
 }
 
+/// Maximum distinct certified templates retained per sheet for nonadjacent
+/// recurring formula recognition.
+pub(crate) const MAX_RECENT_TEMPLATES: usize = 128;
+/// Maximum retained lexical template bytes (formula text + slot storage) per
+/// sheet in the recent-template cache.
+pub(crate) const MAX_RECENT_TEMPLATE_BYTES: usize = 32 * 1024;
+/// Maximum byte length of a formula eligible for the recent-template cache.
+/// Longer formulas still use immediate adjacency and shared-formula roots.
+pub(crate) const MAX_RECENT_FORMULA_BYTES: usize = 512;
+
+/// Consecutive misses with no recent-template hit before briefly backing off
+/// probes/inserts on high-cardinality unique or overflowing sheets.
+const RECENT_MISS_STREAK_LIMIT: u32 = 256;
+const RECENT_INITIAL_COOLDOWN: u32 = 256;
+const RECENT_MAX_COOLDOWN: u32 = 4096;
+
+#[derive(Debug)]
+struct RecentTemplateEntry {
+    fingerprint: u64,
+    family: GroupedFamily,
+    bytes: usize,
+    referenced: bool,
+}
+
+/// Bounded per-sheet cache of recently certified relocatable templates indexed
+/// by relocation-invariant fingerprint, with second-chance (clock) eviction
+/// bounded by both entry count and retained bytes, plus bounded miss-streak
+/// backoff to avoid thrashing high-cardinality no-repeat workloads.
+#[derive(Debug, Default)]
+pub(crate) struct RecentTemplates {
+    index: rustc_hash::FxHashMap<u64, u16>,
+    entries: Vec<Option<RecentTemplateEntry>>,
+    free: Vec<u16>,
+    bytes: usize,
+    hand: usize,
+    miss_streak: u32,
+    cooldown: u32,
+    next_cooldown: u32,
+}
+
+impl RecentTemplates {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+        self.free.clear();
+        self.bytes = 0;
+        self.hand = 0;
+        self.miss_streak = 0;
+        self.cooldown = 0;
+        self.next_cooldown = 0;
+    }
+
+    pub(crate) fn is_cooling_down(&self) -> bool {
+        self.cooldown > 0
+    }
+
+    /// Advance cooldown by one candidate formula; returns `true` when the
+    /// recent cache should be probed for this formula.
+    pub(crate) fn begin_probe(&mut self) -> bool {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return false;
+        }
+        !self.index.is_empty()
+    }
+
+    /// Record a recent-template miss; if a full cache sees a long unbroken
+    /// streak of misses, enter a bounded cooldown window so unique/overflowing
+    /// sheets stop thrashing the cache.
+    pub(crate) fn note_miss(&mut self) {
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= RECENT_MISS_STREAK_LIMIT && self.index.len() >= MAX_RECENT_TEMPLATES
+        {
+            let cd = if self.next_cooldown == 0 {
+                RECENT_INITIAL_COOLDOWN
+            } else {
+                self.next_cooldown
+            };
+            self.cooldown = cd;
+            self.next_cooldown = cd.saturating_mul(2).min(RECENT_MAX_COOLDOWN);
+            self.miss_streak = 0;
+        }
+    }
+
+    pub(crate) fn get(&self, fingerprint: u64) -> Option<&GroupedFamily> {
+        let idx = usize::from(*self.index.get(&fingerprint)?);
+        self.entries
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|entry| &entry.family)
+    }
+
+    pub(crate) fn touch(&mut self, fingerprint: u64) {
+        self.miss_streak = 0;
+        self.cooldown = 0;
+        self.next_cooldown = 0;
+        if let Some(&idx) = self.index.get(&fingerprint)
+            && let Some(entry) = self
+                .entries
+                .get_mut(usize::from(idx))
+                .and_then(Option::as_mut)
+        {
+            entry.referenced = true;
+        }
+    }
+
+    pub(crate) fn insert(&mut self, fingerprint: u64, family: GroupedFamily, entry_bytes: usize) {
+        if entry_bytes > MAX_RECENT_TEMPLATE_BYTES {
+            return;
+        }
+        if let Some(&idx_u16) = self.index.get(&fingerprint) {
+            let idx = usize::from(idx_u16);
+            let old_bytes = self
+                .entries
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map_or(0, |entry| entry.bytes);
+            while self
+                .bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(entry_bytes)
+                > MAX_RECENT_TEMPLATE_BYTES
+            {
+                if !self.evict_one(Some(idx)) {
+                    break;
+                }
+            }
+            if let Some(slot) = self.entries.get_mut(idx) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry_bytes);
+                *slot = Some(RecentTemplateEntry {
+                    fingerprint,
+                    family,
+                    bytes: entry_bytes,
+                    referenced: false,
+                });
+            }
+            return;
+        }
+        while self.index.len() >= MAX_RECENT_TEMPLATES
+            || self.bytes.saturating_add(entry_bytes) > MAX_RECENT_TEMPLATE_BYTES
+        {
+            if !self.evict_one(None) {
+                return;
+            }
+        }
+        let idx = match self.free.pop() {
+            Some(free_idx) => usize::from(free_idx),
+            None => {
+                let next = self.entries.len();
+                self.entries.push(None);
+                next
+            }
+        };
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = Some(RecentTemplateEntry {
+                fingerprint,
+                family,
+                bytes: entry_bytes,
+                referenced: false,
+            });
+            self.index.insert(fingerprint, idx as u16);
+            self.bytes = self.bytes.saturating_add(entry_bytes);
+        }
+    }
+
+    fn evict_one(&mut self, skip_idx: Option<usize>) -> bool {
+        let n = self.entries.len();
+        if n == 0 || self.index.is_empty() {
+            return false;
+        }
+        for _ in 0..n.saturating_mul(2) {
+            if self.hand >= n {
+                self.hand = 0;
+            }
+            let idx = self.hand;
+            self.hand = self.hand.saturating_add(1);
+            if Some(idx) == skip_idx {
+                continue;
+            }
+            let Some(entry) = self.entries.get_mut(idx).and_then(Option::as_mut) else {
+                continue;
+            };
+            if entry.referenced {
+                entry.referenced = false;
+                continue;
+            }
+            if let Some(evicted) = self.entries.get_mut(idx).and_then(Option::take) {
+                self.index.remove(&evicted.fingerprint);
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+                self.free.push(idx as u16);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Load-time family grouping state for one sheet (Program 2, P2-M2):
 /// the last formula staged in each column and the one before the current
-/// cell in its row. A formula that is exactly the formula above it (or to
-/// its left) relocated becomes a member of that formula's family and is
-/// never interned; see `Engine::stage_formula_ast`.
+/// cell in its row, plus a bounded sheet-local cache of recently certified
+/// templates for nonadjacent recurring ordinary formulas. A formula that is
+/// exactly a candidate template relocated becomes a member of that family and
+/// is never interned; see `Engine::stage_formula_ast` and
+/// `Engine::stage_relocated_text`.
 #[derive(Debug, Default)]
 pub struct FormulaFamilyGrouper {
     /// col0 -> (row0 of the last formula staged in the column, its family)
@@ -80,6 +294,12 @@ pub struct FormulaFamilyGrouper {
     /// Shared-formula identity -> the certified family its first parsed
     /// formula belongs to.
     pub(crate) shared_roots: rustc_hash::FxHashMap<u64, GroupedFamily>,
+    /// Bounded recent certified templates for nonadjacent recurring matches.
+    pub(crate) recent: RecentTemplates,
+    /// Fingerprint computed on the most recent miss in `stage_relocated_text`,
+    /// reused by `note_parsed_text` for the same `(row0, col0)` to avoid
+    /// scanning the formula text twice.
+    pub(crate) last_miss_fp: Option<(u32, u32, u64)>,
 }
 
 impl FormulaFamilyGrouper {

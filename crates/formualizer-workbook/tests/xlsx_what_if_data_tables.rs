@@ -765,3 +765,75 @@ fn loaded_table_reading_its_own_results_is_still_circ() {
         );
     }
 }
+
+#[test]
+fn trial_sumif_widens_past_the_substituted_range() {
+    fn book(input: i32) -> Workbook {
+        let rows = format!(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>1</v></c><c r="C1"><v>1</v></c><c r="D1"><v>{input}</v></c><c r="E1"><v>2</v></c><c r="F1"><v>7</v></c></row>
+               <row r="2"><c r="H2"><f>SUMIF(A1:C1,"&gt;0",D1:E1)</f></c></row>
+               <row r="3"><c r="G3"><v>5</v></c><c r="H3"><f t="dataTable" ref="H3" r1="D1"/><v>99</v></c></row>"#
+        );
+        open(
+            &pack(&without_metadata(package("A1:H3", &rows, ""))),
+            WorkbookConfig::interactive(),
+        )
+    }
+
+    // SUMIF extends D1:E1 by one column to match A1:C1. Even a trial
+    // that patched D1 must still see the value in F1.
+    let control = evaluate(&mut book(5), "H2");
+    assert_eq!(control, LiteralValue::Number(14.0));
+    let mut wb = book(1);
+    assert_eq!(evaluate(&mut wb, "H3"), control);
+    assert_eq!(evaluate(&mut wb, "H2"), LiteralValue::Number(10.0));
+    assert_eq!(evaluate(&mut wb, "D1"), LiteralValue::Number(1.0));
+}
+
+#[test]
+fn nested_trials_keep_their_own_range_inputs() {
+    let parts = without_metadata(package(
+        "A1:H4",
+        concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c><c r="D1"><v>4</v></c></row>"#,
+            r#"<row r="2"><c r="E2"><f>SUM(A1:B1)+SUM(C1:D1)+SUM(Pair)</f></c><c r="H2"><f>SUM(E3:E4)+SUM(A1:B1)</f></c></row>"#,
+            r#"<row r="3"><c r="D3"><v>5</v></c><c r="E3"><f t="dataTable" ref="E3:E4" r1="A1"/><v>0</v></c><c r="G3"><v>11</v></c><c r="H3"><f t="dataTable" ref="H3:H4" r1="B1"/><v>0</v></c></row>"#,
+            r#"<row r="4"><c r="D4"><v>7</v></c><c r="E4"><v>0</v></c><c r="G4"><v>13</v></c><c r="H4"><v>0</v></c></row>"#,
+        ),
+        "",
+    ));
+    let bytes = pack(&source_xlsx::edit(
+        parts,
+        "xl/workbook.xml",
+        "</workbook>",
+        r#"<definedNames><definedName name="Pair">Sheet1!$A$1:$B$1</definedName></definedNames></workbook>"#,
+    ));
+    for parallel in [false, true] {
+        let mut config = WorkbookConfig::interactive();
+        config.eval.enable_parallel = parallel;
+        let mut wb = open(&bytes, config);
+        for change in [0., 3.] {
+            if change != 0. {
+                wb.set_value("Sheet1", 3, 4, LiteralValue::Number(5. + change))
+                    .unwrap();
+            }
+            wb.evaluate_all().unwrap();
+            for (cell, value) in [
+                ("H3", 94. + 2. * change),
+                ("H4", 104. + 2. * change),
+                ("H2", 49. + 2. * change),
+                ("E3", 21. + 2. * change),
+                ("E4", 25.),
+                ("E2", 13.),
+                ("A1", 1.),
+                ("B1", 2.),
+            ] {
+                assert_eq!(
+                    evaluate(&mut wb, cell),
+                    LiteralValue::Number(value),
+                    "{cell}"
+                );
+            }
+        }
+    }
+}

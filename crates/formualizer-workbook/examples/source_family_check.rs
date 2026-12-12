@@ -77,7 +77,7 @@ mod imp {
         let d = |a: u64, b: u64| a - b;
         format!(
             "\"formulas\":{},\"parse_calls\":{},\"cache_hits\":{},\"parsed_members\":{},\
-             \"shared_members\":{},\"adjacent_members\":{},\"templates_certified\":{},\
+             \"shared_members\":{},\"adjacent_members\":{},\"recent_members\":{},\"templates_certified\":{},\
              \"fallback_mismatch\":{},\"fallback_off_grid\":{},\"fallback_no_template\":{},\
              \"oracle_checked\":{},\"oracle_mismatches\":{}",
             d(after.formulas, before.formulas),
@@ -86,6 +86,7 @@ mod imp {
             d(after.parsed_members, before.parsed_members),
             d(after.shared_members, before.shared_members),
             d(after.adjacent_members, before.adjacent_members),
+            d(after.recent_members, before.recent_members),
             d(after.templates_certified, before.templates_certified),
             d(after.fallback_mismatch, before.fallback_mismatch),
             d(after.fallback_off_grid, before.fallback_off_grid),

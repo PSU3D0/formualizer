@@ -69,7 +69,7 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
             }
             self.filter_seen = true;
             self.filter_ref = if STRICT {
-                Some(SourceRect::parse(attrs.required("ref")?)?)
+                Some(SourceRect::parse_autofilter(attrs.required("ref")?)?)
             } else {
                 attrs
                     .value("ref")

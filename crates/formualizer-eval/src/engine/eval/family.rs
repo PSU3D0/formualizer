@@ -24,6 +24,17 @@ pub(super) enum LayerUnit {
     Run(LayerRun),
 }
 
+/// A clean arithmetic run can retain the lift's buffer until settlement.
+/// Mixed or exceptional results keep each stage's usual representation.
+pub(super) enum FamilyOutput<T> {
+    Numbers(Vec<f64>),
+    Other(T),
+}
+
+use FamilyOutput::{Numbers, Other};
+type UnitOutput = FamilyOutput<smallvec::SmallVec<[(VertexId, LiteralValue); 1]>>;
+type PhaseOutput = FamilyOutput<Vec<(VertexId, LiteralValue)>>;
+
 /// The members of `unit`.
 pub(super) fn unit_members(layer: &Layer, unit: LayerUnit) -> &[VertexId] {
     match unit {
@@ -89,7 +100,7 @@ where
         &self,
         layer: &Layer,
         unit: LayerUnit,
-    ) -> smallvec::SmallVec<[(VertexId, LiteralValue); 1]> {
+    ) -> Result<UnitOutput, ExcelError> {
         self.evaluate_unit_immutable_memo(layer, unit, None)
     }
 
@@ -100,21 +111,23 @@ where
         layer: &Layer,
         unit: LayerUnit,
         memo: Option<&super::memo::SharedMemo>,
-    ) -> smallvec::SmallVec<[(VertexId, LiteralValue); 1]> {
-        match unit {
+    ) -> Result<UnitOutput, ExcelError> {
+        Ok(match unit {
             LayerUnit::Cell(i) => {
                 let v = layer.vertices[i];
                 let value = self
                     .evaluate_vertex_immutable(v)
                     .unwrap_or_else(LiteralValue::Error);
-                smallvec::smallvec![(v, value)]
+                Other(smallvec::smallvec![(v, value)])
             }
             LayerUnit::Run(run) => {
                 let members = &layer.vertices[run.start as usize..(run.start + run.len) as usize];
-                let values = self.evaluate_run_immutable(run, members, memo);
-                members.iter().copied().zip(values).collect()
+                match self.evaluate_run_immutable(run, members, memo)? {
+                    Numbers(values) => Numbers(values),
+                    Other(values) => Other(members.iter().copied().zip(values).collect()),
+                }
             }
-        }
+        })
     }
 
     /// The two parallel phases of a layer (units that do not / do read a
@@ -142,7 +155,7 @@ where
         units: &[LayerUnit],
         cancel_flag: Option<&AtomicBool>,
         min_chunk: u32,
-    ) -> Result<Vec<(VertexId, LiteralValue)>, ExcelError> {
+    ) -> Result<PhaseOutput, ExcelError> {
         use rayon::prelude::*;
         // Enough tasks to balance the pool (a run of expensive members, e.g.
         // SUMIFS over a fact table, must not collapse into a few tasks).
@@ -163,7 +176,11 @@ where
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
         for &unit in units {
             match unit {
-                LayerUnit::Run(run) if run.len > run_chunk => {
+                // Splitting a growing SUM would rescan its entire prefix
+                // per chunk. Each independent column remains a Rayon task.
+                LayerUnit::Run(run)
+                    if run.len > run_chunk && !self.is_growing_sum_run(layer, run) =>
+                {
                     let mut memo = super::memo::SharedMemo::default();
                     memo.run_len = run.len;
                     memos.push(memo);
@@ -195,10 +212,37 @@ where
                         "Parallel evaluation cancelled during execution".to_string(),
                     ));
                 }
-                Ok(self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k])))
+                self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k]))
             })
             .collect();
-        Ok(chunks?.into_iter().flatten().collect())
+        let chunks = chunks?;
+        // Preserve task order. Only a whole, single run can use the numeric
+        // commit here. Mixed groups still need array-first effect planning.
+        if matches!(units, [LayerUnit::Run(_)])
+            && chunks.iter().all(|chunk| matches!(chunk, Numbers(_)))
+        {
+            let mut out = Vec::with_capacity(total);
+            for chunk in chunks {
+                let Numbers(values) = chunk else {
+                    unreachable!()
+                };
+                out.extend(values);
+            }
+            return Ok(Numbers(out));
+        }
+        let mut out = Vec::with_capacity(total);
+        for ((unit, _), chunk) in split.into_iter().zip(chunks) {
+            match chunk {
+                Numbers(values) => out.extend(
+                    unit_members(layer, unit)
+                        .iter()
+                        .copied()
+                        .zip(values.into_iter().map(LiteralValue::Number)),
+                ),
+                Other(values) => out.extend(values),
+            }
+        }
+        Ok(Other(out))
     }
 
     /// Whether a unit reads a compressed range (the per-cell flush rule,
@@ -228,27 +272,27 @@ where
         run: LayerRun,
         members: &[VertexId],
         shared_memo: Option<&super::memo::SharedMemo>,
-    ) -> Vec<LiteralValue> {
+    ) -> Result<FamilyOutput<Vec<LiteralValue>>, ExcelError> {
         if !self.config.family_execution {
-            return self.evaluate_members_per_cell(members);
+            return Ok(Other(self.evaluate_members_per_cell(members)));
         }
         let Ok(store) = self.graph.authority_plan_store() else {
-            return self.evaluate_members_per_cell(members);
+            return Ok(Other(self.evaluate_members_per_cell(members)));
         };
         if members.iter().any(|&v| self.graph.is_dynamic(v)) {
-            return self.evaluate_members_per_cell(members);
+            return Ok(Other(self.evaluate_members_per_cell(members)));
         }
         let (template, anchor) = store.owner_template(run.owner);
         let ds = self.graph.data_store();
         let reg = self.graph.sheet_reg();
-        if let Some(values) = self.try_run_kernel(run, members, ds, template, anchor) {
-            return values;
+        if let Some(values) = self.try_run_kernel(run, members, ds, template, anchor)? {
+            return Ok(Other(values));
         }
         let literals = LiteralPlan::new(ds, template, anchor);
         if let Some(values) =
             self.try_run_lift(run, members, store, ds, template, anchor, &literals)
         {
-            return values;
+            return Ok(values);
         }
         let sheet_name = self.graph.sheet_name(run.sheet);
         let col_delta = i64::from(run.col) - i64::from(anchor.1);
@@ -301,7 +345,7 @@ where
             });
         let criteria_index = match criteria_index_result {
             Ok(index) => index,
-            Err(error) => return self.panicked_run(run, members.len(), error),
+            Err(error) => return Ok(Other(self.panicked_run(run, members.len(), error))),
         };
         // Program 3: the template's run-invariant calls (a lookup's
         // invariant column index, a name's MATCH) are computed once, at the
@@ -339,6 +383,7 @@ where
                 &literals,
                 (run.sheet, row, run.col),
                 &mut bound,
+                &mut None,
             ) {
                 Some(b) => b,
                 None => {
@@ -413,7 +458,7 @@ where
                 Err(error) => {
                     drop(criteria_probe);
                     // No result has been installed; fail the run atomically.
-                    return self.panicked_run(run, members.len(), error);
+                    return Ok(Other(self.panicked_run(run, members.len(), error)));
                 }
             };
             let criteria_value = if criteria_probe.as_ref().is_some_and(|p| p.encountered()) {
@@ -563,7 +608,7 @@ where
                 .unwrap_or_else(LiteralValue::Error);
             out.push(value);
         }
-        out
+        Ok(Other(out))
     }
 
     /// P2-M3: the elementwise lift for the whole run, when the template is
@@ -579,7 +624,7 @@ where
         template: AstNodeId,
         anchor: (u32, u32),
         literals: &LiteralPlan,
-    ) -> Option<Vec<LiteralValue>> {
+    ) -> Option<FamilyOutput<Vec<LiteralValue>>> {
         if !self.config.family_lift || members.len() < 2 {
             return None;
         }
@@ -594,12 +639,22 @@ where
         )?;
         let mut bound = Vec::new();
         let mut cells = Vec::with_capacity(members.len());
+        // Page slots may be reused after edits. Keep this hint local to the
+        // immutable pass over this run.
+        let mut page = None;
         for (i, &v) in members.iter().enumerate() {
             let row = run.row0 + i as u32;
             #[cfg(debug_assertions)]
             self.debug_check_member(store, v, template, anchor, (run.sheet, row, run.col));
             let cell_ref = self.graph.get_cell_ref(v)?;
-            if Self::member_bindings(store, ds, literals, (run.sheet, row, run.col), &mut bound)? {
+            if Self::member_bindings(
+                store,
+                ds,
+                literals,
+                (run.sheet, row, run.col),
+                &mut bound,
+                &mut page,
+            )? {
                 return None;
             }
             cells.push(cell_ref);
@@ -623,48 +678,73 @@ where
             self.lifted_members_for_test
                 .fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        let reg = self.graph.sheet_reg();
-        let sheet_name = self.graph.sheet_name(run.sheet);
-        let col_delta = i64::from(run.col) - i64::from(anchor.1);
-        let values: Vec<LiteralValue> = lifted
-            .into_iter()
-            .zip(&cells)
-            .enumerate()
-            .map(|(i, (result, &cell))| {
-                // Members a builtin could not take on lanes: the walk (the
-                // member has the template's literals, so no bindings).
-                let result = result.unwrap_or_else(|| {
-                    let row_delta = i64::from(run.row0 + i as u32) - i64::from(anchor.0);
-                    Interpreter::new_with_cell(self, sheet_name, cell)
-                        .with_resolved_functions(&self.resolved_functions)
-                        .evaluate_arena_ast_root_with_offset(
-                            template, row_delta, col_delta, ds, reg,
+        let values = match lifted {
+            Numbers(mut values) => {
+                // Apply exactly the same formula boundary as the scalar lift,
+                // including any signed-zero policy, never to intermediates.
+                for (&cell, x) in cells.iter().zip(&mut values) {
+                    self.record_derived_format_at(cell, None);
+                    let LiteralValue::Number(value) =
+                        crate::engine::result_finalization::finalize_formula_result(
+                            LiteralValue::Number(*x),
                         )
-                        .map(|cv| {
-                            let format = cv.format_id();
-                            (
-                                materialize_published_calc_result(
-                                    cv,
-                                    self.config.spill.max_spill_cells,
-                                ),
-                                format,
-                            )
-                        })
-                });
-                match result {
-                    Ok((value, format)) => {
-                        self.record_derived_format_at(cell, format);
-                        crate::engine::result_finalization::finalize_formula_result(value)
-                    }
-                    Err(e) => LiteralValue::Error(e),
+                    else {
+                        unreachable!("a number finalizes to a number")
+                    };
+                    *x = value;
                 }
-            })
-            .collect();
+                Numbers(values)
+            }
+            Other(lifted) => {
+                let reg = self.graph.sheet_reg();
+                let sheet_name = self.graph.sheet_name(run.sheet);
+                let col_delta = i64::from(run.col) - i64::from(anchor.1);
+                let values: Vec<LiteralValue> = lifted
+                    .into_iter()
+                    .zip(&cells)
+                    .enumerate()
+                    .map(|(i, (result, &cell))| {
+                        // Members a builtin could not take on lanes: the walk (the
+                        // member has the template's literals, so no bindings).
+                        let result = result.unwrap_or_else(|| {
+                            let row_delta = i64::from(run.row0 + i as u32) - i64::from(anchor.0);
+                            Interpreter::new_with_cell(self, sheet_name, cell)
+                                .with_resolved_functions(&self.resolved_functions)
+                                .evaluate_arena_ast_root_with_offset(
+                                    template, row_delta, col_delta, ds, reg,
+                                )
+                                .map(|cv| {
+                                    let format = cv.format_id();
+                                    (
+                                        materialize_published_calc_result(
+                                            cv,
+                                            self.config.spill.max_spill_cells,
+                                        ),
+                                        format,
+                                    )
+                                })
+                        });
+                        match result {
+                            Ok((value, format)) => {
+                                self.record_derived_format_at(cell, format);
+                                crate::engine::result_finalization::finalize_formula_result(value)
+                            }
+                            Err(e) => LiteralValue::Error(e),
+                        }
+                    })
+                    .collect();
+                Other(values)
+            }
+        };
         // Debug builds: every lifted member equals the per-cell path, value
         // and recorded format (the oracle records its own format; it must
         // be the one the lift recorded).
         #[cfg(debug_assertions)]
-        for ((&v, value), &cell) in members.iter().zip(&values).zip(&cells) {
+        for (i, (&v, &cell)) in members.iter().zip(&cells).enumerate() {
+            let value = match &values {
+                Numbers(xs) => &LiteralValue::Number(xs[i]),
+                Other(xs) => &xs[i],
+            };
             let lifted_format = self.derived_formats.get(&cell);
             let _silence = self
                 .operation_diagnostic_collector
@@ -820,16 +900,20 @@ where
         ds: &crate::engine::arena::DataStore,
         template: AstNodeId,
         anchor: (u32, u32),
-    ) -> Option<Vec<LiteralValue>> {
+    ) -> Result<Option<Vec<LiteralValue>>, ExcelError> {
         if !self.config.family_kernels {
-            return None;
+            return Ok(None);
         }
-        let kernel = super::kernels::AggregateKernel::plan(self, ds, template, run.sheet)?;
+        let Some(kernel) = super::kernels::AggregateKernel::plan(self, ds, template, run.sheet)
+        else {
+            return Ok(None);
+        };
         let values = match crate::function::catch_function_panic(kernel.name(), || {
-            kernel.run(self, anchor, run.row0, members.len(), run.col)
+            kernel.run(self, anchor, run)
         }) {
-            Ok(values) => values?,
-            Err(error) => return Some(self.panicked_run(run, members.len(), error)),
+            Ok(Ok(Some(values))) => values,
+            Ok(other) => return other,
+            Err(error) => return Ok(Some(self.panicked_run(run, members.len(), error))),
         };
         for (i, &v) in members.iter().enumerate() {
             let cell = crate::reference::CellRef::new(
@@ -863,7 +947,7 @@ where
             self.aggregate_kernel_members_for_test
                 .fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        Some(values)
+        Ok(Some(values))
     }
 
     /// `Some(false)`: the member's literals are the template's (no binding).
@@ -874,12 +958,13 @@ where
         literals: &LiteralPlan,
         cell: (u16, u32, u32),
         bound: &mut Vec<LiteralValue>,
+        page: &mut Option<(u32, u32)>,
     ) -> Option<bool> {
         if literals.template_literals.is_empty() {
             return Some(false);
         }
         let id = store.ids().id_of(cell)?;
-        let row = store.slots().get(id)?;
+        let row = store.slots().get_cached(id, page)?;
         if row == literals.template_literals.as_slice()
             || crate::engine::graph::authority_host::literal_rows_equal(
                 ds,
@@ -1016,10 +1101,36 @@ where
         &mut self,
         layer: &Layer,
         units: &[LayerUnit],
-        results: Vec<(VertexId, LiteralValue)>,
+        results: PhaseOutput,
         delta_active: bool,
         computed_writes: &mut ComputedWriteBuffer,
     ) -> Result<(Vec<(VertexId, LiteralValue)>, usize), ExcelError> {
+        let results = match results {
+            Numbers(values) => {
+                let [LayerUnit::Run(run)] = units else {
+                    unreachable!()
+                };
+                let members = unit_members(layer, LayerUnit::Run(*run));
+                if self.commit_run_numbers(
+                    *run,
+                    members,
+                    &values,
+                    delta_active,
+                    Some(computed_writes),
+                )? {
+                    return Ok((Vec::new(), values.len()));
+                }
+                return Ok((
+                    members
+                        .iter()
+                        .copied()
+                        .zip(values.into_iter().map(LiteralValue::Number))
+                        .collect(),
+                    0,
+                ));
+            }
+            Other(results) => results,
+        };
         #[cfg(debug_assertions)]
         for (v, value) in &results {
             self.assert_fixed_result_fitted(*v, value);
@@ -1072,7 +1183,7 @@ where
     /// Returns `false` (having done nothing) otherwise. Effects are those of
     /// `plan_scalar_effects` + `apply_write_cell` per member, in order.
     /// [`Self::commit_run_scalars`] for a run whose every result is the
-    /// number `values[i]` (the chain lift): no per-member value vector.
+    /// number `values[i]` with no derived format.
     pub(super) fn commit_run_numbers(
         &mut self,
         run: LayerRun,
@@ -1081,6 +1192,11 @@ where
         delta_active: bool,
         computed_writes: Option<&mut ComputedWriteBuffer>,
     ) -> Result<bool, ExcelError> {
+        debug_assert_eq!(values.len(), members.len());
+        #[cfg(debug_assertions)]
+        for (&v, &x) in members.iter().zip(values) {
+            self.assert_fixed_result_fitted(v, &LiteralValue::Number(x));
+        }
         if delta_active
             || !self.blocked_pending_spills.is_empty()
             || !self.freshness_group_commit_ok()
@@ -1090,6 +1206,9 @@ where
             return Ok(false);
         }
         self.freshness_mark_committed_group(members);
+        #[cfg(test)]
+        self.numeric_commits_for_test
+            .fetch_add(values.len() as u64, Ordering::Relaxed);
         for (&v, &x) in members.iter().zip(values) {
             self.graph
                 .update_vertex_value_ref(v, &LiteralValue::Number(x));
@@ -1109,7 +1228,7 @@ where
             |x: f64| Self::literal_to_overlay_value(&LiteralValue::Number(x), date_system);
         match computed_writes {
             Some(buffer) => {
-                // The members' formats are clear (`try_chain_lift`).
+                // Both numeric lifts have cleared the members' formats.
                 let entries: Vec<(OverlayValue, Option<crate::format::FormatId>)> =
                     values.iter().map(|&x| (overlay(x), None)).collect();
                 buffer.push_column_run(run.sheet, run.row0, run.col, entries);

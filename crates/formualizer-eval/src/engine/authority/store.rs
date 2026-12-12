@@ -1116,6 +1116,18 @@ impl Store {
         filter: TagFilter,
         out: &mut Vec<(u16, Rect)>,
     ) -> u64 {
+        self.query_dependents(sheet, q, filter, false, out)
+    }
+
+    fn query_dependents(
+        &self,
+        sheet: u16,
+        q: &Rect,
+        filter: TagFilter,
+        follow_chains: bool,
+        out: &mut Vec<(u16, Rect)>,
+    ) -> u64 {
+        use super::proj::{AxisMap, Bound};
         let Some(idx) = self.idx.prec.get(sheet_slot(sheet)) else {
             return 0;
         };
@@ -1123,8 +1135,25 @@ impl Store {
             let r = &self.recs[id as usize];
             let key = self.egroups.key(r.group);
             if filter.admits(key.tag)
-                && let Some(d) = key.proj.invert(&r.dep, q)
+                && let Some(mut d) = key.proj.invert(&r.dep, q)
             {
+                // In a dense single-column record reading the preceding
+                // row of the same column, each hit reaches the next row
+                // up to the record boundary. Route the whole fresh suffix
+                // through the ordinary frontier so interior readers still
+                // fire. A gap or changed edge ends the record.
+                if follow_chains
+                    && d.r1 < r.dep.r1
+                    && r.dep.c0 == r.dep.c1
+                    && sheet != SYMBOL_SHEET
+                    && key.dep_sheet == sheet
+                    && key.lk == NO_LK
+                    && key.tag == Tag::R1
+                    && key.proj.rows == AxisMap::point(Bound::Rel(-1))
+                    && key.proj.cols == AxisMap::point(Bound::Rel(0))
+                {
+                    d.r1 = r.dep.r1;
+                }
                 out.push((key.dep_sheet, d));
             }
         })
@@ -1374,7 +1403,7 @@ impl Store {
         let mut hits = Vec::new();
         while let Some((s, q)) = frontier.pop() {
             hits.clear();
-            work += self.direct_dependents(s, &q, filter, &mut hits);
+            work += self.query_dependents(s, &q, filter, true, &mut hits);
             for &(ds, d) in &hits {
                 cover.insert_rect_fresh(ds, &d, &mut frontier);
             }

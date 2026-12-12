@@ -15,7 +15,7 @@
 
 use super::{
     beta_i, beta_inv_helper, chisq_inv, coerce_num, f_inv, gamma_cf, gamma_series, hypgeom_pmf,
-    ln_binom, scalar_like_value, std_norm_cdf, t_inv,
+    interval_fraction, interval_point, ln_binom, scalar_like_value, std_norm_cdf, t_inv,
 };
 use crate::args::ArgSchema;
 use crate::function::Function;
@@ -569,7 +569,7 @@ impl Function for BetaDistLegacyFn {
             if alpha <= 0.0 || beta <= 0.0 || x < lower || x > upper || lower == upper {
                 return num_error();
             }
-            Ok(beta_i((x - lower) / (upper - lower), alpha, beta))
+            Ok(beta_i(interval_fraction(x, lower, upper), alpha, beta))
         })())
     }
 }
@@ -639,7 +639,7 @@ impl Function for BetaInvLegacyFn {
                 return num_error();
             }
             let standard = beta_inv_helper(p, alpha, beta).map_or_else(num_error, Ok)?;
-            Ok(lower + standard * (upper - lower))
+            Ok(interval_point(standard, lower, upper))
         })())
     }
 }

@@ -1355,6 +1355,7 @@ impl<'a> Interpreter<'a> {
         } else {
             fun.dispatch(args, ctx)
         }
+        .map(crate::numeric_cmp::canonicalize_zero_result)
     }
 
     /// Evaluate an AST node in a reference context and return a ReferenceType.

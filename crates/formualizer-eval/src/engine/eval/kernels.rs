@@ -9,7 +9,8 @@
 //! and reduces each member's slice in the scalar builtin's exact order: per
 //! argument, errors first (segment by chunk, then column, then row), then
 //! numbers in row-major order into one seeded accumulator across all
-//! arguments and chunks (no subtotals or prefix sums).
+//! arguments and chunks. Growing one-column SUM runs carry that exact
+//! accumulator forward, without regrouping or subtracting subtotals.
 //!
 //! Anything else declines (the tier-1 path evaluates it): names, 3-D or
 //! external references, missing sheets, relocation out of the grid,
@@ -20,6 +21,7 @@ use super::exact::{LaneSlice, add_f64, lane_slice};
 use super::*;
 use crate::arrow_store::{ArrowSheet, OverlayCascade};
 use crate::engine::arena::{AstNodeData, CompactRefType, DataStore, SheetKey};
+use crate::engine::scheduler::LayerRun;
 use crate::function::FamilyKernel;
 use arrow_array::{Array as _, Float64Array, UInt8Array};
 
@@ -487,6 +489,132 @@ pub(super) struct AggregateKernel {
     snap_sum: bool,
 }
 
+/// A single, fixed-start column. The first member may already cover many
+/// rows (e.g. after an edit) and the last members may be clamped to the same
+/// sheet end. All coordinates are zero-based and inclusive.
+struct GrowingSum<'a> {
+    sheet: &'a ArrowSheet,
+    col: usize,
+    start: usize,
+    first_end: usize,
+    last_end: usize,
+}
+
+impl GrowingSum<'_> {
+    fn scan<R: EvaluationContext>(
+        self,
+        engine: &Engine<R>,
+        len: usize,
+        snap: bool,
+    ) -> Result<Vec<LiteralValue>, ExcelError> {
+        engine.cancellation_checkpoint(UNIT_CANCELLED)?;
+        let lanes = ArgLanes::build(self.sheet, self.start, self.col, self.last_end, self.col);
+        // Walk merged segments in order. Looking up each new row via
+        // segments() would binary-search the chunk table again per member.
+        let mut segments = lanes.lanes.iter().flatten().peekable();
+        let mut segment = None;
+        let mut out = Vec::with_capacity(len);
+        let mut total = 0.0;
+        let mut last_step = (0.0, 0.0);
+        for row in self.start..=self.last_end {
+            if (row - self.start + 1).is_multiple_of(256) {
+                engine.cancellation_checkpoint(UNIT_CANCELLED)?;
+            }
+            #[cfg(test)]
+            engine
+                .growing_sum_rows_for_test
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(next) = segments.next_if(|s| s.row == row) {
+                segment = Some(next);
+            }
+            if let Some(seg) = segment {
+                let offset = row - seg.row;
+                if let Some(errors) = &seg.errors
+                    && errors.is_valid(offset)
+                {
+                    // This is the first error in every remaining member.
+                    let kind = crate::arrow_store::unmap_error_code(errors.value(offset));
+                    out.resize(len, LiteralValue::Error(ExcelError::new(kind)));
+                    return Ok(out);
+                }
+                if let Some(numbers) = &seg.numbers
+                    && numbers.is_valid(offset)
+                {
+                    let value = numbers.value(offset);
+                    last_step = (total, value);
+                    total += value;
+                }
+            }
+            if row >= self.first_end {
+                #[cfg(test)]
+                check_kernel_panic(engine, out.len());
+                // Neither rounding nor trailing nonnumeric rows may change
+                // the last actual addition carried to the next member.
+                out.push(sum_result(total, last_step, snap));
+            }
+        }
+        if out.len() < len {
+            out.resize(len, sum_result(total, last_step, snap));
+        }
+        Ok(out)
+    }
+}
+
+fn sum_result(total: f64, last_step: (f64, f64), snap: bool) -> LiteralValue {
+    let shown = if snap {
+        crate::numeric_cmp::snap_cancellation_to_zero(last_step.0, last_step.1, total)
+    } else {
+        total
+    };
+    crate::engine::result_finalization::finalize_formula_result(
+        crate::builtins::utils::aggregate_result(shown),
+    )
+}
+
+#[cfg(test)]
+fn check_kernel_panic<R: EvaluationContext>(engine: &Engine<R>, i: usize) {
+    if engine
+        .panic_kernel_after_member
+        .compare_exchange(i, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        panic!("injected aggregate kernel panic");
+    }
+}
+
+impl<R: EvaluationContext> Engine<R> {
+    /// Only coalesce runs that can use the ordered scan. In particular, a
+    /// function override must keep the ordinary parallelism of the fallback.
+    pub(super) fn is_growing_sum_run(
+        &self,
+        layer: &crate::engine::scheduler::Layer,
+        run: LayerRun,
+    ) -> bool {
+        if !self.config.family_execution || !self.config.family_kernels {
+            return false;
+        }
+        let Ok(store) = self.graph.authority_plan_store() else {
+            return false;
+        };
+        let (template, anchor) = store.owner_template(run.owner);
+        let ds = self.graph.data_store();
+        let Some(AstNodeData::Function { name_id, .. }) = ds.get_node(template) else {
+            return false;
+        };
+        // Require sealed provenance here so a scheduling probe never calls
+        // a provider's metadata methods.
+        self.resolved_functions
+            .get_for_optimized_call(*name_id, true)
+            .is_some_and(|fun| fun.is_builtin_sum())
+            && AggregateKernel::plan(self, ds, template, run.sheet)
+                .and_then(|kernel| kernel.growing_sum(self, anchor, run))
+                .is_some()
+            && !layer.vertices[run.start as usize..(run.start + run.len) as usize]
+                .iter()
+                .any(|&v| self.graph.is_dynamic(v))
+    }
+}
+
 impl AggregateKernel {
     /// Plan from a template root, or `None` if it is not a supported shape.
     pub(super) fn plan<R: EvaluationContext>(
@@ -606,9 +734,63 @@ impl AggregateKernel {
         self.kind.name()
     }
 
+    fn growing_sum<'a, R: EvaluationContext>(
+        &self,
+        engine: &'a Engine<R>,
+        anchor: (u32, u32),
+        run: LayerRun,
+    ) -> Option<GrowingSum<'a>> {
+        let [arg] = self.args.as_slice() else {
+            return None;
+        };
+        if self.kind != FamilyKernel::Sum
+            || run.len < 2
+            || !arg.rows[0].is_row_invariant()
+            || arg.rows[1].is_row_invariant()
+        {
+            return None;
+        }
+        let first = i64::from(run.row0) - i64::from(anchor.0);
+        let last = first + i64::from(run.len) - 1;
+        let delta = i64::from(run.col) - i64::from(anchor.1);
+        let (Some(col), Some(end_col)) = axis_at(arg.cols, delta)? else {
+            return None;
+        };
+        if col != end_col {
+            return None;
+        }
+        let sheet = engine
+            .sheet_store()
+            .sheet(engine.graph.sheet_name(arg.sheet))?;
+        let at = |row| arg.at(row, delta, sheet.nrows, sheet.columns.len() as u32);
+        // The relative end advances by one. Validating both ends proves
+        // every intermediate shift is valid before any results are emitted.
+        let (start, col, first_end, _) = at(first)??;
+        let (_, _, last_end, _) = at(last)??;
+        Some(GrowingSum {
+            sheet,
+            start: start as usize,
+            col: col as usize,
+            first_end: first_end as usize,
+            last_end: last_end as usize,
+        })
+    }
+
+    pub(super) fn run<R: EvaluationContext>(
+        &self,
+        engine: &Engine<R>,
+        anchor: (u32, u32),
+        run: LayerRun,
+    ) -> Result<Option<Vec<LiteralValue>>, ExcelError> {
+        if let Some(plan) = self.growing_sum(engine, anchor, run) {
+            return plan.scan(engine, run.len as usize, self.snap_sum).map(Some);
+        }
+        Ok(self.run_window(engine, anchor, run.row0, run.len as usize, run.col))
+    }
+
     /// Values of the run's members (rows `row0..`, fixed column offset), or
     /// `None` to decline the whole run.
-    pub(super) fn run<R: EvaluationContext>(
+    fn run_window<R: EvaluationContext>(
         &self,
         engine: &Engine<R>,
         anchor: (u32, u32),
@@ -669,17 +851,15 @@ impl AggregateKernel {
                     break;
                 }
             }
-            if self.snap_sum && error.is_none() {
-                total =
-                    crate::numeric_cmp::snap_cancellation_to_zero(last_step.0, last_step.1, total);
-            }
             let value = match (error, self.kind) {
                 (None, FamilyKernel::Min | FamilyKernel::Max) => {
                     crate::builtins::utils::aggregate_result(extremum.unwrap_or(0.0))
                 }
                 (None, FamilyKernel::Count) => LiteralValue::Number(count as f64),
                 (Some(kind), _) => LiteralValue::Error(ExcelError::new(kind)),
-                (None, FamilyKernel::Sum) => crate::builtins::utils::aggregate_result(total),
+                (None, FamilyKernel::Sum) => {
+                    return Some(sum_result(total, last_step, self.snap_sum));
+                }
                 (None, FamilyKernel::Average) => {
                     if count == 0 {
                         LiteralValue::Error(ExcelError::new_div())
@@ -718,18 +898,7 @@ impl AggregateKernel {
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             #[cfg(test)]
-            if engine
-                .panic_kernel_after_member
-                .compare_exchange(
-                    i,
-                    usize::MAX,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .is_ok()
-            {
-                panic!("injected aggregate kernel panic");
-            }
+            check_kernel_panic(engine, i);
             out.push(eval_member(first + i as i64)?);
         }
         Some(out)
@@ -738,10 +907,64 @@ impl AggregateKernel {
 
 #[cfg(test)]
 mod sequential_tests {
+    use super::{AggregateKernel, ArgBound::At, ArgRect, FamilyKernel, LayerRun};
     use crate::engine::{Engine, EvalConfig};
     use crate::test_workbook::TestWorkbook;
     use formualizer_common::LiteralValue;
     use formualizer_parse::parser::parse;
+
+    #[test]
+    fn growing_sum_validates_before_clamping_and_observes_cancellation() {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        let mut ingest = engine.begin_bulk_ingest_arrow();
+        ingest.add_sheet("Sheet1", 1, 2);
+        for v in [2., 3., 5.] {
+            ingest
+                .append_row("Sheet1", &[LiteralValue::Number(v)])
+                .unwrap();
+        }
+        ingest.finish().unwrap();
+        let sheet = engine.sheet_id("Sheet1").unwrap();
+        let run = LayerRun {
+            start: 0,
+            len: 4,
+            sheet,
+            col: 1,
+            row0: 0,
+            owner: 0,
+        };
+        let mut kernel = AggregateKernel {
+            kind: FamilyKernel::Sum,
+            args: smallvec::smallvec![ArgRect {
+                sheet,
+                rows: [At(1, true), At(2, false)],
+                cols: [At(1, true); 2],
+            }],
+            snap_sum: true,
+        };
+        let anchor = (0, 1);
+        assert_eq!(
+            kernel.run(&engine, anchor, run).unwrap().unwrap(),
+            [5., 10., 10., 10.].map(LiteralValue::Number)
+        );
+        let token = crate::engine::CancelToken::new();
+        token.cancel();
+        engine.active_cancel_flag = Some(token);
+        assert_eq!(
+            kernel.run(&engine, anchor, run).unwrap_err().kind,
+            formualizer_common::ExcelErrorKind::Cancelled
+        );
+        engine.active_cancel_flag = None;
+        // Invalid first member, then invalid last shift. Both must decline
+        // even when the populated extent could hide the bad endpoint.
+        for bounds in [
+            [At(2, true), At(1, false)],
+            [At(1, true), At(u32::MAX - 1, false)],
+        ] {
+            kernel.args[0].rows = bounds;
+            assert!(kernel.run(&engine, anchor, run).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn sequential_ranges_cross_arrow_chunks_and_family_paths() {

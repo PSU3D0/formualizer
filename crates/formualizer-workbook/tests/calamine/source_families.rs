@@ -229,12 +229,16 @@ fn proven_shared_copies_skip_parsing_and_match_the_parsed_load() {
         // and H's newly certified sheet-qualified followers (29).
         // Most copies are also adjacent to a member of their family.
         assert_eq!(
-            n.shared_members + n.adjacent_members,
+            n.shared_members + n.adjacent_members + n.recent_members,
             28 + 29 + 29 + 3 + 28 + 29,
             "{n:?}"
         );
         assert_eq!(
-            n.parse_calls + n.shared_members + n.adjacent_members + n.parse_cache_hits,
+            n.parse_calls
+                + n.shared_members
+                + n.adjacent_members
+                + n.recent_members
+                + n.parse_cache_hits,
             n.formulas
         );
         // G's lowercase anchor still falls back; H's qualifier is fixed bytes.
@@ -350,7 +354,7 @@ fn compression_off_parses_every_formula() {
     let mut adapter = CalamineAdapter::open_bytes(bytes.clone()).unwrap();
     adapter.stream_into_engine(&mut engine).unwrap();
     let c = engine.source_family_counters();
-    assert_eq!(c.shared_members + c.adjacent_members, 0);
+    assert_eq!(c.shared_members + c.adjacent_members + c.recent_members, 0);
     engine.evaluate_all().unwrap();
     let mut old = load(&bytes, false, SourceFamilyMode::Off);
     old.evaluate_all().unwrap();
@@ -413,19 +417,19 @@ fn proven_ordinary_copies_skip_parsing_and_match_the_parsed_load() {
         assert_eq!(snapshot(&new), snapshot(&old), "deferred={deferred}");
         let n = counters(&new);
         assert_eq!(n.shared_members, 0);
-        // D, E: 29 each; F: 10 + 17 (resumed after row 12, whose formula
-        // is not a copy, and row 13 parses as a new root); I: 19, then 9
-        // copies of row 21's (new) root; the horizontal row: 4;
-        // G and H (whitespace / qualifier): 29 each.
+        // D, E: 29 each; F: 10 + 17 adjacent + 1 recent (row 13 resumes row 1's
+        // template after the row 12 override); I: 19, then 9 copies of row 21's
+        // (new) root; the horizontal row: 4; G and H (whitespace / qualifier): 29 each.
         assert_eq!(
             n.adjacent_members,
             29 + 29 + 10 + 17 + 19 + 9 + 4 + 29 + 29,
             "{n:?}"
         );
-        assert_eq!(n.parse_calls, 10, "{n:?}");
+        assert_eq!(n.recent_members, 1, "{n:?}");
+        assert_eq!(n.parse_calls, 9, "{n:?}");
         assert_eq!(n.parsed_members, 0, "{n:?}");
         assert_eq!(
-            n.parse_calls + n.adjacent_members + n.parse_cache_hits,
+            n.parse_calls + n.adjacent_members + n.recent_members + n.parse_cache_hits,
             n.formulas
         );
         assert!(n.fallback_mismatch >= 1, "{n:?}");
@@ -476,7 +480,10 @@ fn oracle_mode_checks_every_proven_member() {
             engine.evaluate_all().unwrap();
             let c = counters(&engine);
             assert!(c.oracle_checked > 0);
-            assert_eq!(c.oracle_checked, c.shared_members + c.adjacent_members);
+            assert_eq!(
+                c.oracle_checked,
+                c.shared_members + c.adjacent_members + c.recent_members
+            );
             assert_eq!(c.oracle_mismatches, 0);
         }
     }
@@ -523,5 +530,213 @@ fn copies_whose_range_ends_cross_are_not_family_members() {
                 );
             }
         }
+    }
+}
+
+/// Nonadjacent recurring ordinary templates: period 2, period 17, dates & text
+/// literals, literal spelling / whitespace / reference-mode distinctions,
+/// overrides, multi-sheet isolation, oracle agreement, and structural edits.
+#[test]
+fn nonadjacent_recurring_ordinary_templates_skip_parsing_and_match_oracle() {
+    let mut sheet1 = Vec::new();
+    let mut sheet2 = Vec::new();
+    let rows = 80u32;
+    sheet1.push(("D1", Cell::Num(3.0)));
+    sheet2.push(("D1", Cell::Num(5.0)));
+    for row in 1..=rows {
+        sheet1.push((addr(1, row), Cell::Num(f64::from(row))));
+        sheet2.push((addr(1, row), Cell::Num(f64::from(row * 2))));
+        // Col B: period-17 cycling integer literals
+        sheet1.push((addr(2, row), ordinary(&format!("A{row}*$D$1+{}", row % 17))));
+        // Col C: period-2 alternating dates and text
+        let c_f = if row % 2 == 0 {
+            format!("DATE(2024,1,15)+A{row}")
+        } else {
+            format!("IF(A{row}>0,\"row_\"&A{row},\"zero\")")
+        };
+        sheet1.push((addr(3, row), ordinary(&c_f)));
+        // Col E: exact spelling distinctions (1 vs 1.0 vs whitespace vs $A vs A$),
+        // interleaved with AST-distinct rows so none of the AST-equivalent spellings
+        // are adjacent (each must be certified and matched strictly by exact spelling).
+        let e_f = match row % 6 {
+            0 => format!("A{row}+1"),
+            1 => format!("$A{row}+1"),
+            2 => format!("A{row}+1.0"),
+            3 => format!("A${row}+1"),
+            4 => format!("A{row} + 1"),
+            _ => format!("A{row}+2"),
+        };
+        sheet1.push((addr(5, row), ordinary(&e_f)));
+        // Sheet2: same formulas on a second sheet (must not reuse Sheet1 template IDs across sheets)
+        sheet2.push((addr(2, row), ordinary(&format!("A{row}*$D$1+{}", row % 17))));
+    }
+    let bytes = xlsx(&[("Sheet1", sheet1), ("Sheet2", sheet2)]);
+
+    for deferred in [false, true] {
+        let mut off = load(&bytes, deferred, SourceFamilyMode::Off);
+        let mut on = load(&bytes, deferred, SourceFamilyMode::On);
+        let mut oracle = load(&bytes, deferred, SourceFamilyMode::Oracle);
+        off.evaluate_all().unwrap();
+        on.evaluate_all().unwrap();
+        oracle.evaluate_all().unwrap();
+
+        for (sheet, cols) in [
+            ("Sheet1", [2u32, 3, 5].as_slice()),
+            ("Sheet2", [2u32].as_slice()),
+        ] {
+            for row in 1..=rows {
+                for &col in cols {
+                    assert_eq!(
+                        on.get_cell_value(sheet, row, col),
+                        off.get_cell_value(sheet, row, col),
+                        "deferred={deferred} {sheet} R{row}C{col}"
+                    );
+                    assert_eq!(
+                        oracle.get_cell_value(sheet, row, col),
+                        off.get_cell_value(sheet, row, col),
+                        "oracle deferred={deferred} {sheet} R{row}C{col}"
+                    );
+                    assert_eq!(
+                        formula_text(&on, sheet, row, col),
+                        formula_text(&off, sheet, row, col),
+                        "text deferred={deferred} {sheet} R{row}C{col}"
+                    );
+                }
+            }
+        }
+
+        let c_on = counters(&on);
+        // Sheet1: 17 (col B) + 2 (col C) + 5 repeating + 13 unique `A$r+1` (rows 3,9,...,75)
+        // = 37 templates on Sheet1; Sheet2: 17 templates -> 54 total parses.
+        assert_eq!(c_on.parse_calls, 54, "{c_on:?}");
+        assert_eq!(c_on.recent_members, u64::from(rows) * 4 - 54, "{c_on:?}");
+        assert_eq!(c_on.parsed_members, 0, "{c_on:?}");
+        assert_eq!(
+            c_on.parse_calls
+                + c_on.shared_members
+                + c_on.adjacent_members
+                + c_on.recent_members
+                + c_on.parse_cache_hits,
+            c_on.formulas
+        );
+
+        let c_oracle = counters(&oracle);
+        assert_eq!(c_oracle.oracle_mismatches, 0, "{c_oracle:?}");
+        assert_eq!(
+            c_oracle.oracle_checked,
+            c_oracle.shared_members + c_oracle.adjacent_members + c_oracle.recent_members
+        );
+
+        // Structural edit + undo/redo parity on nonadjacent recent-template families.
+        let mut log_off = ChangeLog::new();
+        let mut undo_off = UndoEngine::new();
+        let mut log_on = ChangeLog::new();
+        let mut undo_on = UndoEngine::new();
+        for (eng, log, undo) in [
+            (&mut off, &mut log_off, &mut undo_off),
+            (&mut on, &mut log_on, &mut undo_on),
+        ] {
+            eng.set_cell_value("Sheet1", 1, 4, LiteralValue::Number(7.0))
+                .unwrap();
+            eng.action_with_logger(log, "insert", |a| {
+                a.insert_rows("Sheet1", 10, 3).map(|_| ())
+            })
+            .unwrap();
+            eng.evaluate_all().unwrap();
+            eng.undo_logged(undo, log).unwrap();
+            eng.evaluate_all().unwrap();
+        }
+        for row in 1..=rows {
+            for col in [2u32, 3, 5] {
+                assert_eq!(
+                    on.get_cell_value("Sheet1", row, col),
+                    off.get_cell_value("Sheet1", row, col),
+                    "after undo deferred={deferred} R{row}C{col}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_followers_overrides_invalid_refs_and_long_formulas_stay_exact() {
+    let mut main = Vec::new();
+    let rows = 40u32;
+    main.push(("D1", Cell::Num(2.0)));
+    for row in 1..=rows {
+        main.push((addr(1, row), Cell::Num(f64::from(row))));
+    }
+    // Two separate shared groups with the same template (si=0 on B1:B15, si=1 on B20:B40),
+    // interrupted by ordinary overrides and invalid/uncertified syntax in B16:B19 and B25.
+    main.push(("B1", anchor(0, "B1:B15", "A1*$D$1+7")));
+    for row in 2..=15 {
+        main.push((addr(2, row), copy(0)));
+    }
+    main.push(("B16", ordinary("a16*$D$1+7"))); // lowercase non-canonical -> uncertified
+    main.push(("B17", ordinary("A017*$D$1+7"))); // leading zero -> uncertified
+    main.push(("B18", ordinary("#REF!+A18"))); // error literal -> uncertified
+    main.push(("B19", ordinary("Missing!A19+1"))); // missing sheet -> uncertified
+    main.push(("B20", anchor(1, "B20:B40", "A20*$D$1+7")));
+    for row in 21..=40 {
+        if row == 25 {
+            main.push((addr(2, row), ordinary("A25*99"))); // override inside shared range
+        } else {
+            main.push((addr(2, row), copy(1)));
+        }
+    }
+    // Long repeating formula (> 512 bytes) in col C: excluded from recent cache, still exact.
+    let long_terms = (0..30)
+        .map(|i| format!("IF($D$1>{i},A{{r}}*{},0)", i + 1))
+        .collect::<Vec<_>>()
+        .join("+");
+    for row in 1..=6u32 {
+        let f = if row % 2 == 1 {
+            long_terms.replace("{r}", &row.to_string())
+        } else {
+            format!("A{row}+1")
+        };
+        main.push((addr(3, row), ordinary(&f)));
+    }
+
+    let bytes = xlsx(&[("Sheet1", main)]);
+    for deferred in [false, true] {
+        let mut off = load(&bytes, deferred, SourceFamilyMode::Off);
+        let mut on = load(&bytes, deferred, SourceFamilyMode::On);
+        let mut oracle = load(&bytes, deferred, SourceFamilyMode::Oracle);
+        off.evaluate_all().unwrap();
+        on.evaluate_all().unwrap();
+        oracle.evaluate_all().unwrap();
+
+        for row in 1..=rows {
+            for col in [2u32, 3] {
+                assert_eq!(
+                    on.get_cell_value("Sheet1", row, col),
+                    off.get_cell_value("Sheet1", row, col),
+                    "deferred={deferred} R{row}C{col}"
+                );
+                assert_eq!(
+                    oracle.get_cell_value("Sheet1", row, col),
+                    off.get_cell_value("Sheet1", row, col),
+                    "oracle deferred={deferred} R{row}C{col}"
+                );
+                assert_eq!(
+                    formula_text(&on, "Sheet1", row, col),
+                    formula_text(&off, "Sheet1", row, col),
+                    "text deferred={deferred} R{row}C{col}"
+                );
+            }
+        }
+        let c = counters(&on);
+        // B16..B19 stay uncertified; B20 matches B1 via recent and seeds shared_roots[1],
+        // so B26 (after the B25 override) matches shared_roots[1] without parsing.
+        assert_eq!(c.templates_uncertified, 4, "{c:?}");
+        assert!(c.recent_members >= 1, "{c:?}");
+        assert!(c.shared_members >= 1, "{c:?}");
+        let co = counters(&oracle);
+        assert_eq!(co.oracle_mismatches, 0, "{co:?}");
+        assert_eq!(
+            co.oracle_checked,
+            co.shared_members + co.adjacent_members + co.recent_members
+        );
     }
 }

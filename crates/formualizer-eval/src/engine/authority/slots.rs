@@ -46,6 +46,23 @@ struct SlotPage {
 }
 
 impl SlotPage {
+    fn row(&self, id: Vid) -> Option<&[ValueRef]> {
+        let offset = id & 63;
+        let index = if self.mask == u64::MAX {
+            offset as usize
+        } else {
+            let bit = 1u64 << offset;
+            if self.mask & bit == 0 {
+                return None;
+            }
+            // Metadata is sorted by bit. Each lower set bit contributes one row.
+            (self.mask & (bit - 1)).count_ones() as usize
+        };
+        let m = self.meta[index];
+        debug_assert_eq!(m.bit as u32, id & 63);
+        Some(&self.vals[m.start as usize..m.start as usize + m.len as usize])
+    }
+
     fn heap_bytes(&self) -> usize {
         self.meta.capacity() * size_of::<RowMeta>() + self.vals.capacity() * size_of::<ValueRef>()
     }
@@ -197,7 +214,8 @@ impl SlotStore {
     }
 
     /// [`Self::get`] with the last page's slot cached in `cache` (runs of
-    /// consecutive ids resolve their page once per 64 ids).
+    /// consecutive ids resolve their page once per 64 ids). Discard the
+    /// cache before any mutation, since a freed slab slot can be reused.
     pub fn get_cached(&self, id: Vid, cache: &mut Option<(u32, u32)>) -> Option<&[ValueRef]> {
         let number = id >> 6;
         let slot = match *cache {
@@ -209,22 +227,12 @@ impl SlotStore {
             }
         };
         let page = &self.pages[slot as usize];
-        let bit = (id & 63) as u8;
-        if page.mask >> bit & 1 == 0 {
-            return None;
-        }
-        let m = page.meta[page.find(bit).ok()?];
-        Some(&page.vals[m.start as usize..m.start as usize + m.len as usize])
+        page.row(id)
     }
 
     pub fn get(&self, id: Vid) -> Option<&[ValueRef]> {
         let page = &self.pages[self.slot_of_page(id >> 6)? as usize];
-        let bit = (id & 63) as u8;
-        if page.mask >> bit & 1 == 0 {
-            return None;
-        }
-        let m = page.meta[page.find(bit).ok()?];
-        Some(&page.vals[m.start as usize..m.start as usize + m.len as usize])
+        page.row(id)
     }
 
     /// Bytes after applying `removes` then `inserts` (`(id, arity)`), with
@@ -555,6 +563,50 @@ impl SlotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_and_uncached_reads_survive_holes_and_page_reuse() {
+        fn apply(store: &mut SlotStore, remove: &[Vid], ids: &[Vid]) {
+            let inserts: Vec<_> = ids.iter().map(|&id| (id, 1)).collect();
+            let plan = store.plan(remove, &inserts);
+            store.try_reserve(&plan).unwrap();
+            let vals: Vec<_> = ids.iter().map(|&id| [ValueRef::from_raw(id + 1)]).collect();
+            let rows: Vec<_> = ids
+                .iter()
+                .copied()
+                .zip(vals.iter().map(|v| &v[..]))
+                .collect();
+            store.apply(&plan, remove, &rows);
+        }
+        fn check(store: &SlotStore, present: &[Vid]) {
+            // A cache belongs to just one immutable pass.
+            let mut page = None;
+            for id in (0..192).chain((0..192).rev()) {
+                let value = [ValueRef::from_raw(id + 1)];
+                let expected = present.contains(&id).then_some(&value[..]);
+                assert_eq!(store.get(id), expected, "id {id}");
+                assert_eq!(store.get_cached(id, &mut page), expected, "cached id {id}");
+            }
+        }
+
+        let mut store = SlotStore::default();
+        let full: Vec<_> = (0..64).rev().collect();
+        apply(&mut store, &[], &full);
+        check(&store, &full);
+        apply(&mut store, &(1..63).collect::<Vec<_>>(), &[127, 64, 75]);
+        check(&store, &[0, 63, 64, 75, 127]);
+        apply(&mut store, &[63, 0], &[]);
+        apply(&mut store, &[], &[191, 129]);
+        check(&store, &[64, 75, 127, 129, 191]);
+        apply(&mut store, &[], &[63]);
+        check(&store, &[63, 64, 75, 127, 129, 191]);
+        let replacement = [ValueRef::from_raw(42), ValueRef::from_raw(43)];
+        let plan = store.plan(&[63], &[(63, replacement.len())]);
+        store.try_reserve(&plan).unwrap();
+        store.apply(&plan, &[63], &[(63, &replacement)]);
+        assert_eq!(store.get_cached(63, &mut None), Some(&replacement[..]));
+        assert_eq!(store.get(63), Some(&replacement[..]));
+    }
 
     #[test]
     fn rows_round_trip_and_plan_predicts_bytes() {

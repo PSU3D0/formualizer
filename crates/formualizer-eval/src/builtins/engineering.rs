@@ -481,12 +481,17 @@ impl Function for BitRShiftFn {
 
 use super::utils::ARG_ANY_ONE;
 
-/// Helper to coerce value to text for base conversion
+/// Helper to coerce value to text for base conversion.
+///
+/// A blank cell is the number 0, as it is for `DEC2BIN` and friends:
+/// `HEX2DEC(A1)` over a blank `A1` is 0 and `HEX2BIN(A1,4)` is `"0000"`.
+/// Logical values stay `#VALUE!`.
 fn coerce_base_text(v: &LiteralValue) -> Result<String, ExcelError> {
     match v {
         LiteralValue::Text(s) => Ok(s.clone()),
         LiteralValue::Int(i) => Ok(i.to_string()),
         LiteralValue::Number(n) => Ok((*n as i64).to_string()),
+        LiteralValue::Empty => Ok("0".to_string()),
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Err(ExcelError::new_value()),
     }
@@ -3521,6 +3526,8 @@ impl Function for ImSumFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
+                // A blank cell is skipped, as SUM and PRODUCT skip one.
+                LiteralValue::Empty => continue,
                 other => match coerce_complex_str(&other) {
                     Ok(s) => s,
                     Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
@@ -3709,6 +3716,8 @@ impl Function for ImProductFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
+                // A blank cell is skipped, as SUM and PRODUCT skip one.
+                LiteralValue::Empty => continue,
                 other => match coerce_complex_str(&other) {
                     Ok(s) => s,
                     Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
@@ -3736,6 +3745,13 @@ impl Function for ImProductFn {
                 prod_real = new_real;
                 prod_imag = new_imag;
             }
+        }
+
+        if first {
+            // Every operand was blank: like PRODUCT, the result is 0.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
+                "0".to_string(),
+            )));
         }
 
         let result = format_complex(prod_real, prod_imag, result_suffix.unwrap_or('i'));
@@ -5743,6 +5759,130 @@ mod tests {
                 "expected #VALUE! for {formula}, got {:?}",
                 eval(formula)
             );
+        }
+    }
+
+    /// Evaluate `formula` in `B1` with `A1` blank, `A2 = 5` and `A3 = TRUE`.
+    fn eval_in_engine(formula: &str) -> LiteralValue {
+        use crate::engine::{Engine, EvalConfig};
+
+        crate::builtins::load_builtins();
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(5.0))
+            .expect("set A2");
+        engine
+            .set_cell_value("Sheet1", 3, 1, LiteralValue::Boolean(true))
+            .expect("set A3");
+        engine
+            .set_cell_formula("Sheet1", 1, 2, parse(formula).expect("parse"))
+            .expect("set B1");
+        engine.evaluate_all().expect("evaluate");
+        match engine.get_cell_value("Sheet1", 1, 2).expect("B1 value") {
+            LiteralValue::Int(i) => LiteralValue::Number(i as f64),
+            other => other,
+        }
+    }
+
+    #[test]
+    fn base_conversions_read_blank_cell_as_zero() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        for (formula, expected) in [
+            ("=BIN2DEC(A1)", LiteralValue::Number(0.0)),
+            ("=OCT2DEC(A1)", LiteralValue::Number(0.0)),
+            ("=HEX2DEC(A1)", LiteralValue::Number(0.0)),
+            ("=BIN2OCT(A1)", text("0")),
+            ("=BIN2HEX(A1)", text("0")),
+            ("=OCT2BIN(A1)", text("0")),
+            ("=OCT2HEX(A1)", text("0")),
+            ("=HEX2BIN(A1)", text("0")),
+            ("=HEX2OCT(A1)", text("0")),
+            ("=HEX2BIN(A1,4)", text("0000")),
+            ("=BIN2HEX(A1,3)", text("000")),
+        ] {
+            assert_eq!(eval_in_engine(formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn base_conversions_unchanged_for_non_blank_inputs() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        let value_error = LiteralValue::Error(ExcelError::new_value());
+        for (formula, expected) in [
+            ("=DEC2BIN(A1)", text("0")),
+            ("=DEC2HEX(A1,2)", text("00")),
+            ("=DEC2BIN(A2)", text("101")),
+            ("=HEX2DEC(A2)", LiteralValue::Number(5.0)),
+            ("=OCT2BIN(A2,4)", text("0101")),
+            ("=HEX2DEC(\"\")", LiteralValue::Number(0.0)),
+            ("=HEX2DEC(TRUE)", value_error.clone()),
+            ("=BIN2OCT(FALSE)", value_error.clone()),
+            ("=HEX2BIN(A3)", value_error),
+        ] {
+            assert_eq!(eval_in_engine(formula), expected, "{formula}");
+        }
+    }
+
+    /// Evaluate `formula` in `B1` with `A1` and `A4:A5` blank, `A2 = "1+i"`,
+    /// `A3 = 3` and `A6 = TRUE`.
+    fn eval_complex_in_engine(formula: &str) -> LiteralValue {
+        use crate::engine::{Engine, EvalConfig};
+
+        crate::builtins::load_builtins();
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Text("1+i".to_string()))
+            .expect("set A2");
+        engine
+            .set_cell_value("Sheet1", 3, 1, LiteralValue::Number(3.0))
+            .expect("set A3");
+        engine
+            .set_cell_value("Sheet1", 6, 1, LiteralValue::Boolean(true))
+            .expect("set A6");
+        engine
+            .set_cell_formula("Sheet1", 1, 2, parse(formula).expect("parse"))
+            .expect("set B1");
+        engine.evaluate_all().expect("evaluate");
+        engine.get_cell_value("Sheet1", 1, 2).expect("B1 value")
+    }
+
+    #[test]
+    fn imsum_improduct_skip_blank_cell_references() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        for (formula, expected) in [
+            ("=IMSUM(A1,A2)", text("1+i")),
+            ("=IMSUM(A2,A1,A3)", text("4+i")),
+            ("=IMSUM(A1)", text("0")),
+            ("=IMSUM(A1,A4)", text("0")),
+            ("=IMPRODUCT(A1,A2)", text("1+i")),
+            ("=IMPRODUCT(A2,A1,A3)", text("3+3i")),
+            ("=IMPRODUCT(A1)", text("0")),
+            ("=IMPRODUCT(A1,A4)", text("0")),
+        ] {
+            assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn imsum_improduct_unchanged_for_non_blank_inputs() {
+        let text = |s: &str| LiteralValue::Text(s.to_string());
+        for (formula, expected) in [
+            ("=IMSUM(A2,A3)", text("4+i")),
+            ("=IMPRODUCT(A2,A2)", text("2i")),
+            // An omitted argument is 0, not a blank cell.
+            ("=IMSUM(A2,)", text("1+i")),
+            ("=IMPRODUCT(A2,)", text("0")),
+            (
+                "=IMSUM(A2,\"\")",
+                LiteralValue::Error(ExcelError::new_num()),
+            ),
+            ("=IMSUM(A6)", LiteralValue::Error(ExcelError::new_value())),
+            (
+                "=IMPRODUCT(A2,A6)",
+                LiteralValue::Error(ExcelError::new_value()),
+            ),
+        ] {
+            assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
         }
     }
 }

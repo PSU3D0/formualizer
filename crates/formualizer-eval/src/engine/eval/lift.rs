@@ -484,7 +484,7 @@ where
         run: LayerRun,
         anchor: (u32, u32),
         n: usize,
-    ) -> Option<Vec<Option<Lifted>>> {
+    ) -> Option<FamilyOutput<Vec<Option<Lifted>>>> {
         let ds = self.graph.data_store();
         let reg = self.graph.sheet_reg();
         let current_sheet = self.graph.sheet_name(run.sheet);
@@ -619,7 +619,30 @@ where
             };
             columns.push(column);
         }
-        Some(columns.pop()?.into_lifted(n))
+        // Only arithmetic roots. A clean numeric lane represents precisely
+        // (Number(x), None) at every position. No errors, annotations or
+        // walk entries may be dropped when handing off the buffer.
+        let arithmetic = matches!(
+            program.nodes.last(),
+            Some(LiftNode::Binary {
+                op: BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide,
+                ..
+            })
+        );
+        Some(match columns.pop()? {
+            Column::Lane(lane)
+                if arithmetic
+                    && lane.clean_numbers()
+                    && lane.vals.iter().all(|x| x.is_finite()) =>
+            {
+                debug_assert_eq!(lane.vals.len(), n);
+                FamilyOutput::Numbers(lane.vals)
+            }
+            column => FamilyOutput::Other(column.into_lifted(n)),
+        })
     }
 
     /// The typed lane of one relative cell reference over the run: rows
@@ -1024,6 +1047,7 @@ where
             // a clean number (see the impl doc).
             match values.pop()? {
                 V::Num(x) if x.is_finite() => {
+                    let x = crate::numeric_cmp::canonicalize_zero(x);
                     carry = V::Num(x);
                     out.push(x);
                 }
@@ -1128,6 +1152,10 @@ impl<'c> Cursor<'c> {
 }
 
 impl Lane {
+    fn clean_numbers(&self) -> bool {
+        self.kind == LaneKind::Num && self.boxed.is_empty() && self.walk.is_empty()
+    }
+
     fn with_len(kind: LaneKind, n: usize) -> Self {
         Self {
             kind,
@@ -1197,6 +1225,37 @@ impl Lane {
             BinaryOperator::Power => Some(b'^'),
             _ => None,
         };
+        let arithmetic = |o, a, b| {
+            if snap_root && matches!(o, b'+' | b'-') {
+                crate::interpreter::arith_f64_snapped(o, a, b)
+            } else {
+                crate::interpreter::arith_f64(o, a, b)
+            }
+        };
+        // Each child is consumed once. With no formats, boxed values or
+        // walk entries, update the left lane in place. Keep exceptions in
+        // ascending order for the next node's ordinary cursor.
+        let (l, r) = match (arith, l, r) {
+            (
+                Some(o @ (b'+' | b'-' | b'*' | b'/')),
+                Column::Lane(mut lane),
+                Column::Const(Ok((LiteralValue::Number(b), None))),
+            ) if lane.clean_numbers() => {
+                debug_assert_eq!(lane.vals.len(), n);
+                for (i, a) in lane.vals.iter_mut().enumerate() {
+                    match arithmetic(o, *a, b) {
+                        Ok(x) => *a = x,
+                        Err(e) => {
+                            *a = 0.0;
+                            lane.boxed
+                                .push((i as u32, Ok((LiteralValue::Error(e), None))));
+                        }
+                    }
+                }
+                return lane;
+            }
+            (_, l, r) => (l, r),
+        };
         let compare = matches!(
             op,
             BinaryOperator::Equal
@@ -1219,12 +1278,7 @@ impl Lane {
                 (Elem::Num(a), Elem::Num(b)) if arith.is_some() => {
                     // `+`/`-` annotate from the operand formats: none here.
                     let o = arith.unwrap();
-                    let res = if snap_root && matches!(o, b'+' | b'-') {
-                        crate::interpreter::arith_f64_snapped(o, a, b)
-                    } else {
-                        crate::interpreter::arith_f64(o, a, b)
-                    };
-                    match res {
+                    match arithmetic(o, a, b) {
                         Ok(v) => out.vals[i] = v,
                         Err(e) => out.put(i, Ok((LiteralValue::Error(e), None))),
                     }
@@ -1522,7 +1576,8 @@ impl Lane {
                 _ => None,
             };
             match value {
-                Some(v) => out.vals[i] = v,
+                // A function's result is never `-0.0`, as in the walk.
+                Some(v) => out.vals[i] = crate::numeric_cmp::canonicalize_zero(v),
                 None => out.walk.push(i as u32),
             }
         }
@@ -1578,4 +1633,58 @@ fn calc<'a>(value: LiteralValue, format: Option<FormatId>) -> CalcValue<'a> {
 fn split(cv: CalcValue<'_>) -> (LiteralValue, Option<FormatId>) {
     let format = cv.format_id();
     (cv.into_literal(), format)
+}
+
+#[test]
+fn clean_arithmetic_with_constant_matches_two_lane_cursor() {
+    use BinaryOperator::*;
+    let input = [
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        -f64::MIN_POSITIVE,
+        f64::MAX,
+        -f64::MAX,
+        -1.0 + f64::EPSILON,
+        1.0 - f64::EPSILON,
+        2.25,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    let n = input.len();
+    let numbers = |vals| {
+        Column::Lane(Lane {
+            vals,
+            kind: LaneKind::Num,
+            boxed: vec![],
+            walk: vec![],
+        })
+    };
+    for op in [Add, Subtract, Multiply, Divide] {
+        for snap in [false, true] {
+            for rhs in [-0., f64::from_bits(1), 0.5, 1., -2., f64::MAX] {
+                let apply = |right| {
+                    Lane::binary(
+                        op,
+                        numbers(input.to_vec()),
+                        right,
+                        n,
+                        snap,
+                        |_, _| unreachable!(),
+                    )
+                };
+                let got = apply(Column::Const(Ok((LiteralValue::Number(rhs), None))));
+                let expected = apply(numbers(vec![rhs; n]));
+                assert_eq!(got.boxed, expected.boxed);
+                assert!(got.walk.is_empty());
+                for (i, (&x, &y)) in got.vals.iter().zip(&expected.vals).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{op:?} snap={snap} rhs={rhs} i={i}"
+                    );
+                }
+            }
+        }
+    }
 }

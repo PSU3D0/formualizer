@@ -607,7 +607,9 @@ impl Function for PriceFn {
             frequency,
             basis,
         );
-        Ok(CalcValue::Scalar(LiteralValue::Number(price)))
+        Ok(CalcValue::Scalar(crate::builtins::utils::aggregate_result(
+            price,
+        )))
     }
 }
 
@@ -1239,7 +1241,10 @@ mod tests {
         use crate::test_workbook::TestWorkbook;
         use formualizer_parse::parser::parse;
 
-        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AccrintmFn));
+        let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(AccrintmFn))
+            .with_function(std::sync::Arc::new(PriceFn))
+            .with_function(std::sync::Arc::new(YieldFn));
         let engine = Engine::new(wb, EvalConfig::default().with_date_system(system));
         let interpreter = Interpreter::new(&engine, "Sheet1");
         interpreter
@@ -1277,5 +1282,60 @@ mod tests {
                 other => panic!("expected numeric ACCRINTM under {system:?}, got {other:?}"),
             }
         }
+    }
+
+    fn assert_error(formula: &str, kind: formualizer_common::ExcelErrorKind) {
+        match eval_bond_formula(crate::engine::DateSystem::Excel1900, formula) {
+            LiteralValue::Error(e) => assert_eq!(e.kind, kind, "{formula}"),
+            other => panic!("{formula}: expected {kind:?}, got {other:?}"),
+        }
+    }
+
+    fn assert_number(formula: &str, expected: f64) {
+        match eval_bond_formula(crate::engine::DateSystem::Excel1900, formula) {
+            LiteralValue::Number(n) => {
+                assert!((n - expected).abs() < 1e-7, "{formula}: {n} != {expected}");
+            }
+            other => panic!("{formula}: expected {expected}, got {other:?}"),
+        }
+    }
+
+    /// A price that is not finite is `#NUM!`, whether the coupon payments sum
+    /// to `inf - inf` or the single remaining payment overflows.
+    #[test]
+    fn price_overflow_is_num_error() {
+        use formualizer_common::ExcelErrorKind::Num;
+        for formula in [
+            "=PRICE(39493,42689,1E308,0.065,100,2)",
+            "=PRICE(39493,42689,1E307,0.065,100,2,1)",
+            "=PRICE(42600,42689,1E306,0.05,1.7E308,2)",
+        ] {
+            assert_error(formula, Num);
+        }
+        // Large but representable inputs still price.
+        assert_number("=PRICE(39493,42689,0.05,1E308,100,2)", -1.25);
+    }
+
+    #[test]
+    fn yield_when_solver_does_not_converge_is_num_error() {
+        use formualizer_common::ExcelErrorKind::Num;
+        for formula in [
+            "=YIELD(39493,42689,1E308,95,100,2)",
+            "=YIELD(39493,42689,0.05,1E308,100,2)",
+            "=YIELD(39493,42689,0.05,95,1E308,2)",
+        ] {
+            assert_error(formula, Num);
+        }
+    }
+
+    #[test]
+    fn price_and_yield_take_at_most_an_optional_basis() {
+        use formualizer_common::ExcelErrorKind::Value;
+        assert_number("=PRICE(39493,42689,0.0575,0.065,100,2)", 95.04287439939);
+        assert_number("=PRICE(39493,42689,0.0575,0.065,100,2,0)", 95.04287439939);
+        assert_number("=YIELD(39493,42689,0.0575,95.04287,100,2)", 0.0650000069);
+        assert_number("=YIELD(39493,42689,0.0575,95.04287,100,2,0)", 0.0650000069);
+        assert_error("=PRICE(39493,42689,0.0575,0.065,100,2,0,0)", Value);
+        assert_error("=YIELD(39493,42689,0.0575,95.04287,100,2,0,0)", Value);
     }
 }

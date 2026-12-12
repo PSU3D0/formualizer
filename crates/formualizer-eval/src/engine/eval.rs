@@ -39,7 +39,7 @@ use crate::engine::used_extent::{
 };
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
-use family::{LayerUnit, layer_units, unit_members};
+use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
 
 #[path = "freshness.rs"]
 mod freshness;
@@ -491,6 +491,7 @@ impl OrderedTargetProducers {
 #[cfg(test)]
 thread_local! {
     static TARGET_ROOT_DEDUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PARALLEL_LAYER_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn target_root_allocation_error(observed: usize, request_id: Option<u64>) -> ExcelError {
@@ -1245,6 +1246,10 @@ pub struct Engine<R> {
     lane_clean_reads_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) growing_sum_rows_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) numeric_commits_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     criteria_kernel_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -3525,6 +3530,10 @@ where
             #[cfg(test)]
             aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
@@ -3719,6 +3728,10 @@ where
             lane_clean_reads_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -12687,11 +12700,19 @@ where
     }
 
     fn observe_function_semantic_epoch(&mut self) -> Result<bool, ExcelError> {
+        // Every cell write lands here. Compare the epoch counters before
+        // collecting change keys, which walks and clones the registry's
+        // retained change log.
+        let provider_revision = self.resolver.planning_semantic_revision();
+        let provider_changed = provider_revision != self.function_provider_revision_seen;
+        if !provider_changed
+            && crate::function_registry::semantic_epoch() == self.function_semantic_epoch_seen
+        {
+            return Ok(false);
+        }
         let changes =
             crate::function_registry::semantic_changes_since(self.function_semantic_epoch_seen);
         let global_changed = changes.epoch != self.function_semantic_epoch_seen;
-        let provider_revision = self.resolver.planning_semantic_revision();
-        let provider_changed = provider_revision != self.function_provider_revision_seen;
         if !global_changed && !provider_changed {
             return Ok(false);
         }
@@ -19833,7 +19854,31 @@ where
                 let fit = (probe.saturating_sub(elapsed).as_nanos() / per_vertex) as usize + 1;
                 step = step.saturating_mul(2).min(fit);
             }
-            let end = (pos + step).min(len);
+            let mut end = (pos + step).min(len);
+            // Don't bisect an ordered SUM while measuring per-cell cost.
+            // Even one probe could read a long clean prefix twice.
+            if end < len
+                && let Some(&run) = layer.runs.get(
+                    layer
+                        .runs
+                        .partition_point(|r| (r.start + r.len) as usize <= end),
+                )
+                && (run.start as usize) < end
+                && self.is_growing_sum_run(layer, run)
+            {
+                // Probe a short scan as one unit, up to the usual task
+                // chunk limit. The measured rate still applies to the
+                // rest of the layer. Leave long independent scans to Rayon.
+                if run.len <= 256 {
+                    end = (run.start + run.len) as usize;
+                } else {
+                    if pos == 0 {
+                        return self.evaluate_layer_parallel_effects(layer, 8);
+                    }
+                    let rest = layer.sub_layer(pos, len);
+                    return Ok(pos + self.evaluate_layer_parallel_effects(&rest, 8)?);
+                }
+            }
             let slice = layer.sub_layer(pos, end);
             // A slice stops at the probe's end even if its members turn out
             // far more expensive than the rate so far predicted.
@@ -24140,8 +24185,21 @@ where
                 }
                 committed_unit = unit_members(layer, unit);
             }
-            let values = match (chain_values.take(), unit) {
-                (Some(chain), LayerUnit::Run(run)) => {
+            let output = match chain_values.take() {
+                Some(numbers) => FamilyOutput::Numbers(numbers),
+                None => match self.evaluate_unit_immutable(layer, unit) {
+                    Ok(values) => values,
+                    Err(error) => {
+                        self.flush_computed_write_buffer(&mut computed_writes)?;
+                        return Err(error);
+                    }
+                },
+            };
+            let values = match output {
+                FamilyOutput::Numbers(numbers) => {
+                    let LayerUnit::Run(run) = unit else {
+                        unreachable!()
+                    };
                     if let Err(e) = self.live_cancellation_after_work(UNIT_CANCELLED) {
                         self.flush_computed_write_buffer(&mut computed_writes)?;
                         return Err(e);
@@ -24152,12 +24210,12 @@ where
                     match self.commit_run_numbers(
                         run,
                         members,
-                        &chain,
+                        &numbers,
                         delta_active,
-                        Some(&mut computed_writes),
+                        buffered.then_some(&mut computed_writes),
                     ) {
                         Ok(true) => {
-                            done += chain.len();
+                            done += numbers.len();
                             continue;
                         }
                         Ok(false) => {}
@@ -24169,10 +24227,10 @@ where
                     members
                         .iter()
                         .copied()
-                        .zip(chain.into_iter().map(LiteralValue::Number))
+                        .zip(numbers.into_iter().map(LiteralValue::Number))
                         .collect()
                 }
-                (_, unit) => self.evaluate_unit_immutable(layer, unit),
+                FamilyOutput::Other(values) => values,
             };
             // Post-work boundary: the unit ran while (or after) the request
             // was cancelled; it is not committed and stays dirty.
@@ -24322,6 +24380,8 @@ where
         layer: &super::scheduler::Layer,
         min_chunk: u32,
     ) -> Result<usize, ExcelError> {
+        #[cfg(test)]
+        PARALLEL_LAYER_DISPATCHES.with(|count| count.set(count.get() + 1));
         let thread_pool = self.thread_pool.as_ref().unwrap().clone();
 
         let phases = self.parallel_phases(layer);
@@ -24334,7 +24394,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
+            let results =
                 thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, min_chunk));
 
             // Post-work boundary: a group evaluated across a live
@@ -24456,7 +24516,7 @@ where
                 continue;
             }
             let mut computed_writes = ComputedWriteBuffer::default();
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> =
+            let results =
                 thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, 8));
 
             // Post-work boundary: a group evaluated across a live
@@ -24580,7 +24640,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results: Result<Vec<(VertexId, LiteralValue)>, ExcelError> = thread_pool
+            let results = thread_pool
                 .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), 8));
 
             // Post-work boundary: a group evaluated across a live

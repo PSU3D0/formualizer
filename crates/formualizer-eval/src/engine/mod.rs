@@ -591,6 +591,8 @@ impl<R: EvaluationContext> Engine<R> {
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn finish_family_grouper(&mut self, grouper: &mut FormulaFamilyGrouper) {
         self.assert_not_poisoned();
+        grouper.recent.clear();
+        grouper.last_miss_fp = None;
         let counters = std::mem::take(&mut grouper.counters);
         counters.publish();
         self.source_family_counters.accumulate(&counters);
