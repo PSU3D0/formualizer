@@ -177,6 +177,11 @@ pub(crate) struct Freshness {
     /// A spill existed when the pass began (it may have been cleared
     /// since): only then can a spill re-dirty a committed vertex (FR5).
     had_spills: bool,
+    spill_changed: bool,
+    journal_spill_regions: bool,
+    /// The dirty set when the pass began, taken only when a spill existed
+    /// (FR5 below finds the vertices the pass newly dirtied).
+    dirty_at_begin: Option<crate::engine::idset::DenseIdSet>,
     // Changed spill regions in this slice, never the cumulative installed set.
     spill_changes: smallvec::SmallVec<[(u16, Rect); 2]>,
     /// Stale readers dropped over the request (tests, telemetry).
@@ -195,14 +200,34 @@ impl<R: EvaluationContext> Engine<R> {
         self.freshness = Freshness::default();
     }
 
+    /// Volatility seeds the first pass of a request. Freshness keeps skipped
+    /// and stale candidates dirty for retries within that same request.
+    pub(super) fn full_pass_candidates(&self, replan_iterations: usize) -> Vec<VertexId> {
+        if replan_iterations == 0 {
+            self.graph.get_evaluation_vertices()
+        } else {
+            self.graph.dirty_evaluation_vertices()
+        }
+    }
+
     /// Start a pass: every pass under the authority is armed (commit-time
     /// clearing costs what legacy's end-of-pass clear of the same vertices
     /// costs, and it is what lets FR5 re-dirties survive).
     pub(super) fn freshness_begin_pass(&mut self, _schedule: &Schedule) {
+        self.freshness_start_pass(self.resumable.is_some());
+    }
+
+    pub(super) fn freshness_begin_target_pass(&mut self, _schedule: &Schedule) {
+        self.freshness_start_pass(true);
+    }
+
+    fn freshness_start_pass(&mut self, journal_spill_regions: bool) {
         let f = &mut self.freshness;
         f.barrier = false;
         f.skipped.clear();
         f.committed.clear();
+        f.spill_changed = false;
+        f.journal_spill_regions = journal_spill_regions;
         f.spill_changes.clear();
         f.stale_this_pass.clear();
         f.group_dropped.clear();
@@ -212,6 +237,9 @@ impl<R: EvaluationContext> Engine<R> {
         f.armed = true;
         f.pass_token = std::sync::Arc::new(());
         f.had_spills = self.graph.has_spill_anchors();
+        // Targeted and resumable passes settle the changed regions only.
+        f.dirty_at_begin =
+            (f.had_spills && !journal_spill_regions).then(|| self.graph.dirty_snapshot());
     }
 
     /// DirtyExtents (design §8.2, FR2 for static reads): order every dirty
@@ -608,12 +636,12 @@ impl<R: EvaluationContext> Engine<R> {
     /// End of a pass. Armed: clear what legacy clears except stale readers,
     /// barrier-skipped vertices and committed vertices re-dirtied after
     /// their commit; returns whether the loop must replan: any formula still
-    /// dirty (`whole_workbook`), or any of the pass's candidates (targeted). Unarmed: legacy (clear all, re-dirty `changed`).
+    /// dirty in a full pass, or a dirty member of a targeted demand walk.
     pub(super) fn freshness_finish_pass(
         &mut self,
         to_evaluate: &[VertexId],
         changed: &[VertexId],
-        whole_workbook: bool,
+        demand: Option<&FxHashSet<crate::engine::authority::geom::Cell>>,
     ) -> bool {
         if !self.freshness.armed {
             self.graph.clear_dirty_flags(to_evaluate);
@@ -636,20 +664,74 @@ impl<R: EvaluationContext> Engine<R> {
             .filter(|v| !keep.contains(v) && !self.freshness.committed.contains(v))
             .collect();
         self.graph.clear_dirty_flags(&clear);
-        // FR5 re-dirtied committed vertices (a spill committed or cleared
-        // over their reads after their commit). Their dependents that ran
-        // later in this pass read the stale value and cleared themselves at
-        // their own commit: propagate from the re-dirtied set once, so the
-        // replan re-evaluates them in order (FORM-192). Only a pass that
-        // had or made a spill scans its committed set; the set is empty
-        // unless a spill changed under a committed reader.
-        if self.freshness.had_spills || self.graph.has_spill_anchors() {
-            let redirtied: Vec<VertexId> = self
+        if !keep.is_empty() {
+            // A volatile can enter the first pass while clean. If a barrier
+            // prevented its commit, retry its readers as well: a reader may
+            // have observed its old value while the producer was still clean.
+            let missed: Vec<_> = keep
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    self.graph.is_volatile(v)
+                        && !self.graph.is_dirty(v)
+                        && !self.freshness.committed.contains(&v)
+                })
+                .collect();
+            if !missed.is_empty() {
+                self.graph.mark_dirty_many(&missed);
+            }
+        }
+        let dirty_at_begin = self.freshness.dirty_at_begin.take();
+        let mut newly_dirty = false;
+        // A spill can dirty an already committed reader or a previously
+        // clean reader missing from the schedule. A later dependent can
+        // consume that reader's old result and clear its own dirty flag.
+        // Propagate from the still-dirty readers again before replanning.
+        if self.freshness.had_spills
+            || self.graph.has_spill_anchors()
+            || self.freshness.spill_changed
+        {
+            let mut redirtied: Vec<VertexId> = self
                 .freshness
                 .committed
                 .iter()
                 .filter(|&v| self.graph.is_dirty(v))
                 .collect();
+            if self.freshness.spill_changed {
+                // Full candidates already included every previously dirty
+                // formula. Scoped candidates need the spill-reader closure
+                // to exclude unrelated dirty work outside the target.
+                let affected = if demand.is_none() {
+                    self.graph.dirty_evaluation_vertices()
+                } else {
+                    self.graph
+                        .authority_closure_of_rects(&self.freshness.spill_changes)
+                };
+                let scheduled = if to_evaluate.is_sorted() {
+                    std::borrow::Cow::Borrowed(to_evaluate)
+                } else {
+                    let mut scheduled = to_evaluate.to_vec();
+                    scheduled.sort_unstable();
+                    std::borrow::Cow::Owned(scheduled)
+                };
+                for v in affected {
+                    if self.graph.is_dirty(v) && scheduled.binary_search(&v).is_err() {
+                        // A clean precedent was visited but omitted from the
+                        // schedule. Only its own demand walk needs a retry.
+                        if let Some(cells) = demand
+                            && let Some(cell) = self.graph.authority_cell_of_vertex(v)
+                            && cells.contains(&cell)
+                        {
+                            newly_dirty = true;
+                        }
+                        redirtied.push(v);
+                    }
+                }
+            }
+            if let Some(before) = dirty_at_begin {
+                let newly = self.graph.dirty_evaluation_vertices_since(&before);
+                redirtied.extend(newly);
+            }
             if !redirtied.is_empty() {
                 self.graph.mark_dirty_many(&redirtied);
             }
@@ -661,23 +743,28 @@ impl<R: EvaluationContext> Engine<R> {
         for &v in changed {
             self.graph.set_dirty(v, true);
         }
-        // Stale, unreached and re-dirtied (FR5) vertices are dirty; so is a
-        // reader outside this pass whose spill child was just written. A
-        // targeted request only answers for its own candidates.
+        // Retry dirty scheduled vertices and newly dirty demand precedents.
         !changed.is_empty()
-            || if whole_workbook {
+            || if demand.is_none() {
                 self.graph.has_dirty_evaluation_vertices()
             } else {
-                to_evaluate.iter().any(|&v| self.graph.is_dirty(v))
+                newly_dirty || to_evaluate.iter().any(|&v| self.graph.is_dirty(v))
             }
     }
 
-    /// Journal successful spill publications and clears while the held-schedule
-    /// driver is armed. Ordinary evaluation keeps its existing FR5 path. The
-    /// regions cover both the old and new extents, including a shrinking tail.
-    /// Resolve their reader closure at settlement, after observed-read commits.
+    pub(super) fn freshness_allows_spill_reuse(&self) -> bool {
+        self.freshness.armed && !self.freshness.journal_spill_regions
+    }
+
+    /// Record a successful spill publication or clear. Full settlement needs
+    /// only a flag. Targeted and held schedules also use both extents to find
+    /// affected readers, including readers of a shrinking tail.
     pub(super) fn freshness_note_spill_change(&mut self, old: &[CellRef], new: &[CellRef]) {
-        if !self.freshness.armed || self.resumable.is_none() {
+        if !self.freshness.armed || (old.is_empty() && new.is_empty()) {
+            return;
+        }
+        self.freshness.spill_changed = true;
+        if !self.freshness.journal_spill_regions {
             return;
         }
         for cells in [old, new] {
@@ -702,16 +789,16 @@ impl<R: EvaluationContext> Engine<R> {
     /// Settle a partial pass without clearing unreached candidates. The caller
     /// only supplies completed cycles (which use write-through installation).
     /// Ordinary members are already cleared by commit. Buffered values still
-    /// awaiting installation must be dirty before FR5 propagation. Returns
-    /// (dirty work remains, the held order must be replanned).
+    /// awaiting installation must be dirty before FR5 propagation.
     pub(super) fn freshness_finish_interrupted_pass(
         &mut self,
         completed_cycles: &[VertexId],
         installed_earlier: &mut crate::engine::idset::DenseIdSet,
-    ) -> Result<(bool, bool), ExcelError> {
-        // SCC tasks write through but do not mark their vertices committed.
-        // Match full-pass completion for these atomic, completed tasks only.
-        self.graph.clear_dirty_flags(completed_cycles);
+        candidates: &[VertexId],
+        deferred: &mut crate::engine::idset::DenseIdSet,
+    ) -> Result<(), ExcelError> {
+        debug_assert!(candidates.is_sorted());
+        // The cycle cleared its dirty flags at commit. Preserve later spill invalidations.
         let unflushed: Vec<_> = self.freshness.unflushed.iter().collect();
         for &v in &unflushed {
             self.graph.set_dirty(v, true);
@@ -729,7 +816,6 @@ impl<R: EvaluationContext> Engine<R> {
         // for changed regions only. A previously installed reader can still be
         // dirty after a later spill write; its descendants may have committed
         // and cleared themselves in between, so propagate from those roots.
-        let mut replan = false;
         let regions = std::mem::take(&mut self.freshness.spill_changes);
         if !regions.is_empty() {
             self.require_unified_authority()?;
@@ -738,23 +824,25 @@ impl<R: EvaluationContext> Engine<R> {
             {
                 self.freshness.resumable_fr5_examined += affected.len();
             }
-            let redirtied: Vec<_> = affected
+            // A reader missing from the walk or already installed cannot
+            // supply a fresh value to later units. Defer its dependents,
+            // letting independent spills finish in this pass instead of
+            // spending a replan for every spill in a separate slice.
+            let readers: Vec<_> = affected
                 .into_iter()
-                .filter(|v| installed_earlier.contains(v) && self.graph.is_dirty(*v))
+                .filter(|v| {
+                    self.graph.is_dirty(*v)
+                        && (installed_earlier.contains(v) || candidates.binary_search(v).is_err())
+                })
                 .collect();
-            if !redirtied.is_empty() {
-                self.graph.mark_dirty_many(&redirtied);
-                // A later slice of the old walk could otherwise publish a
-                // descendant using this dirty reader's previous value, then
-                // clear its dirty flag. Reorder at this spill boundary once,
-                // rather than rescanning earlier installations on every slice.
-                replan = true;
+            if !readers.is_empty() {
+                deferred.extend(self.graph.mark_dirty_many(&readers));
             }
         }
         self.freshness.armed = false;
         self.freshness.committed.clear();
         self.freshness.unflushed.clear();
-        Ok((self.graph.has_dirty_evaluation_vertices(), replan))
+        Ok(())
     }
 
     /// A request failed with a pass still armed (a commit preflight, a
@@ -916,5 +1004,158 @@ impl<R: EvaluationContext> Engine<R> {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+#[cfg(test)]
+mod replan_tests {
+    use super::*;
+    use crate::engine::{EvalConfig, scheduler::Layer};
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_parse::parser::parse;
+
+    #[test]
+    fn full_replan_retries_skipped_and_stale_clean_volatiles_without_other_dirty_work() {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        let mut vertices = Vec::new();
+        for col in 1..=3 {
+            engine
+                .set_cell_formula("Sheet1", 1, col, parse("=RAND()").unwrap())
+                .unwrap();
+            vertices.push(
+                engine
+                    .graph
+                    .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, col))
+                    .unwrap(),
+            );
+        }
+        engine
+            .set_cell_formula("Sheet1", 1, 4, parse("=B1+1").unwrap())
+            .unwrap();
+        let dependent = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 4))
+            .unwrap();
+        engine.graph.authority_sync();
+        engine.graph.clear_dirty_flags(&vertices);
+        engine.graph.clear_dirty_flags(&[dependent]);
+        assert_eq!(engine.full_pass_candidates(0), vertices);
+        let [committed, stale, skipped] = vertices.as_slice() else {
+            unreachable!()
+        };
+        let schedule = Schedule {
+            units: vec![ScheduleUnit::Layer(0), ScheduleUnit::Layer(1)],
+            layers: vec![
+                Layer {
+                    vertices: vec![*committed, *stale],
+                    runs: Vec::new(),
+                    sequential: false,
+                },
+                Layer {
+                    vertices: vec![*skipped],
+                    runs: Vec::new(),
+                    sequential: false,
+                },
+            ],
+            cycles: Vec::new(),
+        };
+        engine.freshness_begin_pass(&schedule);
+        engine.freshness_mark_committed(*committed);
+        // A freshness check found an unflushed read in the current layer.
+        engine
+            .freshness
+            .stale
+            .get_mut()
+            .unwrap()
+            .insert(*stale, vec![*committed]);
+        assert!(engine.freshness_drop_stale(*stale));
+        assert!(engine.freshness_stop_after_unit(&schedule, 0));
+
+        assert!(engine.freshness_finish_pass(&vertices, &[], None));
+        assert_eq!(
+            engine.full_pass_candidates(1),
+            [*stale, *skipped, dependent]
+        );
+        assert!(!engine.graph.is_dirty(*committed));
+    }
+
+    #[test]
+    fn interrupted_pass_preserves_a_cycle_dirtied_after_commit() {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse("=1").unwrap())
+            .unwrap();
+        let member = engine
+            .graph
+            .cell_vertex(&engine.graph.make_cell_ref("Sheet1", 1, 1))
+            .unwrap();
+        engine.freshness_begin_pass(&Schedule {
+            units: Vec::new(),
+            layers: Vec::new(),
+            cycles: Vec::new(),
+        });
+        engine.freshness_cycle_unit_committed(&[member]);
+        assert!(!engine.graph.is_dirty(member));
+        // A later spill in this slice invalidates the installed reader.
+        engine.graph.set_dirty(member, true);
+        engine
+            .freshness_finish_interrupted_pass(
+                &[member],
+                &mut Default::default(),
+                &[member],
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert!(engine.graph.is_dirty(member));
+    }
+
+    #[test]
+    fn targeted_spill_retry_reuses_clean_volatile_and_reaches_clean_reader() {
+        use crate::engine::target_preparation::TargetProducer;
+
+        for existing in [false, true] {
+            for request_reader in [false, true] {
+                let mut e = Engine::new(TestWorkbook::new(), EvalConfig::default());
+                for (row, col, formula) in [(1, 1, "=RAND()"), (2, 1, "=A1"), (1, 6, "=C2+0")] {
+                    e.set_cell_formula("Sheet1", row, col, parse(formula).unwrap())
+                        .unwrap();
+                }
+                if existing {
+                    e.set_cell_formula("Sheet1", 1, 8, parse("=SEQUENCE(2)").unwrap())
+                        .unwrap();
+                }
+                e.evaluate_all().unwrap();
+                e.set_cell_formula("Sheet1", 1, 3, parse("=SEQUENCE(2)").unwrap())
+                    .unwrap();
+                let id = |r, c| {
+                    e.graph
+                        .cell_vertex(&e.graph.make_cell_ref("Sheet1", r, c))
+                        .unwrap()
+                };
+                let reader = id(1, 6);
+                assert!(!e.graph.is_dirty(reader));
+                let mut roots = vec![
+                    TargetProducer::Legacy(id(2, 1)),
+                    TargetProducer::Legacy(id(1, 3)),
+                ];
+                if request_reader {
+                    roots.push(TargetProducer::Legacy(reader));
+                }
+                e.begin_evaluation_request();
+                let result = e.evaluate_legacy_target_roots(&roots, None).unwrap();
+                assert_eq!(result.computed_vertices, 3 + usize::from(request_reader));
+                assert_eq!(
+                    e.get_cell_value("Sheet1", 1, 1),
+                    e.get_cell_value("Sheet1", 2, 1)
+                );
+                assert_eq!(e.graph.is_dirty(reader), !request_reader);
+                if request_reader {
+                    assert_eq!(
+                        e.get_cell_value("Sheet1", 1, 6),
+                        Some(LiteralValue::Number(2.0))
+                    );
+                }
+            }
+        }
     }
 }

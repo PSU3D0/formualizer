@@ -5,6 +5,9 @@ use crate::engine::resumable::*;
 pub(in crate::engine) struct HeldRecalcSchedule {
     full: Walk,
     priority: Option<Walk>,
+    /// Readers invalidated by a spill and their dependents. These stay dirty
+    /// until the next schedule can order them after the newly discovered reads.
+    deferred: crate::engine::idset::DenseIdSet,
     candidates: Vec<VertexId>,
     old_vdeps: FxHashMap<VertexId, Vec<VertexId>>,
     aux_retained_bytes: u64,
@@ -419,6 +422,7 @@ impl<R: EvaluationContext> Engine<R> {
                     s.held = Some(HeldRecalcSchedule {
                         full,
                         priority: None,
+                        deferred: Default::default(),
                         candidates,
                         old_vdeps,
                         aux_retained_bytes,
@@ -477,10 +481,7 @@ impl<R: EvaluationContext> Engine<R> {
                     match walk.schedule.units[index] {
                         ScheduleUnit::Cycle(i) => {
                             let vertices = walk.schedule.unit_cycle(i);
-                            let skip = vertices.iter().all(|v| {
-                                self.resumable.as_ref().unwrap().installed.contains(v)
-                                    && !self.graph.is_dirty(*v)
-                            });
+                            let skip = self.skip_recalc_unit(vertices, &mut held.deferred);
                             let t = crate::instant::FzInstant::now();
                             if !skip {
                                 match self.handle_cycle_unit(
@@ -528,10 +529,7 @@ impl<R: EvaluationContext> Engine<R> {
                             let run = layer.runs.get(run_idx).filter(|r| r.start as usize == lo);
                             let hi = run.map_or(lo + 1, |r| (r.start + r.len) as usize);
                             let vertices = &layer.vertices[lo..hi];
-                            let skip = vertices.iter().all(|v| {
-                                self.resumable.as_ref().unwrap().installed.contains(v)
-                                    && !self.graph.is_dirty(*v)
-                            });
+                            let skip = self.skip_recalc_unit(vertices, &mut held.deferred);
                             if !skip {
                                 let part = layer.sub_layer(lo, hi);
                                 self.resource_checkpoint(part.vertices.len() as u64)?;
@@ -634,18 +632,21 @@ impl<R: EvaluationContext> Engine<R> {
                 let changed = self.changed_virtual_dep_vertices(&held.candidates, &held.old_vdeps);
                 self.resource_checkpoint(0)?;
                 let mut installed = std::mem::take(&mut self.resumable.as_mut().unwrap().installed);
-                let pending =
-                    self.freshness_finish_interrupted_pass(&completed_cycles, &mut installed);
+                let pending = self.freshness_finish_interrupted_pass(
+                    &completed_cycles,
+                    &mut installed,
+                    &held.candidates,
+                    &mut held.deferred,
+                );
                 self.resumable.as_mut().unwrap().installed = installed;
-                let (pending, fr5_replan) = pending?;
-                barrier |= fr5_replan;
+                pending?;
                 for v in changed {
                     self.graph.set_dirty(v, true);
                 }
                 let full_done = held.full.done();
                 self.resumable.as_mut().unwrap().pass_completed = held.full.completed;
                 self.resumable.as_mut().unwrap().held = Some(held);
-                if !pending && !self.graph.has_dirty_evaluation_vertices() {
+                if !self.graph.has_dirty_evaluation_vertices() {
                     phase = StepPhase::Finished;
                     break;
                 }
@@ -740,12 +741,32 @@ impl<R: EvaluationContext> Engine<R> {
         }
     }
 
+    fn skip_recalc_unit(
+        &mut self,
+        vertices: &[VertexId],
+        deferred: &mut crate::engine::idset::DenseIdSet,
+    ) -> bool {
+        if !deferred.is_empty() && vertices.iter().any(|v| deferred.contains(v)) {
+            // A cycle or family run is atomic. If only part was deferred,
+            // keep the rest and its dependents dirty for the same retry.
+            if vertices.iter().any(|v| !deferred.contains(v)) {
+                deferred.extend(self.graph.mark_dirty_many(vertices));
+            }
+            return true;
+        }
+        let installed = &self.resumable.as_ref().unwrap().installed;
+        vertices
+            .iter()
+            .all(|v| installed.contains(v) && !self.graph.is_dirty(*v))
+    }
+
     fn account_recalc_retained(&mut self) -> Result<(), ExcelError> {
         let bytes = self.resumable.as_ref().map_or(0, |s| {
             let held = s.held.as_ref().map_or(0, |h| {
                 h.full.retained_bytes
                     + h.priority.as_ref().map_or(0, |p| p.retained_bytes)
                     + h.aux_retained_bytes
+                    + h.deferred.heap_bytes() as u64
             });
             held + s.installed.heap_bytes() as u64
                 + s.new_cycle_members.heap_bytes() as u64
