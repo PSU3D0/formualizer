@@ -491,6 +491,7 @@ impl OrderedTargetProducers {
 #[cfg(test)]
 thread_local! {
     static TARGET_ROOT_DEDUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PARALLEL_LAYER_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn target_root_allocation_error(observed: usize, request_id: Option<u64>) -> ExcelError {
@@ -19845,7 +19846,7 @@ where
                 let fit = (probe.saturating_sub(elapsed).as_nanos() / per_vertex) as usize + 1;
                 step = step.saturating_mul(2).min(fit);
             }
-            let end = (pos + step).min(len);
+            let mut end = (pos + step).min(len);
             // Don't bisect an ordered SUM while measuring per-cell cost.
             // Even one probe could read a long clean prefix twice.
             if end < len
@@ -19857,11 +19858,18 @@ where
                 && (run.start as usize) < end
                 && self.is_growing_sum_run(layer, run)
             {
-                if pos == 0 {
-                    return self.evaluate_layer_parallel_effects(layer, 8);
+                // Probe a short scan as one unit, up to the usual task
+                // chunk limit. The measured rate still applies to the
+                // rest of the layer. Leave long independent scans to Rayon.
+                if run.len <= 256 {
+                    end = (run.start + run.len) as usize;
+                } else {
+                    if pos == 0 {
+                        return self.evaluate_layer_parallel_effects(layer, 8);
+                    }
+                    let rest = layer.sub_layer(pos, len);
+                    return Ok(pos + self.evaluate_layer_parallel_effects(&rest, 8)?);
                 }
-                let rest = layer.sub_layer(pos, len);
-                return Ok(pos + self.evaluate_layer_parallel_effects(&rest, 8)?);
             }
             let slice = layer.sub_layer(pos, end);
             // A slice stops at the probe's end even if its members turn out
@@ -24364,6 +24372,8 @@ where
         layer: &super::scheduler::Layer,
         min_chunk: u32,
     ) -> Result<usize, ExcelError> {
+        #[cfg(test)]
+        PARALLEL_LAYER_DISPATCHES.with(|count| count.set(count.get() + 1));
         let thread_pool = self.thread_pool.as_ref().unwrap().clone();
 
         let phases = self.parallel_phases(layer);

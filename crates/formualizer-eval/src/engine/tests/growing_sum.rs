@@ -48,6 +48,31 @@ fn rows(e: &Engine<TestWorkbook>) -> u64 {
 }
 
 #[test]
+fn adaptive_probe_keeps_short_scans_inline_and_long_scans_parallel() {
+    use crate::engine::eval::PARALLEL_LAYER_DISPATCHES;
+
+    for n in [2, 4, 12, 256, 257] {
+        let mut e = sums(&vec![V::Number(1.); n], true, true, false);
+        assert!(e.thread_pool().is_some());
+        e.evaluate_all().unwrap();
+        e.set_cell_value("Sheet1", 1, 1, V::Number(2.)).unwrap();
+        let before = rows(&e);
+        PARALLEL_LAYER_DISPATCHES.set(0);
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            PARALLEL_LAYER_DISPATCHES.get(),
+            usize::from(n > 256),
+            "n={n}"
+        );
+        assert_eq!(rows(&e) - before, n as u64);
+        assert_eq!(
+            e.get_cell_value("Sheet1", n as u32, 2),
+            Some(V::Number(n as f64 + 1.))
+        );
+    }
+}
+
+#[test]
 fn one_pass_across_probe_and_parallel_chunks() {
     for parallel in [false, true] {
         for n in [255u32, 256, 257, 1025] {
