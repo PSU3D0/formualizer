@@ -24,11 +24,43 @@ use formualizer_common::LiteralValue;
 
 use crate::args::CriteriaPredicate;
 use crate::builtins::math::numeric::fifteen_digit_view;
+use crate::traits::CalcValue;
 
 /// Canonicalize IEEE-754 negative zero (`-0.0`) to positive zero (`+0.0`).
 #[inline]
 pub(crate) fn canonicalize_zero(n: f64) -> f64 {
     if n == 0.0 { 0.0 } else { n }
+}
+
+/// [`canonicalize_zero`] for a function's result. A range result may be a view
+/// of stored cells and is left as it is; a range published to the grid is
+/// canonicalized with the formula result.
+#[inline]
+pub(crate) fn canonicalize_zero_result(value: CalcValue<'_>) -> CalcValue<'_> {
+    match value {
+        CalcValue::Scalar(v) => CalcValue::Scalar(canonicalize_zero_literal(v)),
+        CalcValue::AnnotatedScalar(v, format) => {
+            CalcValue::AnnotatedScalar(canonicalize_zero_literal(v), format)
+        }
+        other => other,
+    }
+}
+
+/// [`canonicalize_zero`] for a literal, including the elements of an array.
+#[inline]
+pub(crate) fn canonicalize_zero_literal(value: LiteralValue) -> LiteralValue {
+    match value {
+        LiteralValue::Number(n) => LiteralValue::Number(canonicalize_zero(n)),
+        LiteralValue::Array(mut rows) => {
+            for cell in rows.iter_mut().flatten() {
+                if let LiteralValue::Number(n) = cell {
+                    *n = canonicalize_zero(*n);
+                }
+            }
+            LiteralValue::Array(rows)
+        }
+        other => other,
+    }
 }
 
 /// Compare two `f64` values using Excel's 15-significant-digit decimal

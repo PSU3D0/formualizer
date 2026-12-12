@@ -73,6 +73,7 @@ mod lambda_call_arena;
 mod legacy_semantics_pins;
 mod named_ranges;
 mod negative_base_odd_root;
+mod negative_zero_results;
 mod numeric_publication;
 mod range_expansion_size;
 mod range_operations;
