@@ -1224,6 +1224,37 @@ impl Lane {
             BinaryOperator::Power => Some(b'^'),
             _ => None,
         };
+        let arithmetic = |o, a, b| {
+            if snap_root && matches!(o, b'+' | b'-') {
+                crate::interpreter::arith_f64_snapped(o, a, b)
+            } else {
+                crate::interpreter::arith_f64(o, a, b)
+            }
+        };
+        // Each child is consumed once. With no formats, boxed values or
+        // walk entries, update the left lane in place. Keep exceptions in
+        // ascending order for the next node's ordinary cursor.
+        let (l, r) = match (arith, l, r) {
+            (
+                Some(o @ (b'+' | b'-' | b'*' | b'/')),
+                Column::Lane(mut lane),
+                Column::Const(Ok((LiteralValue::Number(b), None))),
+            ) if lane.clean_numbers() => {
+                debug_assert_eq!(lane.vals.len(), n);
+                for (i, a) in lane.vals.iter_mut().enumerate() {
+                    match arithmetic(o, *a, b) {
+                        Ok(x) => *a = x,
+                        Err(e) => {
+                            *a = 0.0;
+                            lane.boxed
+                                .push((i as u32, Ok((LiteralValue::Error(e), None))));
+                        }
+                    }
+                }
+                return lane;
+            }
+            (_, l, r) => (l, r),
+        };
         let compare = matches!(
             op,
             BinaryOperator::Equal
@@ -1246,12 +1277,7 @@ impl Lane {
                 (Elem::Num(a), Elem::Num(b)) if arith.is_some() => {
                     // `+`/`-` annotate from the operand formats: none here.
                     let o = arith.unwrap();
-                    let res = if snap_root && matches!(o, b'+' | b'-') {
-                        crate::interpreter::arith_f64_snapped(o, a, b)
-                    } else {
-                        crate::interpreter::arith_f64(o, a, b)
-                    };
-                    match res {
+                    match arithmetic(o, a, b) {
                         Ok(v) => out.vals[i] = v,
                         Err(e) => out.put(i, Ok((LiteralValue::Error(e), None))),
                     }
@@ -1605,4 +1631,58 @@ fn calc<'a>(value: LiteralValue, format: Option<FormatId>) -> CalcValue<'a> {
 fn split(cv: CalcValue<'_>) -> (LiteralValue, Option<FormatId>) {
     let format = cv.format_id();
     (cv.into_literal(), format)
+}
+
+#[test]
+fn clean_arithmetic_with_constant_matches_two_lane_cursor() {
+    use BinaryOperator::*;
+    let input = [
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        -f64::MIN_POSITIVE,
+        f64::MAX,
+        -f64::MAX,
+        -1.0 + f64::EPSILON,
+        1.0 - f64::EPSILON,
+        2.25,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    let n = input.len();
+    let numbers = |vals| {
+        Column::Lane(Lane {
+            vals,
+            kind: LaneKind::Num,
+            boxed: vec![],
+            walk: vec![],
+        })
+    };
+    for op in [Add, Subtract, Multiply, Divide] {
+        for snap in [false, true] {
+            for rhs in [-0., f64::from_bits(1), 0.5, 1., -2., f64::MAX] {
+                let apply = |right| {
+                    Lane::binary(
+                        op,
+                        numbers(input.to_vec()),
+                        right,
+                        n,
+                        snap,
+                        |_, _| unreachable!(),
+                    )
+                };
+                let got = apply(Column::Const(Ok((LiteralValue::Number(rhs), None))));
+                let expected = apply(numbers(vec![rhs; n]));
+                assert_eq!(got.boxed, expected.boxed);
+                assert!(got.walk.is_empty());
+                for (i, (&x, &y)) in got.vals.iter().zip(&expected.vals).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{op:?} snap={snap} rhs={rhs} i={i}"
+                    );
+                }
+            }
+        }
+    }
 }
