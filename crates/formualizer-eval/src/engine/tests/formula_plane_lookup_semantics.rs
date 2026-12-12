@@ -378,6 +378,59 @@ fn xlookup_reverse_last_match() {
 }
 
 #[test]
+fn xlookup_over_a_reference_returns_the_matched_cells_as_a_reference() {
+    let mut engine = engine_with_config(EvalConfig::default());
+    // T!A1:A3 keys 1..3; T!B1:B3 a number, a text and a number; T!C1:C3
+    // their tenfold.
+    for row in 1..=3u32 {
+        number(&mut engine, "T", row, 1, row as f64);
+        number(&mut engine, "T", row, 3, row as f64 * 10.0);
+    }
+    number(&mut engine, "T", 1, 2, 5.0);
+    text(&mut engine, "T", 2, 2, "txt");
+    number(&mut engine, "T", 3, 2, 7.0);
+    let formulas = [
+        // a referenced text cell is skipped by SUM; a direct text is #VALUE!
+        "=SUM(XLOOKUP(2,T!A1:A3,T!B1:B3),1)",
+        "=SUM(XLOOKUP(3,T!A1:A3,T!B1:C3))",
+        "=ROW(XLOOKUP(3,T!A1:A3,T!B1:B3))",
+        "=COLUMN(XLOOKUP(5,T!A1:C1,T!A2:C2))",
+        "=ISREF(XLOOKUP(1,T!A1:A3,T!B1:B3))",
+        "=SUM(T!C1:XLOOKUP(2,T!A1:A3,T!C1:C3))",
+        // no match: if_not_found or #N/A, as values
+        "=XLOOKUP(9,T!A1:A3,T!B1:B3,\"none\")",
+        "=SUM(XLOOKUP(9,T!A1:A3,T!B1:B3))",
+        // an array return_array stays a value
+        "=SUM(XLOOKUP(2,T!A1:A3,{\"a\";\"b\";\"c\"}),1)",
+        "=XLOOKUP(2,T!A1:A3,T!B1:B3)",
+    ];
+    for (i, f) in formulas.iter().enumerate() {
+        formula(&mut engine, "Out", i as u32 + 1, 1, f);
+    }
+    engine.evaluate_all().unwrap();
+    let got: Vec<_> = (1..=formulas.len() as u32)
+        .map(|r| engine.get_cell_value("Out", r, 1))
+        .collect();
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let e = |kind| Some(LiteralValue::Error(ExcelError::new(kind)));
+    assert_eq!(
+        got,
+        vec![
+            n(1.0),
+            n(37.0),
+            n(3.0),
+            n(2.0),
+            Some(LiteralValue::Boolean(true)),
+            n(30.0),
+            Some(LiteralValue::Text("none".into())),
+            e(ExcelErrorKind::Na),
+            e(ExcelErrorKind::Value),
+            Some(LiteralValue::Text("txt".into())),
+        ]
+    );
+}
+
+#[test]
 fn match_first_match_with_duplicates() {
     single_formula_parity(
         |engine| {

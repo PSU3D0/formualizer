@@ -10716,7 +10716,8 @@
     ],
     "caps": [
       "PURE",
-      "LOOKUP"
+      "LOOKUP",
+      "RETURNS_REFERENCE"
     ],
     "category": "lookup",
     "implementationSource": "crates/formualizer-eval/src/builtins/lookup/dynamic.rs",
@@ -10728,7 +10729,7 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.6759259259259259,
+    "uniqueShare": 0.6517857142857143,
     "variadic": false
   },
   "lookup/xmatch": {
