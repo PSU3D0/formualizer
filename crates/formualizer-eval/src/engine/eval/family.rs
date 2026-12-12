@@ -343,6 +343,7 @@ where
                 &literals,
                 (run.sheet, row, run.col),
                 &mut bound,
+                &mut None,
             ) {
                 Some(b) => b,
                 None => {
@@ -598,12 +599,22 @@ where
         )?;
         let mut bound = Vec::new();
         let mut cells = Vec::with_capacity(members.len());
+        // Page slots may be reused after edits. Keep this hint local to the
+        // immutable pass over this run.
+        let mut page = None;
         for (i, &v) in members.iter().enumerate() {
             let row = run.row0 + i as u32;
             #[cfg(debug_assertions)]
             self.debug_check_member(store, v, template, anchor, (run.sheet, row, run.col));
             let cell_ref = self.graph.get_cell_ref(v)?;
-            if Self::member_bindings(store, ds, literals, (run.sheet, row, run.col), &mut bound)? {
+            if Self::member_bindings(
+                store,
+                ds,
+                literals,
+                (run.sheet, row, run.col),
+                &mut bound,
+                &mut page,
+            )? {
                 return None;
             }
             cells.push(cell_ref);
@@ -882,12 +893,13 @@ where
         literals: &LiteralPlan,
         cell: (u16, u32, u32),
         bound: &mut Vec<LiteralValue>,
+        page: &mut Option<(u32, u32)>,
     ) -> Option<bool> {
         if literals.template_literals.is_empty() {
             return Some(false);
         }
         let id = store.ids().id_of(cell)?;
-        let row = store.slots().get(id)?;
+        let row = store.slots().get_cached(id, page)?;
         if row == literals.template_literals.as_slice()
             || crate::engine::graph::authority_host::literal_rows_equal(
                 ds,
