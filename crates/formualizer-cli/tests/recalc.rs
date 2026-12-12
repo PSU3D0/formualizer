@@ -677,3 +677,91 @@ fn external_links_policy_flag() {
     assert_eq!(code, 0);
     assert!(out.contains("--external-links <POLICY>"), "{out}");
 }
+
+#[test]
+fn autofilter_absolute_and_mixed_refs_work_through_check_and_recalc() {
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, reference) in ["$A$1:$K$13", "$A1:K$13", "A$1:$K13", "$A$1"]
+        .iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("filter_{idx}.xlsx"));
+        let tag = format!("<autoFilter ref=\"{reference}\"/>");
+        let input = fixture(
+            "<row r=\"1\"><c r=\"A1\"><f>1+1</f><v>99</v></c></row>",
+            &tag,
+        );
+        std::fs::write(&path, &input).unwrap();
+
+        let (code, report) = json(&path, &["--check"]);
+        assert_eq!(code, 3, "{reference}: {report}");
+        assert_eq!(report["status"], "stale");
+        assert_eq!(report["written"], false);
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+
+        let (code, report) = json(&path, &[]);
+        assert_eq!(code, 0, "{reference}: {report}");
+        assert_eq!(report["status"], "written");
+        assert_eq!(report["written"], true);
+
+        let output = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("<v>2</v>"), "{reference}: {xml}");
+        assert!(xml.contains(&tag), "{reference}: {xml}");
+
+        let (code, report) = json(&path, &["--check"]);
+        assert_eq!(code, 0, "{reference}: {report}");
+        assert_eq!(report["status"], "current");
+        assert_eq!(report["written"], false);
+    }
+}
+
+#[test]
+fn autofilter_invalid_refs_and_other_absolute_strict_refs_refuse_in_check_and_recalc() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_autofilters = [
+        "$$A$1:$K$13",
+        "$A$$1:$K$13",
+        "$A$1$:$K$13",
+        "$A$0:$K$13",
+        "$A$1:$XFE$13",
+        "$A$1:$K$1048577",
+        "$K$13:$A$1",
+    ];
+    for (idx, bad) in bad_autofilters.iter().enumerate() {
+        let path = dir.path().join(format!("bad_filter_{idx}.xlsx"));
+        let bytes = fixture(
+            "<row r=\"1\"><c r=\"A1\"><f>1+1</f><v>99</v></c></row>",
+            &format!("<autoFilter ref=\"{bad}\"/>"),
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        for extra in [vec!["--check"], vec![]] {
+            let (code, report) = json(&path, &extra);
+            assert_eq!(code, 2, "{bad} ({extra:?}): {report}");
+            assert_eq!(report["status"], "refused");
+            assert_eq!(report["written"], false);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    // Raw cell coordinates remain strictly relative.
+    let raw_cell_path = dir.path().join("abs_cell.xlsx");
+    let raw_cell_bytes = fixture(
+        "<row r=\"1\"><c r=\"$A$1\"><f>1+1</f><v>99</v></c></row>",
+        "",
+    );
+    std::fs::write(&raw_cell_path, &raw_cell_bytes).unwrap();
+    for extra in [vec!["--check"], vec![]] {
+        let (code, report) = json(&raw_cell_path, &extra);
+        assert_eq!(code, 2, "raw cell ({extra:?}): {report}");
+        assert_eq!(report["status"], "refused");
+        assert_eq!(report["written"], false);
+        assert_eq!(std::fs::read(&raw_cell_path).unwrap(), raw_cell_bytes);
+    }
+}

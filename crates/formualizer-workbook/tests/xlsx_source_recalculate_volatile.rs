@@ -154,6 +154,41 @@ fn active_filters_without_hidden_row_flags_are_not_guessed() {
     }
 }
 
+#[test]
+fn active_filters_with_absolute_and_mixed_refs_are_enforced_and_preserved() {
+    for reference in ["$A$1:$A$3", "$A1:A$3", "A$1:$A3"] {
+        let filter = format!(
+            "<autoFilter ref=\"{reference}\"><filterColumn colId=\"0\"><filters><filter val=\"3\"/></filters></filterColumn></autoFilter>"
+        );
+        let filtered = |formula: &str| {
+            let bytes = source(formula, "");
+            let p = edit(
+                unpack(&bytes),
+                "xl/worksheets/sheet1.xml",
+                "</worksheet>",
+                &format!("{filter}</worksheet>"),
+            );
+            pack(&p)
+        };
+        for formula in ["SUBTOTAL(9,A1:A2)", "AGGREGATE(9,0,A1:A3)"] {
+            assert!(
+                recalculate_xlsx_bytes(&filtered(formula), Default::default()).is_err(),
+                "{reference} / {formula}"
+            );
+        }
+        for (formula, value) in [("SUM(A1:A2)", "5"), ("SUBTOTAL(109,A1:A1)", "2")] {
+            let out = recalculate_xlsx_bytes(&filtered(formula), Default::default()).unwrap();
+            let xml = sheet_xml(&out.bytes);
+            assert_eq!(
+                parse_sheet(&xml).cell("B1").v.as_deref(),
+                Some(value),
+                "{reference} / {formula}"
+            );
+            assert!(xml.contains(&filter), "{reference}: missing autoFilter");
+        }
+    }
+}
+
 /// A1:A5 = 1..5 with `row_attrs` and the reducer in C1.
 fn visibility(formula_text: &str, rows: &[(u32, &str)], pre: &str, names: &str) -> Vec<u8> {
     let mut cells: Vec<_> = (1..=5)
