@@ -672,7 +672,8 @@ pub struct IfsFn; // IFS(cond1, val1, cond2, val2, ...)
 /// # Remarks
 /// - Arguments must be provided as pairs; odd argument counts return `#VALUE!`.
 /// - Conditions accept booleans and numbers (`0` FALSE, non-zero TRUE); blank is FALSE.
-/// - Text conditions return `#VALUE!`; error conditions propagate.
+/// - Text spelling `TRUE`/`FALSE` (any case) is that logical, as in `IF`.
+/// - Other text conditions return `#VALUE!`; error conditions propagate.
 /// - If no condition is TRUE, returns `#N/A`.
 ///
 /// # Examples
@@ -760,6 +761,10 @@ impl Function for IfsFn {
                 LiteralValue::Boolean(b) => b,
                 LiteralValue::Number(n) => n != 0.0,
                 LiteralValue::Int(i) => i != 0,
+                // Text spelling a logical is that logical (Excel coerces
+                // "TRUE"/"FALSE" in any case, as IF does); other text is #VALUE!.
+                LiteralValue::Text(ref t) if t.eq_ignore_ascii_case("TRUE") => true,
+                LiteralValue::Text(ref t) if t.eq_ignore_ascii_case("FALSE") => false,
                 LiteralValue::Empty => false,
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -806,6 +811,8 @@ fn resolve_ifs_reference_or_value<'b>(
             LiteralValue::Boolean(value) => value,
             LiteralValue::Number(value) => value != 0.0,
             LiteralValue::Int(value) => value != 0,
+            LiteralValue::Text(ref text) if text.eq_ignore_ascii_case("TRUE") => true,
+            LiteralValue::Text(ref text) if text.eq_ignore_ascii_case("FALSE") => false,
             LiteralValue::Empty => false,
             LiteralValue::Error(error) => {
                 return Ok(FunctionResolution::Value(crate::traits::CalcValue::Scalar(
@@ -1187,6 +1194,38 @@ mod tests {
         {
             LiteralValue::Error(e) => assert_eq!(e, "#N/A"),
             other => panic!("expected #N/A got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ifs_text_true_false_conditions_are_logicals() {
+        // Excel coerces a condition spelled TRUE/FALSE (any case), as IF does;
+        // other text is #VALUE!.
+        let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(IfsFn))
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Text("TRUE".into()))
+            .with_cell_a1("Sheet1", "A2", LiteralValue::Text("false".into()))
+            .with_cell_a1("Sheet1", "A3", LiteralValue::Text("nope".into()));
+        let ctx = interp(&wb);
+        let eval = |formula: &str| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .unwrap()
+                .into_literal()
+        };
+        let as_f64 = |v: LiteralValue| match v {
+            LiteralValue::Int(i) => i as f64,
+            LiteralValue::Number(n) => n,
+            other => panic!("expected a number, got {other:?}"),
+        };
+        assert_eq!(as_f64(eval("=IFS(A2,1,A1,2)")), 2.0);
+        assert_eq!(as_f64(eval("=IFS(\"true\",1)")), 1.0);
+        match eval("=IFS(A2,1)") {
+            LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Na),
+            other => panic!("expected #N/A, got {other:?}"),
+        }
+        match eval("=IFS(A3,1,TRUE,2)") {
+            LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value),
+            other => panic!("expected #VALUE!, got {other:?}"),
         }
     }
 
