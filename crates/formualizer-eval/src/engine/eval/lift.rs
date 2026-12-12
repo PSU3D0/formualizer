@@ -1024,6 +1024,7 @@ where
             // a clean number (see the impl doc).
             match values.pop()? {
                 V::Num(x) if x.is_finite() => {
+                    let x = crate::numeric_cmp::canonicalize_zero(x);
                     carry = V::Num(x);
                     out.push(x);
                 }
@@ -1522,7 +1523,8 @@ impl Lane {
                 _ => None,
             };
             match value {
-                Some(v) => out.vals[i] = v,
+                // A function's result is never `-0.0`, as in the walk.
+                Some(v) => out.vals[i] = crate::numeric_cmp::canonicalize_zero(v),
                 None => out.walk.push(i as u32),
             }
         }
