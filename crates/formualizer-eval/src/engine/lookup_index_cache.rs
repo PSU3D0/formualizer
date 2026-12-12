@@ -352,6 +352,9 @@ impl CacheBudget {
     }
 
     fn try_charge(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
         let mut current = self.bytes_in_use.load(Ordering::Relaxed);
         loop {
             if bytes > self.max_bytes.saturating_sub(current) {
@@ -366,6 +369,115 @@ impl CacheBudget {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
             }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut current = self.bytes_in_use.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_sub(bytes)
+                .expect("CacheBudget underflow on release");
+            match self.bytes_in_use.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+const PROJECTION_RESERVE_CHUNK: usize = 64 * 1024;
+
+/// RAII guard for bytes reserved from a cache generation's [`CacheBudget`].
+///
+/// Tracks reserved bytes with checked arithmetic and releases any uncommitted
+/// bytes on drop so early returns, allocation failures, or unwinds cannot leak
+/// budget. Partial buffers must be declared after the guard (or dropped before
+/// it) so memory is freed before its bytes are returned to other builders.
+struct BudgetReservation {
+    budget: Option<Arc<CacheBudget>>,
+    reserved: usize,
+}
+
+impl BudgetReservation {
+    fn new(budget: Option<&Arc<CacheBudget>>) -> Self {
+        Self {
+            budget: budget.cloned(),
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(next) = self.reserved.checked_add(bytes) else {
+            return false;
+        };
+        if let Some(budget) = &self.budget
+            && !budget.try_charge(bytes)
+        {
+            return false;
+        }
+        self.reserved = next;
+        true
+    }
+
+    /// Ensure at least `need` bytes are available in `local_pool`, drawing from
+    /// the shared budget in chunks of [`PROJECTION_RESERVE_CHUNK`] with an
+    /// exact-need retry when a full chunk is refused.
+    fn consume_from_chunk(&mut self, local_pool: &mut usize, need: usize) -> bool {
+        if need > *local_pool {
+            let deficit = need - *local_pool;
+            let chunk = deficit.max(PROJECTION_RESERVE_CHUNK);
+            if self.try_reserve(chunk) {
+                *local_pool = local_pool
+                    .checked_add(chunk)
+                    .expect("BudgetReservation local pool overflow");
+            } else if chunk > deficit && self.try_reserve(deficit) {
+                *local_pool = local_pool
+                    .checked_add(deficit)
+                    .expect("BudgetReservation local pool overflow");
+            } else {
+                return false;
+            }
+        }
+        *local_pool -= need;
+        true
+    }
+
+    /// Release unused reserve and transfer `kept_bytes` into the projection's
+    /// permanent charge exactly once.
+    fn commit(mut self, kept_bytes: usize) -> usize {
+        let unused = self
+            .reserved
+            .checked_sub(kept_bytes)
+            .expect("BudgetReservation kept bytes exceed reserved bytes");
+        if unused > 0
+            && let Some(budget) = &self.budget
+        {
+            budget.release(unused);
+        }
+        self.reserved = 0;
+        kept_bytes
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Some(budget) = &self.budget
+        {
+            budget.release(self.reserved);
+            self.reserved = 0;
         }
     }
 }
@@ -468,72 +580,117 @@ struct ApproxTextProjection {
     sorted_desc: bool,
     lex_sorted_asc: bool,
     lex_sorted_desc: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
 }
 
 impl ApproxTextProjection {
-    fn build(cell_values: &[LiteralValue]) -> Self {
-        let mut folded: Vec<Box<str>> = Vec::new();
-        let mut positions: Option<Vec<usize>> = None;
+    fn build(cell_values: &[LiteralValue], budget: Option<&Arc<CacheBudget>>) -> Option<Self> {
+        Self::build_with_observer(cell_values, budget, |_| true)
+    }
+
+    fn build_with_observer(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        mut on_item: impl FnMut(usize) -> bool,
+    ) -> Option<Self> {
+        // Pass 1 (zero allocations): count text cells and whether positions are needed.
+        let mut text_count = 0usize;
+        for cell in cell_values {
+            if matches!(cell, LiteralValue::Text(_)) {
+                text_count += 1;
+            }
+        }
+        let needs_positions = text_count < cell_values.len() && text_count > 0;
+        let slots_bytes = text_count.checked_mul(std::mem::size_of::<Box<str>>())?;
+        let positions_bytes = if needs_positions {
+            text_count.checked_mul(std::mem::size_of::<usize>())?
+        } else {
+            0
+        };
+        let base_bytes = slots_bytes.checked_add(positions_bytes)?;
+
+        // Declared before `folded` and `positions` so on refusal, early return,
+        // or unwind those partial buffers drop (freeing heap memory) before
+        // `reservation` releases their bytes back to the shared budget.
+        let mut reservation = BudgetReservation::new(budget);
+        if !reservation.try_reserve(base_bytes) {
+            return None;
+        }
+
+        let mut folded: Vec<Box<str>> = Vec::with_capacity(text_count);
+        let mut positions: Option<Vec<usize>> = if needs_positions {
+            Some(Vec::with_capacity(text_count))
+        } else {
+            None
+        };
         let mut sorted_asc = true;
         let mut sorted_desc = true;
         let mut lex_sorted_asc = true;
         let mut lex_sorted_desc = true;
         let mut prev_num: Option<f64> = None;
         let mut text_bytes = 0usize;
+        let mut local_pool = 0usize;
 
         for (idx, cell) in cell_values.iter().enumerate() {
-            if let LiteralValue::Text(s) = cell {
-                let curr_folded = fold_text_boxed(s);
-                text_bytes = text_bytes.saturating_add(curr_folded.len());
-                let curr_num = try_parse_f64_fast(s);
-                if let Some(prev_folded) = folded.last() {
-                    let lex_ord = prev_folded.as_ref().cmp(curr_folded.as_ref());
-                    if lex_ord == std::cmp::Ordering::Greater {
-                        lex_sorted_asc = false;
-                    }
-                    if lex_ord == std::cmp::Ordering::Less {
-                        lex_sorted_desc = false;
-                    }
-                    let c = match (prev_num, curr_num) {
-                        (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                        _ => match lex_ord {
-                            std::cmp::Ordering::Less => -1,
-                            std::cmp::Ordering::Equal => 0,
-                            std::cmp::Ordering::Greater => 1,
-                        },
-                    };
-                    if c > 0 {
-                        sorted_asc = false;
-                    }
-                    if c < 0 {
-                        sorted_desc = false;
-                    }
+            let LiteralValue::Text(s) = cell else {
+                continue;
+            };
+            let curr_folded = if s.is_ascii() {
+                let need = s.len();
+                if !reservation.consume_from_chunk(&mut local_pool, need) {
+                    return None;
                 }
-                prev_num = curr_num;
-                if let Some(pos) = positions.as_mut() {
-                    pos.push(idx);
+                fold_text_boxed(s)
+            } else {
+                let folded_cell = fold_text_boxed(s);
+                let need = folded_cell.len();
+                if !reservation.consume_from_chunk(&mut local_pool, need) {
+                    return None;
                 }
-                folded.push(curr_folded);
-            } else if positions.is_none() {
-                let mut pos = Vec::with_capacity(cell_values.len().saturating_sub(1));
-                pos.extend(0..idx);
-                positions = Some(pos);
+                folded_cell
+            };
+            text_bytes = text_bytes.checked_add(curr_folded.len())?;
+
+            let curr_num = try_parse_f64_fast(s);
+            if let Some(prev_folded) = folded.last() {
+                let lex_ord = prev_folded.as_ref().cmp(curr_folded.as_ref());
+                if lex_ord == std::cmp::Ordering::Greater {
+                    lex_sorted_asc = false;
+                }
+                if lex_ord == std::cmp::Ordering::Less {
+                    lex_sorted_desc = false;
+                }
+                let c = match (prev_num, curr_num) {
+                    (Some(x), Some(y)) => cmp_f64_lookup(x, y),
+                    _ => match lex_ord {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    },
+                };
+                if c > 0 {
+                    sorted_asc = false;
+                }
+                if c < 0 {
+                    sorted_desc = false;
+                }
+            }
+            prev_num = curr_num;
+            if let Some(pos) = positions.as_mut() {
+                pos.push(idx);
+            }
+            folded.push(curr_folded);
+            if !on_item(folded.len()) {
+                return None;
             }
         }
 
+        let kept_bytes = base_bytes.checked_add(text_bytes)?;
         let folded = folded.into_boxed_slice();
         let positions = positions.map(Vec::into_boxed_slice);
-        let bytes = folded
-            .len()
-            .saturating_mul(std::mem::size_of::<Box<str>>())
-            .saturating_add(text_bytes)
-            .saturating_add(
-                positions
-                    .as_ref()
-                    .map_or(0, |p| p.len().saturating_mul(std::mem::size_of::<usize>())),
-            );
-        Self {
+        let bytes = reservation.commit(kept_bytes);
+        Some(Self {
             folded,
             positions,
             sorted_asc,
@@ -541,7 +698,7 @@ impl ApproxTextProjection {
             lex_sorted_asc,
             lex_sorted_desc,
             bytes,
-        }
+        })
     }
 
     #[inline]
@@ -604,13 +761,56 @@ pub struct LookupIndex {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ApproxTextPathCounts {
+    pub(crate) streamed_searches: usize,
+    pub(crate) projection_builds: usize,
+    pub(crate) projection_admitted: usize,
+    pub(crate) projection_rejected: usize,
+    pub(crate) projection_searches: usize,
+    pub(crate) indexed_fallbacks: usize,
+}
+
+#[cfg(test)]
 thread_local! {
     static BUILD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPROX_TEXT_PATHS: std::cell::Cell<ApproxTextPathCounts> =
+        const { std::cell::Cell::new(ApproxTextPathCounts {
+            streamed_searches: 0,
+            projection_builds: 0,
+            projection_admitted: 0,
+            projection_rejected: 0,
+            projection_searches: 0,
+            indexed_fallbacks: 0,
+        }) };
 }
 
 #[cfg(test)]
 pub(crate) fn take_build_attempts() -> usize {
     BUILD_ATTEMPTS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_approx_text_path_counts() -> ApproxTextPathCounts {
+    APPROX_TEXT_PATHS.with(|c| c.replace(ApproxTextPathCounts::default()))
+}
+
+#[cfg(test)]
+pub(crate) fn note_streamed_approx_text_search() {
+    APPROX_TEXT_PATHS.with(|c| {
+        let mut counts = c.get();
+        counts.streamed_searches += 1;
+        c.set(counts);
+    });
+}
+
+#[cfg(test)]
+fn note_approx_text_path(update: impl FnOnce(&mut ApproxTextPathCounts)) {
+    APPROX_TEXT_PATHS.with(|c| {
+        let mut counts = c.get();
+        update(&mut counts);
+        c.set(counts);
+    });
 }
 
 impl LookupIndex {
@@ -826,17 +1026,30 @@ impl LookupIndex {
                     let proj_opt = self
                         .approx_text
                         .get_or_init(|| {
-                            let proj = ApproxTextProjection::build(&self.cell_values);
-                            if self.try_charge_derived(proj.bytes) {
-                                Some(proj)
-                            } else {
-                                None
-                            }
+                            #[cfg(test)]
+                            note_approx_text_path(|c| c.projection_builds += 1);
+                            let proj = ApproxTextProjection::build(
+                                &self.cell_values,
+                                self.budget.as_ref(),
+                            );
+                            #[cfg(test)]
+                            note_approx_text_path(|c| {
+                                if proj.is_some() {
+                                    c.projection_admitted += 1;
+                                } else {
+                                    c.projection_rejected += 1;
+                                }
+                            });
+                            proj
                         })
                         .as_ref();
                     if let Some(proj) = proj_opt {
+                        #[cfg(test)]
+                        note_approx_text_path(|c| c.projection_searches += 1);
                         proj.search(s, mode)
                     } else {
+                        #[cfg(test)]
+                        note_approx_text_path(|c| c.indexed_fallbacks += 1);
                         // Tight-budget fallback: single-pass over cell_values matching
                         // `approximate_search_in_view` without allocating a projection.
                         let needle_folded = fold_text_boxed(s);
@@ -1842,13 +2055,13 @@ mod tests {
             LiteralValue::Text("beta".into()),
             LiteralValue::Text("gamma".into()),
         ];
-        let pure_proj = ApproxTextProjection::build(&pure_text);
+        let pure_proj = ApproxTextProjection::build(&pure_text, None).unwrap();
         assert!(pure_proj.sorted_asc);
         assert!(pure_proj.lex_sorted_asc);
         assert!(!pure_proj.sorted_desc);
         assert!(!pure_proj.lex_sorted_desc);
 
-        let mixed_proj = ApproxTextProjection::build(&asc_idx.cell_values);
+        let mixed_proj = ApproxTextProjection::build(&asc_idx.cell_values, None).unwrap();
         assert!(mixed_proj.sorted_asc);
         assert!(!mixed_proj.lex_sorted_asc);
 
@@ -1907,5 +2120,367 @@ mod tests {
                 "descending mode=-1 mismatch for needle {needle_str:?}"
             );
         }
+    }
+
+    #[test]
+    fn sparse_axis_under_small_budget_is_refused_without_allocating_positions() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let mut cells = vec![LiteralValue::Empty; 50_000];
+        for i in 0..500 {
+            cells[i * 100] = LiteralValue::Text(format!("item_{i:04}"));
+        }
+        // Budget smaller than slots + positions for 500 text cells.
+        let budget = Arc::new(CacheBudget::new(128));
+        let (proj, used) = measure(None, || ApproxTextProjection::build(&cells, Some(&budget)));
+        assert!(proj.is_none());
+        assert_eq!(used.allocs, 0, "positions/slots must not be allocated");
+        assert_eq!(used.peak, 0);
+        assert_eq!(used.net, 0);
+        assert_eq!(budget.load(), 0);
+    }
+
+    #[test]
+    fn oversized_cell_is_refused_with_nothing_kept() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        for (label, huge) in [
+            ("ascii", "a".repeat(200_000)),
+            ("non_ascii", "É".repeat(50_000)),
+        ] {
+            let mut cells: Vec<LiteralValue> = (0..16)
+                .map(|i| LiteralValue::Text(format!("k{i:02}")))
+                .collect();
+            cells.push(LiteralValue::Text(huge));
+            let budget = Arc::new(CacheBudget::new(64 * 1024));
+            let (proj, used) = measure(None, || ApproxTextProjection::build(&cells, Some(&budget)));
+            assert!(proj.is_none(), "{label}");
+            assert_eq!(used.net, 0, "{label}: partial buffers must not be kept");
+            assert_eq!(budget.load(), 0, "{label}: budget must return to 0");
+        }
+    }
+
+    #[test]
+    fn projection_fitting_only_without_chunk_rounding_is_admitted() {
+        let cells: Vec<LiteralValue> = (0..100)
+            .map(|i| {
+                if i % 5 == 0 {
+                    LiteralValue::Text(format!("ÉLÈVE_{i:03}"))
+                } else {
+                    LiteralValue::Text(format!("row_{i:03}"))
+                }
+            })
+            .collect();
+        let unbudgeted = ApproxTextProjection::build(&cells, None).unwrap();
+        let exact_bytes = unbudgeted.bytes;
+        assert!(
+            exact_bytes < PROJECTION_RESERVE_CHUNK,
+            "fixture must be smaller than one 64 KiB reserve chunk"
+        );
+
+        let exact_budget = Arc::new(CacheBudget::new(exact_bytes));
+        let admitted = ApproxTextProjection::build(&cells, Some(&exact_budget));
+        assert!(
+            admitted.is_some(),
+            "exact-fit projection below chunk size must be admitted"
+        );
+        assert_eq!(exact_budget.load(), exact_bytes);
+
+        let one_short = Arc::new(CacheBudget::new(exact_bytes - 1));
+        assert!(ApproxTextProjection::build(&cells, Some(&one_short)).is_none());
+        assert_eq!(one_short.load(), 0);
+
+        // Single text cell larger than PROJECTION_RESERVE_CHUNK also fits at exact budget.
+        let large_cells = [
+            LiteralValue::Text("a".repeat(70_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        let large_exact = ApproxTextProjection::build(&large_cells, None)
+            .unwrap()
+            .bytes;
+        let large_budget = Arc::new(CacheBudget::new(large_exact));
+        assert!(ApproxTextProjection::build(&large_cells, Some(&large_budget)).is_some());
+        assert_eq!(large_budget.load(), large_exact);
+
+        let large_short = Arc::new(CacheBudget::new(large_exact - 1));
+        assert!(ApproxTextProjection::build(&large_cells, Some(&large_short)).is_none());
+        assert_eq!(large_short.load(), 0);
+    }
+
+    #[test]
+    fn early_return_and_caught_panic_after_charging_leave_budget_unchanged() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let budget = Arc::new(CacheBudget::new(512 * 1024));
+        assert!(budget.try_charge(1024));
+        let initial = budget.load();
+
+        // Direct BudgetReservation early return via `?` and panic unwind.
+        let early = || -> Result<(), ()> {
+            let mut res = BudgetReservation::new(Some(&budget));
+            assert!(res.try_reserve(4096));
+            assert_eq!(budget.load(), initial + 4096);
+            Err(())?;
+            Ok(())
+        };
+        assert!(early().is_err());
+        assert_eq!(budget.load(), initial);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut res = BudgetReservation::new(Some(&budget));
+            assert!(res.try_reserve(8192));
+            assert_eq!(budget.load(), initial + 8192);
+            panic!("simulated unwind after charging");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(budget.load(), initial);
+
+        // Inside ApproxTextProjection::build_with_observer after slots, positions,
+        // and the first chunk have been reserved.
+        let mut cells = Vec::with_capacity(64);
+        for i in 0..32 {
+            cells.push(LiteralValue::Empty);
+            cells.push(LiteralValue::Text(format!("val_{i:03}_payload")));
+        }
+
+        let (proj, used_early) = measure(None, || {
+            ApproxTextProjection::build_with_observer(&cells, Some(&budget), |built| {
+                if built == 10 {
+                    assert!(budget.load() > initial);
+                    false
+                } else {
+                    true
+                }
+            })
+        });
+        assert!(proj.is_none());
+        assert_eq!(budget.load(), initial);
+        assert_eq!(used_early.net, 0);
+
+        let (panicked, used_panic) = measure(None, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ApproxTextProjection::build_with_observer(&cells, Some(&budget), |built| {
+                    if built == 10 {
+                        assert!(budget.load() > initial);
+                        panic!("injected mid-build panic");
+                    }
+                    true
+                });
+            }))
+            .is_err()
+        });
+        assert!(panicked);
+        assert_eq!(budget.load(), initial);
+        assert_eq!(used_panic.net, 0);
+    }
+
+    #[test]
+    fn concurrent_projection_builds_never_exceed_budget_and_match_admitted_sum() {
+        // 64 cells * 512 B = 32 KiB text + 1 KiB slots (~33 KiB per projection).
+        // With 16 threads and max_bytes = 5.5x single (~181 KiB), all 16 slots
+        // together take only 16 KiB, leaving >2 full 64 KiB chunks so concurrent
+        // builders contend sharply without all 16 starving on slots alone.
+        let pad = "x".repeat(500);
+        let cells: Vec<LiteralValue> = (0..64)
+            .map(|i| LiteralValue::Text(format!("key_{i:04}_{pad}")))
+            .collect();
+        let single_bytes = ApproxTextProjection::build(&cells, None).unwrap().bytes;
+        let max_bytes = single_bytes * 5 + single_bytes / 2;
+        let budget = Arc::new(CacheBudget::new(max_bytes));
+        let barrier = std::sync::Barrier::new(16);
+
+        let admitted_bytes: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let cells = &cells;
+                    let budget = Arc::clone(&budget);
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let proj =
+                            ApproxTextProjection::build_with_observer(cells, Some(&budget), |_| {
+                                assert!(
+                                    budget.load() <= max_bytes,
+                                    "budget exceeded max_bytes during concurrent build"
+                                );
+                                true
+                            });
+                        proj.map(|p| p.bytes)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        assert!(
+            (1..=5).contains(&admitted_bytes.len()),
+            "expected partial admission in 1..=5 under contention, got {}",
+            admitted_bytes.len()
+        );
+        let sum: usize = admitted_bytes.iter().sum();
+        assert_eq!(budget.load(), sum);
+        assert!(budget.load() <= max_bytes);
+    }
+
+    #[test]
+    fn deterministic_second_builder_falls_back_when_budget_exhausted() {
+        let build_idx = |prefix: &str| {
+            let rows: Vec<Vec<LiteralValue>> = (0..100)
+                .map(|i| vec![LiteralValue::Text(format!("{prefix}_{i:03}"))])
+                .collect();
+            let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+            let BuildOutcome::Built(idx) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            let proj_bytes = ApproxTextProjection::build(&idx.cell_values, None)
+                .unwrap()
+                .bytes;
+            (idx, proj_bytes)
+        };
+
+        let (idx1, proj1_bytes) = build_idx("alpha");
+        let (idx2, proj2_bytes) = build_idx("beta");
+        let base_total = idx1.bytes + idx2.bytes;
+        let max_bytes = base_total + proj1_bytes + (proj2_bytes / 2);
+
+        let cache = LookupIndexCache::new(max_bytes);
+        let a1 = cache.insert_if_room(key(0), idx1).expect("idx1 fits");
+        let a2 = cache.insert_if_room(key(1), idx2).expect("idx2 fits");
+        assert_eq!(cache.report().bytes_in_cache, base_total);
+
+        // First builder is admitted.
+        let _ = take_approx_text_path_counts();
+        assert_eq!(
+            a1.find_approximate(&LiteralValue::Text("alpha_050".into()), 1),
+            Some(50)
+        );
+        let c1 = take_approx_text_path_counts();
+        assert_eq!(c1.projection_builds, 1);
+        assert_eq!(c1.projection_admitted, 1);
+        assert_eq!(c1.projection_rejected, 0);
+        assert_eq!(c1.projection_searches, 1);
+        assert_eq!(c1.indexed_fallbacks, 0);
+        assert_eq!(cache.report().bytes_in_cache, base_total + proj1_bytes);
+
+        // Second builder no longer fits and falls back deterministically.
+        assert_eq!(
+            a2.find_approximate(&LiteralValue::Text("beta_050".into()), 1),
+            Some(50)
+        );
+        let c2 = take_approx_text_path_counts();
+        assert_eq!(c2.projection_builds, 1);
+        assert_eq!(c2.projection_admitted, 0);
+        assert_eq!(c2.projection_rejected, 1);
+        assert_eq!(c2.projection_searches, 0);
+        assert_eq!(c2.indexed_fallbacks, 1);
+        assert_eq!(cache.report().bytes_in_cache, base_total + proj1_bytes);
+
+        // Subsequent search on idx2 reuses the cached refusal without rebuilding.
+        assert_eq!(
+            a2.find_approximate(&LiteralValue::Text("beta_075".into()), 1),
+            Some(75)
+        );
+        let c3 = take_approx_text_path_counts();
+        assert_eq!(c3.projection_builds, 0);
+        assert_eq!(c3.indexed_fallbacks, 1);
+    }
+
+    #[test]
+    fn retained_projection_bytes_equal_requested_layouts_apart_from_peak() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let dense: Vec<LiteralValue> = (0..128)
+            .map(|i| match i % 4 {
+                0 => LiteralValue::Text(format!("ASCII_{i:03}")),
+                1 => LiteralValue::Text(format!("lower_{i:03}")),
+                2 => LiteralValue::Text(format!("ÉCOLE_{i:03}")),
+                _ => LiteralValue::Text(String::new()),
+            })
+            .collect();
+        let mut sparse = Vec::with_capacity(256);
+        for (i, cell) in dense.iter().enumerate() {
+            sparse.push(cell.clone());
+            sparse.push(if i % 2 == 0 {
+                LiteralValue::Empty
+            } else {
+                LiteralValue::Number(i as f64)
+            });
+        }
+
+        for (label, cells) in [("dense", &dense), ("sparse", &sparse)] {
+            let budget = Arc::new(CacheBudget::new(1024 * 1024));
+            let (proj, used) = measure(None, || ApproxTextProjection::build(cells, Some(&budget)));
+            let proj = proj.expect("projection should fit");
+            assert_eq!(
+                used.net, proj.bytes as i64,
+                "{label}: retained bytes must equal requested layouts"
+            );
+            assert_eq!(budget.load(), proj.bytes, "{label}: budget charge mismatch");
+            assert!(
+                used.peak >= used.net,
+                "{label}: peak {} must be >= retained {}",
+                used.peak,
+                used.net
+            );
+            drop(proj);
+        }
+    }
+
+    #[test]
+    fn commit2_final_sigma_matches_main_on_projection_and_fallback() {
+        // Commit 2 keeps `fold_text_boxed` (whole-string lowercase), so final-sigma
+        // behavior on admitted projections and forced indexed fallbacks stays
+        // identical to `main` (`ΑΣ001` lowercases to `ας001`).
+        let rows: Vec<Vec<LiteralValue>> = (1..=65)
+            .map(|i| vec![LiteralValue::Text(format!("ΑΣ{i:03}"))])
+            .collect();
+        let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+        let build = || {
+            let BuildOutcome::Built(idx) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            idx
+        };
+
+        let admitted_idx = build();
+        let fallback_base = build();
+        let fallback_cache = LookupIndexCache::new(fallback_base.bytes);
+        let fallback_idx = fallback_cache
+            .insert_if_room(key(0), fallback_base)
+            .expect("base index fits");
+
+        let _ = take_approx_text_path_counts();
+        for (needle, want) in [("ας001", Some(0)), ("ας033", Some(32)), ("ας065", Some(64))] {
+            assert_eq!(
+                admitted_idx.find_approximate(&LiteralValue::Text(needle.into()), 1),
+                want,
+                "admitted projection mismatch for {needle}"
+            );
+        }
+        let c_admitted = take_approx_text_path_counts();
+        assert_eq!(c_admitted.projection_admitted, 1);
+        assert_eq!(c_admitted.projection_searches, 3);
+        assert_eq!(c_admitted.indexed_fallbacks, 0);
+
+        for (needle, want) in [("ας001", Some(0)), ("ας033", Some(32)), ("ας065", Some(64))] {
+            assert_eq!(
+                fallback_idx.find_approximate(&LiteralValue::Text(needle.into()), 1),
+                want,
+                "forced indexed fallback mismatch for {needle}"
+            );
+        }
+        let c_fallback = take_approx_text_path_counts();
+        assert_eq!(c_fallback.projection_rejected, 1);
+        assert_eq!(c_fallback.projection_searches, 0);
+        assert_eq!(c_fallback.indexed_fallbacks, 3);
     }
 }

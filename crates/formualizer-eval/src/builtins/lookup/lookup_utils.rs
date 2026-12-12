@@ -334,6 +334,8 @@ pub(crate) fn approximate_search_in_view(
             if unsorted { Ok(None) } else { Ok(best) }
         }
         LiteralValue::Text(s) => {
+            #[cfg(test)]
+            crate::engine::lookup_index_cache::note_streamed_approx_text_search();
             if try_parse_f64_fast(s).is_none() {
                 // Non-numeric text needle: only text cells are comparable.
                 let mut needle_folded = Vec::with_capacity(s.len());
