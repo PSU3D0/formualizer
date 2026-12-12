@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { Readable } = require('node:stream');
 const ExcelJS = require('exceljs');
 const yaml = require('js-yaml');
 const { HyperFormula } = require('hyperformula');
@@ -27,6 +28,18 @@ test('ExcelJS writes extended conditional formatting with the patched UUID', asy
   assert.equal(reloaded.getWorksheet('Sheet1').getCell('A1').value, 2);
   assert.deepEqual(reloaded.getWorksheet('Sheet1').getCell('A2').value,
     { formula: 'A1*2', result: 4 });
+});
+
+test('ExcelJS streams worksheet rows through the patched unzipper', async () => {
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('Input').addRow(['item', 42]);
+  const bytes = await workbook.xlsx.writeBuffer();
+  const reader = new ExcelJS.stream.xlsx.WorkbookReader(Readable.from([bytes]));
+  const rows = [];
+  for await (const sheet of reader) {
+    for await (const row of sheet) rows.push(row.values.slice(1));
+  }
+  assert.deepEqual(rows, [['item', 42]]);
 });
 
 test('patched YAML loader retains the harness operation schema', () => {
