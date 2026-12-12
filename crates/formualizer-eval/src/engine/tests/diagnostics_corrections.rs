@@ -59,8 +59,9 @@ impl Function for ReferenceGap {
         _: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Option<Result<ReferenceType, ExcelError>> {
-        // Diagnostic location must not change established reference semantics.
-        assert_eq!(ctx.current_cell(), None);
+        // A reference is resolved at the formula's cell (a `[@Col]` selector
+        // needs its row), whichever path asks for it.
+        assert!(ctx.current_cell().is_some());
         ctx.report_unavailable_operation(gap(self.name()));
         Some(if self.fail {
             Err(ExcelError::new(ExcelErrorKind::NImpl))

@@ -1081,3 +1081,136 @@ fn formula_names_resolve_this_row_in_their_evaluation_context() {
         Some(LiteralValue::Number(72.0))
     );
 }
+
+#[test]
+fn index_and_offset_select_cells_of_a_structured_reference() {
+    use formualizer_parse::parse;
+    // Data: Sheet1!A1:C5, headers in row 1, data rows 2..=4, totals row 5.
+    let mut engine = calculated_table(5, true);
+    engine.add_sheet("Out").unwrap();
+    for row in 2..=4u32 {
+        engine
+            .set_cell_value("Sheet1", row, 1, LiteralValue::Number(row.into()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row) * 1.5))
+            .unwrap();
+    }
+    engine
+        .set_cell_value("Sheet1", 3, 3, LiteralValue::Text("txt".into()))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("Cost".into()))
+        .unwrap();
+    let formulas = [
+        "=INDEX(Data[Cost],2)",
+        "=LET(t,Data[Cost],INDEX(t,3))",
+        "=SUM(INDEX(Data[#Data],0,2))",
+        "=ROW(INDEX(Data[Key],3))",
+        "=INDEX(Data[#Headers],1,2)",
+        "=SUM(OFFSET(Data[Key],1,0))",
+        "=SUM(OFFSET(Data[Key],0,1,2,1))",
+        "=SUM(INDEX(Data[Calc],2),1)",
+        "=INDEX(Data[Cost],4)",
+    ];
+    for (i, f) in formulas.iter().enumerate() {
+        engine
+            .set_cell_formula("Out", i as u32 + 1, 1, parse(f).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let expected = [
+        n(4.5),
+        n(6.0),
+        n(13.5),
+        n(4.0),
+        Some(LiteralValue::Text("Cost".into())),
+        n(7.0),
+        n(7.5),
+        n(1.0),
+    ];
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(
+            engine.get_cell_value("Out", i as u32 + 1, 1),
+            *want,
+            "{}",
+            formulas[i]
+        );
+    }
+    assert!(matches!(
+        engine.get_cell_value("Out", 9, 1),
+        Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Ref
+    ));
+}
+
+#[test]
+fn nested_index_and_offset_keep_the_current_row_of_a_this_row_reference() {
+    use formualizer_parse::parse;
+    // Data: Sheet1!A1:C4, headers in row 1, data rows 2..=4.
+    let mut engine = calculated_table(4, false);
+    for row in 2..=4u32 {
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row) * 1.5))
+            .unwrap();
+        // Inside the table (Calc) and beside it, on each data row.
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                row,
+                3,
+                parse("=SUM(INDEX(Data[@Cost],1))").unwrap(),
+            )
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                row,
+                4,
+                parse("=SUM(OFFSET(Data[@Cost],0,0))").unwrap(),
+            )
+            .unwrap();
+        // The nested call in a reference position: by-ref `ROW` and `:`.
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                row,
+                5,
+                parse("=ROW(INDEX(Data[@Cost],1))").unwrap(),
+            )
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                row,
+                6,
+                parse("=SUM(B2:INDEX(Data[@Cost],1))").unwrap(),
+            )
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    for row in 2..=4u32 {
+        let want = Some(LiteralValue::Number(f64::from(row) * 1.5));
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 3),
+            want,
+            "INDEX row {row}"
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 4),
+            want,
+            "OFFSET row {row}"
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 5),
+            Some(LiteralValue::Number(row.into())),
+            "ROW row {row}"
+        );
+        let through: f64 = (2..=row).map(|r| f64::from(r) * 1.5).sum();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 6),
+            Some(LiteralValue::Number(through)),
+            "range row {row}"
+        );
+    }
+}
