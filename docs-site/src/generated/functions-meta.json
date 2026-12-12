@@ -22659,7 +22659,7 @@
     "name": "SEARCHB",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/byte.rs",
-    "shortSummary": "Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.",
+    "shortSummary": "Searches text case-insensitively using 1-based UTF-16 code unit positions and wildcards.",
     "signature": "=SEARCHB(find_text, within_text, [start_num])",
     "typeName": "SearchBFn",
     "uniqueShare": 0.726457399103139,

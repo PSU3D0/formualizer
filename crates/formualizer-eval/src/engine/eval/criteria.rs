@@ -12,13 +12,13 @@
 //!   numeric text, which `=`/`<>` a number compare by value, declines, and
 //!   so does `=` a number over a column with date text, which it matches by
 //!   serial);
-//! - `=`/`<>` a non-empty text: Arrow `ilike`/`nilike` of the row's
-//!   lowered-text lane against the lowered operand; a non-text row is null
+//! - `=`/`<>` a non-empty text: Excel wide comparison of the row's
+//!   original text against the operand; a non-text row is null
 //!   for `=` and true for `<>`.
 //!
 //! The index groups each column's rows by distinct lane value, and a member
-//! evaluates its predicate once per distinct value with the same Arrow
-//! kernel, so every row gets the mask's own verdict. It then walks the
+//! evaluates its predicate once per distinct value, so every row gets the
+//! mask's own verdict. It then walks the
 //! matching rows of its most selective criterion in row order, checks the
 //! others by class, and reduces as the builtin does: a count, or per driver
 //! row chunk sequential addition into the same running accumulator,
@@ -42,7 +42,7 @@ use crate::args::CriteriaPredicate as P;
 use crate::engine::arena::{AstNodeData, CompactRefType, DataStore};
 use crate::engine::range_view::RangeView;
 use crate::function::FamilyKernel;
-use arrow_array::{Array as _, BooleanArray, StringArray};
+use arrow_array::Array as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Agg {
@@ -201,6 +201,19 @@ struct Classes<K> {
     values: Vec<K>,
     rows: Vec<Vec<u32>>,
     null_rows: Vec<u32>,
+    /// Wide comparison keys built once per text column.
+    keys: std::sync::OnceLock<Vec<String>>,
+}
+
+impl Classes<String> {
+    fn folded_keys(&self) -> &[String] {
+        self.keys.get_or_init(|| {
+            self.values
+                .iter()
+                .map(|value| crate::text_collation::wide_key(value))
+                .collect()
+        })
+    }
 }
 
 impl<K> Classes<K> {
@@ -294,7 +307,7 @@ impl ColumnIndex {
     }
 }
 
-/// A run's index: every criteria column (numbers and lowered texts, as the
+/// A run's index: every criteria column (numbers and original texts, as the
 /// mask path reads them), the driver's row chunks and the target lane.
 #[cfg(test)]
 static INDEX_BUILDS_FOR_TEST: std::sync::atomic::AtomicUsize =
@@ -593,7 +606,7 @@ where
                         column.texts(self, ds, sheet, rows)?,
                         matches!(pred, P::Ne(_)),
                         t,
-                    )?
+                    )
                 }
                 _ => return None,
             };
@@ -793,6 +806,7 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
         values: Vec::new(),
         rows: Vec::new(),
         null_rows: Vec::new(),
+        keys: Default::default(),
     };
     let mut by_bits: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
     let mut next = 0usize;
@@ -819,15 +833,15 @@ fn index_numbers(view: &RangeView<'_>, rows: usize) -> Option<Classes<f64>> {
     (next == rows).then_some(out)
 }
 
-/// Distinct lowered texts of a single-column view as the text mask reads
-/// them (`slice_lowered_text` per row chunk), or `None` if the chunks do
-/// not tile the rows.
+/// Distinct original texts as the equality mask reads them. Numeric
+/// coercion and the wide key both require the source spelling.
 fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
     let mut out = Classes {
         of_row: Vec::with_capacity(rows),
         values: Vec::new(),
         rows: Vec::new(),
         null_rows: Vec::new(),
+        keys: Default::default(),
     };
     let mut by_text: rustc_hash::FxHashMap<String, u32> = rustc_hash::FxHashMap::default();
     let mut next = 0usize;
@@ -836,7 +850,7 @@ fn index_texts(view: &RangeView<'_>, rows: usize) -> Option<Classes<String>> {
         if chunk.row_start != next {
             return None;
         }
-        let slices = view.slice_lowered_text(chunk.row_start, chunk.row_len);
+        let slices = view.slice_text(chunk.row_start, chunk.row_len, false);
         if slices.is_empty() {
             return None;
         }
@@ -884,32 +898,20 @@ fn number_verdicts(classes: &Classes<f64>, pred: &P, n: f64) -> Option<(Vec<bool
     Some((bools, matches!(pred, P::Ne(_)), false))
 }
 
-/// A text `=`/`<>` verdict per lowered-text class with Arrow's
-/// `ilike`/`nilike` (the text mask's kernels); a non-text row is null for
-/// `=` (no match) and true for `<>`.
-fn text_verdicts(
-    classes: &Classes<String>,
-    ne: bool,
-    text: &str,
-) -> Option<(Vec<bool>, bool, bool)> {
-    use arrow_string::like::{ilike, nilike};
-    let values = StringArray::from(classes.values.clone());
-    // Escaped as the mask escapes it, so `_` and `%` stay literal.
-    let pattern = StringArray::new_scalar(like_pattern(&text.to_lowercase(), false));
-    let mask = if ne {
-        nilike(&values, &pattern)
-    } else {
-        ilike(&values, &pattern)
-    }
-    .ok()?;
-    Some((mask_bools(&mask), ne, true))
-}
-
-/// Non-null true per element.
-fn mask_bools(mask: &BooleanArray) -> Vec<bool> {
-    (0..mask.len())
-        .map(|i| mask.is_valid(i) && mask.value(i))
-        .collect()
+/// Compare each distinct text directly. Literal equality does not
+/// require a LIKE pattern or a compiled Unicode regular expression.
+fn text_verdicts(classes: &Classes<String>, ne: bool, text: &str) -> (Vec<bool>, bool, bool) {
+    // Each distinct value's key is built once per column, the criterion's once here.
+    let key = crate::text_collation::wide_key(text);
+    let verdicts = classes
+        .values
+        .iter()
+        .zip(classes.folded_keys())
+        .map(|(value, value_key)| {
+            crate::text_collation::equal_keyed(text, &key, value, value_key) != ne
+        })
+        .collect();
+    (verdicts, ne, true)
 }
 
 #[cfg(test)]
@@ -920,11 +922,11 @@ mod literal_text_tests {
     use formualizer_parse::parser::parse;
 
     /// `_` and `%` in an `=` text criterion are literal, as in Excel: the
-    /// kernel's `ilike` pattern is escaped as the mask's is, so `"a_c"` does
+    /// literal matcher compares punctuation directly, so `"a_c"` does
     /// not meet `abc` and `"50%"` does not meet `50x`.
     #[test]
     fn family_text_equality_keeps_like_punctuation_literal() {
-        let texts = ["abc", "a_c", "50%", "50x", "x", "y"];
+        let texts = ["abc", "a_c", "50%", "50x", "x", "Straße"];
         let rows = 40u32;
         for mode in [
             FormulaPlaneMode::Off,
@@ -941,7 +943,11 @@ mod literal_text_tests {
                 );
                 for row in 1..=rows {
                     let text = texts[(row as usize - 1) % texts.len()];
-                    let criterion = if row % 2 == 1 { "a_c" } else { "50%" };
+                    let criterion = match row % 3 {
+                        0 => "STRASSE",
+                        1 => "a_c",
+                        _ => "50%",
+                    };
                     engine
                         .set_cell_value("Sheet1", row, 1, LiteralValue::Text(text.into()))
                         .unwrap();
@@ -954,11 +960,11 @@ mod literal_text_tests {
                         .unwrap();
                 }
                 engine.evaluate_all().unwrap();
-                // Each criterion's own text is in 7 of the 40 rows.
+                // Punctuation matches 7 rows and STRASSE matches 6.
                 for row in 1..=rows {
                     assert_eq!(
                         engine.get_cell_value("Sheet1", row, 4),
-                        Some(LiteralValue::Number(7.0)),
+                        Some(LiteralValue::Number(if row % 3 == 0 { 6.0 } else { 7.0 })),
                         "mode={mode:?} family={family} row={row}"
                     );
                 }

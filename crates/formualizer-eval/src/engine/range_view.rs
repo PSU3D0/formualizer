@@ -205,7 +205,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
     range_work::record(|w| w.tail_arrays += 1);
     match vals {
         TailValues::Constant(LiteralValue::Text(t)) => {
-            let lowered = t.to_lowercase();
+            let lowered = crate::text_collation::narrow_key(t);
             Arc::new(arrow_array::StringArray::from(vec![lowered.as_str(); len]))
         }
         TailValues::Constant(_) => Arc::new(arrow_array::StringArray::new_null(len)),
@@ -213,7 +213,7 @@ fn tail_lowered_text_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array:
             let mut b = arrow_array::builder::StringBuilder::with_capacity(len, len * 4);
             for i in 0..len {
                 match s.get(i).unwrap_or(&LiteralValue::Empty) {
-                    LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                    LiteralValue::Text(t) => b.append_value(crate::text_collation::narrow_key(t)),
                     _ => b.append_null(),
                 }
             }
@@ -3234,7 +3234,9 @@ impl<'a> RangeView<'a> {
                 );
                 for r in 0..self.rows {
                     match self.get_cell(r, c) {
-                        LiteralValue::Text(t) => b.append_value(t.to_lowercase()),
+                        LiteralValue::Text(t) => {
+                            b.append_value(crate::text_collation::narrow_key(&t))
+                        }
                         _ => b.append_null(),
                     }
                 }
@@ -3479,6 +3481,17 @@ impl<'a> RangeView<'a> {
         rel_start: usize,
         len: usize,
     ) -> Vec<Option<Arc<arrow_array::StringArray>>> {
+        self.slice_text(rel_start, len, true)
+    }
+
+    /// Keep original text for number parsing and wide comparisons. The
+    /// cached narrow form is only for lookup and wildcard matching.
+    pub(crate) fn slice_text(
+        &self,
+        rel_start: usize,
+        len: usize,
+        narrow: bool,
+    ) -> Vec<Option<Arc<arrow_array::StringArray>>> {
         if self.tail.is_some() {
             let mut out_cols = Vec::with_capacity(self.cols);
             for c in 0..self.cols {
@@ -3487,7 +3500,11 @@ impl<'a> RangeView<'a> {
                 for offset in 0..len {
                     match self.get_cell(rel_start + offset, c) {
                         LiteralValue::Text(t) => {
-                            b.append_value(t.to_lowercase());
+                            if narrow {
+                                b.append_value(crate::text_collation::narrow_key(&t));
+                            } else {
+                                b.append_value(&t);
+                            }
                             has_any = true;
                         }
                         _ => b.append_null(),
@@ -3546,24 +3563,31 @@ impl<'a> RangeView<'a> {
                     let rel_off_in_chunk = overlap_start - ch_start;
 
                     if let Some(ch) = col.chunk(ch_idx) {
-                        let base_lowered = ch.text_lower_or_null();
+                        let base = if narrow {
+                            ch.text_lower_or_null()
+                        } else {
+                            ch.text_or_null()
+                        };
+                        let base = base.slice(rel_off_in_chunk, seg_len);
+                        let base = base
+                            .as_any()
+                            .downcast_ref::<arrow_array::StringArray>()
+                            .unwrap();
                         let seg_range = rel_off_in_chunk..(rel_off_in_chunk + seg_len);
                         let cascade =
                             arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
 
-                        let final_arr = if cascade.has_any_in_range(seg_range.clone()) {
-                            let base_slice = base_lowered.slice(rel_off_in_chunk, seg_len);
-                            let base_sa = base_slice
-                                .as_any()
-                                .downcast_ref::<arrow_array::StringArray>()
-                                .unwrap();
+                        let final_arr = if !cascade.has_any_in_range(seg_range.clone()) {
+                            base.clone()
+                        } else if narrow {
                             cascade
-                                .select_lowered_text(seg_range, base_sa)
+                                .select_lowered_text(seg_range, base)
                                 .as_ref()
                                 .clone()
                         } else {
-                            let sl = base_lowered.slice(rel_off_in_chunk, seg_len);
-                            sl.as_any()
+                            cascade
+                                .select_text(seg_range, base)
+                                .as_any()
                                 .downcast_ref::<arrow_array::StringArray>()
                                 .unwrap()
                                 .clone()

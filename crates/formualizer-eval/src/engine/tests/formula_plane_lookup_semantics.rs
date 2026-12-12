@@ -1814,7 +1814,8 @@ fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
         n(20.0),
         n(40.0),
         n(20.0),
-        Some(LiteralValue::Text("none".into())),
+        // Excel's narrow fold equates final and medial sigma.
+        n(2.0),
     ];
     let (uncached, report) = run(0);
     assert_eq!(report.builds, 0, "{report:?}");

@@ -2638,19 +2638,25 @@ mod tests {
         let fctx = ctx.function_context(None);
         let cells = vec![LiteralValue::Text("x".into()); 2_000];
         let criterion = format!("{}*", "é".repeat(50));
-        crate::builtins::utils::fold_test_hooks::reset();
+        crate::text_collation::fold_test_hooks::reset();
         assert_eq!(
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap(),
             LiteralValue::Number(0.0)
         );
-        let folds = crate::builtins::utils::fold_test_hooks::folds();
-        assert!(folds <= 100, "folded {folds} characters for 2,000 cells");
+        let folds = crate::text_collation::fold_test_hooks::folds();
+        assert!(
+            (50..=100).contains(&folds),
+            "folded {folds} characters for 2,000 cells"
+        );
         // Equality criteria fold their operand once too.
         for criterion in ["é".repeat(50), format!("<>{}", "é".repeat(50))] {
-            crate::builtins::utils::fold_test_hooks::reset();
+            crate::text_collation::fold_test_hooks::reset();
             countif_row(&ctx, &fctx, cells.clone(), &criterion).unwrap();
-            let folds = crate::builtins::utils::fold_test_hooks::folds();
-            assert!(folds <= 100, "{criterion}: folded {folds} characters");
+            let folds = crate::text_collation::fold_test_hooks::folds();
+            assert!(
+                (50..=100).contains(&folds),
+                "{criterion}: folded {folds} characters"
+            );
         }
     }
 
@@ -2748,26 +2754,8 @@ mod tests {
             LiteralValue::Text(t) => t.as_str(),
             _ => return false,
         };
-        // `simple_case_key`: ASCII uppercase, else lowercase and fold.
-        let key = |text: &str| -> String {
-            if text.is_ascii() {
-                return text.to_ascii_uppercase();
-            }
-            text.to_lowercase()
-                .chars()
-                .map(|ch| {
-                    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
-                    if ch.is_ascii() {
-                        return ch.to_ascii_uppercase();
-                    }
-                    let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
-                    match class.try_case_fold_simple() {
-                        Ok(()) => class.ranges().first().map_or(ch, |range| range.start()),
-                        Err(_) => ch,
-                    }
-                })
-                .collect()
-        };
+        // Excel's narrow fold, and `?` is one UTF-16 code unit.
+        let key = crate::text_collation::narrow_key;
         let (pat, text) = if !case_insensitive {
             (pattern.to_string(), s.to_string())
         } else if pattern.is_ascii() && s.is_ascii() {
@@ -2792,8 +2780,8 @@ mod tests {
         if pat.is_ascii() && text.is_ascii() {
             wildcard_match_units(pat.as_bytes(), text.as_bytes(), false)
         } else {
-            let pat: Vec<char> = pat.chars().collect();
-            let text: Vec<char> = text.chars().collect();
+            let pat: Vec<u16> = pat.encode_utf16().collect();
+            let text: Vec<u16> = text.encode_utf16().collect();
             wildcard_match_units(&pat, &text, false)
         }
     }

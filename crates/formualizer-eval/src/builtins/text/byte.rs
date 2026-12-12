@@ -11,7 +11,7 @@
 //!   example `LEFTB("😀ab", 1)` returns `"😀"` rather than splitting the emoji).
 //!   This difference is intentional and matches Excel, not an oversight.
 
-use super::find_search_exact::{eval_find, eval_search};
+use super::find_search_exact::{SearchMode, eval_find};
 use super::len_left_right::eval_len;
 use super::mid_sub_replace::{eval_mid, eval_replace};
 use super::{LeftFn, RightFn};
@@ -353,11 +353,11 @@ impl Function for RightBFn {
     }
 }
 
-/// Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.
+/// Searches text case-insensitively using 1-based UTF-16 code unit positions and wildcards.
 ///
 /// In a non-DBCS locale, `SEARCHB` counts UTF-16 code units (measured in Excel
 /// 16.0 build 20625, en-GB), so a supplementary character such as `😀` occupies
-/// two units and `?` matches one UTF-16 unit. Case folding is ASCII-only,
+/// two units and `?` matches one UTF-16 unit. Case folding uses the narrow Excel comparison,
 /// matching `SEARCH`.
 ///
 /// ```yaml,sandbox
@@ -373,7 +373,7 @@ impl Function for RightBFn {
 ///   - LENB
 /// faq:
 ///   - q: "How do positions and wildcards work in SEARCHB?"
-///     a: "SEARCHB is ASCII case-insensitive and counts UTF-16 code units in a non-DBCS locale: an emoji counts as two units and ? matches a single UTF-16 unit."
+///     a: "SEARCHB is case-insensitive and counts UTF-16 code units in a non-DBCS locale: an emoji counts as two units and ? matches a single UTF-16 unit."
 /// ```
 #[derive(Debug)]
 pub struct SearchBFn;
@@ -406,7 +406,7 @@ impl Function for SearchBFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_search::<u16>(args, ctx)
+        SearchMode::Utf16Units.eval(args, ctx)
     }
 }
 

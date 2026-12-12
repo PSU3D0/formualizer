@@ -204,57 +204,91 @@ impl Function for SearchFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_search::<char>(args, ctx)
+        SearchMode::Characters.eval(args, ctx)
     }
 }
 
-pub(super) fn eval_search<'a, 'b, T: TextUnit>(
-    args: &[ArgumentHandle<'a, 'b>],
-    ctx: &dyn FunctionContext<'b>,
-) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-    if args.len() < 2 || args.len() > 3 {
-        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value(),
-        )));
-    }
-    let needle = to_text(&args[0])?.to_ascii_lowercase();
-    let hay_raw = to_text(&args[1])?;
-    let hay = hay_raw.to_ascii_lowercase();
-    let start = if args.len() == 3 {
-        let n = number_like(&args[2])?;
-        if n < 1 {
+pub(super) enum SearchMode {
+    Characters,
+    Utf16Units,
+}
+
+impl SearchMode {
+    pub(super) fn eval<'b>(
+        self,
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.len() < 2 || args.len() > 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
-        usize::try_from(n - 1).map_err(|_| ExcelError::new_value())?
-    } else {
-        0
-    };
-    let hay_units = T::split(&hay);
-    if start > hay_units.len() {
-        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value(),
-        )));
+        // Both SEARCH and SEARCHB match the narrow fold in UTF-16 units.
+        let pattern = crate::text_collation::narrow_pattern(&to_text(&args[0])?);
+        let text = crate::text_collation::narrow_search_text(&to_text(&args[1])?, &pattern);
+        let needle: Vec<u16> = pattern.encode_utf16().collect();
+        let characters = matches!(self, Self::Characters) && !text.is_ascii();
+        let start = if args.len() == 3 {
+            let n = number_like(&args[2])?;
+            if n < 1 {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new_value(),
+                )));
+            }
+            (n - 1) as usize
+        } else {
+            0
+        };
+        let start = if characters {
+            text.chars().take(start).map(char::len_utf16).sum()
+        } else {
+            start
+        };
+        let hay: Vec<u16> = text.encode_utf16().collect();
+        // start_num must point inside the text, even for an empty find_text
+        if start >= hay.len() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let wildcard = |u: &u16| matches!(*u, 0x2A | 0x3F);
+        let found = if needle.is_empty() {
+            Some(start)
+        } else if needle.iter().any(wildcard) || needle.windows(2).any(|w| w == [0x7E, 0x7E]) {
+            let token = ctx.cancellation_token();
+            // SEARCH cannot begin a match at the low half of a surrogate pair.
+            wildcard_search_filtered(&needle, &hay, start, token.as_ref(), |unit| {
+                !characters || !(0xDC00..=0xDFFF).contains(&unit)
+            })?
+        } else {
+            find_units(&hay, &needle, start)
+        };
+        match found {
+            Some(idx) => {
+                let position = if characters {
+                    char::decode_utf16(hay[..idx].iter().copied()).count()
+                } else {
+                    idx
+                };
+                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
+                    (position + 1) as i64,
+                )))
+            }
+            None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::from_error_string("#VALUE!"),
+            ))),
+        }
     }
-    let found = if needle.is_empty() {
-        Some(start)
-    } else if needle.contains('*') || needle.contains('?') || needle.contains("~~") {
-        let pat = T::split(&needle);
-        let token = ctx.cancellation_token();
-        wildcard_search(&pat, &hay_units, start, token.as_ref())?
-    } else {
-        let needle_units = T::split(&needle);
-        find_units(&hay_units, &needle_units, start)
-    };
-    match found {
-        Some(idx) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
-            (idx + 1) as i64,
-        ))),
-        None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::from_error_string("#VALUE!"),
-        ))),
-    }
+}
+
+/// Recherche en espace CARACTERES (Excel) : position 0-based du 1er match de `needle`
+/// dans `hay` a partir du caractere `start`. Indexer par char (et non par octet) evite
+/// la panique "byte index is not a char boundary" sur les chaines accentuees.
+fn char_find(hay: &str, needle: &str, start: usize) -> Option<usize> {
+    let hay_chars: Vec<char> = hay.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    find_chars(&hay_chars, &needle_chars, start)
 }
 
 /// Needles shorter than this are found by comparing windows: at most
@@ -371,6 +405,7 @@ fn find_piece<T: TextUnit>(
     from: usize,
     token: Option<&crate::engine::CancelToken>,
     steps: &mut u64,
+    valid_start: impl Fn(T) -> bool,
 ) -> Result<Option<usize>, ExcelError> {
     if !piece.has_any {
         return Ok(find_units(hay, &piece.units, from));
@@ -380,6 +415,9 @@ fn find_piece<T: TextUnit>(
         return Ok(None);
     }
     for at in from..=hay.len() - len {
+        if !valid_start(hay[at]) {
+            continue;
+        }
         let mismatch = hay[at..at + len]
             .iter()
             .zip(piece.units.iter().zip(&piece.any))
@@ -416,18 +454,28 @@ fn wildcard_search<T: TextUnit>(
     start: usize,
     token: Option<&crate::engine::CancelToken>,
 ) -> Result<Option<usize>, ExcelError> {
+    wildcard_search_filtered(pat, hay, start, token, |_| true)
+}
+
+fn wildcard_search_filtered<T: TextUnit>(
+    pat: &[T],
+    hay: &[T],
+    start: usize,
+    token: Option<&crate::engine::CancelToken>,
+    valid_start: impl Fn(T) -> bool,
+) -> Result<Option<usize>, ExcelError> {
     let pieces = split_wildcard_pattern(pat);
     let mut steps = 0u64;
     let mut pieces = pieces.iter();
     let Some(head) = pieces.next() else {
         return Ok(None);
     };
-    let Some(found) = find_piece(hay, head, start, token, &mut steps)? else {
+    let Some(found) = find_piece(hay, head, start, token, &mut steps, valid_start)? else {
         return Ok(None);
     };
     let mut after = found + head.units.len();
     for piece in pieces {
-        match find_piece(hay, piece, after, token, &mut steps)? {
+        match find_piece(hay, piece, after, token, &mut steps, |_| true)? {
             Some(at) => after = at + piece.units.len(),
             None => return Ok(None),
         }
