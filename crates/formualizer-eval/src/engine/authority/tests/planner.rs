@@ -5,9 +5,229 @@ use crate::engine::authority::arc_sweep::SweepError;
 use crate::engine::authority::arc_topology::TopologyError;
 use crate::engine::authority::geom::{Cover, Rect};
 use crate::engine::authority::plan_graph::GraphError;
-use crate::engine::authority::planner::{plan, plan_with_hints_controlled, prepare};
+use crate::engine::authority::planner::{
+    PlanHint, plan, plan_with_hints, plan_with_hints_controlled, prepare,
+};
 use crate::engine::authority::store::{AuthorityError, Store};
 use formualizer_common::{ExcelError, ExcelErrorKind};
+
+#[test]
+fn dynamic_rectangles_keep_cross_sheet_targets_and_clip_to_the_grid() {
+    use crate::engine::authority::geom::{MAX_COL, MAX_ROW};
+    let reader = Formula {
+        refs: vec![abs(MAX_ROW, MAX_COL, 0)],
+        l: 0,
+        literal: 0,
+    };
+    let source = Formula {
+        refs: vec![],
+        l: 1,
+        literal: 0,
+    };
+    let store = Store::build(vec![
+        ((0, 0, 0), reader.facts()),
+        ((1, MAX_ROW, MAX_COL), source.facts()),
+    ]);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::cell(0, 0));
+    cover.insert_rect(1, &Rect::cell(MAX_ROW, MAX_COL));
+    let hints = [
+        PlanHint {
+            reader: (0, 0, 0),
+            sheet: 1,
+            target: Rect::new(MAX_ROW - 1, MAX_COL - 1, MAX_ROW + 1, MAX_COL + 1),
+        },
+        PlanHint {
+            reader: (0, 0, 0),
+            sheet: 1,
+            target: Rect::cell(MAX_ROW + 1, MAX_COL),
+        },
+    ];
+    let order = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    let input = &order.prepared.input;
+    assert_eq!(input.probes.capacity(), 0);
+    assert_eq!(input.edges.len(), 2);
+    let cross = input.edges.iter().find(|q| q.proj.sheet == 1).unwrap();
+    assert_eq!(
+        cross.proj.instantiate(0, 0).unwrap(),
+        Rect::new(MAX_ROW - 1, MAX_COL - 1, MAX_ROW, MAX_COL)
+    );
+    let layer = |sheet| order.cells.iter().find(|c| c.sheet == sheet).unwrap().layer;
+    assert!(layer(1) < layer(0));
+}
+
+#[test]
+fn sparse_hints_preserve_range_family_pieces_and_only_order_their_readers() {
+    const ROWS: u32 = 1_024;
+    const HINT_ROW: u32 = ROWS / 2;
+    let mut formulas = Vec::new();
+    for (col, refs) in [
+        (0, vec![]),
+        (1, vec![column(0, 0)]),
+        (2, vec![rel(0, -1, 0)]),
+    ] {
+        let formula = Formula {
+            refs,
+            l: col as u64,
+            literal: 0,
+        };
+        for row in 0..ROWS {
+            formulas.push(((0, row, col), formula.facts()));
+        }
+    }
+    let store = Store::build(formulas);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 2));
+    let hint = |reader, target| PlanHint {
+        reader,
+        sheet: 0,
+        target,
+    };
+    let hints = [
+        hint((0, 1, HINT_ROW), Rect::cell(HINT_ROW - 1, 2)),
+        hint((0, 1, HINT_ROW), Rect::cell(HINT_ROW, 2)),
+        hint((0, 1, ROWS), Rect::cell(0, 0)), // outside the cover
+    ];
+    let ordered = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(ordered.cells.len(), (3 * ROWS) as usize);
+    assert!(ordered.prepared.input.slices.len() <= 5);
+    assert!(ordered.prepared.input.edges.len() <= 6);
+    let cells: std::collections::BTreeMap<_, _> = ordered
+        .cells
+        .iter()
+        .map(|cell| ((cell.row, cell.col), cell))
+        .collect();
+    let middle = cells[&(HINT_ROW, 1)];
+    assert!(middle.cycle.is_some());
+    assert_eq!(middle.cycle, cells[&(HINT_ROW, 2)].cycle);
+    assert!(cells[&(HINT_ROW - 1, 2)].layer < middle.layer);
+    for row in 0..ROWS {
+        for col in 0..=2 {
+            let cell = cells[&(row, col)];
+            assert_eq!(cell.id, store.ids().lookup((0, row, col)).unwrap().0);
+            assert_eq!(cell.cycle.is_some(), row == HINT_ROW && col > 0);
+        }
+        assert!(cells[&(ROWS - 1, 0)].layer < cells[&(row, 1)].layer);
+        if row != HINT_ROW {
+            assert!(cells[&(row, 1)].layer < cells[&(row, 2)].layer);
+        }
+    }
+}
+
+#[test]
+fn dynamic_guard_hints_keep_the_static_family_partition() {
+    const ROWS: u32 = 128;
+    let mut formulas = Vec::new();
+    let mut hints = Vec::new();
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 1));
+    for row in 0..ROWS {
+        for (col, refs) in [(0, vec![]), (1, vec![rel(0, -1, 0)])] {
+            let formula = Formula {
+                refs,
+                l: u64::from(col),
+                literal: 0,
+            };
+            formulas.push(((0, row, col), formula.facts()));
+        }
+        hints.push(PlanHint {
+            reader: (0, 1, row),
+            sheet: 0,
+            target: Rect::cell(row, 0),
+        });
+    }
+    let store = Store::build(formulas);
+    let ordinary = plan(&store, &cover, None, None, None).unwrap();
+    let guarded = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(ordinary.cells, guarded.cells);
+    assert_eq!(
+        ordinary.prepared.input.slices.len(),
+        guarded.prepared.input.slices.len()
+    );
+
+    // The target is inside the family image, but outside this reader's
+    // own static dependency. The extra edge must survive.
+    hints[1].target = Rect::cell(0, 0);
+    let mixed = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(
+        mixed.prepared.input.references,
+        ordinary.prepared.input.references + 1
+    );
+    assert!(mixed.prepared.input.slices.len() <= ordinary.prepared.input.slices.len() + 2);
+}
+
+#[test]
+fn adjacent_hints_share_exact_fixed_and_translated_projections() {
+    const ROWS: u32 = 128;
+    const GAP: u32 = 64;
+    let mut formulas = Vec::new();
+    let mut hints = Vec::new();
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, ROWS - 1, 3));
+    for row in 0..ROWS {
+        for (col, refs) in [
+            (0, vec![]),
+            (1, vec![rel(0, -1, 0)]),
+            (2, vec![rel(0, -1, 0)]),
+            (3, vec![]),
+        ] {
+            let formula = Formula {
+                refs,
+                l: u64::from(col),
+                literal: 0,
+            };
+            formulas.push(((0, row, col), formula.facts()));
+        }
+        let mut precedents = vec![Rect::cell(row, 0)]; // covered by the reader's static edge
+        if row != GAP {
+            // Mix a fixed point, a translated point, and a duplicate. Each
+            // translated point creates a distinct two-member cycle on its row.
+            precedents.extend([Rect::cell(0, 3), Rect::cell(row, 2), Rect::cell(row, 2)]);
+        }
+        hints.extend(precedents.into_iter().map(|target| PlanHint {
+            reader: (0, 1, row),
+            sheet: 0,
+            target,
+        }));
+    }
+    let store = Store::build(formulas);
+    let ordinary = plan(&store, &cover, None, None, None).unwrap();
+    let (result, heap) = measure(None, || {
+        plan_with_hints(&store, &cover, &hints, None, None, None)
+    });
+    let grouped = result.unwrap();
+    assert_eq!(grouped.peak_heap_bytes, heap.peak as u64);
+    assert_eq!(
+        grouped.prepared.input.slices.len(),
+        ordinary.prepared.input.slices.len() + 2
+    );
+    assert_eq!(
+        grouped.prepared.input.edges.len(),
+        ordinary.prepared.input.edges.len() + 6
+    );
+    assert_eq!(
+        grouped.prepared.input.references,
+        ordinary.prepared.input.references + u64::from(2 * (ROWS - 1))
+    );
+    let cells: std::collections::BTreeMap<_, _> = grouped
+        .cells
+        .iter()
+        .map(|cell| ((cell.row, cell.col), cell))
+        .collect();
+    let mut cycles = std::collections::BTreeSet::new();
+    for row in 0..ROWS {
+        let reader = cells[&(row, 1)];
+        let target = cells[&(row, 2)];
+        if row == GAP {
+            assert!(reader.cycle.is_none() && target.cycle.is_none());
+            assert!(reader.layer < target.layer);
+        } else {
+            assert_eq!(reader.cycle, target.cycle);
+            assert!(cycles.insert(reader.cycle.expect("translated point cycle")));
+            assert!(cells[&(0, 3)].layer < reader.layer);
+        }
+    }
+}
 
 #[test]
 fn planner_generated_store_topology_matches_raw_cell_piece_oracle() {
@@ -597,7 +817,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
     let unchecked = plan(&store, &cover, None, None, None).unwrap();
     let mut calls = 0u64;
     let mut charged = 0u64;
-    let checked = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |work| {
+    let checked = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |work| {
         assert!(work <= 4096, "a checkpoint delta is bounded: {work}");
         calls += 1;
         charged += work;
@@ -614,7 +834,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
 
     for stop_at in [1, 2, calls / 2, calls] {
         let mut seen = 0u64;
-        let error = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |_| {
+        let error = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |_| {
             seen += 1;
             if seen == stop_at {
                 Err(ExcelError::new(ExcelErrorKind::Cancelled))

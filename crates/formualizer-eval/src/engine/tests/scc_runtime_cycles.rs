@@ -1475,3 +1475,20 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
         }
     }
 }
+
+#[test]
+fn acyclic_sweep_propagates_through_forward_readers_in_one_settle() {
+    // All cells are in one static ring. Only the first reads a cell that
+    // has yet to run, but its correction must reach every subsequent reader.
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=A64+1");
+    for row in 2..64 {
+        set_formula(&mut engine, "Sheet1", row, 1, &format!("=A{}+1", row - 1));
+    }
+    set_formula(&mut engine, "Sheet1", 64, 1, "=IF(TRUE,1,A63)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 63, 1), 64.0);
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.phantom_sccs, 1);
+    assert_eq!(t.max_passes_single_scc, 2);
+}

@@ -271,13 +271,16 @@ fn source_change_matrix(table: bool, named: bool, job: bool) {
                     )
                     .unwrap();
                     for r in 2..=20 {
-                        e.set_cell_formula(
-                            "Sheet1",
-                            r,
-                            1,
-                            parse(format!("=A{}+1", r - 1)).unwrap(),
-                        )
-                        .unwrap();
+                        // Preserve a pause point after the reader has
+                        // installed its dynamic edge.
+                        let previous = r - 1;
+                        let formula = if r % 2 == 0 {
+                            format!("=SUM(A{previous},1)")
+                        } else {
+                            format!("=A{previous}+1")
+                        };
+                        e.set_cell_formula("Sheet1", r, 1, parse(formula).unwrap())
+                            .unwrap();
                     }
                     if named {
                         e.define_name(

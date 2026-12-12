@@ -8,6 +8,7 @@ use super::store::AuthorityError;
 use crate::engine::scheduler::{Layer, LayerRun, Schedule, ScheduleUnit};
 use crate::engine::vertex::VertexId;
 use formualizer_common::ExcelError;
+use std::borrow::Cow;
 
 #[derive(Debug)]
 pub(crate) enum ScheduleError {
@@ -299,16 +300,25 @@ fn run_sorted<C: FnMut(u64) -> Result<(), ExcelError>>(
 /// and cancellation, including a zero-work entry checkpoint and a final flush.
 /// The borrowed `cells` and other still-live planner capacities must be included
 /// in `held_bytes`; `limit` is the simultaneous total budget, not an output cap.
-/// Translation must be read-only. No executor-visible output escapes on error.
-pub(crate) fn schedule(
-    cells: &[OrderedCell],
+/// Owned cells are charged here and released before sorting. Translation must
+/// be read-only. No executor-visible output escapes on error.
+pub(crate) fn schedule<'a>(
+    cells: impl Into<Cow<'a, [OrderedCell]>>,
     held_bytes: u64,
     limit: Option<u64>,
     mut translate: impl FnMut(&OrderedCell) -> Result<VertexId, ExcelError>,
     checkpoint: impl FnMut(u64) -> Result<(), ExcelError>,
 ) -> Result<ExecutablePlan, ScheduleError> {
     let mut work = PlanControl::new(checkpoint)?;
+    let cells = cells.into();
     let n = cells.len();
+    let translating = match &cells {
+        Cow::Borrowed(_) => 0, // already included in held_bytes
+        Cow::Owned(v) => sum(
+            held_bytes,
+            sum(bytes::<OrderedCell>(v.capacity())?, bytes::<Entry>(n)?)?,
+        )?,
+    };
     let sorting = sum(
         held_bytes,
         sum(
@@ -321,15 +331,16 @@ pub(crate) fn schedule(
             },
         )?,
     )?;
-    admit(limit, sorting)?;
+    admit(limit, translating.max(sorting))?;
     let mut entries: Vec<Entry> = reserve(n)?;
-    for cell in cells {
+    for cell in cells.iter() {
         work.tick()?;
         entries.push(Entry {
             cell: *cell,
             vertex: translate(cell)?,
         });
     }
+    drop(cells);
     // A planner emits a family slice's cells at one layer as one run of
     // consecutive rows: sort those runs, not the cells, when that pays.
     match run_sorted(&entries, &mut work)? {
@@ -441,6 +452,6 @@ pub(crate) fn schedule(
         schedule,
         entries,
         work: work.total(),
-        peak_heap_bytes: sorting.max(simultaneous),
+        peak_heap_bytes: translating.max(sorting).max(simultaneous),
     })
 }

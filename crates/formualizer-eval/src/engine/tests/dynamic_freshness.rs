@@ -474,9 +474,11 @@ fn fr_dynamic_reader_of_moved_dirty_target_never_publishes_stale() {
         };
         formula(&mut e, 1, 6, "=LEN(D1)*10"); // S
         set(&mut e, 1, 1, 1.0);
-        formula(&mut e, 2, 1, "=A1+1");
+        // Distinct formulas keep the chain in separate schedule layers.
+        // A single affine family may finish before X reaches its new target.
+        formula(&mut e, 2, 1, "=SUM(A1,1)");
         formula(&mut e, 3, 1, "=A2+1");
-        formula(&mut e, 4, 1, "=A3+1");
+        formula(&mut e, 4, 1, "=1+A3");
         formula(&mut e, 1, 4, "=IF(A1>1,\"A4\",\"A1\")");
         formula(&mut e, 1, 2, "=INDIRECT(D1)"); // X
         formula(&mut e, 1, 3, "=B1+1"); // Z
@@ -507,6 +509,60 @@ fn fr_dynamic_reader_of_moved_dirty_target_never_publishes_stale() {
         let (stale, stops) = e.freshness_counters_for_test();
         assert!(stale >= 1 && stops >= 1, "stale={stale} stops={stops}");
     }
+}
+
+#[test]
+fn parallel_schedule_combines_static_edges_with_dynamic_previews_and_observed_reads() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    const ROWS: u32 = 16 * 1024;
+    let mut e = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            enable_parallel: true,
+            max_threads: Some(2),
+            enable_virtual_dep_telemetry: true,
+            ..EvalConfig::default()
+        },
+    );
+    set(&mut e, 1, 1, 3.0);
+    formula(&mut e, 2, 1, "=A1+1");
+    formula(&mut e, 1, 3, "=A1*2");
+    let template = e.intern_formula_ast(&parse("=OFFSET($A$1,1,0)+$C$1").unwrap());
+    let mut formulas = vec![FormulaIngestRecord::new(1, 2, template, None)];
+    formulas.extend((2..=ROWS).map(|row| FormulaIngestRecord::member(row, 2, template, (0, 1))));
+    e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, ROWS, 2), Some(10.0));
+    assert_eq!(
+        e.last_virtual_dep_telemetry().vdeps_vertices_total,
+        ROWS as usize
+    );
+    assert_eq!(e.last_virtual_dep_telemetry().replan_iterations, 0);
+
+    // Arrange a mixed plan explicitly. Which reads the evaluator retained
+    // on the first pass depends on the formula execution strategy. Even
+    // rows have an observed A2 target, odd rows must discover it again.
+    let sheet = e.graph.sheet_id("Sheet1").unwrap();
+    e.graph.authority_host_mut().clear_observed();
+    for row in (2..=ROWS).step_by(2) {
+        let address = e.graph.make_cell_ref("Sheet1", row, 2);
+        let reader = e.graph.get_vertex_id_for_address(&address).unwrap();
+        e.graph
+            .authority_host_mut()
+            .set_observed(reader, vec![(sheet, 1, 0, 1, 0), (sheet, 0, 2, 0, 2)]);
+    }
+    set(&mut e, 1, 1, 9.0);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 2), Some(28.0));
+    assert_eq!(num(&e, ROWS, 2), Some(28.0));
+    assert_eq!(
+        e.last_virtual_dep_telemetry().vdeps_vertices_total,
+        ROWS as usize / 2
+    );
+    assert_eq!(e.last_virtual_dep_telemetry().replan_iterations, 0);
 }
 
 /// Expected Δ, legacy wrong (design §8.2 FR5 / DirtyExtents): a static

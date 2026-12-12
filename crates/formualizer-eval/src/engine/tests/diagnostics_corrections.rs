@@ -255,9 +255,11 @@ fn recalc_contract_diagnostics_corrections_outside_query_does_not_mutate_report(
 fn recalc_contract_diagnostics_corrections_snapshot_replan_preserves_union() {
     let mut e = engine();
     number(&mut e, 1, 1, 1.0);
-    formula(&mut e, 2, 1, "=A1+1");
+    // Keep the chain in separate scheduling layers so the indirect read can
+    // reach its new target while that target is still dirty.
+    formula(&mut e, 2, 1, "=SUM(A1,1)");
     formula(&mut e, 3, 1, "=A2+1");
-    formula(&mut e, 4, 1, "=A3+1");
+    formula(&mut e, 4, 1, "=1+A3");
     formula(&mut e, 1, 4, "=IF(A1>1,\"A4\",\"A1\")");
     formula(&mut e, 1, 2, "=IFERROR(GAP_DYNAMIC(1),0)+INDIRECT(D1)");
     formula(&mut e, 1, 3, "=B1+1");
