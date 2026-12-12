@@ -96,6 +96,39 @@ fn rows_and_columns_pass_on_a_reference_error() {
 }
 
 #[test]
+fn rows_and_columns_pass_on_an_error_argument() {
+    use formualizer_common::ExcelErrorKind;
+
+    let mut engine = new_engine();
+    for (index, expression) in [
+        "=ROWS(1/0)",
+        "=COLUMNS(1/0)",
+        "=ROWS(NA())",
+        "=COLUMNS(NA())",
+    ]
+    .iter()
+    .enumerate()
+    {
+        formula(&mut engine, index as u32 + 1, 1, expression);
+    }
+    engine.evaluate_all().unwrap();
+    for (row, kind) in [
+        (1, ExcelErrorKind::Div),
+        (2, ExcelErrorKind::Div),
+        (3, ExcelErrorKind::Na),
+        (4, ExcelErrorKind::Na),
+    ] {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", row, 1),
+                Some(LiteralValue::Error(e)) if e.kind == kind
+            ),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
 fn error_in_a_single_cell_array_still_has_dimensions() {
     let mut engine = new_engine();
     for (index, expression) in [

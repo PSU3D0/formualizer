@@ -644,7 +644,15 @@ fn evaluate(
             extent.end_col,
         ));
     }
-    let is_error = matches!(value, LiteralValue::Error(_));
+    // A one-cell array is shown as its value (see `spreadsheet_value`), so a
+    // one-cell array holding an error is an error result.
+    let is_error = match &value {
+        LiteralValue::Error(_) => true,
+        LiteralValue::Array(rows) => {
+            rows.len() == 1 && rows[0].len() == 1 && matches!(rows[0][0], LiteralValue::Error(_))
+        }
+        _ => false,
+    };
     if volatile && !is_error {
         let direct_function = match &ast.node_type {
             ASTNodeType::Function { name, .. } => name.as_str(),

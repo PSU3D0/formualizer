@@ -1369,12 +1369,11 @@ fn an_expanded_tail_is_charged_to_the_array_text_budget() {
         "=ROWS(DROP(B:B&REPT(\"x\",100),1))",
         "=ROWS(TAKE(B:B&REPT(\"x\",100),20000))",
     ] {
-        // `ROWS` of the `#NUM!` a refused copy returns is 1, as for the cell
-        // budget.
-        assert_eq!(
-            eval_with_text_budget(Some(BUDGET), 10, formula),
-            LiteralValue::Number(1.0),
-            "{formula}"
+        // A refused copy is `#NUM!`, and `ROWS` of an error is the error.
+        let value = eval_with_text_budget(Some(BUDGET), 10, formula);
+        assert!(
+            is_error(&value, ExcelErrorKind::Num),
+            "{formula}: {value:?}"
         );
     }
     // Under the default budget the same copies fit (100 MB).

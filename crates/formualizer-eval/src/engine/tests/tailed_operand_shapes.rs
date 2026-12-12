@@ -332,7 +332,19 @@ fn every_operator_over_mixed_data_matches_a_per_cell_oracle() {
                 // but the last row and column leaves 1x1 only at this shape.
                 let last = format!("DROP({expr},{},{})", target.0 - 1, target.1 - 1);
                 put(top, 1, &format!("=ROWS({last})*10+COLUMNS({last})"));
-                put(top, 1 + ORACLE, "=11");
+                // A single-value `expr` is a scalar, and `DROP` passes on a
+                // scalar error, so `ROWS` / `COLUMNS` of it is that error.
+                if target == (1, 1) {
+                    let corner = oracle(0, 0);
+                    let corner = &corner[1..];
+                    put(
+                        top,
+                        1 + ORACLE,
+                        &format!("=IF(ISERROR({corner}),{corner},11)"),
+                    );
+                } else {
+                    put(top, 1 + ORACLE, "=11");
+                }
                 checks.push((format!("shape of {expr}"), (top, 1), (top, 1 + ORACLE)));
                 let (hr, hc) = (target.0.min(6), target.1.min(6));
                 let (last_r, last_c) = (target.0 - 1, target.1 - 1);
