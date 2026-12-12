@@ -2233,6 +2233,7 @@ pub fn formualizer_workbook::workbook::Workbook::get_eval_plan(&self, &[(&str, u
 pub fn formualizer_workbook::workbook::Workbook::get_eval_plan_with_options(&mut self, &[(&str, u32, u32)], bool) -> core::result::Result<formualizer_eval::engine::eval::EvalPlan, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::get_formula(&self, &str, u32, u32) -> core::option::Option<alloc::string::String>
 pub fn formualizer_workbook::workbook::Workbook::get_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_workbook::workbook::Workbook::get_value_with_temporal_egress(&self, &str, u32, u32, formualizer_eval::engine::TemporalEgress) -> core::result::Result<core::option::Option<formualizer_common::value::LiteralValue>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::has_active_recalc_job(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_name(&self, &str, core::option::Option<&str>) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_pending_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> bool
@@ -3785,6 +3786,7 @@ pub fn formualizer_workbook::workbook::Workbook::get_eval_plan(&self, &[(&str, u
 pub fn formualizer_workbook::workbook::Workbook::get_eval_plan_with_options(&mut self, &[(&str, u32, u32)], bool) -> core::result::Result<formualizer_eval::engine::eval::EvalPlan, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::get_formula(&self, &str, u32, u32) -> core::option::Option<alloc::string::String>
 pub fn formualizer_workbook::workbook::Workbook::get_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_workbook::workbook::Workbook::get_value_with_temporal_egress(&self, &str, u32, u32, formualizer_eval::engine::TemporalEgress) -> core::result::Result<core::option::Option<formualizer_common::value::LiteralValue>, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::has_active_recalc_job(&self) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_name(&self, &str, core::option::Option<&str>) -> bool
 pub fn formualizer_workbook::workbook::Workbook::has_pending_in_rect(&self, formualizer_common::address::SheetId, u32, u32, u32, u32) -> bool

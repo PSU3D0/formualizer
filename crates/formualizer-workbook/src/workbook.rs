@@ -3914,6 +3914,32 @@ impl Workbook {
     pub fn get_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
         self.engine.get_cell_value(sheet, row, col)
     }
+
+    /// [`Self::get_value`] under an explicit temporal egress policy instead
+    /// of the workbook's configured one, for this read only.
+    ///
+    /// Like [`Self::set_temporal_egress`], native egress is refused on a
+    /// source-preserving workbook while its source is attached: such a
+    /// workbook reads dates and times as serial numbers (an XLSX cache is a
+    /// serial), and a per-read override must not contradict that.
+    /// `TemporalEgress::Serial` is always accepted.
+    pub fn get_value_with_temporal_egress(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        policy: formualizer_eval::engine::TemporalEgress,
+    ) -> Result<Option<LiteralValue>, IoError> {
+        if policy == formualizer_eval::engine::TemporalEgress::Native {
+            self.refuse_on_preserving("native temporal egress", || {
+                "dates and times are read as serial numbers".into()
+            })?;
+        }
+        Ok(self
+            .engine
+            .get_cell_value_with_temporal_egress(sheet, row, col, policy))
+    }
+
     /// Linked workbook indices whose cached values were loaded (never refreshed).
     #[cfg(feature = "xlsx-recalc")]
     pub fn cached_external_link_indices(&self) -> &[usize] {

@@ -1095,6 +1095,26 @@ fn formula_edits_are_refused_until_they_go_through_the_source_pipeline() {
     );
     wb.set_temporal_egress(formualizer_eval::engine::TemporalEgress::Serial)
         .unwrap();
+    // A per-read override follows the same rule as the policy setter.
+    assert!(
+        wb.get_value_with_temporal_egress(
+            "Sheet1",
+            1,
+            1,
+            formualizer_eval::engine::TemporalEgress::Native
+        )
+        .is_err()
+    );
+    assert_eq!(
+        wb.get_value_with_temporal_egress(
+            "Sheet1",
+            1,
+            1,
+            formualizer_eval::engine::TemporalEgress::Serial
+        )
+        .unwrap(),
+        wb.get_value("Sheet1", 1, 1)
+    );
     // The first action wrote a value before it failed: the write was rolled
     // back, and a pass confirms the engine before a save.
     wb.evaluate_all().unwrap();

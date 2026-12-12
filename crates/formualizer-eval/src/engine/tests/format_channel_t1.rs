@@ -260,3 +260,66 @@ fn issue_312_interpreter_values_are_always_numeric() {
         assert_eq!(result, LiteralValue::Number(expected), "{formula}");
     }
 }
+
+#[test]
+fn per_read_temporal_egress_overrides_the_configured_policy_without_changing_it() {
+    let date = LiteralValue::Date(NaiveDate::from_ymd_opt(2024, 12, 1).unwrap());
+    let native = issue_312_engine(TemporalEgress::Native);
+    assert_eq!(
+        native.get_cell_value_with_temporal_egress("Sheet1", 10, 10, TemporalEgress::Serial),
+        Some(LiteralValue::Number(45_627.0))
+    );
+    assert_eq!(native.get_cell_value("Sheet1", 10, 10), Some(date.clone()));
+    assert_eq!(
+        native.get_cell_value_with_temporal_egress("Sheet1", 10, 10, TemporalEgress::Native),
+        native.get_cell_value("Sheet1", 10, 10)
+    );
+
+    let serial = issue_312_engine(TemporalEgress::Serial);
+    assert_eq!(
+        serial.get_cell_value_with_temporal_egress("Sheet1", 10, 10, TemporalEgress::Native),
+        Some(date)
+    );
+    assert_eq!(
+        serial.get_cell_value("Sheet1", 10, 10),
+        Some(LiteralValue::Number(45_627.0))
+    );
+    // Public-read normalization still applies: an empty cell reads as None.
+    assert_eq!(
+        serial.get_cell_value_with_temporal_egress("Sheet1", 99, 99, TemporalEgress::Native),
+        None
+    );
+}
+
+#[test]
+fn typed_cell_read_skips_temporal_egress() {
+    for policy in [TemporalEgress::Native, TemporalEgress::Serial] {
+        let mut engine = issue_312_engine(policy);
+        // A stored date and a computed date both read as their serial.
+        assert_eq!(
+            engine.get_typed_cell_value("Sheet1", 10, 6),
+            Some(LiteralValue::Number(45_627.0))
+        );
+        assert_eq!(
+            engine.get_typed_cell_value("Sheet1", 10, 10),
+            Some(LiteralValue::Number(45_627.0))
+        );
+        // Non-temporal values read as they are stored; a blank cell is None.
+        engine
+            .set_cell_value("Sheet1", 20, 1, LiteralValue::Text("x".into()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 20, 2, LiteralValue::Boolean(true))
+            .unwrap();
+        assert_eq!(
+            engine.get_typed_cell_value("Sheet1", 20, 1),
+            Some(LiteralValue::Text("x".into()))
+        );
+        assert_eq!(
+            engine.get_typed_cell_value("Sheet1", 20, 2),
+            Some(LiteralValue::Boolean(true))
+        );
+        assert_eq!(engine.get_typed_cell_value("Sheet1", 99, 99), None);
+        assert_eq!(engine.get_typed_cell_value("Missing", 1, 1), None);
+    }
+}
