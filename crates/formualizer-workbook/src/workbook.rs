@@ -3227,6 +3227,13 @@ impl Workbook {
         name: &str,
         f: impl FnOnce(&mut WorkbookAction<'_>) -> Result<T, IoError>,
     ) -> Result<T, IoError> {
+        // A formula still staged as text is installed by the next evaluation,
+        // over whatever the action wrote to its cell. Build staged formulas
+        // first, so that the action's writes replace (and its rollback
+        // restores) real formula cells, as `set_value` outside an action does.
+        if self.engine.has_staged_formulas() {
+            self.prepare_graph_all()?;
+        }
         self.engine.begin_deferred_dirty();
         let wb_ptr: *mut Workbook = self;
         let _dirty_guard = WorkbookDeferredDirtyGuard {
