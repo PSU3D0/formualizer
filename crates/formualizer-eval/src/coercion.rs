@@ -1,4 +1,8 @@
-use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
+use chrono::{NaiveDate, NaiveTime};
+use formualizer_common::{
+    DateSystem, ExcelError, ExcelErrorKind, LiteralValue, parse_excel_date_text,
+    parse_excel_datetime_text, time_to_fraction,
+};
 
 /// Centralized coercion and error policy utilities (Milestone 7).
 /// These functions implement invariant, Excel-compatible coercions and
@@ -47,6 +51,8 @@ pub fn to_number_lenient(value: &LiteralValue) -> Result<f64, ExcelError> {
 /// Sheets (#576): ISO text with a `T` separator (`"1999-10-26T00:00"`) is a
 /// date, and a date before the epoch (`"1/1/1899"`) is its negative serial,
 /// which the date functions then reject with #NUM! (Excel: #VALUE!).
+///
+/// Text naming the 1900 date system's fictitious 1900-02-29 is serial 60.
 pub(crate) fn date_text_serial(system: DateSystem, text: &str) -> Option<f64> {
     if !text.bytes().any(|b| b.is_ascii_digit()) {
         return None;
@@ -57,6 +63,29 @@ pub(crate) fn date_text_serial(system: DateSystem, text: &str) -> Option<f64> {
         std::borrow::Cow::Borrowed(text)
     };
     formualizer_common::parse_excel_datetime_text_to_serial_for(system, &text)
+        .or_else(|| phantom_leap_day_text_serial(system, &text))
+}
+
+/// Serial of date text naming the fictitious 1900-02-29 of the 1900 date
+/// system (serial 60), plus any time in the text.
+///
+/// The shared parsers only know real dates, so the text is read again with
+/// its year replaced by the leap year 1904: it names the phantom day exactly
+/// when that gives 1904-02-29.
+pub(crate) fn phantom_leap_day_text_serial(system: DateSystem, text: &str) -> Option<f64> {
+    if system != DateSystem::Excel1900 {
+        return None;
+    }
+    let (before, after) = text.split_once("1900")?;
+    let is_digit = |c: char| c.is_ascii_digit();
+    if before.ends_with(is_digit) || after.starts_with(is_digit) {
+        return None;
+    }
+    let leap_text = format!("{before}1904{after}");
+    let datetime = parse_excel_datetime_text(&leap_text)
+        .or_else(|| Some(parse_excel_date_text(&leap_text)?.and_time(NaiveTime::MIN)))?;
+    (datetime.date() == NaiveDate::from_ymd_opt(1904, 2, 29)?)
+        .then(|| 60.0 + time_to_fraction(&datetime.time()))
 }
 
 /// Lenient serial coercion for arguments that Excel reads as a date.

@@ -1,6 +1,7 @@
 //! DATEVALUE and TIMEVALUE functions for parsing date/time strings
 
 use crate::args::ArgSchema;
+use crate::coercion::phantom_leap_day_text_serial;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use chrono::{NaiveDate, Timelike};
@@ -121,6 +122,11 @@ impl Function for DateValueFn {
         {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
                 date_to_serial_for(system, &date),
+            )));
+        }
+        if let Some(serial) = phantom_leap_day_text_serial(system, &date_text) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+                serial.trunc(),
             )));
         }
 
