@@ -944,14 +944,10 @@ impl LookupIndex {
     /// Whether the cell at `idx`, found under `needle`'s key in the exact
     /// table, is an exact match for it.
     ///
-    /// Text is decided by the key alone. The table keys text by the fold
-    /// exact matching compares (`PreparedLookupMatcher`: the whole string
-    /// lowercased), so a cell under the needle's key equals it. Checking it
-    /// again with the ordering comparison is wrong, not just redundant: that
-    /// comparison folds one character at a time, as sorting needs, and the
-    /// two folds differ where lowercasing depends on position. `ΑΣ` is `ας`
-    /// as a whole string and `ασ` by character, so `MATCH("ας", ..)` found
-    /// the cell `ΑΣ` by a scan and lost it once the index was built (#715).
+    /// Text is decided by the narrow exact-match key alone, shared with
+    /// `PreparedLookupMatcher`. The ordering comparison has different
+    /// equivalences (for example it expands ligatures), so it must not
+    /// recheck a text hit under the exact-match key.
     #[inline]
     fn exact_candidate_matches(&self, needle: &LiteralValue, idx: usize) -> bool {
         let candidate = &self.cell_values[idx];

@@ -125,7 +125,8 @@ fn folded_wildcard_symbols_match_literal_data() {
 
 #[test]
 fn operators_criteria_and_approximate_lookups_share_excel_text_order() {
-    let cells = [(1, 1, "a?"), (2, 1, "a~*"), (3, 1, "a²"), (4, 1, "abc")];
+    // The invariant order keeps superscript two after letters; this range is sorted.
+    let cells = [(1, 1, "a?"), (2, 1, "a~*"), (3, 1, "abc"), (4, 1, "a²")];
     let got = eval(
         &cells,
         &[
@@ -134,7 +135,7 @@ fn operators_criteria_and_approximate_lookups_share_excel_text_order() {
             "=\"e\u{301}\"<\"e\u{300}\"",
             "=COUNTIF(A1:A4,\"<a2\")",
             "=MATCH(\"a1\",A1:A4,1)",
-            "=MATCH(\"a1\",{\"a?\";\"a~*\";\"a²\";\"abc\"},1)",
+            "=MATCH(\"a1\",{\"a?\";\"a~*\";\"abc\";\"a²\"},1)",
         ],
     );
     assert_eq!(got[..3], vec![LiteralValue::Boolean(true); 3]);

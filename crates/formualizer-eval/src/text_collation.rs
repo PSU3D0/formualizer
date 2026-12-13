@@ -5,7 +5,7 @@
 //! (invariant locale, ignoring case), which agrees with Excel on everything
 //! in the probe, and Excel itself was not probed.
 //!
-//! Exact lookups do not use this order: they compare lowercased text.
+//! Exact lookups do not use this order: they compare narrow-folded text.
 //!
 //! The order is not Excel's for every character. Kana and some symbols and
 //! letters still differ. For example, `ª`, `µ` and `²` come after `z`
