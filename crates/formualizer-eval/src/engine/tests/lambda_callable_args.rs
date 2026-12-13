@@ -248,3 +248,47 @@ fn failed_range_combination_still_binds_an_error_value() {
         );
     }
 }
+
+#[test]
+fn computed_range_records_interior_without_replaying_endpoint() {
+    for defer_graph_building in [false, true] {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::new(
+            workbook(&ticks),
+            EvalConfig {
+                defer_graph_building,
+                ..Default::default()
+            },
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(1))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 3, 2, LiteralValue::Int(3))
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                3,
+                parse("=LET(r,A1:INDEX(B1:B3,TICK(3)),SUM(r))").unwrap(),
+            )
+            .unwrap();
+        for (calls, value) in [(1, 2), (2, 9)] {
+            // A2 belongs to neither endpoint expression.
+            engine
+                .set_cell_value("Sheet1", 2, 1, LiteralValue::Int(value))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                calls,
+                "deferred={defer_graph_building}"
+            );
+            assert_eq!(
+                normalize(engine.get_cell_value("Sheet1", 1, 3).unwrap()),
+                LiteralValue::Number((value + 4) as f64)
+            );
+        }
+    }
+}

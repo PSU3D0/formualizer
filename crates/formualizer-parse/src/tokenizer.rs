@@ -629,6 +629,20 @@ fn value_has_structured_reference_bracket(value: &str) -> bool {
         .contains('[')
 }
 
+/// Whether `value` is a cell of the grid (`A1`, `$XFD$1048576`).
+fn is_grid_cell(value: &str) -> bool {
+    is_cell_reference_like(value) && is_a1_range_end(value)
+}
+
+/// Whether an accumulated token ending in `:` just before a `(` is the left
+/// end of a range (`A1:(C3)`, `Sheet1!$B$2:(C3)`): a reference followed by
+/// the range operator, never a function name.
+fn is_reference_before_range_colon(value: &str) -> bool {
+    value
+        .strip_suffix(':')
+        .is_some_and(|left| !left.is_empty() && is_reference_operand_value(left))
+}
+
 /// The byte offset of a range `:` inside an accumulated function-name token,
 /// as in `B10:INDEX(` or `Sheet1!B10:OFFSET(`. No function name contains a
 /// colon, so the text before it is the left end of a range and the call is
@@ -1455,7 +1469,12 @@ impl<'a> SpanTokenizer<'a> {
                 // A range end pointing at deleted cells is stored as `#REF!`
                 // (`A1:#REF!`); the `:` next to it is still the range operator.
                 || ref_error_starts_at(self.formula, self.offset + 1)
-                || (value.contains('!')
+                // A quoted second sheet can still end a 3-D span (Q1:'Q 2'!A1).
+                // An explicit sheet, absolute address or workbook disambiguates.
+                || ((value.contains('!')
+                    || (is_grid_cell(value)
+                        && (value.contains('$')
+                            || self.formula.as_bytes().get(self.offset + 1) == Some(&b'['))))
                     && next_reference_has_sheet_qualifier(self.formula, self.offset + 1));
         }
         self.prev_is_reference_producing()
@@ -1596,6 +1615,19 @@ impl<'a> SpanTokenizer<'a> {
             self.save_token();
             TokenSpan {
                 token_type: TokenType::Array,
+                subtype: TokenSubType::Open,
+                start: self.offset,
+                end: self.offset + 1,
+            }
+        } else if self.has_token() && is_reference_before_range_colon(self.token_str()) {
+            // `A1:(C3)`: no function name ends in a colon, so the token is the
+            // left end of a range and the `(` opens a parenthesized right end.
+            let colon = self.token_end - 1;
+            let subtype = operand_subtype(self.source_str(self.token_start, colon));
+            self.push_span(TokenType::Operand, subtype, self.token_start, colon);
+            self.push_span(TokenType::OpInfix, TokenSubType::None, colon, colon + 1);
+            TokenSpan {
+                token_type: TokenType::Paren,
                 subtype: TokenSubType::Open,
                 start: self.offset,
                 end: self.offset + 1,
