@@ -1503,6 +1503,7 @@ where
     arrow_undo: Option<*mut crate::engine::ArrowUndoBatch>,
     // True when this EngineAction must enforce conservative atomic transaction policy.
     atomic_policy: bool,
+    skipped_literal: bool,
     // Incremental action-local ownership history, kept in the current frame.
     // The flag retains mask eligibility for untouched projections and explicit
     // clears. Literal/formula writes revoke it; no-spill edits add nothing.
@@ -1615,6 +1616,19 @@ where
         self.engine.ensure_not_poisoned()?;
         if self.capture.is_some() {
             let addr = self.try_addr_for(sheet, row, col)?;
+            // Re-sending a literal the cell already holds journals nothing and
+            // dirties nothing; see `Engine::is_unchanged_literal_write`. A
+            // cell with spill-projection history keeps the full path so its
+            // mask is updated. The non-capture arm reaches the same check
+            // inside `Engine::set_cell_value`.
+            if !self.spill_projection_history.contains_key(&addr)
+                && self
+                    .engine
+                    .is_unchanged_literal_write(sheet, row, col, &value)
+            {
+                self.skipped_literal = true;
+                return Ok(());
+            }
             let old_value = self.engine.read_cell_value(sheet, row, col);
             let mut old_formula = self.engine.read_cell_formula_ast(sheet, row, col);
             let Some(capture_ptr) = self.capture else {
@@ -6059,6 +6073,7 @@ where
             capture: None,
             arrow_undo: None,
             atomic_policy: false,
+            skipped_literal: false,
             spill_projection_history: Default::default(),
         };
         f(&mut tx)
@@ -6146,6 +6161,7 @@ where
             capture: Some(capture_ptr),
             arrow_undo: Some(arrow_ptr),
             atomic_policy: true,
+            skipped_literal: false,
             spill_projection_history: Default::default(),
         };
 
@@ -6245,12 +6261,23 @@ where
 
         // Mutation correctness uses the complete private capture. The provided ChangeLog remains
         // an observability sink and is not touched until the action outcome is known.
-        let res = self.action_atomic_impl(&mut capture, start_len, false, name_str, f);
+        let res = self.action_atomic_impl(&mut capture, start_len, false, name_str, |tx| {
+            let value = f(tx)?;
+            Ok((value, tx.skipped_literal))
+        });
         capture.close_compounds();
 
         match res {
-            Ok((v, _journal)) => {
-                log.publish_capture(capture);
+            Ok(((v, skipped_literal), journal)) => {
+                // An explicitly empty action still publishes its group. Suppress
+                // only a compound left empty by the identical-write fast path.
+                if !skipped_literal
+                    || capture.len() > 2
+                    || capture.lazy_len() != 0
+                    || !journal.arrow.is_empty()
+                {
+                    log.publish_capture(capture);
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -12725,7 +12752,25 @@ where
         }
 
         let changed = !changes.keys.is_empty();
-        if global_changed && changed || provider_changed {
+        if global_changed && (changed || !changes.complete) || provider_changed {
+            // A resolution snapshot can advance after evaluating just one
+            // input. Invalidate callers before consuming the revision so
+            // untouched rows cannot keep results from the old implementation.
+            let keys = changes.keys.into_iter().collect();
+            let affected: Vec<_> = self
+                .graph
+                .vertices_with_formulas()
+                .filter(|&vertex| {
+                    self.graph.get_formula(vertex).is_some_and(|ast| {
+                        (global_changed
+                            && (!changes.complete || Self::ast_uses_changed_function(&ast, &keys)))
+                            || (provider_changed && Self::ast_contains_function(&ast))
+                    })
+                })
+                .collect();
+            if !affected.is_empty() {
+                self.graph.mark_dirty_many(&affected);
+            }
             self.cached_static_schedule = None;
             self.recent_schedules.clear();
             self.base_schedule = None;
@@ -15389,6 +15434,9 @@ where
         self.ensure_not_poisoned()?;
         let coord = Self::try_excel_coord(sheet, row, col)?;
         self.observe_function_semantic_epoch()?;
+        if self.is_unchanged_literal_write(sheet, row, col, &value) {
+            return Ok(());
+        }
         let sheet_existed = self.graph.sheet_id(sheet).is_some();
         let sheet_id = self.graph.sheet_id_mut(sheet);
         let cell_ref = CellRef::new(sheet_id, coord);
@@ -15428,6 +15476,168 @@ where
         // Advance snapshot to reflect external mutation.
         self.mark_data_edited();
         Ok(())
+    }
+
+    /// True when writing `value` into `(sheet, row, col)` cannot change anything
+    /// the engine or its consumers observe, so the write can be dropped instead
+    /// of dirtying every dependent of the cell.
+    ///
+    /// Callers that reach this are re-sending an input they already sent, which
+    /// is the common case for a SheetPort session or a host `set_value` loop
+    /// that rewrites a whole input block. Without the check, the identical write
+    /// marks the cell dirty and the whole downstream cone is recomputed.
+    ///
+    /// The predicate is deliberately narrow; it only holds when every side
+    /// effect of the full write path is provably an identity:
+    ///
+    /// * `Empty` is excluded. Writing `Empty` has to create the vertex and the
+    ///   Arrow capacity for an absent cell, and undoing a logged
+    ///   `SetValue { old_value: None, new: Empty }` removes the vertex rather
+    ///   than restoring it, so the skip would not be undo-equivalent.
+    /// * `Error` is excluded on both sides. Arrow stores only the error code,
+    ///   so a plain `Error(kind)` can compare equal to a stored rich error of
+    ///   the same kind while actually replacing its message and extras.
+    /// * The cell must already hold a plain literal: no vertex (a value cell
+    ///   has none; Arrow holds the value) or a `VertexKind::Cell` vertex with
+    ///   no structural `#REF!` marking, no computed-overlay value showing
+    ///   through and no staged formula text, all of which the write would
+    ///   clear.
+    /// * No FormulaPlane span may cover the cell. (Spans are not built by this
+    ///   engine today, so this holds trivially.)
+    /// * No blocked spill may cover the cell, since a blocked spill is retried
+    ///   from the invalidation the write would otherwise publish.
+    /// * The cell may not hold an iteration seed, sit inside a registered
+    ///   spill or sit inside an empty table's body, all of which the write
+    ///   path updates.
+    /// * Temporal literals are excluded, and the cell must carry no number
+    ///   format: a real write clears the format and re-derives one only for
+    ///   temporal values, so those are the cases where the skip would keep a
+    ///   format the write would have dropped.
+    /// * Any NaN on either side is treated as unequal, because `NaN != NaN`
+    ///   cannot prove the stored payload is unchanged.
+    pub fn is_unchanged_literal_write(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        value: &LiteralValue,
+    ) -> bool {
+        // Compare with the last resolution snapshot, not the epoch seen
+        // by the last write. Every input in a refresh batch must dirty its
+        // dependents when function implementations have changed.
+        if self.resolved_functions.registry_changed(&self.resolver) {
+            return false;
+        }
+        if matches!(
+            value,
+            LiteralValue::Empty
+                | LiteralValue::Error(_)
+                | LiteralValue::Date(_)
+                | LiteralValue::DateTime(_)
+                | LiteralValue::Time(_)
+                | LiteralValue::Duration(_)
+        ) {
+            return false;
+        }
+        let Ok(coord) = Coord::try_from_excel(row, col, true, true) else {
+            return false;
+        };
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return false;
+        };
+        let addr = CellRef::new(sheet_id, coord);
+        // A value cell has no vertex (Arrow holds the value). Any vertex other
+        // than a plain literal one means the write would replace a formula,
+        // a placeholder or a structural marking.
+        if let Some(vertex_id) = self.graph.get_vertex_id_for_address(&addr)
+            && (!matches!(self.graph.get_vertex_kind(vertex_id), VertexKind::Cell)
+                || self.graph.is_ref_error(vertex_id))
+        {
+            return false;
+        }
+        // A computed (formula or spill) result showing through at this cell
+        // is not the cell's own literal.
+        if self.read_computed_overlay_cell(sheet, row, col).is_some() {
+            return false;
+        }
+        if self.get_staged_formula_text(sheet, row, col).is_some() {
+            return false;
+        }
+        if self.source_iteration_seeds.contains_key(&addr) {
+            return false;
+        }
+        // A cell inside a registered spill reads back the projected value, not
+        // its own literal; a real write there blocks the spill.
+        if self.graph.spill_registry_anchor_for_cell(addr).is_some() {
+            return false;
+        }
+        // Blocked spills (an evaluated anchor waiting on this blocker, or a
+        // pending spill whose footprint covers it) are retried from the
+        // invalidation the write would otherwise publish.
+        if self.spill_blocker_waiters.by_cell.contains_key(&addr) {
+            return false;
+        }
+        let point = Region::point(sheet_id, coord.row(), coord.col());
+        if self
+            .blocked_pending_spills
+            .iter()
+            .any(|(_, _, region)| region.intersects(&point))
+        {
+            return false;
+        }
+        if !self.graph.empty_tables_at(addr).is_empty() {
+            return false;
+        }
+        // A real write clears the cell's number format and re-derives one only
+        // for temporal values, which this predicate already excludes. So the
+        // write is a format identity only when the cell carries no format to
+        // lose.
+        if !matches!(
+            self.effective_format_id(sheet, row, col),
+            None | Some(crate::format::FormatId::GENERAL)
+        ) {
+            return false;
+        }
+        let Some(current) = self.read_cell_value(sheet, row, col) else {
+            return false;
+        };
+        if matches!(current, LiteralValue::Error(_)) {
+            return false;
+        }
+        // The graph stores integers as `Number(f64)`.
+        let incoming = match value {
+            LiteralValue::Int(i) => LiteralValue::Number(*i as f64),
+            other => other.clone(),
+        };
+        if Self::literal_has_nan(&current) || Self::literal_has_nan(&incoming) {
+            return false;
+        }
+        Self::literal_identical(&current, &incoming)
+    }
+
+    /// Equality that tells `-0.0` from `0.0`: storing the other zero is a change.
+    fn literal_identical(a: &LiteralValue, b: &LiteralValue) -> bool {
+        match (a, b) {
+            (LiteralValue::Number(x), LiteralValue::Number(y)) => x.to_bits() == y.to_bits(),
+            (LiteralValue::Array(x), LiteralValue::Array(y)) => {
+                x.len() == y.len()
+                    && x.iter().zip(y).all(|(x, y)| {
+                        x.len() == y.len()
+                            && x.iter().zip(y).all(|(x, y)| Self::literal_identical(x, y))
+                    })
+            }
+            _ => a == b,
+        }
+    }
+
+    fn literal_has_nan(value: &LiteralValue) -> bool {
+        match value {
+            LiteralValue::Number(n) => n.is_nan(),
+            LiteralValue::Array(rows) => {
+                rows.iter().any(|row| row.iter().any(Self::literal_has_nan))
+            }
+            _ => false,
+        }
     }
 
     /// Record a single-cell change: invalidates pending spills blocked on it.
