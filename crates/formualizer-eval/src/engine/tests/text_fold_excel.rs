@@ -1,5 +1,5 @@
 //! Exact text lookups and text equality fold the way Excel does: `m2` finds `m²`, a ligature does not
-//! equal its letters in MATCH but does in `=`/COUNTIF (observed in Excel for Mac 16.115).
+//! equal its letters in MATCH but does in COUNTIF (observed in Excel for Mac 16.115).
 
 use formualizer_common::LiteralValue;
 use formualizer_parse::parser::parse;
@@ -142,7 +142,7 @@ fn operators_criteria_and_approximate_lookups_share_excel_text_order() {
 }
 
 #[test]
-fn operators_use_the_wide_comparison() {
+fn operators_keep_upstream_order_equality_separate_from_wide_criteria() {
     let got = eval(
         &[],
         &[
@@ -152,9 +152,18 @@ fn operators_use_the_wide_comparison() {
             "=\"e\u{301}\"=\"\u{e9}\"",
             "=\"\u{131}\"=\"I\"",
             "=EXACT(\"\u{b2}\",\"2\")",
+            "=\"Ａ\"=\"A\"",
+            "=\"Ａ\"<>\"A\"",
+            "=\"Ａ\"<=\"A\"",
+            "=\"Ａ\">\"A\"",
+            "=COUNTIF({\"Ａ\"},\"A\")=1",
+            "=\"æ\"=\"ae\"",
+            "=COUNTIF({\"æ\"},\"ae\")=0",
         ],
     );
-    let want = [true, true, true, true, false, false];
+    let want = [
+        true, true, false, true, false, false, false, true, false, true, true, true, true,
+    ];
     for (g, w) in got.iter().zip(want) {
         assert_eq!(*g, LiteralValue::Boolean(w), "{got:?}");
     }

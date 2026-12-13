@@ -738,7 +738,7 @@ impl EqualityCounts {
     }
 }
 
-/// Text equality criteria use Excel's wide comparison, as the `=` operator does (ignorable code points dropped,
+/// Text equality criteria use the wide comparison (ignorable code points dropped,
 /// NFKD, case folding, `ß` = `ss`).
 pub(crate) fn text_equality_key(text: &str) -> String {
     crate::text_collation::wide_key(text)

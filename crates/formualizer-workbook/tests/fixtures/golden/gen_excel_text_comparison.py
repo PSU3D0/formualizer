@@ -1,7 +1,9 @@
 """Fixture: how Excel compares text in `=`, EXACT, MATCH/VLOOKUP, COUNTIF and SEARCH.
 
-Every cached value here was observed in Excel for Mac 16.115 (en_DE locale), not
-computed by a model of the rules. Excel uses three comparisons:
+The reference data below was observed in Excel for Mac 16.115 (en_DE locale).
+Operator caches use the Windows / en-GB invariant ordering selected in #842;
+explicit differences are listed separately below and Mac equality observations
+remain visible in the workbook. The Mac reference uses three comparisons:
 
 * wide, for `=` and COUNTIF: case-insensitive, NFKD compatibility forms (also multi-character
   ones such as ligatures), NFC = NFD, ignorable code points (ZWSP, soft hyphen, ...) dropped,
@@ -15,7 +17,7 @@ therefore takes two. SEARCH reports the match position in Unicode characters.
 """
 from xlsxmini import Err, Sheet
 
-DESCRIPTION = "Excel text comparison: wide (=, COUNTIF), narrow (MATCH, SEARCH) and exact (EXACT)"
+DESCRIPTION = "Text comparison: invariant operators, wide COUNTIF, narrow MATCH/SEARCH, exact EXACT"
 
 NA, VALUE = Err("#N/A"), Err("#VALUE!")
 
@@ -122,6 +124,34 @@ REGIONS = [
         ("？", "x", False, False),
     ]),
 ]
+
+# Operators retain #842's canonical decomposition and selected letter expansions,
+# rather than the Mac criteria comparison's general compatibility decomposition.
+# These are explicit expectations from that policy, not results from this engine.
+# The original Mac `wide` observations in REGIONS are never rewritten.
+OPERATOR_DISTINCT_PAIRS = {
+    # Compatibility forms stay distinct in the invariant sort order.
+    ("ſ", "s"), ("µ", "μ"), ("ⅰ", "I"), ("ℌ", "H"),
+    ("²", "2"), ("¹", "1"), ("₂", "2"), ("①", "1"),
+    ("Ａ", "A"), ("１", "1"), ("\u3000", " "), ("\u00a0", " "),
+    ("\u2009", " "), ("\u202f", " "), ("ℓ", "l"), ("ｱ", "ア"),
+    ("：", ":"), ("m²", "M2"), ("™", "TM"), ("…", "..."),
+    ("㎏", "kg"), ("㎡", "m²"), ("№", "No"), ("㈱", "(株)"), ("ｶﾞ", "ガ"),
+    ("𝐀", "A"), ("𝟏", "1"), ("＊", "*"), ("？", "?"), ("～", "~"),
+    # Invariant accents keep each mark; Mac criteria group some marks together.
+    ("e\u030d", "e\u030e"), ("D\u032c", "D\u0316"), ("a\u0336", "a\u0337"),
+    # Only soft hyphen and BOM are ignored in the invariant sort key.
+    ("ab", "a\u200bb"), ("ab", "a\u200db"), ("ab", "a\u007fb"),
+}
+OPERATOR_EQUAL_PAIRS = {("ae", "æ")}  # explicit expansion in #842's sort key
+
+# Mac ordering observations stay in SCALARS. Invariant ordering treats hyphens
+# and apostrophes as tie-breaks after the base letters, and U+0312 follows U+0305.
+OPERATOR_SCALAR_DIFFERENCES = {
+    '="e\u0312"<"e\u0305"': False,
+    '="a-a"<"aa"': False,
+    '="a\'a"<"aa"': False,
+}
 
 # SEARCH(left, right) where the narrow comparison is false but left occurs in right.
 SEARCH_FOUND = {("ab", "ab "): 1}
@@ -233,7 +263,8 @@ def build(rows=None):
     # Pairs: one comparison per row against a one-cell range.
     ps = Sheet("Pairs")
     for c, h in enumerate(["left", "right", "=", "EXACT", "MATCH(l,r)", "MATCH(r,l)", "VLOOKUP",
-                           "COUNTIF(r,l)", "SEARCH(l,r)", "region -> rule in Excel"], 1):
+                           "COUNTIF(r,l)", "SEARCH(l,r)", "region -> Mac rule",
+                           "Mac = reference", "operator comparison policy"], 1):
         ps.value(1, c, h)
     r, last = 2, None
     for i in range(rows):
@@ -243,7 +274,10 @@ def build(rows=None):
             r, last = r + 1, label
         ps.value(r, 1, a)
         ps.value(r, 2, b)
-        ps.formula(r, 3, f"=A{r}=B{r}", wide)
+        operator_equal = False if (a, b) in OPERATOR_DISTINCT_PAIRS else (
+            True if (a, b) in OPERATOR_EQUAL_PAIRS else wide
+        )
+        ps.formula(r, 3, f"=A{r}=B{r}", operator_equal)
         ps.formula(r, 4, f"=EXACT(A{r},B{r})", a == b)
         ps.formula(r, 5, f"=MATCH(A{r},B{r}:B{r},0)", 1 if narrow else NA)
         if not any(w in b for w in "*?~"):  # `right` as a MATCH pattern only when it is no wildcard
@@ -252,6 +286,9 @@ def build(rows=None):
         ps.formula(r, 8, f"=COUNTIF(B{r}:B{r},A{r})", 1 if wide else 0)
         ps.formula(r, 9, f"=SEARCH(A{r},B{r})", 1 if narrow else SEARCH_FOUND.get((a, b), VALUE))
         ps.value(r, 10, label)
+        ps.value(r, 11, wide)
+        if operator_equal != wide:
+            ps.value(r, 12, "Invariant operator order differs from Mac criteria; see generator")
         r += 1
 
     # Wildcards and scalar formulas.
@@ -274,7 +311,10 @@ def build(rows=None):
         r += 1
         for text, want in formulas:
             ex.value(r, 1, text)
-            ex.formula(r, 2, text, want)
+            ex.formula(r, 2, text, OPERATOR_SCALAR_DIFFERENCES.get(text, want))
+            if text in OPERATOR_SCALAR_DIFFERENCES:
+                ex.value(r, 3, want)
+                ex.value(r, 4, "Mac reference; operator cache follows invariant order")
             r += 1
 
     # Haystack: `rows` distinct filler texts (non-ASCII, so lookups fold) then the specials.

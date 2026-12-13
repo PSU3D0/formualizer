@@ -22,7 +22,7 @@ All notable changes to Formualizer will be documented in this file.
 
 - Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
 
-- **Excel text ordering, length and case conversion.** Comparisons, criteria and lookups share punctuation and accent ordering. `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
+- **Unicode criteria, exact lookup, search, length and case conversion.** Criteria equality uses compatibility folding; exact lookups and `SEARCH` use position-preserving single-character folding. Operators and sorting retain the Windows / en-GB invariant comparison from #592, so their equality can differ from criteria equality (for example `"Ａ"="A"` is false while `COUNTIF({"Ａ"},"A")` is 1). `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
 
 
 ## [0.17.1] - 2026-12-09

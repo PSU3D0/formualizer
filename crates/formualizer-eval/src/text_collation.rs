@@ -1957,7 +1957,7 @@ fn is_ignorable(c: char) -> bool {
     )
 }
 
-/// The "wide" comparison key of Excel's `=`, `<>` and COUNTIF criteria (observed in Excel for Mac 16.115):
+/// The "wide" equality key for COUNTIF criteria (observed in Excel for Mac 16.115):
 /// ignorable code points are dropped, text is NFKD-normalized (multi-character compatibility forms such as
 /// ligatures, `™` or `㎏` and canonical equivalents included), lowercased, then `ß` -> `ss` and `ς` -> `σ`.
 pub(crate) fn wide_key(text: &str) -> String {
@@ -2076,7 +2076,7 @@ pub(crate) fn narrow_pattern(pattern: &str) -> String {
     result
 }
 
-/// Operator (`=`, `<>`) equality: Excel's wide comparison, see [`wide_key`].
+/// Criteria equality: the wide comparison, separate from operator sort equality.
 pub(crate) fn wide_equal(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return a.is_empty() && b.is_empty();
@@ -2113,7 +2113,7 @@ pub(crate) fn equal_keyed(a: &str, a_key: &str, b: &str, b_key: &str) -> bool {
 mod fold_tests {
     use super::*;
 
-    /// (a, b, `=` and COUNTIF, exact MATCH/VLOOKUP/SEARCH), observed in Excel for Mac 16.115 (en_DE).
+    /// (a, b, COUNTIF equality, exact MATCH/VLOOKUP/SEARCH), observed in Excel for Mac 16.115 (en_DE).
     const CASES: &[(&str, &str, bool, bool)] = &[
         ("ä", "Ä", true, true),
         ("ß", "SS", true, false),
@@ -2189,10 +2189,10 @@ mod fold_tests {
     ];
 
     #[test]
-    fn wide_comparison_matches_excel() {
+    fn wide_criteria_comparison_matches_excel() {
         for &(a, b, wide, _) in CASES {
-            assert_eq!(wide_equal(a, b), wide, "= {a:?} vs {b:?}");
-            assert_eq!(wide_equal(b, a), wide, "= {b:?} vs {a:?}");
+            assert_eq!(wide_equal(a, b), wide, "criteria {a:?} vs {b:?}");
+            assert_eq!(wide_equal(b, a), wide, "criteria {b:?} vs {a:?}");
         }
     }
 

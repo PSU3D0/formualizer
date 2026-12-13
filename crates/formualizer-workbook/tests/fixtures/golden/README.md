@@ -12,3 +12,15 @@ Excel behaviour, taken from values observed in Excel), never by this engine.
 - `xlsxmini.py` is a stdlib-only writer that, unlike openpyxl, emits shared formulas
   (`t="shared"`), array formulas, dynamic-array anchors (`cm="1"` + `xl/metadata.xml`) and
   cached values the way Excel does.
+
+`excel_text_comparison.xlsx` keeps the Mac 16.115 / en_DE comparison observations
+in its generator's `REGIONS` and `SCALARS`, and in the `Pairs` sheet's `Mac = reference`
+column. Operators deliberately use the Windows / en-GB invariant sort order from
+#842, so `=`, `<>`, `<` and `<=` agree with each other and with sorted lookup keys.
+Their expected results are separate from COUNTIF equality: compatibility forms
+such as fullwidth letters and superscripts remain distinct for operators, while
+criteria equality folds them; `æ` expands for operators but stays distinct from
+`ae` in criteria. `OPERATOR_DISTINCT_PAIRS`, `OPERATOR_EQUAL_PAIRS` and
+`OPERATOR_SCALAR_DIFFERENCES` document the exact cross-platform differences without
+discarding the original Mac measurements. Exact lookups and SEARCH retain their
+separate, position-preserving narrow comparison.
