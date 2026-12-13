@@ -154,7 +154,9 @@ pub(crate) struct LexicalTemplate {
 }
 
 impl LexicalTemplate {
-    pub(crate) fn text_len(&self) -> usize { self.text.len() }
+    pub(crate) fn text_len(&self) -> usize {
+        self.text.len()
+    }
 
     pub(crate) fn has_slots(&self) -> bool {
         !self.lexeme.slots().is_empty()
@@ -609,7 +611,10 @@ impl<R: EvaluationContext> Engine<R> {
             }));
             self.note_staged_formula(grouper, row, col, ast);
             grouper.note_mixed_template(row0, col0, family);
-            grouper.specialized_ordinary += 1;
+            #[cfg(test)]
+            {
+                grouper.specialized_ordinary += 1;
+            }
             return Some(FormulaIngestRecord::new(row, col, ast, Some(text.into())));
         }
         None
@@ -888,6 +893,122 @@ mod tests {
         engine.graph.sheet_id_mut("Sheet2");
         engine.graph.sheet_id_mut("Sheet 2");
         engine
+    }
+
+    #[test]
+    fn wide_ordinary_templates_are_bounded_and_match_after_edit() {
+        use super::super::formula_ingest::{MAX_RECENT_TEMPLATE_BYTES, MAX_RECENT_TEMPLATES};
+        use crate::engine::FormulaIngestBatch;
+        use formualizer_common::LiteralValue;
+
+        let mut results = Vec::new();
+        for mode in [SourceFamilyMode::Off, SourceFamilyMode::On] {
+            let mut engine = engine();
+            engine.set_source_family_mode(mode);
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(3.0))
+                .unwrap();
+            let mut grouper = FormulaFamilyGrouper::new();
+            let mut records = Vec::new();
+            for col in 2..=1025 {
+                // Distinct constants exercise the parsed insertion path across a wide sheet.
+                let text = format!("=A1+{col}");
+                let ast = parse(&text).unwrap();
+                let record = engine.stage_formula_ast(&mut grouper, 2, col, &ast, None);
+                engine.note_parsed_text(&mut grouper, 2, col, &text, &ast, &record, None);
+                records.push(record);
+                assert!(grouper.mixed_by_col.len() <= MAX_RECENT_TEMPLATES);
+                assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            }
+            let text = "=A1+$B1+1026";
+            let ast = parse(text).unwrap();
+            let record = engine.stage_formula_ast(&mut grouper, 2, 1026, &ast, None);
+            engine.note_parsed_text(&mut grouper, 2, 1026, text, &ast, &record, None);
+            records.push(record);
+            // Fixed reference spellings specialize the most recent root into
+            // many columns and exercise the other insertion path through eviction.
+            for col in (2..=1026).rev() {
+                let text = "=A1+$B2+1026";
+                let record = engine
+                    .stage_ordinary_from_template(&mut grouper, 3, col, text)
+                    .unwrap_or_else(|| {
+                        let ast = parse(text).unwrap();
+                        let record = engine.stage_formula_ast(&mut grouper, 3, col, &ast, None);
+                        engine.note_parsed_text(&mut grouper, 3, col, text, &ast, &record, None);
+                        record
+                    });
+                records.push(record);
+                assert!(grouper.mixed_by_col.len() <= MAX_RECENT_TEMPLATES);
+                assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            }
+            if mode == SourceFamilyMode::On {
+                assert!(grouper.specialized_ordinary >= 1024);
+                assert!(grouper.source_anchors.is_empty());
+            }
+            engine.finish_family_grouper(&mut grouper);
+            assert!(grouper.mixed_by_col.is_empty());
+            assert_eq!(grouper.mixed_by_col.bytes(), 0);
+            engine
+                .ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", records)])
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(7.0))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let values: Vec<_> = (2..=3)
+                .flat_map(|row| (2..=1025).map(move |col| (row, col)))
+                .map(|(row, col)| engine.get_cell_value("Sheet1", row, col))
+                .collect();
+            for col in 2..=1025 {
+                assert_eq!(
+                    values[(col - 2) as usize],
+                    Some(LiteralValue::Number(7.0 + f64::from(col)))
+                );
+                assert_eq!(
+                    values[1024 + (col - 2) as usize],
+                    Some(LiteralValue::Number(1042.0))
+                );
+            }
+            results.push(values);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn ordinary_templates_obey_byte_budget_and_skip_long_formulas() {
+        use super::super::formula_ingest::{
+            MAX_RECENT_FORMULA_BYTES, MAX_RECENT_TEMPLATE_BYTES, MAX_RECENT_TEMPLATES,
+        };
+        let mut engine = engine();
+        engine.set_source_family_mode(SourceFamilyMode::On);
+        let mut grouper = FormulaFamilyGrouper::new();
+        let body = vec!["A1"; 64].join("+");
+        for col in 2..=201 {
+            let text = format!("={body}+$B1+{col}");
+            assert!(text.len() <= MAX_RECENT_FORMULA_BYTES);
+            let ast = parse(&text).unwrap();
+            let record = engine.stage_formula_ast(&mut grouper, 2, col, &ast, None);
+            engine.note_parsed_text(&mut grouper, 2, col, &text, &ast, &record, None);
+            assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+        }
+        assert!(grouper.mixed_by_col.len() < MAX_RECENT_TEMPLATES);
+        for col in (2..=201).rev() {
+            engine
+                .stage_ordinary_from_template(&mut grouper, 3, col, &format!("={body}+$B2+201"))
+                .unwrap();
+            assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            assert!(grouper.mixed_by_col.len() < MAX_RECENT_TEMPLATES);
+        }
+        let mut grouper = FormulaFamilyGrouper::new();
+        let text = format!("={}", vec!["A1"; 200].join("+"));
+        assert!(text.len() > MAX_RECENT_FORMULA_BYTES);
+        let ast = parse(&text).unwrap();
+        let record = engine.stage_formula_ast(&mut grouper, 1, 2, &ast, None);
+        engine.note_parsed_text(&mut grouper, 1, 2, &text, &ast, &record, None);
+        assert!(grouper.mixed_by_col.is_empty());
+        assert_eq!(grouper.mixed_by_col.bytes(), 0);
+        assert!(grouper.mixed_last.is_none());
     }
 
     #[test]
