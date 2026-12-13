@@ -949,3 +949,76 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
         assert_eq!(seen, stop_at, "no checkpoint after the stop");
     }
 }
+
+#[test]
+fn mixed_owned_hints_admit_split_overlap_and_release_capacity() {
+    let mut formulas = Vec::new();
+    for col in 0..3 {
+        let formula = Formula {
+            refs: if col == 1 {
+                vec![rel(0, -1, 0)]
+            } else {
+                vec![]
+            },
+            l: col as u64,
+            literal: 0,
+        };
+        for row in 0..12 {
+            formulas.push(((0, row, col), formula.facts()));
+        }
+    }
+    let store = Store::build(formulas);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::new(0, 0, 11, 2));
+    let run = |fail, limit| {
+        let mut hints = Vec::with_capacity(4096);
+        for row in [4, 8] {
+            // One static-covered and one additional dependency per reader.
+            for col in [0, 2] {
+                hints.push(PlanHint {
+                    reader: (0, 1, row),
+                    sheet: 0,
+                    target: Rect::cell(row, col),
+                });
+            }
+        }
+        let held = (hints.capacity() * size_of::<PlanHint>()) as u64;
+        let (result, memory) = measure(fail, || {
+            plan_with_hints_controlled(&store, &cover, hints, limit, None, None, &mut |_| Ok(()))
+        });
+        (result, memory, held)
+    };
+    let (result, memory, held) = run(None, None);
+    let out = result.unwrap();
+    let peak = held + memory.peak as u64;
+    let allocations = memory.allocs;
+    assert_eq!(out.peak_heap_bytes, peak);
+    assert_eq!(out.heap_bytes() as i64, memory.net + held as i64);
+    let layer = |row, col| {
+        out.cells
+            .iter()
+            .find(|cell| cell.row == row && cell.col == col)
+            .unwrap()
+            .layer
+    };
+    for row in [4, 8] {
+        assert!(layer(row, 2) < layer(row, 1));
+    }
+    assert_eq!(run(None, Some(peak)).0.unwrap().cells, out.cells);
+    let (below, memory, held) = run(None, Some(peak - 1));
+    assert!(matches!(
+        authority_error(below.unwrap_err()),
+        AuthorityError::Admission {
+            resource: "scratch",
+            ..
+        }
+    ));
+    assert_eq!(memory.net + held as i64, 0);
+    for nth in 0..allocations {
+        let (failed, memory, held) = run(Some(nth), None);
+        assert!(memory.failed);
+        assert_eq!(authority_error(failed.unwrap_err()), AuthorityError::Alloc);
+        assert_eq!(memory.net + held as i64, 0);
+    }
+    assert_eq!(run(None, None).0.unwrap().cells, out.cells);
+}

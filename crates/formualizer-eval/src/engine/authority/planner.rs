@@ -644,11 +644,12 @@ impl OrderedPlan {
 /// Expand only one unresolved component. Tarjan member order is not geometric;
 /// sort real piece indices by counted radix, then expand in the already sorted
 /// top input order. Never scan all top pieces/probes once per component.
-fn expand_component(
+fn expand_component<C: FnMut(u64) -> Result<(), ExcelError>>(
     top: &PreparedPlan,
     cid: usize,
     limit: Option<u64>,
-) -> Result<PlanningInput, AuthorityError> {
+    control: &mut PlanControl<C>,
+) -> Result<PlanningInput, TopologyError> {
     let count = top.classification.components[cid].real;
     let sorting = bytes::<usize>(count.checked_mul(2).ok_or(AuthorityError::Alloc)?)?;
     remaining(limit, sorting)?;
@@ -658,6 +659,7 @@ fn expand_component(
     let mut cells = 0usize;
     let mut refs = 0usize;
     for &v in top.topology.components.members(cid) {
+        control.tick()?;
         work += 1;
         if v >= top.input.slices.len() {
             continue;
@@ -677,26 +679,36 @@ fn expand_component(
     }
     // usize indices are at most 64 bits on supported Rust targets.
     for shift in (0..usize::BITS).step_by(8) {
+        // The histogram is initialized as one block. Poll before it if it
+        // would reach a checkpoint partway through the initialization.
+        if control.until_checkpoint() <= 256 {
+            control.flush()?;
+        }
         let mut histogram = [0usize; 256];
+        control.charge(256)?;
         work += 256;
         for &v in &members {
+            control.tick()?;
             work += 1;
             histogram[(v >> shift) & 255] += 1;
         }
         let mut position = 0;
         for h in &mut histogram {
+            control.tick()?;
             work += 1;
             let n = *h;
             *h = position;
             position += n;
         }
         for &v in &members {
+            control.tick()?;
             work += 1;
             let h = &mut histogram[(v >> shift) & 255];
             temp[*h] = v;
             *h += 1;
         }
         for (dst, &src) in members.iter_mut().zip(&temp) {
+            control.tick()?;
             work += 1;
             *dst = src;
         }
@@ -720,10 +732,12 @@ fn expand_component(
         peak_heap_bytes: peak,
     };
     for v in members {
+        control.tick()?;
         work += 1;
         let s = top.input.slices[v];
         let id = top.input.identities[v];
         for row in s.r0..=s.r1 {
+            control.tick()?;
             work += 1;
             let reader = out.slices.len();
             out.slices.push(Slice {
@@ -733,6 +747,7 @@ fn expand_component(
             });
             let start = out.probes.len();
             for &edge in &top.input.edges[id.probe_start..id.probe_end] {
+                control.tick()?;
                 work += 1;
                 if let Some(image) = edge.proj.instantiate(row, s.col) {
                     out.probes.push(Probe {
@@ -755,7 +770,7 @@ fn expand_component(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_cells(
+fn emit_cells<C: FnMut(u64) -> Result<(), ExcelError>>(
     input: &PlanningInput,
     piece: usize,
     base: u64,
@@ -765,10 +780,12 @@ fn emit_cells(
     chain: bool,
     cells: &mut Vec<OrderedCell>,
     work: &mut u64,
-) -> Result<(), AuthorityError> {
+    control: &mut PlanControl<C>,
+) -> Result<(), TopologyError> {
     let s = input.slices[piece];
     let id = input.identities[piece];
     for row in s.r0..=s.r1 {
+        control.tick()?;
         *work += 1;
         let offset = if chain {
             0
@@ -1448,7 +1465,7 @@ fn plan_prepared(
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
-    checkpoint(0).map_err(TopologyError::Runtime)?;
+    let mut control = PlanControl::new(checkpoint)?;
     // Classification consumed the probe images. Exact fallback only
     // needs the projections and the per-slice offsets into them.
     prepared.input.probes = Vec::new();
@@ -1472,29 +1489,40 @@ fn plan_prepared(
         cells: reserve(count)?,
     };
     let mut starts: Vec<u64> = reserve(out.prepared.topology.components.len())?;
-    starts.extend((0..out.prepared.topology.components.len()).map(|_| {
+    for _ in 0..out.prepared.topology.components.len() {
+        control.tick()?;
         out.work += 1;
-        0
-    }));
+        starts.push(0);
+    }
     let mut cycles = 0u64;
     for cid in (0..starts.len()).rev() {
+        control.tick()?;
         out.work += 1;
         let c = out.prepared.classification.components[cid];
         let base = starts[cid];
         let span = if c.class == Class::Refine {
-            let sub = expand_component(&out.prepared, cid, remaining(scratch_limit, held)?)?;
+            let sub = expand_component(
+                &out.prepared,
+                cid,
+                remaining(scratch_limit, held)?,
+                &mut control,
+            )?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(add(held, sub.peak_heap_bytes)?);
             let subheld = add(held, sub.heap_bytes())?;
             // Existing top charges never exceed these limits (prepare checked).
             let arcs_left = arc_limit.map(|n| n - out.charged);
             let discovery_left = discovery_limit.map(|n| n - out.discoveries);
+            control.flush()?;
             let topo = plan_topology(
                 &sub.slices,
                 &sub.probes,
                 remaining(scratch_limit, subheld)?,
                 arcs_left,
                 discovery_left,
-                &mut *checkpoint,
+                &mut |delta| {
+                    control.charge(delta)?;
+                    control.flush()
+                },
             )?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(add(subheld, topo.peak_heap_bytes)?);
             out.charged = add(out.charged, topo.emission.charged)?;
@@ -1516,16 +1544,19 @@ fn plan_prepared(
             remaining(scratch_limit, local_live)?;
             out.peak_heap_bytes = out.peak_heap_bytes.max(local_live);
             let mut local: Vec<u64> = reserve(topo.components.len())?;
-            local.extend((0..topo.components.len()).map(|_| {
+            for _ in 0..topo.components.len() {
+                control.tick()?;
                 out.work += 1;
-                0
-            }));
+                local.push(0);
+            }
             let mut span = 0;
             for scid in (0..local.len()).rev() {
+                control.tick()?;
                 out.work += 1;
                 let mut real = 0;
                 let mut selfdep = false;
                 for &v in topo.components.members(scid) {
+                    control.tick()?;
                     out.work += 1;
                     if v < sub.slices.len() {
                         real += 1;
@@ -1542,6 +1573,7 @@ fn plan_prepared(
                 let next = add(local[scid], u64::from(real > 0))?;
                 span = span.max(next);
                 for &v in topo.components.members(scid) {
+                    control.tick()?;
                     out.work += 1;
                     if v < sub.slices.len() {
                         emit_cells(
@@ -1556,9 +1588,11 @@ fn plan_prepared(
                             false,
                             &mut out.cells,
                             &mut out.work,
+                            &mut control,
                         )?;
                     }
                     for &to in topo.graph.successors(v) {
+                        control.tick()?;
                         out.work += 1;
                         let target = topo.components.component_of[to];
                         if target != scid {
@@ -1590,6 +1624,7 @@ fn plan_prepared(
                 None
             };
             for &v in out.prepared.topology.components.members(cid) {
+                control.tick()?;
                 out.work += 1;
                 if v < out.prepared.input.slices.len() {
                     emit_cells(
@@ -1602,6 +1637,7 @@ fn plan_prepared(
                         chain,
                         &mut out.cells,
                         &mut out.work,
+                        &mut control,
                     )?;
                 }
             }
@@ -1609,8 +1645,10 @@ fn plan_prepared(
         };
         let next = add(base, span)?;
         for &v in out.prepared.topology.components.members(cid) {
+            control.tick()?;
             out.work += 1;
             for &to in out.prepared.topology.graph.successors(v) {
+                control.tick()?;
                 out.work += 1;
                 let target = out.prepared.topology.components.component_of[to];
                 if target != cid {
@@ -1620,6 +1658,7 @@ fn plan_prepared(
         }
     }
     debug_assert_eq!(out.cells.len(), count);
+    control.flush()?;
     Ok(out)
 }
 
@@ -1631,6 +1670,122 @@ mod cancellation_tests {
     use formualizer_common::ExcelErrorKind;
 
     const HINTS: u32 = 65_536;
+
+    #[test]
+    fn final_emission_cancels_with_bounded_work_and_retries() {
+        let formula = Formula {
+            refs: vec![],
+            l: 0,
+            literal: 0,
+        };
+        let store = Store::build(
+            (0..HINTS)
+                .map(|row| ((0, row, 0), formula.facts()))
+                .collect(),
+        );
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::new(0, 0, HINTS - 1, 0));
+        let prepared = prepare(&store, &cover, None, None, None).unwrap();
+        assert_eq!(prepared.input.slices.len(), 1);
+        let mut charged = 0;
+        let result = plan_prepared(prepared, None, None, None, &mut |delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            if charged > 0 {
+                return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(TopologyError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled)
+        );
+        assert_eq!(charged, 4096);
+        let prepared = prepare(&store, &cover, None, None, None).unwrap();
+        let before = prepared.total_work();
+        let mut charged = 0;
+        let retry = plan_prepared(prepared, None, None, None, &mut |delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retry.cells.len(), HINTS as usize);
+        assert_eq!(retry.work - before, u64::from(HINTS) + 4);
+        assert_eq!(charged, retry.work - before);
+        assert_eq!(retry.fallback_work, 0);
+    }
+
+    #[test]
+    fn fallback_expansion_cancels_and_topology_checkpoints_still_propagate() {
+        let formula = Formula {
+            refs: vec![column(0, 0)],
+            l: 0,
+            literal: 0,
+        };
+        let store = Store::build(
+            (0..HINTS)
+                .map(|row| ((0, row, 0), formula.facts()))
+                .collect(),
+        );
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::new(0, 0, HINTS - 1, 0));
+        let prepared = prepare(&store, &cover, None, None, None).unwrap();
+        assert_eq!(prepared.classification.components[0].class, Class::Refine);
+        let mut charged = 0;
+        let mut control = PlanControl::new(|delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            if charged >= 8192 {
+                return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let result = expand_component(&prepared, 0, None, &mut control);
+        assert!(
+            matches!(result, Err(TopologyError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled)
+        );
+        let mut control = PlanControl::new(|_| Ok(())).unwrap();
+        let retry = expand_component(&prepared, 0, None, &mut control).unwrap();
+        assert_eq!(retry.slices.len(), HINTS as usize);
+        assert_eq!(retry.work, control.total());
+
+        // Keep exact topology small; cancellation must reach its entry poll.
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::new(0, 0, 30, 0));
+        let prepared = prepare(&store, &cover, None, None, None).unwrap();
+        let mut entries = 0;
+        let result = plan_prepared(prepared, None, None, None, &mut |delta| {
+            assert!(delta <= 4096);
+            if delta == 0 {
+                entries += 1;
+                if entries == 2 {
+                    return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(entries, 2);
+        assert!(
+            result
+                .unwrap_err()
+                .runtime()
+                .is_some_and(|e| e.kind == ExcelErrorKind::Cancelled)
+        );
+        let prepared = prepare(&store, &cover, None, None, None).unwrap();
+        let before = prepared.total_work();
+        let mut charged = 0;
+        let retry = plan_prepared(prepared, None, None, None, &mut |delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retry.cells.len(), 31);
+        assert_eq!(retry.fallback_components, 1);
+        assert_eq!(charged, retry.work - before);
+        assert_eq!(retry.work - before, retry.fallback_work + 3);
+    }
 
     fn fixture(static_points: bool) -> (Store, Cover, Vec<PlanHint>) {
         let reader = Formula {
