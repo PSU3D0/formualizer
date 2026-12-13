@@ -353,7 +353,7 @@ fn schedule_adapter_counted_linear_scaling() {
 
 /// Large plans whose cells come as runs (a family slice at one layer): the
 /// adapter sorts the runs, not the cells, with exactly the cell sort's
-/// order (debug builds also compare with the cell sort).
+/// order as verified below against an independent stable sort.
 #[test]
 fn schedule_adapter_sorts_input_runs_like_cells() {
     let mut input = Vec::new();
@@ -463,4 +463,89 @@ fn radix_order_preserves_all_key_bytes_and_stable_ties() {
         (c.layer, c.chain, c.cycle, member)
     });
     assert!(out.entries.iter().map(|e| e.cell).eq(input));
+}
+
+#[test]
+fn owned_shuffled_runs_admit_actual_peak_and_retry() {
+    let run = |fail, limit| {
+        let input: Vec<_> = (0..128)
+            .rev()
+            .flat_map(|group| {
+                (0..64).map(move |row| OrderedCell {
+                    sheet: 0,
+                    row,
+                    col: group,
+                    id: group * 64 + row,
+                    owner: group,
+                    layer: 0,
+                    cycle: None,
+                    chain: false,
+                })
+            })
+            .collect();
+        let held = (input.capacity() * size_of::<OrderedCell>()) as u64;
+        let (result, memory) = measure(fail, || {
+            schedule(
+                input,
+                0,
+                limit,
+                |cell| Ok(VertexId::new(cell.id)),
+                |_| Ok(()),
+            )
+        });
+        (result, memory, held)
+    };
+    let (result, memory, held) = run(None, None);
+    let out = result.unwrap();
+    let peak = held + memory.peak as u64;
+    // Independent spatial order: the input reverses 128 column runs.
+    assert!(out.entries.iter().map(|entry| entry.cell.id).eq(0..8192));
+    assert_eq!(out.heap_bytes() as i64, memory.net + held as i64);
+    assert!(run(None, Some(peak)).0.is_ok());
+    let (below, memory, held) = run(None, Some(peak - 1));
+    assert!(matches!(
+        below,
+        Err(ScheduleError::Authority(AuthorityError::Admission {
+            resource: "scratch",
+            ..
+        }))
+    ));
+    assert_eq!(memory.net + held as i64, 0);
+    assert_eq!(out.peak_heap_bytes, peak);
+    assert!(run(None, None).0.is_ok());
+}
+
+#[test]
+fn owned_long_run_cancellation_stops_at_first_middle_and_last_checkpoint_then_retries() {
+    let input: Vec<_> = (0..8192).map(|id| cell(id, 0, None)).collect();
+    let mut calls = 0;
+    schedule(input.clone(), 0, None, translate, |_| {
+        calls += 1;
+        Ok(())
+    })
+    .unwrap();
+    for stop_at in [0, 1, calls / 2, calls - 1] {
+        let mut seen = 0;
+        let (result, usage) = measure(None, || {
+            schedule(input.clone(), 0, None, translate, |_| {
+                assert!(seen <= stop_at, "callback after cancellation");
+                let current = seen;
+                seen += 1;
+                if current == stop_at {
+                    Err(ExcelError::new(ExcelErrorKind::Cancelled))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        assert!(
+            matches!(result, Err(ScheduleError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled)
+        );
+        assert_eq!(seen, stop_at + 1);
+        assert_eq!(usage.net, 0);
+        let retry = schedule(input.clone(), 0, None, translate, |_| Ok(())).unwrap();
+        assert_eq!(retry.schedule.layers.len(), 1);
+        assert_eq!(retry.schedule.layers[0].runs.len(), 1);
+        assert!(retry.entries.iter().map(|e| e.cell.row).eq(0..8192));
+    }
 }

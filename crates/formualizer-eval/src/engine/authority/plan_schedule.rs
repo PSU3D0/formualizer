@@ -126,12 +126,18 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, AuthorityError> {
 /// Maximal runs (length >= 2) of consecutive rows of one column sharing an
 /// owner: a family node's cells at one layer (a singleton owns one cell).
 /// Visits each run as `(start, len)`.
-fn for_each_family_run(entries: &[Entry], mut visit: impl FnMut(usize, usize)) {
+fn for_each_family_run<C: FnMut(u64) -> Result<(), ExcelError>>(
+    entries: &[Entry],
+    work: &mut PlanControl<C>,
+    mut visit: impl FnMut(usize, usize),
+) -> Result<(), ExcelError> {
     let mut i = 0;
     while i < entries.len() {
+        work.tick()?;
         let first = entries[i].cell;
         let mut j = i + 1;
         while j < entries.len() {
+            work.tick()?;
             let c = entries[j].cell;
             if c.owner != first.owner
                 || c.sheet != first.sheet
@@ -147,13 +153,17 @@ fn for_each_family_run(entries: &[Entry], mut visit: impl FnMut(usize, usize)) {
         }
         i = j;
     }
+    Ok(())
 }
 
-fn family_runs(entries: &[Entry]) -> Result<Vec<LayerRun>, AuthorityError> {
+fn family_runs<C: FnMut(u64) -> Result<(), ExcelError>>(
+    entries: &[Entry],
+    work: &mut PlanControl<C>,
+) -> Result<Vec<LayerRun>, ScheduleError> {
     let mut n = 0;
-    for_each_family_run(entries, |_, _| n += 1);
+    for_each_family_run(entries, work, |_, _| n += 1)?;
     let mut runs = reserve(n)?;
-    for_each_family_run(entries, |start, len| {
+    for_each_family_run(entries, work, |start, len| {
         let c = entries[start].cell;
         runs.push(LayerRun {
             start: start as u32,
@@ -163,7 +173,7 @@ fn family_runs(entries: &[Entry]) -> Result<Vec<LayerRun>, AuthorityError> {
             row0: c.row,
             owner: c.owner,
         });
-    });
+    })?;
     Ok(runs)
 }
 
@@ -174,18 +184,31 @@ fn radix_sort<C: FnMut(u64) -> Result<(), ExcelError>>(
 ) -> Result<(), ScheduleError> {
     let n = entries.len();
     let mut temp = reserve(n)?;
-    temp.extend_from_slice(entries);
+    // Finish tick-before-operation work before charge-after-copy batches.
+    work.flush()?;
+    let mut i = 0;
+    while i < n {
+        let end = (i + work.until_checkpoint() as usize).min(n);
+        temp.extend_from_slice(&entries[i..end]);
+        work.charge((end - i) as u64)?;
+        i = end;
+    }
     if n > 1 {
         // Passes whose byte is equal in every entry are no-ops of a stable
         // sort: skip them (typically all but a few of the 32).
         let first = entries[0].keys();
         let mut differs = [0u64; 4];
-        work.charge(n as u64)?;
-        for entry in entries.iter() {
-            let keys = entry.keys();
-            for k in 0..4 {
-                differs[k] |= keys[k] ^ first[k];
+        let mut i = 0;
+        while i < n {
+            let end = (i + work.until_checkpoint() as usize).min(n);
+            for entry in &entries[i..end] {
+                let keys = entry.keys();
+                for k in 0..4 {
+                    differs[k] |= keys[k] ^ first[k];
+                }
             }
+            work.charge((end - i) as u64)?;
+            i = end;
         }
         radix_passes::<0>(entries, &mut temp, differs[0], work)?;
         radix_passes::<1>(entries, &mut temp, differs[1], work)?;
@@ -207,23 +230,41 @@ fn radix_passes<const K: usize>(
         if (differs >> shift) & 255 == 0 {
             continue;
         }
-        // Two bucket passes and two element passes.
-        work.charge(512 + 2 * entries.len() as u64)?;
         let digit = |e: &Entry| ((e.keys()[K] >> shift) & 255) as usize;
+        if work.until_checkpoint() < 256 {
+            work.flush()?;
+        }
         let mut hist = [0usize; 256];
-        for entry in entries.iter() {
-            hist[digit(entry)] += 1;
+        work.charge(256)?;
+        let mut i = 0;
+        while i < entries.len() {
+            let end = (i + work.until_checkpoint() as usize).min(entries.len());
+            for entry in &entries[i..end] {
+                hist[digit(entry)] += 1;
+            }
+            work.charge((end - i) as u64)?;
+            i = end;
         }
         let mut start = 0;
         for count in &mut hist {
+            work.tick()?;
             let n = *count;
             *count = start;
             start += n;
         }
-        for entry in entries.iter() {
-            let d = digit(entry);
-            temp[hist[d]] = *entry;
-            hist[d] += 1;
+        // The prefix loop polls before its operations; the scatter batches
+        // poll after theirs, so flush the transition before starting a batch.
+        work.flush()?;
+        let mut i = 0;
+        while i < entries.len() {
+            let end = (i + work.until_checkpoint() as usize).min(entries.len());
+            for entry in &entries[i..end] {
+                let d = digit(entry);
+                temp[hist[d]] = *entry;
+                hist[d] += 1;
+            }
+            work.charge((end - i) as u64)?;
+            i = end;
         }
         std::mem::swap(entries, temp);
     }
@@ -258,10 +299,12 @@ fn run_sorted<C: FnMut(u64) -> Result<(), ExcelError>>(
     let mut runs: Vec<(usize, usize)> = reserve(n / 8 + 1)?;
     let mut i = 0;
     while i < n {
+        work.tick()?;
         let c = entries[i].cell;
         let mut j = i + 1;
         if exact(&c) {
             while j < n {
+                work.tick()?;
                 let d = entries[j].cell;
                 if !exact(&d)
                     || d.layer != c.layer
@@ -276,22 +319,28 @@ fn run_sorted<C: FnMut(u64) -> Result<(), ExcelError>>(
             }
         }
         if runs.len() == runs.capacity() {
-            work.charge(j as u64)?;
             return Ok(None);
         }
         runs.push((i, j - i));
         i = j;
     }
-    work.charge(n as u64)?;
-    runs.sort_by_key(|&(start, _)| order_key(&entries[start]));
-    work.charge(runs.len() as u64 * 20)?;
+    work.sort_unstable_by_key(&mut runs, |&(start, _)| order_key(&entries[start]))?;
     let mut out = reserve(n)?;
+    work.flush()?;
     for &(start, len) in &runs {
-        out.extend_from_slice(&entries[start..start + len]);
+        let mut i = start;
+        while i < start + len {
+            let end = (i + work.until_checkpoint() as usize).min(start + len);
+            out.extend_from_slice(&entries[i..end]);
+            work.charge((end - i) as u64)?;
+            i = end;
+        }
     }
-    work.charge(n as u64)?;
-    if out.windows(2).any(|w| order_key(&w[0]) >= order_key(&w[1])) {
-        return Ok(None);
+    for pair in out.windows(2) {
+        work.tick()?;
+        if order_key(&pair[0]) >= order_key(&pair[1]) {
+            return Ok(None);
+        }
     }
     Ok(Some(out))
 }
@@ -345,18 +394,6 @@ pub(crate) fn schedule<'a>(
     // consecutive rows: sort those runs, not the cells, when that pays.
     match run_sorted(&entries, &mut work)? {
         Some(sorted) => {
-            #[cfg(debug_assertions)]
-            {
-                let mut check = entries.clone();
-                radix_sort(&mut check, &mut work)?;
-                assert!(
-                    check.len() == sorted.len()
-                        && check.iter().zip(&sorted).all(|(a, b)| {
-                            a.vertex == b.vertex && a.keys() == b.keys() && a.cell.id == b.cell.id
-                        }),
-                    "run-level schedule order differs from the cell sort"
-                );
-            }
             entries = sorted;
         }
         None => radix_sort(&mut entries, &mut work)?,
@@ -379,15 +416,19 @@ pub(crate) fn schedule<'a>(
     let mut runs = 0usize;
     let mut start = 0;
     while start < n {
+        work.tick()?;
         let group = entries[start].group();
         let mut end = start + 1;
-        while end < n && entries[end].group() == group {
+        while end < n {
+            work.tick()?;
+            if entries[end].group() != group {
+                break;
+            }
             end += 1;
         }
         if group.1.is_none() {
-            for_each_family_run(&entries[start..end], |_, _| runs += 1);
+            for_each_family_run(&entries[start..end], &mut work, |_, _| runs += 1)?;
         }
-        work.tick()?;
         start = end;
     }
     // Public ScheduleUnit indices are u32. Reject before allocation/casts.
@@ -435,7 +476,7 @@ pub(crate) fn schedule<'a>(
             schedule.cycles.push(vertices);
         } else {
             // A chain unit's cells are one run, executed in row order.
-            let runs = family_runs(&entries[start..end])?;
+            let runs = family_runs(&entries[start..end], &mut work)?;
             schedule
                 .units
                 .push(ScheduleUnit::Layer(schedule.layers.len() as u32));
