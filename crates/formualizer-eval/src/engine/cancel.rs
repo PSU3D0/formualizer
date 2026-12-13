@@ -46,6 +46,7 @@ use formualizer_common::{ExcelError, ExcelErrorKind, ResourceExhaustionReason};
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    has_caller: bool,
     limits: Option<Arc<RequestLimits>>,
 }
 
@@ -73,7 +74,11 @@ impl CancelToken {
     /// Adopts an existing flag, for callers that already own one or share it with
     /// non-engine code.
     pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
-        Self { flag, limits: None }
+        Self {
+            flag,
+            has_caller: false,
+            limits: None,
+        }
     }
 
     /// Borrows the underlying flag as a legacy/interoperability bridge.
@@ -89,6 +94,7 @@ impl CancelToken {
     /// plus the request's deadline and work budget.
     pub(crate) fn request_scoped(caller: Option<&CancelToken>, limits: Arc<RequestLimits>) -> Self {
         Self {
+            has_caller: caller.is_some(),
             flag: caller.map_or_else(|| Arc::new(AtomicBool::new(false)), |t| t.flag.clone()),
             limits: Some(limits),
         }
@@ -171,7 +177,7 @@ pub(crate) fn checkpoint_uninterruptible(
     }
     if units > MAX_STEP_UNITS
         && let Some(limits) = &token.limits
-        && !limits.armed()
+        && token.has_caller
     {
         limits.refused_step.fetch_max(units, Ordering::Relaxed);
         limits.trip(TRIP_STEP);
@@ -256,7 +262,7 @@ const TRIP_DEADLINE: u8 = 1;
 const TRIP_WORK: u8 = 2;
 const TRIP_STEP: u8 = 3;
 
-// A token-only request has no deadline or cumulative work budget. Bound
+// For caller cancellation, even with explicit limits, bound
 // each uninterrupted search separately: 32,768 units at 4,096 byte pairs
 // per unit is about 34 ms at the release estimate (537 ms in debug).
 const MAX_STEP_UNITS: u64 = 32_768;

@@ -2594,3 +2594,32 @@ fn regexextract_token_only_bounds_individual_searches() {
         );
     }
 }
+
+#[test]
+fn regexextract_caller_step_bound_is_independent_of_explicit_limits() {
+    for work in [None, Some(100_000_000)] {
+        for elapsed in [None, Some(Duration::from_secs(120))] {
+            for cancellable in [false, true] {
+                let mut budgets = EvaluationBudgets::default();
+                budgets.work.max_work_units = work;
+                budgets.deadline.max_elapsed = elapsed;
+                let mut engine = engine_with(
+                    budgets,
+                    r#"=REGEXEXTRACT(REPT("a",32767),"\d{4}-\d{2}-\d{2}")"#,
+                );
+                if cancellable {
+                    let error = engine
+                        .evaluate_all_cancellable(CancelToken::new())
+                        .unwrap_err();
+                    assert_eq!(
+                        resource_reason(&error),
+                        Some(ResourceExhaustionReason::WorkUnits)
+                    );
+                    assert!(engine.get_cell_value("Sheet1", 1, 1).is_none());
+                } else {
+                    engine.evaluate_all().unwrap();
+                }
+            }
+        }
+    }
+}
