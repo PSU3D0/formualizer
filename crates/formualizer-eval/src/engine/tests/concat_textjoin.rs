@@ -175,3 +175,33 @@ fn small_numbers_are_written_into_text_in_scientific_notation() {
         assert_text(&engine, row, 4, expected);
     }
 }
+
+/// `ignore_empty` is a logical argument: text reads as TRUE or FALSE
+/// (case-insensitively) and any other text is `#VALUE!`, as in Excel.
+#[test]
+fn textjoin_ignore_empty_text_must_be_a_logical() {
+    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    set_value(&mut engine, 1, 1, LiteralValue::Text("12".into()));
+    set_value(&mut engine, 2, 1, LiteralValue::Text("false".into()));
+    set_formula(
+        &mut engine,
+        1,
+        2,
+        "=TEXTJOIN(\",\",\"true\",\"a\",\"\",\"b\")",
+    );
+    set_formula(&mut engine, 2, 2, "=TEXTJOIN(\",\",A2,\"a\",\"\",\"b\")");
+    set_formula(&mut engine, 3, 2, "=TEXTJOIN(\",\",A1,\"a\",\"\",\"b\")");
+    set_formula(&mut engine, 4, 2, "=TEXTJOIN(\",\",\"yes\",\"a\")");
+    engine.evaluate_all().unwrap();
+    assert_text(&engine, 1, 2, "a,b");
+    assert_text(&engine, 2, 2, "a,,b");
+    for row in [3, 4] {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", row, 2),
+                Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Value
+            ),
+            "row {row}"
+        );
+    }
+}
