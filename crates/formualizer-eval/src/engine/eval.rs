@@ -24825,8 +24825,8 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results =
-                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, Some(min_chunk)));
+            let results = thread_pool
+                .install(|| self.evaluate_units_parallel(layer, units, None, Some(min_chunk)));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).

@@ -3013,54 +3013,58 @@ impl<'a> Interpreter<'a> {
                         && self.diagnostics.is_none()
                         && fun.is_sealed_builtin()
                     {
-                        return self.diagnostic_dispatch(
-                            name,
-                            &*fun,
-                            fun.reports_known_limitations(),
-                            || self.arena_if_value(args, data_store, sheet_registry),
-                            crate::operation_diagnostics::is_unimplemented,
-                        );
+                        return self
+                            .diagnostic_dispatch(
+                                name,
+                                &*fun,
+                                fun.reports_known_limitations(),
+                                || self.arena_if_value(args, data_store, sheet_registry),
+                                crate::operation_diagnostics::is_unimplemented,
+                            )
+                            .map(crate::numeric_cmp::canonicalize_zero_result);
                     }
                     if matches!(name, "IFERROR" | "IFNA")
                         && args.len() == 2
                         && self.diagnostics.is_none()
                         && fun.is_sealed_builtin()
                     {
-                        return self.diagnostic_dispatch(
-                            name,
-                            &*fun,
-                            fun.reports_known_limitations(),
-                            || {
-                                use crate::builtins::logical_ext::{ErrorGuard, error_guard};
-                                let ctx = DefaultFunctionContext::new_with_sheet(
-                                    self.context,
-                                    self.current_cell,
-                                    self.current_sheet,
-                                );
-                                let guard = if name == "IFNA" {
-                                    ErrorGuard::NaOnly
-                                } else {
-                                    ErrorGuard::AnyError
-                                };
-                                error_guard(
-                                    self.evaluate_arena_ast_inner(
-                                        args[0],
-                                        data_store,
-                                        sheet_registry,
-                                    ),
-                                    &mut || {
+                        return self
+                            .diagnostic_dispatch(
+                                name,
+                                &*fun,
+                                fun.reports_known_limitations(),
+                                || {
+                                    use crate::builtins::logical_ext::{ErrorGuard, error_guard};
+                                    let ctx = DefaultFunctionContext::new_with_sheet(
+                                        self.context,
+                                        self.current_cell,
+                                        self.current_sheet,
+                                    );
+                                    let guard = if name == "IFNA" {
+                                        ErrorGuard::NaOnly
+                                    } else {
+                                        ErrorGuard::AnyError
+                                    };
+                                    error_guard(
                                         self.evaluate_arena_ast_inner(
-                                            args[1],
+                                            args[0],
                                             data_store,
                                             sheet_registry,
-                                        )
-                                    },
-                                    &ctx,
-                                    guard,
-                                )
-                            },
-                            crate::operation_diagnostics::is_unimplemented,
-                        );
+                                        ),
+                                        &mut || {
+                                            self.evaluate_arena_ast_inner(
+                                                args[1],
+                                                data_store,
+                                                sheet_registry,
+                                            )
+                                        },
+                                        &ctx,
+                                        guard,
+                                    )
+                                },
+                                crate::operation_diagnostics::is_unimplemented,
+                            )
+                            .map(crate::numeric_cmp::canonicalize_zero_result);
                     }
                     // AND and OR consume every argument once in written order.
                     // Stream those reads through the normal logical reducer so
@@ -3142,14 +3146,18 @@ impl<'a> Interpreter<'a> {
                         && let Some(value) =
                             self.vector_sumproduct(args, data_store, sheet_registry)
                     {
-                        return value.map(crate::traits::CalcValue::Scalar);
+                        return value
+                            .map(crate::traits::CalcValue::Scalar)
+                            .map(crate::numeric_cmp::canonicalize_zero_result);
                     }
                     if matches!(name, "SMALL" | "LARGE")
                         && fun.is_sealed_builtin()
                         && let Some(value) =
                             self.filtered_coordinate_rank(name, args, data_store, sheet_registry)
                     {
-                        return Ok(crate::traits::CalcValue::Scalar(value));
+                        return Ok(crate::numeric_cmp::canonicalize_zero_result(
+                            crate::traits::CalcValue::Scalar(value),
+                        ));
                     }
                     let handles: smallvec::SmallVec<[ArgumentHandle; 4]> = args
                         .iter()

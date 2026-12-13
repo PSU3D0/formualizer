@@ -8,7 +8,7 @@ use crate::args::ArgSchema;
 use crate::coercion::to_serial_strict;
 use crate::engine::cancel::{CancelToken, checkpoint};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, is_spreadsheet_error};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -2325,7 +2325,12 @@ impl Function for XirrFn {
         let val = args[0].value()?;
         match val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+                LiteralValue::Error(e) => {
+                    if !crate::traits::is_spreadsheet_error(&e) {
+                        return Err(e);
+                    }
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
+                }
                 LiteralValue::Array(rows) => {
                     extend_cash_flows(
                         &rows,
@@ -2359,7 +2364,12 @@ impl Function for XirrFn {
         let date_val = args[1].value()?;
         match date_val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+                LiteralValue::Error(e) => {
+                    if !crate::traits::is_spreadsheet_error(&e) {
+                        return Err(e);
+                    }
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
+                }
                 LiteralValue::Array(rows) => {
                     extend_cash_flows(
                         &rows,

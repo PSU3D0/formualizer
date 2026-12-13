@@ -552,3 +552,57 @@ fn invariant_root_preserves_metered_requests_and_unavailable_evidence() {
         Some(LiteralValue::Number(5.0))
     );
 }
+
+#[test]
+fn invariant_nested_logical_returns_normalize_signed_zero_through_edits() {
+    crate::builtins::load_builtins();
+    for diagnostics in [false, true] {
+        for family_execution in [false, true] {
+            for inner in [
+                "IF(TRUE,A1,1)",
+                "IFERROR(A1,1)",
+                "IFNA(A1,1)",
+                "IF(TRUE,$A$1,1)",
+                "IFERROR($A$1,1)",
+                "IFNA($A$1,1)",
+            ] {
+                let mut engine = Engine::new(
+                    TestWorkbook::new(),
+                    EvalConfig {
+                        family_execution,
+                        enable_parallel: false,
+                        ..arrow_eval_config()
+                    },
+                );
+                if diagnostics {
+                    engine.enable_operation_diagnostics(1);
+                }
+                // Repeated formulas cover the per-cell and family interpreter paths;
+                // absolute references also keep the nested call invariant in the run.
+                for row in 1..=8 {
+                    engine
+                        .set_cell_formula(
+                            "Sheet1",
+                            row,
+                            2,
+                            parse(&format!("=TEXT({inner},\"General\")")).unwrap(),
+                        )
+                        .unwrap();
+                }
+                for (value, expected) in [(-0.0, "0"), (4.0, "4"), (-0.0, "0")] {
+                    engine
+                        .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(value))
+                        .unwrap();
+                    engine.evaluate_all().unwrap();
+                    for row in 1..=8 {
+                        assert_eq!(
+                            engine.get_cell_value("Sheet1", row, 2),
+                            Some(LiteralValue::Text(expected.into())),
+                            "{inner}, diagnostics={diagnostics}, family_execution={family_execution}, value={value}, row={row}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

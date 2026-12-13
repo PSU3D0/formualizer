@@ -241,9 +241,9 @@ where
                                 .unwrap_or_else(LiteralValue::Error);
                             Other(smallvec::smallvec![(vertex, value)])
                         }
-                        LayerUnit::Run(_) => self.evaluate_unit_immutable_memo(
-                            layer, unit, memo.map(|k| &memos[k]),
-                        )?,
+                        LayerUnit::Run(_) => {
+                            self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k]))?
+                        }
                     };
                     out.push(result);
                 }
@@ -1577,8 +1577,13 @@ fn cheap_parallel_chunks_keep_member_order_including_the_last_partial_chunk() {
     assert!(!engine.unit_reads_compressed_range(&layer, units[0]));
     let pool = engine.thread_pool().unwrap();
     let evaluate = |probe| {
-        pool.install(|| engine.evaluate_units_parallel(&layer, &units, None, probe))
+        let Other(values) = pool
+            .install(|| engine.evaluate_units_parallel(&layer, &units, None, probe))
             .unwrap()
+        else {
+            panic!("singleton units must preserve their vertex/value pairs")
+        };
+        values
     };
     let grouped = evaluate(Some(8));
     assert_eq!(grouped, evaluate(Some(1)));

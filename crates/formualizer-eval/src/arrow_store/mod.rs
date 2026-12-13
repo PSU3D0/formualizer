@@ -2355,7 +2355,7 @@ impl OverlayFragment {
                 .into_iter()
                 .collect()
         };
-        let (offsets, values) = items
+        let (offsets, values): (Vec<u32>, Vec<OverlayValue>) = items
             .into_iter()
             .map(|(offset, value)| {
                 (
