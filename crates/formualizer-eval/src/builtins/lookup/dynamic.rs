@@ -3783,6 +3783,7 @@ impl Function for UniqueFn {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum UniqueKey {
     Number(u64),
+    EmptyText,
     Text(String),
     Bool(bool),
     Error(ExcelErrorKind),
@@ -3804,6 +3805,8 @@ impl UniqueKey {
                 Some(n) => num(n),
                 None => UniqueKey::Other(format!("{v:?}")),
             },
+            // Empty text differs from nonempty text whose wide key is empty.
+            LiteralValue::Text(s) if s.is_empty() => UniqueKey::EmptyText,
             // Excel's case-insensitive identity, as text criteria compare it:
             // `Σ`, `σ` and final `ς` are one letter, which `to_lowercase` misses.
             LiteralValue::Text(s) => UniqueKey::Text(crate::builtins::utils::text_equality_key(s)),
@@ -5297,6 +5300,51 @@ mod tests {
             }
             other => panic!("expected array got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unique_keeps_empty_text_distinct_from_ignorable_text_numbers_and_blanks() {
+        crate::builtins::load_builtins();
+        let t = |s: &str| LiteralValue::Text(s.into());
+        let wb = TestWorkbook::new()
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Empty)
+            .with_cell_a1("Sheet1", "A2", t(""))
+            .with_cell_a1("Sheet1", "A3", t("\u{ad}"))
+            .with_cell_a1("Sheet1", "A4", t("\u{200b}"))
+            .with_cell_a1("Sheet1", "A5", LiteralValue::Int(0))
+            .with_cell_a1("Sheet1", "A6", LiteralValue::Number(0.0));
+        let ctx = wb.interpreter();
+        let eval = |formula: &str| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .unwrap()
+                .into_literal()
+        };
+        for formula in [
+            "=UNIQUE(A1:A6)",
+            "=TRANSPOSE(UNIQUE(TRANSPOSE(A1:A6),TRUE))",
+        ] {
+            let LiteralValue::Array(rows) = eval(formula) else {
+                panic!("expected a four-row array: {formula}");
+            };
+            assert_eq!(rows.len(), 4, "{formula}: {rows:?}");
+            assert_eq!(
+                rows[..3],
+                [vec![LiteralValue::Empty], vec![t("")], vec![t("\u{ad}")]],
+                "{formula}"
+            );
+            assert_eq!(rows[3].len(), 1);
+            assert!(
+                matches!(rows[3][0], LiteralValue::Number(n) if n == 0.0)
+                    || matches!(rows[3][0], LiteralValue::Int(0)),
+                "{formula}: {:?}",
+                rows[3]
+            );
+        }
+        // The two ignorable strings share a key, as do Int and Number zero.
+        assert_eq!(
+            eval("=UNIQUE(A1:A6,FALSE,TRUE)"),
+            LiteralValue::Array(vec![vec![LiteralValue::Empty], vec![t("")]])
+        );
     }
 
     #[test]
