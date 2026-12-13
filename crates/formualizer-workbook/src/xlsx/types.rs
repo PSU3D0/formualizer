@@ -307,43 +307,63 @@ impl Reference {
     }
 
     // Parse a reference (e.g., "A1", "$A1", "A$1", "$A$1", "E", "$E", "5", "$5").
-    fn parse(name: &[u8]) -> Result<Self, XlsxError> {
+    fn parse<const LEGACY_WRAP: bool>(name: &[u8]) -> Result<Self, XlsxError> {
         let mut iter = name.iter().peekable();
         let mut col: u32 = 0;
         let mut row: u32 = 0;
+        let mut saw_digit = false;
         let mut absolute_col = false;
         let mut absolute_row = false;
 
         while let Some(&c) = iter.next() {
+            // A zero digit still starts the row. Otherwise a name such as
+            // A0B2 or a numeric constant such as 0E3 becomes a cell.
+            let in_row = if LEGACY_WRAP { row > 0 } else { saw_digit };
             match (c, iter.peek()) {
                 (b'$', Some(b'A'..=b'Z' | b'a'..=b'z')) => {
-                    if row > 0 || col > 0 {
+                    if in_row || col > 0 {
                         return Err(XlsxError::Alphanumeric(c));
                     }
                     absolute_col = true;
                 }
                 (b'$', Some(b'0'..=b'9')) => {
-                    if row > 0 {
+                    if in_row {
                         return Err(XlsxError::Alphanumeric(c));
                     }
                     absolute_row = true;
                 }
                 (b'$', _) => return Err(XlsxError::Alphanumeric(c)),
                 (c @ (b'A'..=b'Z' | b'a'..=b'z'), _) => {
-                    if row > 0 {
+                    if in_row {
                         return Err(XlsxError::Alphanumeric(c));
                     }
-                    col = col
-                        .wrapping_mul(26)
-                        .wrapping_add((c.to_ascii_uppercase() - b'A') as u32 + 1);
+                    let digit = u32::from(c.to_ascii_uppercase() - b'A') + 1;
+                    col = if LEGACY_WRAP {
+                        col.wrapping_mul(26).wrapping_add(digit)
+                    } else {
+                        col.checked_mul(26)
+                            .and_then(|v| v.checked_add(digit))
+                            .ok_or(XlsxError::ColumnNumberOverflow)?
+                    };
                 }
                 (c @ b'0'..=b'9', _) => {
-                    row = row.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+                    saw_digit = true;
+                    let digit = u32::from(c - b'0');
+                    row = if LEGACY_WRAP {
+                        row.wrapping_mul(10).wrapping_add(digit)
+                    } else {
+                        row.checked_mul(10)
+                            .and_then(|v| v.checked_add(digit))
+                            .ok_or(XlsxError::RowNumberOverflow)?
+                    };
                 }
                 _ => return Err(XlsxError::Alphanumeric(c)),
             }
         }
 
+        if !LEGACY_WRAP && saw_digit && row == 0 {
+            return Err(XlsxError::RangeWithoutRowComponent);
+        }
         match (col.checked_sub(1), row.checked_sub(1)) {
             (Some(col), Some(row)) => Reference::cell(row, col, absolute_row, absolute_col),
             (Some(col), None) => Reference::column(col, absolute_col),
@@ -364,12 +384,14 @@ impl Reference {
                 let new_col = if absolute_col {
                     col
                 } else {
-                    (col as i64 + offset.1) as u32
+                    u32::try_from(i64::from(col) + offset.1)
+                        .map_err(|_| XlsxError::ColumnNumberOverflow)?
                 };
                 let new_row = if absolute_row {
                     row
                 } else {
-                    (row as i64 + offset.0) as u32
+                    u32::try_from(i64::from(row) + offset.0)
+                        .map_err(|_| XlsxError::RowNumberOverflow)?
                 };
 
                 Reference::Cell {
@@ -383,7 +405,8 @@ impl Reference {
                 let new_col = if absolute {
                     col
                 } else {
-                    (col as i64 + offset.1) as u32
+                    u32::try_from(i64::from(col) + offset.1)
+                        .map_err(|_| XlsxError::ColumnNumberOverflow)?
                 };
 
                 Reference::Column {
@@ -395,7 +418,8 @@ impl Reference {
                 let new_row = if absolute {
                     row
                 } else {
-                    (row as i64 + offset.0) as u32
+                    u32::try_from(i64::from(row) + offset.0)
+                        .map_err(|_| XlsxError::RowNumberOverflow)?
                 };
 
                 Reference::Row {
@@ -452,7 +476,7 @@ impl Reference {
                 if *absolute_row {
                     buf.push(b'$');
                 }
-                buf.extend((row + 1).to_string().into_bytes());
+                append_row_number(*row + 1, buf);
                 Ok(())
             }
             Reference::Column { col, absolute } => {
@@ -465,53 +489,232 @@ impl Reference {
                 if *absolute {
                     buf.push(b'$');
                 }
-                buf.extend((row + 1).to_string().into_bytes());
+                append_row_number(*row + 1, buf);
                 Ok(())
             }
         }
     }
 }
 
-// Advance a reference by the offset (e.g., "A1", "E:F", "5:6", "A1:B5").
-fn offset_range(range: &[u8], offset: (i64, i64), buf: &mut Vec<u8>) -> Result<(), XlsxError> {
-    let colon_pos = range.iter().position(|&b| b == b':');
-
-    match colon_pos {
-        None => {
-            let reference = Reference::parse(range)?;
-            if !matches!(reference, Reference::Cell { .. }) {
-                return Err(XlsxError::Unexpected("Single reference type must be cell"));
-            }
-            let offset_ref = reference.offset(offset)?;
-            offset_ref.format(buf)
-        }
-        Some(idx) => {
-            let start = &range[..idx];
-            let end = &range[idx + 1..];
-
-            let start_ref = Reference::parse(start)?;
-            let end_ref = Reference::parse(end)?;
-
-            if std::mem::discriminant(&start_ref) != std::mem::discriminant(&end_ref) {
-                return Err(XlsxError::Unexpected("Range type mismatch"));
-            }
-
-            let start_offset = start_ref.offset(offset)?;
-            let end_offset = end_ref.offset(offset)?;
-
-            start_offset.format(buf)?;
-            buf.push(b':');
-            end_offset.format(buf)
+// A worksheet row is at most seven decimal digits.
+fn append_row_number(mut row: u32, buf: &mut Vec<u8>) {
+    let mut digits = [0; 7];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (row % 10) as u8;
+        row /= 10;
+        if row == 0 {
+            break;
         }
     }
+    buf.extend_from_slice(&digits[start..]);
+}
+
+#[derive(Clone, Copy)]
+struct SharedReference<'a> {
+    first: Reference,
+    last: Option<(Reference, &'a [u8])>,
+}
+
+impl<'a> SharedReference<'a> {
+    fn parse<const LEGACY_WRAP: bool>(token: &'a [u8]) -> Option<Self> {
+        if let Some(colon) = token.iter().position(|&b| b == b':') {
+            Self::range::<LEGACY_WRAP>(&token[..colon], &token[colon..=colon], &token[colon + 1..])
+        } else {
+            let first = Reference::parse::<LEGACY_WRAP>(token).ok()?;
+            matches!(first, Reference::Cell { .. }).then_some(Self { first, last: None })
+        }
+    }
+
+    fn range<const LEGACY_WRAP: bool>(
+        left: &[u8],
+        separator: &'a [u8],
+        right: &[u8],
+    ) -> Option<Self> {
+        let first = Reference::parse::<LEGACY_WRAP>(left).ok()?;
+        let last = Reference::parse::<LEGACY_WRAP>(right).ok()?;
+        (std::mem::discriminant(&first) == std::mem::discriminant(&last)).then_some(Self {
+            first,
+            last: Some((last, separator)),
+        })
+    }
+
+    fn append(self, delta: (i64, i64), out: &mut Vec<u8>) -> Result<(), XlsxError> {
+        // Check both endpoints before appending either. Out-of-grid placement
+        // retains the source spelling of the complete reference.
+        let first = self.first.offset(delta)?;
+        let last = self
+            .last
+            .map(|(r, separator)| r.offset(delta).map(|r| (r, separator)))
+            .transpose()?;
+        first.format(out)?;
+        if let Some((last, separator)) = last {
+            out.extend_from_slice(separator);
+            last.format(out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Cache-only recalculation retains its Calamine-compatible admission contract.
+/// Its original token rule scans inside single-quoted sheet names and ignores
+/// tokens immediately before a function parenthesis.
+pub(super) fn legacy_shared_qualifier_changes(qualifier: &str) -> bool {
+    if qualifier.contains('"') {
+        return true;
+    }
+    let bytes = qualifier.as_bytes();
+    let mut start = 0;
+    let mut translated = Vec::new();
+    for (end, c) in bytes.iter().copied().chain(std::iter::once(0)).enumerate() {
+        if c.is_ascii_alphanumeric() || matches!(c, b'\\' | b'.' | b'_' | b'$' | b':') {
+            continue;
+        }
+        let token = &bytes[start..end];
+        if c != b'('
+            && let Some(reference) = SharedReference::parse::<true>(token)
+        {
+            for delta in [(1, 0), (0, 1)] {
+                translated.clear();
+                if reference.append(delta, &mut translated).is_ok() && translated != token {
+                    return true;
+                }
+            }
+        }
+        start = end + 1;
+    }
+    false
+}
+
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || !c.is_ascii() || matches!(c, b'\\' | b'.' | b'_' | b'$')
+}
+
+fn quoted_end(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        let closing = bytes[i] == quote;
+        i += 1;
+        if closing {
+            if bytes.get(i) != Some(&quote) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    i
+}
+
+// The left endpoint already follows a sheet qualifier. Recognize a second
+// qualifier after the colon and keep its spelling between the two endpoints.
+fn qualified_range<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    colon: usize,
+) -> Option<(usize, Option<SharedReference<'a>>)> {
+    let qualifier = colon + 1;
+    let mut bang = qualifier;
+    if bytes.get(bang) == Some(&b'\'') {
+        bang = quoted_end(bytes, bang, b'\'');
+    } else {
+        // Unquoted external workbook qualifiers use a bracketed book index.
+        if bytes.get(bang) == Some(&b'[') {
+            let close = bytes[bang + 1..].iter().position(|&b| b == b']')?;
+            bang += close + 2;
+        }
+        while bytes.get(bang).is_some_and(|&c| name_byte(c)) {
+            bang += 1;
+        }
+    }
+    if bang == qualifier || bytes.get(bang) != Some(&b'!') {
+        return None;
+    }
+    let right = bang + 1;
+    let mut end = right;
+    while bytes.get(end).is_some_and(|&c| name_byte(c)) {
+        end += 1;
+    }
+    if end == right {
+        return None;
+    }
+    let reference = SharedReference::range::<false>(
+        &bytes[start..colon],
+        &bytes[colon..right],
+        &bytes[right..end],
+    );
+    Some((end, reference))
+}
+
+fn visit_shared_references(
+    formula: &str,
+    mut visit: impl FnMut(usize, usize, SharedReference<'_>),
+) {
+    let bytes = formula.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        let c = bytes.get(i).copied();
+        if c == Some(b':')
+            && start > 0
+            && bytes[start - 1] == b'!'
+            && let Some((end, reference)) = qualified_range(bytes, start, i)
+        {
+            if let Some(reference) = reference {
+                visit(start, end, reference);
+            }
+            i = end;
+            start = end;
+            continue;
+        }
+        if c.is_some_and(|c| name_byte(c) || c == b':') {
+            i += 1;
+            continue;
+        }
+        // A cell-shaped sheet or table name belongs to the qualifier. Only
+        // translate references in the formula expression itself.
+        if i > start
+            && !matches!(c, Some(b'(' | b'!' | b'['))
+            && let Some(reference) = SharedReference::parse::<false>(&bytes[start..i])
+        {
+            visit(start, i, reference);
+        }
+        match c {
+            Some(quote @ (b'"' | b'\'')) => {
+                i = quoted_end(bytes, i, quote);
+            }
+            Some(b'[') => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'\'' if i + 1 < bytes.len() => i += 1,
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => (),
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+        start = i;
+    }
+}
+
+/// Byte ranges rewritten by the pinned XLSX shared-formula translator.
+/// A reference to a range owns the entire token, including the colon.
+pub(crate) fn shared_formula_reference_spans(formula: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    visit_shared_references(formula, |start, end, _| spans.push((start, end)));
+    spans
 }
 
 /// Expand a shared-formula template from its starting cell to another cell.
 ///
 /// `start` and `end` are zero-based `(row, column)` positions. Relative
 /// references in `formula` are shifted by `end - start`; absolute references
-/// remain fixed. This is the same expansion Calamine uses for XLSX shared
-/// formulas.
+/// remain fixed. Sheet qualifiers retain their source spelling.
 ///
 /// This helper is intentionally workbook-state agnostic. XLSX shared-formula
 /// indices are worksheet-local, so callers are responsible for pairing the
@@ -548,55 +751,17 @@ fn expand_shared_formula_with_offset_into(
     offset: (i64, i64),
     out: &mut String,
 ) -> Result<(), XlsxError> {
-    let bytes = formula.as_bytes();
     let mut res = std::mem::take(out).into_bytes();
     res.clear();
-    let mut token_buf = Vec::with_capacity(32);
-    let mut in_quote = false;
-
-    let mut token_start = 0;
-    let mut token_end = 0;
-
-    for (i, &c) in bytes.iter().enumerate() {
-        if !in_quote
-            && (c.is_ascii_alphanumeric()
-                || c == b'\\'
-                || c == b'.'
-                || c == b'_'
-                || c == b'$'
-                || c == b':')
-        {
-            token_end = i + 1;
-        } else {
-            if token_start < token_end {
-                let next_is_paren = c == b'(';
-                token_buf.clear();
-                if !next_is_paren
-                    && offset_range(&bytes[token_start..token_end], offset, &mut token_buf).is_ok()
-                {
-                    res.extend(&token_buf);
-                } else {
-                    res.extend(&bytes[token_start..token_end]);
-                }
-            }
-            res.push(c);
-            token_start = i + 1;
-            token_end = i + 1;
-
-            if c == b'"' {
-                in_quote = !in_quote;
-            }
+    let mut end = 0;
+    visit_shared_references(formula, |start, next, reference| {
+        res.extend_from_slice(&formula.as_bytes()[end..start]);
+        if reference.append(offset, &mut res).is_err() {
+            res.extend_from_slice(&formula.as_bytes()[start..next]);
         }
-    }
-
-    if token_start < token_end {
-        token_buf.clear();
-        if offset_range(&bytes[token_start..token_end], offset, &mut token_buf).is_ok() {
-            res.extend(&token_buf);
-        } else {
-            res.extend(&bytes[token_start..token_end]);
-        }
-    }
+        end = next;
+    });
+    res.extend_from_slice(&formula.as_bytes()[end..]);
 
     match String::from_utf8(res) {
         Ok(translated) => {
@@ -624,6 +789,58 @@ pub(crate) fn column_number_to_name(num: u32, buf: &mut Vec<u8>) -> Result<(), X
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qualified_ranges_relocate_both_endpoints_or_preserve_the_whole_range() {
+        for (formula, expected) in [
+            ("Sheet1!A1:Sheet1!B2", "Sheet1!B2:Sheet1!C3"),
+            ("S!A1:A1!B2", "S!B2:A1!C3"),
+            ("[1]S!A1:[1]T!B2", "[1]S!B2:[1]T!C3"),
+            ("'O''Brien'!$A1:'A1'!B$2", "'O''Brien'!$A2:'A1'!C$2"),
+            ("S!A1:'T'!XFD5+C1", "S!A1:'T'!XFD5+D2"),
+            ("S!A1048576:T!B2", "S!A1048576:T!B2"),
+            ("S!A1:T!XFE1", "S!A1:T!XFE1"),
+        ] {
+            assert_eq!(
+                expand_shared_formula(formula, (0, 0), (1, 1)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(shared_formula_reference_spans("S!A1:A1!B2"), [(2, 10)]);
+    }
+
+    #[test]
+    fn shared_translation_keeps_names_and_zero_mantissas() {
+        let formula = "A0B2+0E3+SUM(A0:B0)+A1+SUM(A:B)+SUM(1:2)";
+        assert_eq!(
+            expand_shared_formula(formula, (0, 0), (1, 1)).unwrap(),
+            "A0B2+0E3+SUM(A0:B0)+B2+SUM(B:C)+SUM(2:3)"
+        );
+        assert!(legacy_shared_qualifier_changes("'A0B2'!"));
+    }
+
+    #[test]
+    fn shared_translation_preserves_qualifiers_structured_headers_and_names() {
+        let formula = r#"A1!B2+'O''Brien A1'!C3+Table1[[A1]:[B2]]+μA1+A4294967297+"A1""B2"+D4"#;
+        let expected = r#"A1!C3+'O''Brien A1'!D4+Table1[[A1]:[B2]]+μA1+A4294967297+"A1""B2"+E5"#;
+        assert_eq!(
+            expand_shared_formula(formula, (0, 0), (1, 1)).unwrap(),
+            expected
+        );
+        let tokens: Vec<_> = shared_formula_reference_spans(formula)
+            .into_iter()
+            .map(|(a, b)| &formula[a..b])
+            .collect();
+        assert_eq!(tokens, ["B2", "C3", "D4"]);
+        assert_eq!(
+            expand_shared_formula("Table1[A']B1]+Sheet1!A1:B2", (0, 0), (1, 1)).unwrap(),
+            "Table1[A']B1]+Sheet1!B2:C3",
+        );
+        assert_eq!(
+            expand_shared_formula("B2", (0, 0), (u32::MAX, u32::MAX)).unwrap(),
+            "B2"
+        );
+    }
+
     #[test]
     fn shared_formula_translation_preserves_literals_absolutes_and_bounds() {
         assert_eq!(

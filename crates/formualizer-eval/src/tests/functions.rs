@@ -499,6 +499,46 @@ fn interpreter_broadcasts_numeric_binary() {
 }
 
 #[test]
+fn scalar_broadcast_preserves_empty_and_ragged_array_shapes() {
+    use LiteralValue::{Array, Int, Number};
+    let wb = TestWorkbook::new();
+    let ctx = interp(&wb);
+    for (input, expected) in [
+        (vec![], vec![vec![Number(1.0)]]),
+        (
+            vec![vec![Int(2), Int(3)], vec![], vec![Int(4), Int(5), Int(6)]],
+            vec![
+                vec![Number(3.0), Number(4.0)],
+                vec![Number(1.0), Number(1.0)],
+                vec![Number(5.0), Number(6.0)],
+            ],
+        ),
+    ] {
+        for scalar_first in [false, true] {
+            let array = ASTNode::new(ASTNodeType::Literal(Array(input.clone())), None);
+            let one = ASTNode::new(ASTNodeType::Literal(Int(1)), None);
+            let (left, right) = if scalar_first {
+                (one, array)
+            } else {
+                (array, one)
+            };
+            let add = ASTNode::new(
+                ASTNodeType::BinaryOp {
+                    op: formualizer_parse::BinaryOperator::Add,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                None,
+            );
+            assert_eq!(
+                ctx.evaluate_ast(&add).unwrap().into_literal(),
+                Array(expected.clone())
+            );
+        }
+    }
+}
+
+#[test]
 fn interpreter_broadcast_scalar_over_array() {
     let wb = TestWorkbook::new();
     let ctx = interp(&wb);
@@ -883,7 +923,21 @@ fn if_family_selector_evaluation_count() {
             let ast = formualizer_parse::parser::parse("=IF(COUNTSELECTOR(),{1,1},{2,2})")
                 .expect("valid AST array-selector formula");
             let handle = ArgumentHandle::new(&ast, &interpreter);
-            let _ = handle.resolve_once();
+            let resolved = handle.resolve_once().expect("evaluate AST array selector");
+            let result = match resolved {
+                ResolvedArgument::Value(value) => value.into_literal(),
+                ResolvedArgument::Range(view) => {
+                    crate::traits::CalcValue::Range(view).into_literal()
+                }
+                ResolvedArgument::ReferenceError(error) => panic!("{error:?}"),
+            };
+            assert_eq!(
+                result,
+                LiteralValue::Array(vec![vec![
+                    LiteralValue::Number(1.0),
+                    LiteralValue::Number(2.0)
+                ]])
+            );
         } else {
             let mut engine = crate::engine::Engine::new(
                 wb,
@@ -902,8 +956,12 @@ fn if_family_selector_evaluation_count() {
                 )
                 .expect("set Arena array-selector formula");
             engine.evaluate_all().expect("evaluate array selector");
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 1, 10),
+                Some(LiteralValue::Number(3.0))
+            );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "{path} array selector");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{path} array selector");
         array.store(false, Ordering::SeqCst);
     }
 }

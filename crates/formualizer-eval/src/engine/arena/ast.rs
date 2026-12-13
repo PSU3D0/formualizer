@@ -520,24 +520,6 @@ impl AstArena {
         meta: AstNodeMetadata,
         parenthesized: bool,
     ) -> AstNodeId {
-        if let AstNodeData::Function { name_id, .. } = &node {
-            self.function_names.insert(*name_id);
-        }
-        if let AstNodeData::Reference {
-            ref_type:
-                CompactRefType::Cell {
-                    sheet: Some(SheetKey::Name(id)),
-                    ..
-                }
-                | CompactRefType::Range {
-                    sheet: Some(SheetKey::Name(id)),
-                    ..
-                },
-            ..
-        } = &node
-        {
-            self.sheet_names.insert(*id);
-        }
         // Compute structural hash. Metadata is deliberately excluded; explicit
         // grouping parens are mixed in so `=(C1-B1)` and `=C1-B1` stay distinct.
         let mut hash = self.hash_node(&node);
@@ -556,6 +538,24 @@ impl AstArena {
             }
         }
 
+        if let AstNodeData::Function { name_id, .. } = &node {
+            self.function_names.insert(*name_id);
+        }
+        if let AstNodeData::Reference {
+            ref_type:
+                CompactRefType::Cell {
+                    sheet: Some(SheetKey::Name(id)),
+                    ..
+                }
+                | CompactRefType::Range {
+                    sheet: Some(SheetKey::Name(id)),
+                    ..
+                },
+            ..
+        } = &node
+        {
+            self.sheet_names.insert(*id);
+        }
         // Add new node
         let id = AstNodeId(self.nodes.len() as u32);
         let mut subtotal_calls = self.node_subtotal_calls(&node);
@@ -804,7 +804,7 @@ impl AstArena {
         self.sheet_names.iter().copied()
     }
 
-    pub(crate) fn function_names(&self) -> impl Iterator<Item = StringId> + '_ {
+    pub(crate) fn function_names(&self) -> impl ExactSizeIterator<Item = StringId> + '_ {
         self.function_names.iter().copied()
     }
 
@@ -868,7 +868,7 @@ impl AstArena {
     }
 
     fn hash_node(&self, node: &AstNodeData) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = rustc_hash::FxHasher::default();
         node.hash(&mut hasher);
         hasher.finish()
     }

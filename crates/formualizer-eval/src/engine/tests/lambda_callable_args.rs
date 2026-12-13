@@ -348,3 +348,45 @@ fn range_binding_tracks_interior_edits_without_speculative_calls() {
         }
     }
 }
+
+#[test]
+fn parallel_range_planning_does_not_replay_endpoint() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let mut engine = Engine::new(
+        workbook(&ticks),
+        EvalConfig {
+            enable_parallel: true,
+            max_threads: Some(2),
+            enable_virtual_dep_telemetry: true,
+            ..Default::default()
+        },
+    );
+    engine
+        .set_cell_formula("Sheet1", 1, 1, parse("=1").unwrap())
+        .unwrap();
+    // Fill an entire parallel probe batch, then add a computed range. Both
+    // must share the parallel builder while only INDIRECT needs a pre-probe.
+    let template = engine.intern_formula_ast(&parse("=INDIRECT(\"$A$1\")").unwrap());
+    let mut formulas = vec![FormulaIngestRecord::new(1, 2, template, None)];
+    formulas.extend((2..=4096).map(|row| FormulaIngestRecord::member(row, 2, template, (0, 1))));
+    engine
+        .ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            3,
+            parse("=SUM(A1:INDEX(A1:A3,TICK(1)))").unwrap(),
+        )
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        normalize(engine.get_cell_value("Sheet1", 1, 3).unwrap()),
+        LiteralValue::Number(1.0)
+    );
+    assert_eq!(engine.last_virtual_dep_telemetry().vdeps_edges_total, 4096);
+}

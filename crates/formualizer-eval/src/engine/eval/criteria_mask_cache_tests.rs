@@ -293,3 +293,85 @@ fn write_built_lazy_column_keeps_dense_prefix_and_hits_criteria_mask_cache() {
     );
     assert!(Arc::ptr_eq(&first, &second));
 }
+
+#[test]
+fn criteria_masks_use_original_values_for_numeric_coercion_and_wide_equality() {
+    let values = ["²", "2", "２", "T\u{308}"].map(|s| LiteralValue::Text(s.into()));
+    let sheet = fixture(&values);
+    let view = sheet.range_view(0, 0, values.len() - 1, 0);
+    for pred in [
+        CriteriaPredicate::Eq(LiteralValue::Number(2.0)),
+        CriteriaPredicate::Ne(LiteralValue::Number(2.0)),
+        CriteriaPredicate::Eq(values[3].clone()),
+    ] {
+        let mask = compute_criteria_mask(&view, 0, &pred).unwrap();
+        for (i, cell) in values.iter().enumerate() {
+            assert_eq!(
+                mask.value(i),
+                crate::builtins::utils::criteria_match(&pred, cell),
+                "{pred:?}, {cell:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wildcard_masks_do_not_fold_astral_letters() {
+    let values = ["𐐀", "𐐨"].map(|s| LiteralValue::Text(s.into()));
+    let sheet = fixture(&values);
+    let view = sheet.range_view(0, 0, values.len() - 1, 0);
+    let pred = parse_criteria(&LiteralValue::Text("𐐀*".into())).unwrap();
+    let mask = compute_criteria_mask(&view, 0, &pred).unwrap();
+    for (i, cell) in values.iter().enumerate() {
+        assert_eq!(
+            mask.value(i),
+            crate::builtins::utils::criteria_match(&pred, cell),
+            "{pred:?}, {cell:?}"
+        );
+    }
+}
+
+#[test]
+fn wildcard_mask_cancelled_mid_scan_returns_no_partial_result_and_retries() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // Two chunks, well within the cache's byte and row limits.
+        let values = vec![LiteralValue::Text("a".into()); 4_096];
+        let mut ingest = IngestBuilder::new("S", 1, 2048, DateSystem::Excel1900);
+        for value in &values {
+            ingest.append_row(std::slice::from_ref(value)).unwrap();
+        }
+        let sheet = ingest.finish();
+        let cache = CriteriaMaskCache::default();
+        let view = sheet.range_view(0, 0, values.len() - 1, 0);
+        let token = CancelToken::new();
+        let cancelled = view.clone().with_cancel_token(Some(token.clone()));
+        let pred = parse_criteria(&LiteralValue::Text("?".into())).unwrap();
+        super::criteria_mask_test_hooks::CANCEL_AFTER_WILDCARD_CHUNK.set(Some(token.clone()));
+        let result = cache.get_or_build(&cancelled, 0, &pred, (0, 0, 0), || {
+            compute_criteria_mask(&cancelled, 0, &pred)
+        });
+        assert!(token.is_cancelled());
+        assert!(result.is_none());
+        result_tx.send(()).unwrap();
+        let retry = cache
+            .get_or_build(&view, 0, &pred, (0, 0, 0), || {
+                compute_criteria_mask(&view, 0, &pred)
+            })
+            .unwrap();
+        assert_eq!(retry.true_count(), values.len());
+        let hit = cache
+            .get_or_build(&view, 0, &pred, (0, 0, 0), || {
+                panic!("retry was not cached")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&hit, &retry));
+    });
+    result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the wildcard scan must return promptly");
+    worker.join().unwrap();
+}

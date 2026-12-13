@@ -24,7 +24,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Remarks
  - Search is case-insensitive.
- - `*` matches any sequence and `?` matches a single character.
+ - Positions count Unicode scalar values. A match can only start at a character boundary.
+ - `*` matches any sequence and `?` matches a single UTF-16 code unit.
  - `~` before `*`, `?` or `~` matches that character literally.
  - `start_num` is 1-based and must be greater than `0`.
 
@@ -85,7 +86,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 ## FAQ
 
 ### How are case and wildcards handled?
-SEARCH is case-insensitive and supports * for any sequence plus ? for one character.
+SEARCH ignores case. An asterisk matches any sequence and a question mark matches one UTF-16 code unit.
 
 ## Implementation
 

@@ -643,3 +643,51 @@ fn test_parallel_with_cancellation_timing() {
         }
     }
 }
+
+#[test]
+fn parallel_point_families_and_range_reductions_agree_after_an_edit() {
+    use formualizer_parse::parser::parse;
+
+    // Several chunks of one family plus a partial chunk and a range reader
+    // of the same inputs. Keep timing and worker assignment out of the oracle.
+    for threads in [1, 4] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: true,
+                max_threads: Some(threads),
+                ..Default::default()
+            },
+        );
+        for row in 1..=257 {
+            engine
+                .set_cell_value("Sheet1", row, 1, LiteralValue::Int(row as i64))
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", row, 2, parse(format!("=A{row}*2")).unwrap())
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", row, 3, parse(format!("=B{row}+1")).unwrap())
+                .unwrap();
+        }
+        engine
+            .set_cell_formula("Sheet1", 1, 4, parse("=SUM(A1:A257)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 4, parse("=SUM(C1:C257)").unwrap())
+            .unwrap();
+        for first in [1, 10] {
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(first))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let sum = 257 * 258 / 2 + first - 1;
+            for (row, value) in [(1, sum), (2, 2 * sum + 257)] {
+                assert_eq!(
+                    engine.get_cell_value("Sheet1", row, 4),
+                    Some(LiteralValue::Number(value as f64))
+                );
+            }
+        }
+    }
+}
