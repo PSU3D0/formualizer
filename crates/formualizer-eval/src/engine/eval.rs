@@ -703,6 +703,19 @@ where
 // is faster while preserving the same visibility semantics.
 const COMPUTED_WRITE_COALESCING_MIN_LAYER_WIDTH: usize = 8;
 
+/// A 1×1 array result is a scalar for placement purposes: only results with
+/// more than one cell spill. Any other value (including an empty or
+/// multi-cell array) is returned unchanged.
+fn unwrap_single_cell_array(value: LiteralValue) -> LiteralValue {
+    match value {
+        LiteralValue::Array(mut rows) if rows.len() == 1 && rows[0].len() == 1 => rows
+            .pop()
+            .and_then(|mut row| row.pop())
+            .unwrap_or(LiteralValue::Empty),
+        other => other,
+    }
+}
+
 /// Equal values, numbers by bits (debug oracles).
 #[cfg(debug_assertions)]
 fn same_value_bits(a: &LiteralValue, b: &LiteralValue) -> bool {
@@ -22379,16 +22392,25 @@ where
             }
         }
 
-        // ── 2. Pre-scan: spill anchors (FormulaArray) are stamped `#CIRC!`
-        // with full spill teardown (spec §7.9, #115) and excluded from
-        // evaluation. They stay recordable edge TARGETS (readers see `#CIRC!`
-        // and propagate). Non-evaluable defensive members are excluded too.
+        // ── 2. Pre-scan: spill anchors (FormulaArray) whose registered spill
+        // covers more than one cell are stamped `#CIRC!` with full spill
+        // teardown (spec §7.9, #115) and excluded from evaluation. They stay
+        // recordable edge TARGETS (readers see `#CIRC!` and propagate). An
+        // anchor whose 1×1 array result projected only onto itself is a
+        // scalar for evaluation purposes (as in ordinary evaluation), so it
+        // evaluates like any other member. Non-evaluable defensive members
+        // are excluded too.
         let mut excluded = vec![false; n];
         let mut last_value = snapshot.clone();
         let mut stamped = 0usize;
         for (i, m) in members.iter().enumerate() {
             match self.graph.get_vertex_kind(m.vertex) {
-                VertexKind::FormulaArray => {
+                VertexKind::FormulaArray
+                    if self
+                        .graph
+                        .spill_cells_for_anchor(m.vertex)
+                        .is_some_and(|cells| cells.len() > 1) =>
+                {
                     // Deltas for the cleared spill-region cells (non-members)
                     // can only be recorded here; the anchor's own delta is
                     // covered by the end-of-task snapshot comparison (dedup).
@@ -22397,7 +22419,10 @@ where
                     last_value[i] = circ_error.clone();
                     stamped += 1;
                 }
-                VertexKind::FormulaScalar | VertexKind::NamedScalar | VertexKind::NamedArray => {}
+                VertexKind::FormulaScalar
+                | VertexKind::FormulaArray
+                | VertexKind::NamedScalar
+                | VertexKind::NamedArray => {}
                 _ => excluded[i] = true,
             }
         }
@@ -22439,12 +22464,26 @@ where
                     }
                 };
                 let is_cell_formula = m.cell.is_some();
+                // A 1×1 array result occupies only its own cell (does not spill
+                // into neighbours), so it must not take the would-spill `#CIRC!`
+                // verdict here. Preserve its 1-cell spill identity below so
+                // cold and warm evaluation agree for downstream `#` references.
+                let is_single_cell_array = is_cell_formula
+                    && matches!(
+                        &value,
+                        LiteralValue::Array(rows) if rows.len() == 1 && rows[0].len() == 1
+                    );
+                let value = if is_single_cell_array {
+                    unwrap_single_cell_array(value)
+                } else {
+                    value
+                };
                 let mut member_edges_changed = false;
                 if is_cell_formula && matches!(value, LiteralValue::Array(_)) {
                     // A member that *would* spill inside an SCC gets the
-                    // conservative §7.9 verdict. It has never spilled before
-                    // (a prior spill would make it FormulaArray, pre-stamped
-                    // above), so there is no projection to tear down.
+                    // conservative §7.9 verdict. A prior multi-cell spill
+                    // was pre-stamped above; any other prior projection
+                    // (at most the anchor itself) is torn down by the stamp.
                     if i < recordable {
                         collector.discard_current_edges();
                     }
@@ -22469,6 +22508,27 @@ where
                     if let Some(error) = self.function_limit_error() {
                         return Err(error);
                     }
+                    let had_spill = is_cell_formula
+                        && self
+                            .graph
+                            .spill_cells_for_anchor(m.vertex)
+                            .is_some_and(|c| !c.is_empty());
+                    if is_single_cell_array
+                        && let Some(anchor) = m.cell
+                    {
+                        self.graph.set_kind(m.vertex, VertexKind::FormulaArray);
+                        self.commit_spill_and_mirror(
+                            m.vertex,
+                            &[anchor],
+                            vec![vec![value.clone()]],
+                            None,
+                        )?;
+                    } else if had_spill {
+                        // Transitioning from a prior 1×1 array result to a
+                        // scalar clears the stale spill registration, matching
+                        // `plan_scalar_effects`.
+                        self.apply_spill_clear(m.vertex, None, None, None)?;
+                    }
                     self.graph.update_vertex_value_ref(m.vertex, &value);
                     self.mirror_vertex_value_to_overlay(m.vertex, &value);
                     // §7.14 invariant (G2): a formula member must never be
@@ -22489,7 +22549,8 @@ where
                             cell.coord.col() + 1
                         );
                     }
-                    changed[i] = last_value[i] != value;
+                    let spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
+                    changed[i] = last_value[i] != value || spill_identity_changed;
                     last_value[i] = value;
                 }
                 member_edges_changed
