@@ -136,8 +136,9 @@ fn view_bounds(
 /// Fully bounded ranges use their declared bounds directly. Unbounded
 /// whole-column/whole-row (or open-ended) ranges are clamped to the used
 /// region via `ctx.resolve_range_view`, mirroring how MATCH/VLOOKUP resolve
-/// the same references. A defined name resolves through the same call and
-/// takes the sheet and bounds of the region it names. An empty resolved view
+/// the same references. A defined name or a structured table reference
+/// resolves through the same call and takes the sheet and bounds of the
+/// region it names. An empty resolved view
 /// yields `#REF!`.
 ///
 /// `Ok(None)` means the reference is a defined name that does not name a
@@ -170,7 +171,9 @@ fn resolve_reference_bounds<'b>(
         ReferenceType::Cell {
             sheet, row, col, ..
         } => Ok(Some((sheet.clone(), *row, *col, *row, *col))),
-        ReferenceType::NamedRange(_) => {
+        // A structured reference selects a rectangle of its table's sheet
+        // (`INDEX(Sales[Price],2)`, `OFFSET(Sales[Qty],1,0)`).
+        ReferenceType::NamedRange(_) | ReferenceType::Table(_) => {
             let rv = ctx.resolve_range_view(base, ctx.current_sheet())?;
             if !rv.is_sheet_backed() {
                 return Ok(None);

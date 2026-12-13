@@ -1440,7 +1440,7 @@ impl<'a> Interpreter<'a> {
                         args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
                     let fctx = DefaultFunctionContext::new_with_sheet(
                         self.context,
-                        None,
+                        self.current_cell,
                         self.current_sheet,
                     );
                     let _origin = self.reference_diagnostic_scope();
@@ -1514,7 +1514,11 @@ impl<'a> Interpreter<'a> {
             .iter()
             .map(|arg| ArgumentHandle::new(arg, self))
             .collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
         let _origin = self.reference_diagnostic_scope();
         self.diagnostic_dispatch(
             name,
@@ -1573,8 +1577,11 @@ impl<'a> Interpreter<'a> {
                     })
                     .collect();
 
-                let fctx =
-                    DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+                let fctx = DefaultFunctionContext::new_with_sheet(
+                    self.context,
+                    self.current_cell,
+                    self.current_sheet,
+                );
 
                 let _origin = self.reference_diagnostic_scope();
                 self.diagnostic_dispatch(
@@ -1775,7 +1782,11 @@ impl<'a> Interpreter<'a> {
             .copied()
             .map(|arg_id| ArgumentHandle::new_arena(arg_id, self, data_store, sheet_registry))
             .collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
         let _origin = self.reference_diagnostic_scope();
         self.diagnostic_dispatch(
             data_store.resolve_ast_string(*name_id),
@@ -2922,12 +2933,10 @@ impl<'a> Interpreter<'a> {
                         data_store,
                         sheet_registry,
                     )?;
+                    // The combined reference is read like any other: `A1:A1:A1*2`
+                    // is A1 times 2, as in Excel.
                     return match self.combine_range_operands(lref, rref) {
-                        Ok(_r) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Ref).with_message(
-                                "Reference produced by ':' cannot be used directly as a value",
-                            ),
-                        ))),
+                        Ok(reference) => self.eval_reference_to_calc(&reference),
                         Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
                     };
                 }
@@ -3717,8 +3726,7 @@ impl<'a> Interpreter<'a> {
             let left_ref = self.evaluate_ast_as_reference(left_node)?;
             let right_ref = self.evaluate_ast_as_reference(right_node)?;
             return match self.combine_range_operands(left_ref, right_ref) {
-                Ok(_) => Err(ExcelError::new(ExcelErrorKind::Ref)
-                    .with_message("Reference produced by ':' cannot be used directly as a value")),
+                Ok(reference) => self.eval_reference_to_calc(&reference),
                 Err(error) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
             };
         }

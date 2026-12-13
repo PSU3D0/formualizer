@@ -1448,7 +1448,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     .collect();
                 let ctx = DefaultFunctionContext::new_with_sheet(
                     self.interp.context,
-                    None,
+                    self.interp.current_cell(),
                     self.interp.current_sheet(),
                 );
                 let _origin = self.interp.reference_diagnostic_scope();
@@ -1507,7 +1507,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     .collect();
                 let ctx = DefaultFunctionContext::new_with_sheet(
                     self.interp.context,
-                    None,
+                    self.interp.current_cell(),
                     self.interp.current_sheet(),
                 );
                 let _origin = self.interp.reference_diagnostic_scope();

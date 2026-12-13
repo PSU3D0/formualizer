@@ -897,3 +897,29 @@ fn shared_dynamic_run_publishes_routing_for_nonstatic_targets() {
         assert_eq!(e.recalc_reuse_probe().schedule_cache_hits, 1);
     }
 }
+
+#[test]
+fn parenthesized_range_tracks_interior_edits() {
+    let mut e = engine();
+    for (r, c, v) in [(1, 1, 1.), (1, 2, 10.), (2, 1, 2.), (2, 2, 20.)] {
+        set(&mut e, r, c, v);
+    }
+    formula(&mut e, 1, 3, "=SUM(A1:(B2))");
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 3), Some(33.));
+    set(&mut e, 2, 1, 9.);
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 3), Some(40.));
+}
+
+#[test]
+fn mixed_quote_cell_like_sheet_span() {
+    let mut e = engine();
+    for (sheet, v) in [("Q1", 4), ("Q 2", 11)] {
+        e.add_sheet(sheet).unwrap();
+        e.set_cell_value(sheet, 1, 1, LiteralValue::Int(v)).unwrap();
+    }
+    formula(&mut e, 1, 3, "=SUM(Q1:'Q 2'!A1)");
+    e.evaluate_all().unwrap();
+    assert_eq!(num(&e, 1, 3), Some(15.));
+}

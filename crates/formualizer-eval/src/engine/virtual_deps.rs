@@ -558,7 +558,18 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
             // for first evaluations only (design §8.2).
             let observed =
                 !range_members && self.engine.graph.authority_host().observed(v).is_some();
-            let dynamic_deps = if observed {
+            // Probing a computed range executes its operands (including UDFs)
+            // twice. Let the recording interpreter capture the resolved rectangle
+            // on the first evaluation. Dirty interior reads supply replan hints.
+            let dynamic_deps = if observed
+                || !self.engine.graph.is_dynamic(v)
+                || (!range_members
+                    && self.engine.graph.formula_view(v).is_some_and(|view| {
+                        self.engine
+                            .graph
+                            .data_store()
+                            .ast_has_range_operator(view.template)
+                    })) {
                 Vec::new()
             } else {
                 DynamicRefVirtualDepProvider::get_virtual_deps(self.engine, v)
