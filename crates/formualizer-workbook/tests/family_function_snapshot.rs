@@ -9,10 +9,8 @@ use std::sync::Arc;
 fn family_function_snapshot_registration_replacement_and_builtin_override()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut wb = Workbook::new_with_mode(WorkbookMode::Ephemeral);
-    // Seeded with 0.5, not a pass's own input: rewriting a cell with its
-    // current literal is a no-op that schedules nothing.
     for row in 1..=64 {
-        wb.set_value("Sheet1", row, 1, LiteralValue::Number(0.5))?;
+        wb.set_value("Sheet1", row, 1, LiteralValue::Number(1.0))?;
         wb.set_formula("Sheet1", row, 2, &format!("=ROUNDTRIP_FN(A{row})"))?;
         wb.set_formula(
             "Sheet1",

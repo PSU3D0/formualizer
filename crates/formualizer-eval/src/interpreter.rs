@@ -228,6 +228,13 @@ pub(crate) struct ResolvedFunctions {
 }
 
 impl ResolvedFunctions {
+    pub(crate) fn registry_changed(&self, provider: &dyn crate::traits::FunctionProvider) -> bool {
+        self.revision.is_some_and(|(epoch, revision, _)| {
+            epoch != crate::function_registry::semantic_epoch_lock_free()
+                || revision != provider.planning_semantic_revision()
+        })
+    }
+
     pub(crate) fn refresh(
         &mut self,
         store: &DataStore,

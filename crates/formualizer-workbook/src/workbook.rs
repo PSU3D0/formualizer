@@ -3278,6 +3278,7 @@ impl Workbook {
                 }
             })
         };
+        let seq_before = self.log.next_seq();
         let outcome = if self.enable_changelog {
             self.engine
                 .action_with_logger(&mut self.log, name, run)
@@ -3306,7 +3307,9 @@ impl Workbook {
         }
         let (out, journal) = outcome.map_err(editor_error)?;
         match journal {
+            None if self.log.next_seq() == seq_before => {}
             None => self.on_forward_logged_mutation(),
+            Some(journal) if journal.graph.is_empty() && journal.arrow.is_empty() => {}
             Some(journal) => {
                 self.clear_logged_history_if_non_empty();
                 // An edit of a source-preserving workbook is never undone

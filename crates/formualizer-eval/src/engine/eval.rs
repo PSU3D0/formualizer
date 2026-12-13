@@ -6261,8 +6261,12 @@ where
         capture.close_compounds();
 
         match res {
-            Ok((v, _journal)) => {
-                log.publish_capture(capture);
+            Ok((v, journal)) => {
+                // The outer compound alone is not an edit. Lazy formula runs
+                // can carry changes even when no plain events were recorded.
+                if capture.len() > 2 || capture.lazy_len() != 0 || !journal.arrow.is_empty() {
+                    log.publish_capture(capture);
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -15489,6 +15493,12 @@ where
         col: u32,
         value: &LiteralValue,
     ) -> bool {
+        // Compare with the last resolution snapshot, not the epoch seen
+        // by the last write. Every input in a refresh batch must dirty its
+        // dependents when function implementations have changed.
+        if self.resolved_functions.registry_changed(&self.resolver) {
+            return false;
+        }
         if matches!(
             value,
             LiteralValue::Empty

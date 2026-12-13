@@ -119,10 +119,7 @@ fn unchanged_batch_cells_are_dropped_from_set_values() {
 }
 
 /// An unchanged write between a real change and an undo must leave history
-/// intact. The skipped write journals no cell event, so its action is an empty
-/// compound: undoing it restores nothing, exactly as undoing the unchanged
-/// `SetValue { old: 5, new: 5 }` it replaced used to, and the next undo still
-/// reaches the real change.
+/// intact. One undo reaches the last real edit.
 #[test]
 fn undo_after_an_unchanged_write_keeps_history_intact() {
     let (mut wb, _calls) = workbook(true);
@@ -140,13 +137,6 @@ fn undo_after_an_unchanged_write_keeps_history_intact() {
     })
     .unwrap();
 
-    // Undoing the no-op action changes nothing.
-    wb.undo().unwrap();
-    wb.evaluate_all().unwrap();
-    assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(5.0)));
-    assert_eq!(wb.get_value(SHEET, 1, 3), Some(LiteralValue::Number(10.0)));
-
-    // Undoing again reaches the real change.
     wb.undo().unwrap();
     wb.evaluate_all().unwrap();
     assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(3.0)));
@@ -250,4 +240,55 @@ fn only_plain_scalar_literals_are_skipped() {
         .unwrap();
     wb.evaluate_all().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), baseline + 1);
+}
+
+#[test]
+fn registered_function_refreshes_on_same_input() {
+    let mut wb = Workbook::new_with_config(WorkbookConfig::ephemeral());
+    wb.set_value(SHEET, 1, 1, LiteralValue::Number(4.)).unwrap();
+    wb.set_formula(SHEET, 1, 2, "=FRESH_FN(A1)").unwrap();
+    wb.evaluate_all().unwrap();
+    assert!(
+        matches!(wb.get_value(SHEET,1,2),Some(LiteralValue::Error(e)) if e.kind==formualizer_common::ExcelErrorKind::Name)
+    );
+    wb.register_custom_function(
+        "FRESH_FN",
+        CustomFnOptions::default(),
+        Arc::new(|_: &[LiteralValue]| Ok(LiteralValue::Number(42.))),
+    )
+    .unwrap();
+    wb.set_value(SHEET, 1, 1, LiteralValue::Number(4.)).unwrap();
+    let (_, delta) = wb.evaluate_all_with_delta().unwrap();
+    assert!(!delta.is_empty());
+    assert_eq!(wb.get_value(SHEET, 1, 2), Some(LiteralValue::Number(42.)));
+}
+
+#[test]
+fn identical_resend_preserves_redo_and_audit_log() {
+    for logged in [false, true] {
+        for action in [false, true] {
+            let (mut wb, _) = workbook(logged);
+            for n in [1., 2.] {
+                wb.action("change", |a| {
+                    a.set_value(SHEET, 1, 1, LiteralValue::Number(n))
+                })
+                .unwrap();
+            }
+            wb.undo().unwrap();
+            let seq = wb.changelog().next_seq();
+            let len = wb.changelog().len();
+            if action {
+                wb.action("resend", |a| {
+                    a.set_value(SHEET, 1, 1, LiteralValue::Number(1.))
+                })
+                .unwrap();
+            } else {
+                wb.set_value(SHEET, 1, 1, LiteralValue::Number(1.)).unwrap();
+            }
+            assert_eq!(wb.changelog().len(), len);
+            assert_eq!(wb.changelog().next_seq(), seq);
+            wb.redo().unwrap();
+            assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(2.)));
+        }
+    }
 }
