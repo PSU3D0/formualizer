@@ -237,7 +237,7 @@ impl SearchMode {
                     ExcelError::new_value(),
                 )));
             }
-            (n - 1) as usize
+            usize::try_from(n - 1).map_err(|_| ExcelError::new_value())?
         } else {
             0
         };

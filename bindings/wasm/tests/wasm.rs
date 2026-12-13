@@ -32,6 +32,23 @@ fn set_prop(obj: &Object, key: &str, value: JsValue) {
 }
 
 #[wasm_bindgen_test]
+fn search_start_cannot_wrap_to_the_first_position() {
+    let wb = Workbook::new(None).unwrap();
+    let sheet = wb.sheet("Search".to_string()).unwrap();
+    for (index, name) in ["SEARCH", "SEARCHB"].iter().enumerate() {
+        let row = index as u32 + 1;
+        sheet
+            .set_formula(row, 1, format!(r#"{name}("a","a",4294967297)"#))
+            .unwrap();
+        assert_eq!(
+            sheet.evaluate_cell(row, 1).unwrap().as_string().as_deref(),
+            Some("#VALUE!"),
+            "{name}"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
 fn builtin_numeric_overflow_serializes_as_catchable_error() {
     let wb = Workbook::new(None).unwrap();
     let sheet = wb.sheet("Overflow".to_string()).unwrap();
