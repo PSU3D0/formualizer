@@ -2516,9 +2516,9 @@ impl<'a> Interpreter<'a> {
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         use crate::traits::CalcValue;
         let left = self.arena_comparison_operand(left, ds, reg)?;
-        let right = self.arena_comparison_operand(right, ds, reg)?;
+        let right = self.arena_comparison_operand(right, ds, reg);
         match (left, right) {
-            (CalcValue::Scalar(left), CalcValue::Scalar(right)) => {
+            (CalcValue::Scalar(left), Ok(CalcValue::Scalar(right))) => {
                 self.compare(op, left, right).map(CalcValue::Scalar)
             }
             (left, right) => self.apply_binary_op_calc(op, left, right),
