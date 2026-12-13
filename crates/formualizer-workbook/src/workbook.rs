@@ -5873,19 +5873,27 @@ impl Workbook {
         self.engine.table_metadata(name)
     }
 
+    /// Whether `a` and `b` spell the same defined name, folded as the
+    /// engine folds names: case-insensitively unless `case_sensitive_names`.
+    fn names_match(&self, a: &str, b: &str) -> bool {
+        a == b || (!self.engine.config.case_sensitive_names && a.to_lowercase() == b.to_lowercase())
+    }
+
     /// Resolve a named range (workbook-scoped or unique sheet-scoped) to an absolute address.
+    /// The name is matched as formulas match it: case-insensitively, as in
+    /// Excel, unless the engine is configured with `case_sensitive_names`.
     pub fn named_range_address(&self, name: &str) -> Option<RangeAddress> {
         if let Some((_, named)) = self
             .engine
             .named_ranges_iter()
-            .find(|(n, _)| n.as_str() == name)
+            .find(|(n, _)| self.names_match(n, name))
         {
             return self.named_definition_to_address(&named.definition);
         }
 
         let mut resolved: Option<RangeAddress> = None;
         for ((_sheet_id, candidate), named) in self.engine.sheet_named_ranges_iter() {
-            if candidate == name
+            if self.names_match(candidate, name)
                 && let Some(address) = self.named_definition_to_address(&named.definition)
             {
                 if resolved.is_some() {

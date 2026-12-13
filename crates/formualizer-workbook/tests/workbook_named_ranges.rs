@@ -110,3 +110,34 @@ fn defined_name_range_endpoints_bound_the_range() {
         other => panic!("expected #REF!, got {other:?}"),
     }
 }
+
+/// Names match case-insensitively, as formulas and Excel match them: the
+/// address of `Rate` is found as `rate` and `RATE`, workbook- or sheet-scoped.
+#[test]
+fn named_range_address_matches_names_case_insensitively() {
+    let mut workbook = Workbook::new();
+    workbook.add_sheet("Sheet1").unwrap();
+    let rate = RangeAddress::new("Sheet1", 3, 1, 3, 1).expect("address");
+    workbook
+        .define_named_range("Rate", &rate, NamedRangeScope::Workbook)
+        .expect("define workbook name");
+    let local = RangeAddress::new("Sheet1", 4, 2, 5, 3).expect("address");
+    workbook
+        .define_named_range("Local", &local, NamedRangeScope::Sheet)
+        .expect("define sheet name");
+    for name in ["Rate", "rate", "RATE"] {
+        assert_eq!(
+            workbook.named_range_address(name),
+            Some(rate.clone()),
+            "{name}"
+        );
+    }
+    for name in ["Local", "local", "LOCAL"] {
+        assert_eq!(
+            workbook.named_range_address(name),
+            Some(local.clone()),
+            "{name}"
+        );
+    }
+    assert_eq!(workbook.named_range_address("Missing"), None);
+}
