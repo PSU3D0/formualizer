@@ -147,11 +147,12 @@ impl<'a> ValueSink<'a> {
         let sparse = (dimensions.0 as u64).saturating_mul(dimensions.1 as u64)
             > context.limits.max_sheet_logical_cells;
         let dense = (!sparse).then(|| Dense {
-            builder: IngestBuilder::new(
+            builder: IngestBuilder::with_row_hint(
                 context.name,
                 dimensions.1,
                 context.chunk_rows,
                 context.date_system,
+                dimensions.0,
             ),
             row: vec![RowValue::default(); dimensions.1],
             touched: Vec::new(),

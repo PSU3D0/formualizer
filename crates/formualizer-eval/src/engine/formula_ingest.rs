@@ -300,9 +300,31 @@ pub struct FormulaFamilyGrouper {
     /// reused by `note_parsed_text` for the same `(row0, col0)` to avoid
     /// scanning the formula text twice.
     pub(crate) last_miss_fp: Option<(u32, u32, u64)>,
+    /// Ordinary source templates tried when only some references move with the cell.
+    pub(crate) mixed_by_col: RecentTemplates,
+    /// Last candidate coordinates, without retaining a template outside the cache.
+    pub(crate) mixed_last: Option<(u32, u32)>,
+    #[cfg(test)]
+    pub(crate) specialized_ordinary: u64,
+    /// Recent shared anchors proved valid throughout their declared rectangle.
+    pub(crate) source_anchors: rustc_hash::FxHashMap<u64, (super::SourceRect, GroupedFamily)>,
 }
 
 impl FormulaFamilyGrouper {
+    /// Both parsed roots and specialized copies retain candidates through the
+    /// same entry and lexical-byte budgets as the recent-template cache.
+    pub(crate) fn note_mixed_template(&mut self, row0: u32, col0: u32, family: GroupedFamily) {
+        let Some(lexical) = &family.lexical else {
+            return;
+        };
+        if lexical.text_len() > MAX_RECENT_FORMULA_BYTES || !lexical.has_slots() {
+            return;
+        }
+        let bytes = lexical.retained_bytes();
+        self.mixed_by_col.insert(u64::from(col0), family, bytes);
+        self.mixed_last = Some((row0, col0));
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

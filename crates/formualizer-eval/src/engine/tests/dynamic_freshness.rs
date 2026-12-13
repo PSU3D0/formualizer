@@ -14,6 +14,9 @@ use crate::test_workbook::TestWorkbook;
 use formualizer_common::{ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::parse;
 
+#[path = "loaded_offset_selectors.rs"]
+mod loaded_offset_selectors;
+
 fn engine() -> Engine<TestWorkbook> {
     Engine::new(TestWorkbook::new(), EvalConfig::default())
 }

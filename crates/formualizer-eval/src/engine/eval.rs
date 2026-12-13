@@ -1449,6 +1449,8 @@ pub struct Engine<R> {
     iterative_state_values: FxHashMap<VertexId, LiteralValue>,
     source_iteration_seeds: FxHashMap<CellRef, f64>,
     source_iteration_zero_seed: bool,
+    /// Saved numeric selectors for the first dynamic scheduling probe after import.
+    pub(super) source_probe_hints: FxHashMap<(SheetId, u32, u32), f64>,
 
     /// Global function-registry semantic epoch last observed.
     function_semantic_epoch_seen: u64,
@@ -2594,6 +2596,12 @@ pub struct RecalcReuseProbe {
     pub schedule_cache_misses: usize,
     pub schedule_cache_ineligible: usize,
     pub schedule_builds: usize,
+    /// Imported fixed-array numeric selectors available at first planning.
+    pub loaded_offset_selectors: usize,
+    /// Additional ordering edges found using those selectors.
+    pub loaded_offset_edges: usize,
+    /// Trial schedules discarded because a guessed reader entered an SCC.
+    pub loaded_offset_cycle_fallbacks: usize,
     /// Program 3 plan reuse: misses served by restricting the base schedule.
     pub schedule_base_restrictions: usize,
     pub schedule_shared_handles: usize,
@@ -3657,6 +3665,7 @@ where
             iterative_state_values: FxHashMap::default(),
             source_iteration_seeds: FxHashMap::default(),
             source_iteration_zero_seed: false,
+            source_probe_hints: FxHashMap::default(),
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
             #[cfg(feature = "tracing")]
@@ -3858,6 +3867,7 @@ where
             iterative_state_values: FxHashMap::default(),
             source_iteration_seeds: FxHashMap::default(),
             source_iteration_zero_seed: false,
+            source_probe_hints: FxHashMap::default(),
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
             #[cfg(feature = "tracing")]
@@ -6030,7 +6040,31 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn set_first_load_assume_new(&mut self, enabled: bool) {
         self.assert_not_poisoned();
+        if !enabled
+            && self.graph.first_load_assume_new()
+            && self.graph.formula_vertex_count() >= 16384
+            && self.config.enable_parallel
+            && self.evaluation_resource_budgets == Default::default()
+            && let Some(pool) = &self.thread_pool
+        {
+            pool.install(|| self.graph.set_first_load_assume_new(false));
+            return;
+        }
         self.graph.set_first_load_assume_new(enabled);
+    }
+
+    /// Make freshly imported anchors addressable for array declarations.
+    /// On a fresh eager load all formulas are already dirty, so keep the load
+    /// scope open until the declarations finish. Existing and deferred graphs
+    /// need the normal synchronization before their declarations can proceed.
+    #[doc(hidden)]
+    pub fn prepare_loaded_array_declarations(&mut self) {
+        self.assert_not_poisoned();
+        if self.graph.authority_load_skips_closures() && !self.has_staged_formulas() {
+            self.graph.flush_load_packed_mappings();
+        } else {
+            self.graph.set_first_load_assume_new(false);
+        }
     }
 
     pub fn first_load_assume_new(&self) -> bool {
@@ -7289,6 +7323,7 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn mark_data_edited(&mut self) {
         self.assert_not_poisoned();
+        self.source_probe_hints.clear();
         self.lookup_index_cache.clear();
         self.snapshot_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7301,6 +7336,7 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn mark_topology_edited(&mut self) {
         self.assert_not_poisoned();
+        self.source_probe_hints.clear();
         self.arrow_sheet_index.take();
         self.lookup_index_cache.clear();
         self.snapshot_id
@@ -15913,6 +15949,23 @@ where
         Ok(())
     }
 
+    /// Supply import caches for speculative OFFSET scheduling only. The
+    /// coordinates are one-based. Actual formula reads always use grid values.
+    #[doc(hidden)]
+    pub fn seed_loaded_offset_selectors(
+        &mut self,
+        selectors: impl IntoIterator<Item = (SheetId, u32, u32, f64)>,
+    ) {
+        self.source_probe_hints
+            .extend(
+                selectors
+                    .into_iter()
+                    .filter_map(|(sheet, row, col, value)| {
+                        (value.is_finite() && value != 0.0).then_some(((sheet, row, col), value))
+                    }),
+            );
+    }
+
     /// Declare a legacy array formula with a fixed output rectangle after
     /// ingestion and before evaluation. Coordinates are one-based. Replacement,
     /// removal or movement of the formula clears the declaration.
@@ -16291,6 +16344,20 @@ where
         let er0 = er.saturating_sub(1) as usize;
         let ec0 = ec.saturating_sub(1) as usize;
         asheet.range_view(sr0, sc0, er0, ec0)
+    }
+
+    /// Whether this cell has an admitted formula, including a shared formula member.
+    #[doc(hidden)]
+    pub fn cell_has_formula(&self, sheet: &str, row: u32, col: u32) -> bool {
+        let (Some(sheet_id), Ok(coord)) = (
+            self.graph.sheet_id(sheet),
+            Coord::try_from_excel(row, col, true, true),
+        ) else {
+            return false;
+        };
+        self.graph
+            .get_vertex_for_cell(&CellRef::new(sheet_id, coord))
+            .is_some_and(|v| self.graph.vertex_has_formula(v))
     }
 
     /// Get formula AST (if any) and current stored value for a cell
@@ -18936,6 +19003,7 @@ where
         self.maybe_compress_formulas();
         let mut ledger = self.active_resource_ledger.take();
         let result = self.create_evaluation_schedule_uncached(to_evaluate, ledger.as_mut());
+        self.source_probe_hints = FxHashMap::default();
         self.active_resource_ledger = ledger;
         result
     }
@@ -18943,13 +19011,14 @@ where
     fn create_evaluation_schedule_uncached(
         &self,
         to_evaluate: &[VertexId],
-        #[allow(unused_variables)] ledger: Option<&mut ResourceLedger>,
+        mut planning_ledger: Option<&mut ResourceLedger>,
     ) -> Result<ScheduleBuildOutput, ExcelError> {
+        let ledger = planning_ledger.as_deref_mut();
         #[cfg(any(test, feature = "benchmark_internal"))]
         {
             self.recalc_reuse_probe.lock().unwrap().schedule_builds += 1;
         }
-        let builder = VirtualDepBuilder::new(self);
+        let builder = VirtualDepBuilder::for_schedule(self, to_evaluate);
         #[allow(unused_mut)]
         let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges) =
             if self.config.enable_virtual_dep_telemetry {
@@ -18979,12 +19048,58 @@ where
 
         let schedule = self.create_authority_schedule(&final_evaluate, &vdeps, ledger)?;
 
+        let mut schedule = schedule;
+        let source_edges = builder.into_source_edges();
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        {
+            let mut probe = self.recalc_reuse_probe.lock().unwrap();
+            probe.loaded_offset_selectors += self.source_probe_hints.len();
+            probe.loaded_offset_edges += source_edges.len();
+        }
+        if use_virtual && !source_edges.is_empty() && !schedule.cycles.is_empty() {
+            let members: FxHashMap<_, _> = schedule
+                .cycles
+                .iter()
+                .enumerate()
+                .flat_map(|(i, cycle)| cycle.iter().map(move |&v| (v, i)))
+                .collect();
+            let cyclic_edges: Vec<_> = source_edges
+                .into_iter()
+                .filter(|(reader, target)| {
+                    members
+                        .get(reader)
+                        .is_some_and(|i| members.get(target) == Some(i))
+                })
+                .collect();
+            if !cyclic_edges.is_empty() {
+                // A stale import cache must never introduce a circular verdict
+                // or change iteration membership. Revert to ordinary discovery.
+                #[cfg(any(test, feature = "benchmark_internal"))]
+                {
+                    self.recalc_reuse_probe
+                        .lock()
+                        .unwrap()
+                        .loaded_offset_cycle_fallbacks += 1;
+                }
+                drop(schedule);
+                for (reader, target) in cyclic_edges {
+                    if let Some(deps) = vdeps.get_mut(&reader) {
+                        deps.retain(|&v| v != target);
+                    }
+                }
+                vdeps.retain(|_, deps| !deps.is_empty());
+                self.freshness_merge_hints(to_evaluate, &mut vdeps);
+                self.freshness_extent_hints(to_evaluate, &mut vdeps);
+                schedule =
+                    self.create_authority_schedule(&final_evaluate, &vdeps, planning_ledger)?;
+            }
+        }
         let meta = ScheduleBuildMeta {
             candidate_vertices: to_evaluate.len(),
             vdeps_vertices: vdeps.len(),
             vdeps_edges,
             builder_elapsed_ms,
-            used_virtual_schedule: use_virtual,
+            used_virtual_schedule: !vdeps.is_empty(),
             schedule_cache_hit: false,
             schedule_cache_eligible: false,
         };
