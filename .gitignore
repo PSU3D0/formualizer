@@ -20,6 +20,7 @@ opencode.json
 # Checked-in xlsx test fixtures (e.g. issue repros) are allowed
 !crates/formualizer-cli/tests/fixtures/*.xlsx
 !crates/formualizer-workbook/tests/fixtures/*.xlsx
+!crates/formualizer-workbook/tests/fixtures/**/*.xlsx
 test-wb/
 tickets/
 

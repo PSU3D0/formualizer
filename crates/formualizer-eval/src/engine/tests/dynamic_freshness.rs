@@ -855,3 +855,71 @@ fn mixed_quote_cell_like_sheet_span() {
     e.evaluate_all().unwrap();
     assert_eq!(num(&e, 1, 3), Some(15.));
 }
+
+#[test]
+fn shared_dynamic_run_publishes_routing_for_nonstatic_targets() {
+    use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+    const ROWS: u32 = 128;
+    for parallel in [false, true] {
+        let mut e = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: parallel,
+                max_threads: Some(2),
+                ..EvalConfig::default()
+            },
+        );
+        for row in 1..=ROWS {
+            set(&mut e, row, 3, f64::from(row));
+        }
+        let sheet = e.graph.sheet_id("Sheet1").unwrap();
+        let template = e.intern_formula_ast(&parse("=OFFSET(A1,0,2)").unwrap());
+        let formulas = (1..=ROWS)
+            .map(|row| {
+                if row == 1 {
+                    FormulaIngestRecord::new(row, 5, template, None)
+                } else {
+                    FormulaIngestRecord::member(row, 5, template, (0, 4))
+                }
+            })
+            .collect();
+        e.ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", formulas)])
+            .unwrap();
+        formula(&mut e, 1, 7, "=E2+1");
+        e.evaluate_all().unwrap();
+        let vertex = |row, col| {
+            e.graph
+                .get_vertex_id_for_address(&e.graph.make_cell_ref("Sheet1", row, col))
+                .unwrap()
+        };
+        for row in 1..=ROWS {
+            let reads = e.graph.authority_host().committed_observed(vertex(row, 5));
+            assert!(
+                reads.is_some_and(|reads| reads.contains(&(sheet, row - 1, 2, row - 1, 2))),
+                "missing installed OFFSET evidence at E{row}, parallel={parallel}: {reads:?}"
+            );
+        }
+        let reader = vertex(2, 5);
+        let downstream = vertex(1, 7);
+        // OFFSET re-dirties itself for the next request. Clear these flags
+        // to prove that C2, outside the static dependency, reaches both.
+        e.graph.clear_dirty_flags(&[reader, downstream]);
+        set(&mut e, 2, 3, 50.0);
+        assert!(e.graph.is_dirty(reader) && e.graph.is_dirty(downstream));
+        e.evaluate_all().unwrap();
+        assert_eq!((num(&e, 2, 5), num(&e, 1, 7)), (Some(50.0), Some(51.0)));
+        let plan = e.cached_static_schedule_for_test().unwrap();
+        assert!(plan.layers.iter().any(|layer| {
+            layer.runs.iter().any(|run| {
+                layer.vertices[run.start as usize..(run.start + run.len) as usize].contains(&reader)
+            })
+        }));
+
+        // Every member's observed reads now cover the repeated candidate set.
+        e.reset_recalc_reuse_probe();
+        e.evaluate_all().unwrap();
+        assert_eq!(e.recalc_reuse_probe().schedule_builds, 0);
+        assert_eq!(e.recalc_reuse_probe().schedule_cache_hits, 1);
+    }
+}

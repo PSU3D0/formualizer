@@ -325,7 +325,7 @@ impl DataStore {
         self.asts.sheet_names()
     }
 
-    pub(crate) fn function_names(&self) -> impl Iterator<Item = StringId> + '_ {
+    pub(crate) fn function_names(&self) -> impl ExactSizeIterator<Item = StringId> + '_ {
         self.asts.function_names()
     }
 

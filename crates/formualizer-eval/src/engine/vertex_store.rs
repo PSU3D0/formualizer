@@ -721,6 +721,27 @@ impl VertexStore {
         self.addr(id).as_grid()
     }
 
+    /// Look up the sheet and grid coordinates together. A virtual page needs
+    /// only one span lookup for both pieces of the address.
+    #[inline]
+    pub(crate) fn grid_location(&self, id: VertexId) -> Option<(SheetId, GridAddr)> {
+        let idx = self.vertex_id_to_index(id)?;
+        let off = idx & COLD_MASK;
+        match self.page(idx) {
+            ColdPage::Dense(c) => Some((
+                (c.sheet_kind[off] >> 16) as SheetId,
+                c.coords[off].as_grid()?,
+            )),
+            ColdPage::Virtual(spans) => {
+                let s = ColdPage::span(spans, off);
+                Some((
+                    s.sheet,
+                    GridAddr::new(s.row0 + (off as u32 - s.start), s.col),
+                ))
+            }
+        }
+    }
+
     #[inline]
     pub fn sheet_id(&self, id: VertexId) -> SheetId {
         if let Some(idx) = self.vertex_id_to_index(id) {

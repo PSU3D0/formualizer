@@ -36,7 +36,6 @@
 //! evaluation fails, and `COUNTIF` whose criterion matches an empty cell
 //! (it counts logical cells past the data).
 
-use super::exact::{LaneSlice, add_f64};
 use super::*;
 use crate::args::CriteriaPredicate as P;
 use crate::engine::arena::{AstNodeData, CompactRefType, DataStore};
@@ -323,6 +322,7 @@ type ComboEntry = (Vec<bool>, Option<std::sync::Arc<Combos>>);
 struct Combos {
     classes: Vec<smallvec::SmallVec<[u32; 4]>>,
     rows: Vec<Vec<u32>>,
+    results: Vec<std::sync::OnceLock<Option<LiteralValue>>>,
 }
 
 /// More distinct class tuples than this: members walk their driver's rows.
@@ -460,6 +460,7 @@ where
         let mut combos = Combos {
             classes: Vec::new(),
             rows: Vec::new(),
+            results: Vec::new(),
         };
         let mut fits = true;
         for row in 0..index.rows {
@@ -473,6 +474,7 @@ where
                     }
                     combos.classes.push(tuple.clone());
                     combos.rows.push(Vec::new());
+                    combos.results.push(Default::default());
                     let id = (combos.classes.len() - 1) as u32;
                     by_tuple.insert(tuple, id);
                     id
@@ -513,6 +515,16 @@ where
                         }
                         Some(_) => return None,
                     }
+                }
+                // Numeric nulls include errors. The scalar evaluator checks
+                // whether each error's row actually matches the criteria.
+                if valid.contains(&false)
+                    && v.try_for_each_error_piece(4096, &mut |lane| {
+                        Ok(lane.null_count() < lane.len())
+                    })
+                    .ok()?
+                {
+                    return None;
                 }
                 Some((values, valid))
             })
@@ -607,7 +619,7 @@ where
         } else {
             None
         };
-        let exact_rows = grouped.map(|combos| {
+        let exact_rows = if let Some(combos) = grouped {
             let admitted = |classes: &[u32]| {
                 classes
                     .iter()
@@ -623,18 +635,30 @@ where
             let hits: smallvec::SmallVec<[usize; 4]> = (0..combos.classes.len())
                 .filter(|&k| admitted(&combos.classes[k]))
                 .collect();
-            match hits.as_slice() {
-                [only] => combos.rows[*only].clone(),
-                _ => {
-                    let mut rows: Vec<u32> = hits
-                        .iter()
-                        .flat_map(|&k| combos.rows[k].iter().copied())
-                        .collect();
-                    rows.sort_unstable();
-                    rows
-                }
+            if let [only] = hits.as_slice() {
+                // A run has one aggregate and one immutable target. Predicates
+                // admitting the same class tuple select exactly the same rows.
+                return combos.results[*only]
+                    .get_or_init(|| {
+                        self.reduce_criteria_rows(
+                            plan,
+                            index,
+                            ds,
+                            sheet,
+                            combos.rows[*only].iter().copied(),
+                        )
+                    })
+                    .clone();
             }
-        });
+            let mut rows: Vec<u32> = hits
+                .iter()
+                .flat_map(|&k| combos.rows[k].iter().copied())
+                .collect();
+            rows.sort_unstable();
+            Some(rows)
+        } else {
+            None
+        };
         // The most selective criterion drives (fewest matching rows).
         let matching = |j: usize| -> usize {
             let (per_class, null_match, is_text) = &verdicts[j];
@@ -727,60 +751,40 @@ where
                         }
                     })
         };
-        match plan.agg {
-            Agg::Count => {
-                let count = rows.iter().filter(|&&r| passes(r)).count();
-                Some(LiteralValue::Number(count as f64))
-            }
-            Agg::Sum | Agg::Average => {
-                let (values, valid) = self.target_lane(index, ds, sheet)?;
-                let mut total_sum = 0.0f64;
-                let mut total_count = 0i64;
-                let mut it = rows.iter().copied().filter(|&r| passes(r)).peekable();
-                let mut buf: Vec<f64> = Vec::new();
-                let mut bits: Vec<u8> = Vec::new();
-                for &(start, len) in &index.chunks {
-                    buf.clear();
-                    bits.clear();
-                    let end = (start + len) as u32;
-                    let mut nulls = 0usize;
-                    while let Some(&r) = it.peek() {
-                        if r >= end {
-                            break;
-                        }
-                        it.next();
-                        let k = buf.len();
-                        if k.is_multiple_of(8) {
-                            bits.push(0);
-                        }
-                        if valid[r as usize] {
-                            bits[k / 8] |= 1 << (k % 8);
-                            buf.push(values[r as usize]);
-                        } else {
-                            nulls += 1;
-                            buf.push(0.0);
-                        }
-                    }
-                    if buf.is_empty() {
-                        // `filter` of a chunk with no match: an empty
-                        // array, whose sum is `None`.
-                        continue;
-                    }
-                    let slice = LaneSlice {
-                        values: &buf,
-                        validity: (nulls > 0).then_some((&bits[..], 0)),
-                    };
-                    add_f64(&mut total_sum, slice);
-                    total_count += (buf.len() - nulls) as i64;
-                }
-                debug_assert!(it.next().is_none(), "matched rows past the last chunk");
-                Some(match plan.agg {
-                    Agg::Sum => crate::builtins::utils::aggregate_result(total_sum),
-                    _ if total_count == 0 => LiteralValue::Error(ExcelError::new_div()),
-                    _ => crate::builtins::utils::aggregate_result(total_sum / total_count as f64),
-                })
-            }
+        self.reduce_criteria_rows(
+            plan,
+            index,
+            ds,
+            sheet,
+            rows.into_iter().filter(|&r| passes(r)),
+        )
+    }
+
+    fn reduce_criteria_rows(
+        &self,
+        plan: &CriteriaPlan,
+        index: &CriteriaIndex,
+        ds: &DataStore,
+        sheet: &str,
+        rows: impl Iterator<Item = u32>,
+    ) -> Option<LiteralValue> {
+        if plan.agg == Agg::Count {
+            return Some(LiteralValue::Number(rows.count() as f64));
         }
+        let (values, valid) = self.target_lane(index, ds, sheet)?;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        // The target lane stores +0 for each invalid number. This is the
+        // scalar builtin's sequential addition order across chunk boundaries.
+        for row in rows {
+            sum += values[row as usize];
+            count += usize::from(valid[row as usize]);
+        }
+        Some(match plan.agg {
+            Agg::Sum => crate::builtins::utils::aggregate_result(sum),
+            _ if count == 0 => LiteralValue::Error(ExcelError::new_div()),
+            _ => crate::builtins::utils::aggregate_result(sum / count as f64),
+        })
     }
 }
 
