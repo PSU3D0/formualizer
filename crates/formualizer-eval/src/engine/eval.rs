@@ -2841,6 +2841,8 @@ pub(crate) mod criteria_mask_test_hooks {
         static MASK_CALLS_ROWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         static TEXT_SEGMENTS_TOTAL: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEGMENTS_ALL_NULL: Cell<usize> = const { Cell::new(0) };
+        #[cfg(test)]
+        pub(super) static CANCEL_AFTER_WILDCARD_CHUNK: Cell<Option<crate::engine::CancelToken>> = const { Cell::new(None) };
     }
 
     pub(crate) fn take_mask_work() -> (usize, usize) {
@@ -3107,6 +3109,10 @@ fn compute_criteria_mask(
                     .any(|text| text.chars().any(|c| c.len_utf16() == 2))
             }) {
                 return None;
+            }
+            #[cfg(test)]
+            if let Some(token) = criteria_mask_test_hooks::CANCEL_AFTER_WILDCARD_CHUNK.take() {
+                token.cancel();
             }
         }
     }

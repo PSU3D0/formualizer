@@ -334,15 +334,12 @@ fn wildcard_masks_do_not_fold_astral_letters() {
 #[test]
 fn wildcard_mask_cancelled_mid_scan_returns_no_partial_result_and_retries() {
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    let (started_tx, started_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
-    let token = CancelToken::new();
-    let worker_token = token.clone();
     let worker = std::thread::spawn(move || {
-        // Long BMP strings keep the astral-character scan busy after it begins.
-        let values = vec![LiteralValue::Text("a".repeat(1024)); 32_768];
+        // Two chunks, well within the cache's byte and row limits.
+        let values = vec![LiteralValue::Text("a".into()); 4_096];
         let mut ingest = IngestBuilder::new("S", 1, 2048, DateSystem::Excel1900);
         for value in &values {
             ingest.append_row(std::slice::from_ref(value)).unwrap();
@@ -350,29 +347,31 @@ fn wildcard_mask_cancelled_mid_scan_returns_no_partial_result_and_retries() {
         let sheet = ingest.finish();
         let cache = CriteriaMaskCache::default();
         let view = sheet.range_view(0, 0, values.len() - 1, 0);
-        let cancelled = view.clone().with_cancel_token(Some(worker_token));
-        let pred = parse_criteria(&LiteralValue::Text("?*".into())).unwrap();
-        started_tx.send(()).unwrap();
+        let token = CancelToken::new();
+        let cancelled = view.clone().with_cancel_token(Some(token.clone()));
+        let pred = parse_criteria(&LiteralValue::Text("?".into())).unwrap();
+        super::criteria_mask_test_hooks::CANCEL_AFTER_WILDCARD_CHUNK.set(Some(token.clone()));
         let result = cache.get_or_build(&cancelled, 0, &pred, (0, 0, 0), || {
             compute_criteria_mask(&cancelled, 0, &pred)
         });
-        result_tx.send(result.is_none()).unwrap();
+        assert!(token.is_cancelled());
+        assert!(result.is_none());
+        result_tx.send(()).unwrap();
         let retry = cache
             .get_or_build(&view, 0, &pred, (0, 0, 0), || {
                 compute_criteria_mask(&view, 0, &pred)
             })
             .unwrap();
         assert_eq!(retry.true_count(), values.len());
+        let hit = cache
+            .get_or_build(&view, 0, &pred, (0, 0, 0), || {
+                panic!("retry was not cached")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&hit, &retry));
     });
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    std::thread::sleep(Duration::from_millis(2));
-    let stopped = Instant::now();
-    token.cancel();
-    assert!(
-        result_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the wildcard scan must return promptly")
-    );
-    assert!(stopped.elapsed() < Duration::from_secs(2));
+    result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the wildcard scan must return promptly");
     worker.join().unwrap();
 }
