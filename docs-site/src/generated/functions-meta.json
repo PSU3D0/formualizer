@@ -22312,7 +22312,7 @@
     "shortSummary": "Extracts substrings matching a regular expression.",
     "signature": "=REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])",
     "typeName": "RegexExtractFn",
-    "uniqueShare": 0.7829787234042553,
+    "uniqueShare": 0.8204225352112676,
     "variadic": false
   },
   "text/replace": {

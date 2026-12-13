@@ -1612,6 +1612,7 @@ dependencies = [
  "rand 0.9.5",
  "rayon",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rustc-hash 2.1.1",
  "serde",

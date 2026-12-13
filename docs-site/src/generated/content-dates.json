@@ -1968,8 +1968,8 @@
     "sha256": "93a21583eed36dfb876db18dbe8dda0aca32f9ac84960fe46f3ca2421fe52337"
   },
   "docs-site/content/docs/reference/functions/text/regexextract.mdx": {
-    "date": "2026-12-03",
-    "sha256": "b07aaaae039f407ebc56cf2a877438e5feac9d4f0dbe0654b3c528e36623c7b1"
+    "date": "2026-12-13",
+    "sha256": "13db81729dc9ae17aa0772fce48b37ee19185104710cf9f03ad9286822039504"
   },
   "docs-site/content/docs/reference/functions/text/replace.mdx": {
     "date": "2026-12-11",

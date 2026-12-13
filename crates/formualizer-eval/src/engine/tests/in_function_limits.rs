@@ -1611,6 +1611,80 @@ fn textsplit_finds_a_long_delimiter_in_time_linear_in_the_text() {
 }
 
 #[test]
+fn regexextract_refuses_a_search_it_could_not_finish_within_the_limits() {
+    // #704 review: `size_limit` bounds the compiled program, not the search,
+    // and a search cannot be interrupted once it starts. A 20-character
+    // pattern over a long text ran one search for seconds in a release build
+    // (minutes in a debug build) for one work unit, past a deadline. A search
+    // is now charged `program bytes x text bytes` before it runs, so the
+    // request stops before the search instead of after it.
+    const FORMULAS: &[&str] = &[
+        "=REGEXEXTRACT(REPT(\"a\",32767),\"(?:a{1,100}){1,100}b\")",
+        "=REGEXEXTRACT(REPT(\"01\",16000),\"[01]*1[01]{5000}\")",
+        // Mode 1 runs one search per match.
+        "=REGEXEXTRACT(REPT(\"01\",16000),\"1[01]{12000}0\",1)",
+        // Mode 2 resolves the groups of the match in a second pass.
+        "=REGEXEXTRACT(REPT(\"a\",32767),\"((?:a{1,100}){1,100})b\",2)",
+    ];
+    let limit = Duration::from_secs(1);
+    for formula in FORMULAS {
+        for (budgets, reason) in [
+            (deadline(limit), ResourceExhaustionReason::Deadline),
+            (work(10), ResourceExhaustionReason::WorkUnits),
+            (work(1_000_000), ResourceExhaustionReason::WorkUnits),
+        ] {
+            let mut engine = engine_with(budgets, formula);
+            let started = Instant::now();
+            let error = engine
+                .evaluate_all()
+                .expect_err("the search is refused before it runs");
+            let elapsed = started.elapsed();
+            assert_eq!(
+                resource_reason(&error),
+                Some(reason),
+                "{formula}: {error:?}"
+            );
+            // Only the pattern is compiled; the search never starts.
+            assert!(
+                elapsed < limit,
+                "{formula} under {reason:?} stopped after {elapsed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regexextract_runs_an_ordinary_search_under_a_deadline_and_a_work_budget() {
+    let formula = "=REGEXEXTRACT(REPT(\"word \",1000)&\"order 42\",\"\\d+\")";
+    for budgets in [deadline(Duration::from_secs(5)), work(1_000_000)] {
+        let mut engine = engine_with(budgets, formula);
+        engine
+            .evaluate_all()
+            .unwrap_or_else(|error| panic!("{formula}: {error:?}"));
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text("42".into()))
+        );
+    }
+}
+
+#[test]
+fn regexextract_mode_1_charges_overlapping_empty_match_searches() {
+    // Mode 1 with `a.*b|` triggers repeated empty-match advances across `a`s.
+    // Every internal `find` call must be charged against the work budget.
+    let formula = "=REGEXEXTRACT(REPT(\"a\",2000),\"a.*b|\",1)";
+    let mut engine = engine_with(work(100_000), formula);
+    let error = engine
+        .evaluate_all()
+        .expect_err("repeated overlapping-empty searches must exhaust the work budget");
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::WorkUnits),
+        "{formula}: {error:?}"
+    );
+}
+
+#[test]
 fn every_lambda_call_is_a_stop_check() {
     // #681: the helpers polled every 4,096 cells, so a small array of
     // expensive calls was never polled. One work unit is charged per call:

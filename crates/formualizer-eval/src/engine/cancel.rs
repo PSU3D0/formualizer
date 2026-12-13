@@ -113,6 +113,16 @@ impl CancelToken {
             .is_some_and(|limits| limits.work_limit.load(Ordering::Relaxed) != NO_LIMIT)
     }
 
+    /// Whether a step started now and running for `step` would end at or
+    /// after the request's deadline. A deadline trip is recorded when it
+    /// would, so the request fails with the deadline as its reason.
+    #[inline]
+    fn would_overrun_deadline(&self, step: Duration) -> bool {
+        self.limits
+            .as_ref()
+            .is_some_and(|limits| limits.overruns(step))
+    }
+
     /// Adds `units` to the request's work count without a stop check.
     fn add_work(&self, units: u64) {
         if let Some(limits) = &self.limits {
@@ -138,6 +148,25 @@ impl From<Arc<AtomicBool>> for CancelToken {
 pub(crate) fn checkpoint(token: Option<&CancelToken>, units: u64) -> Result<(), ExcelError> {
     match token {
         Some(token) if token.charge_work(units) => Err(ExcelError::new(ExcelErrorKind::Cancelled)),
+        _ => Ok(()),
+    }
+}
+
+/// [`checkpoint`] before one step that cannot be interrupted once it starts,
+/// such as one regular-expression search: charges its `units`, and also stops
+/// when the step, if it ran for its `worst_case` time, would end past the
+/// request's deadline. Such a step is refused rather than run, so a deadline
+/// or a work budget stops the request before the step instead of after it.
+#[inline]
+pub(crate) fn checkpoint_uninterruptible(
+    token: Option<&CancelToken>,
+    units: u64,
+    worst_case: Duration,
+) -> Result<(), ExcelError> {
+    match token {
+        Some(token) if token.charge_work(units) || token.would_overrun_deadline(worst_case) => {
+            Err(ExcelError::new(ExcelErrorKind::Cancelled))
+        }
         _ => Ok(()),
     }
 }
@@ -333,6 +362,21 @@ impl RequestLimits {
         false
     }
 
+    /// Whether a step of `step` started now ends at or after the deadline;
+    /// records a deadline trip when it does.
+    fn overruns(&self, step: Duration) -> bool {
+        let deadline = self.deadline_at_ns.load(Ordering::Relaxed);
+        if deadline == NO_LIMIT {
+            return false;
+        }
+        let step = u64::try_from(step.as_nanos()).unwrap_or(NO_LIMIT - 1);
+        if self.now_ns().saturating_add(step) >= deadline {
+            self.trip(TRIP_DEADLINE);
+            return true;
+        }
+        false
+    }
+
     fn charge(&self, units: u64) -> bool {
         if units > 0 {
             let pending = self
@@ -455,5 +499,39 @@ mod tests {
         assert!(scoped.is_cancelled());
         assert!(checkpoint(Some(&scoped), 1).is_err());
         assert!(limits.tripped().is_none());
+    }
+
+    #[test]
+    fn an_uninterruptible_step_is_refused_before_it_would_overrun_the_deadline() {
+        let limits = Arc::new(RequestLimits::default());
+        limits.begin_request();
+        let scoped = CancelToken::request_scoped(None, Arc::clone(&limits));
+
+        // No deadline: any step may run.
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_secs(3600)).is_ok());
+
+        // A step that fits before the deadline runs; one that would end past
+        // it is refused, and the request fails on its deadline.
+        limits.sync(
+            Some((Duration::from_secs(60), Duration::from_secs(60))),
+            0,
+            None,
+        );
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_millis(1)).is_ok());
+        assert!(limits.tripped().is_none());
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_secs(120)).is_err());
+        let (reason, limit, _) = limits.tripped().unwrap();
+        assert_eq!(reason, ResourceExhaustionReason::Deadline);
+        assert_eq!(limit, 60_000_000_000);
+
+        // Its work is charged before it runs.
+        limits.begin_request();
+        limits.sync(None, 0, Some(100));
+        assert!(checkpoint_uninterruptible(Some(&scoped), 100, Duration::ZERO).is_ok());
+        assert!(checkpoint_uninterruptible(Some(&scoped), 1, Duration::ZERO).is_err());
+        assert_eq!(
+            limits.tripped().map(|(reason, ..)| reason),
+            Some(ResourceExhaustionReason::WorkUnits)
+        );
     }
 }

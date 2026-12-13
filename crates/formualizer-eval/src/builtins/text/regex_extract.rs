@@ -5,14 +5,71 @@ use super::{
     scalar_text_value,
 };
 use crate::args::{ArgSchema, ShapeKind};
+use crate::engine::CancelToken;
+use crate::engine::cancel::checkpoint_uninterruptible;
 use crate::engine::resource_ledger::{ArrayTextMeter, materialized_cells_exceed};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ArgKind, CoercionPolicy, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-use regex::RegexBuilder;
+use regex_automata::{MatchKind, meta, util::syntax};
+use std::time::Duration;
 
+/// The most a compiled pattern may take (`regex`'s `size_limit`), and the
+/// lazy DFA's cache capacity.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// One search reads each text byte against at most the whole compiled program,
+/// so its worst case is `program bytes x text bytes` steps: when the lazy DFA
+/// gives up, the PikeVM fallback runs to completion and cannot be interrupted.
+/// That product is charged before the search, at one work unit per this many.
+const SEARCH_PRODUCT_PER_WORK_UNIT: u64 = 4096;
+
+/// The worst-case search time per unit of that product, in picoseconds:
+/// measured at about 80 ps in a release build and 1.6 ns in a debug build
+/// (`(?:a{1,100}){1,100}b` over 32,767 `a`s), with headroom for a slower host.
+const SEARCH_PICOS_PER_PRODUCT: u64 = if cfg!(debug_assertions) { 4_000 } else { 250 };
+
+/// The cost of searching with one compiled pattern.
+struct SearchCost {
+    token: Option<CancelToken>,
+    program_bytes: u64,
+}
+
+impl SearchCost {
+    /// Charges, before it runs, one search that reads up to `haystack_bytes`
+    /// with up to `passes` passes over them. A request whose work budget the
+    /// search would spend, or whose deadline the search could run past, is
+    /// stopped here instead of after the search.
+    fn charge(&self, haystack_bytes: usize, passes: u64) -> Result<(), ExcelError> {
+        let product = self
+            .program_bytes
+            .saturating_mul(haystack_bytes as u64 + 1)
+            .saturating_mul(passes);
+        let units = product.div_ceil(SEARCH_PRODUCT_PER_WORK_UNIT);
+        let worst_case_nanos = u128::from(product) * u128::from(SEARCH_PICOS_PER_PRODUCT) / 1000;
+        let worst_case = Duration::from_nanos(u64::try_from(worst_case_nanos).unwrap_or(u64::MAX));
+        checkpoint_uninterruptible(self.token.as_ref(), units, worst_case)
+    }
+}
+
+fn build_regex(pattern: &str, case_insensitive: bool) -> Option<meta::Regex> {
+    meta::Builder::new()
+        .configure(
+            meta::Config::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .utf8_empty(true)
+                .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
+                .hybrid_cache_capacity(REGEX_SIZE_LIMIT),
+        )
+        .syntax(
+            syntax::Config::new()
+                .utf8(true)
+                .case_insensitive(case_insensitive),
+        )
+        .build(pattern)
+        .ok()
+}
 
 fn arg_schema_regexextract() -> Vec<ArgSchema> {
     (0..4)
@@ -96,6 +153,11 @@ pub struct RegexExtractFn;
 /// - Non-participating capturing groups in `return_mode=2` return empty text.
 /// - Patterns use Rust `regex` syntax; PCRE2-only features such as lookaround and
 ///   backreferences return `#VALUE!`.
+/// - A search cannot be interrupted once it starts, so each search is charged
+///   against a conservative worst-case estimate (compiled pattern size times
+///   text length) before it runs: under a deadline or a work budget, a search
+///   whose estimate exceeds the remaining budget stops the request instead of
+///   running.
 ///
 /// # Examples
 ///
@@ -180,15 +242,14 @@ impl Function for RegexExtractFn {
             1 => true,
             _ => return value_err("case_sensitivity must be 0 or 1"),
         };
-        let mut poll = WorkPoll::new(ctx.cancellation_token());
-        poll.tick_and_poll()?;
-        let Ok(re) = RegexBuilder::new(&pattern)
-            .case_insensitive(case_insensitive)
-            .size_limit(REGEX_SIZE_LIMIT)
-            .dfa_size_limit(REGEX_SIZE_LIMIT)
-            .build()
-        else {
+        let token = ctx.cancellation_token();
+        WorkPoll::new(token.clone()).tick_and_poll()?;
+        let Some(re) = build_regex(&pattern, case_insensitive) else {
             return value_err("invalid regular expression");
+        };
+        let cost = SearchCost {
+            token,
+            program_bytes: re.memory_usage().max(1) as u64,
         };
 
         let no_match = || {
@@ -197,27 +258,57 @@ impl Function for RegexExtractFn {
             ))))
         };
         match return_mode {
-            0 => match re.find(&text) {
-                Some(m) => Ok(CalcValue::Scalar(LiteralValue::Text(
-                    m.as_str().to_string(),
-                ))),
-                None => no_match(),
-            },
+            0 => {
+                cost.charge(text.len(), 1)?;
+                match re.find(text.as_str()) {
+                    Some(m) => Ok(CalcValue::Scalar(LiteralValue::Text(
+                        text[m.range()].to_string(),
+                    ))),
+                    None => no_match(),
+                }
+            }
             1 => {
                 let mut text_meter = ArrayTextMeter::new(ctx.materialized_array_text_bytes());
                 let max_cells = ctx.materialized_array_cells();
                 let mut row: Vec<LiteralValue> = Vec::new();
-                for m in re.find_iter(&text) {
-                    let suffix_work = ((text.len().saturating_sub(m.start())) / 64).max(1) as u64;
-                    poll.advance(suffix_work)?;
+                // Explicit `find` loop rather than `find_iter`: suppressing an
+                // overlapping empty match can run a second search internally,
+                // and every search must be charged before it starts.
+                let mut start = 0usize;
+                let mut last_match_end: Option<usize> = None;
+                loop {
+                    if start > text.len() {
+                        break;
+                    }
+                    cost.charge(text.len() - start, 1)?;
+                    let input = regex_automata::Input::new(text.as_str()).span(start..text.len());
+                    let Some(m) = re.find(input) else {
+                        break;
+                    };
+                    if m.is_empty() && last_match_end == Some(m.end()) {
+                        let Some(ch) = text[start..].chars().next() else {
+                            break;
+                        };
+                        start += ch.len_utf8();
+                        continue;
+                    }
                     if let Some(error) = materialized_cells_exceed(1, row.len() + 1, max_cells) {
                         return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
                     }
-                    let cell = LiteralValue::Text(m.as_str().to_string());
+                    let cell = LiteralValue::Text(text[m.range()].to_string());
                     if let Err(error) = text_meter.charge(&cell) {
                         return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
                     }
                     row.push(cell);
+                    last_match_end = Some(m.end());
+                    if m.is_empty() {
+                        let Some(ch) = text[m.end()..].chars().next() else {
+                            break;
+                        };
+                        start = m.end() + ch.len_utf8();
+                    } else {
+                        start = m.end();
+                    }
                 }
                 if row.is_empty() {
                     return no_match();
@@ -225,24 +316,29 @@ impl Function for RegexExtractFn {
                 Ok(collapse_if_scalar(vec![row], ctx.date_system()))
             }
             _ => {
-                if re.captures_len() < 2 {
+                let groups = re.captures_len();
+                if groups < 2 {
                     return value_err("pattern has no capturing groups");
                 }
-                let Some(caps) = re.captures(&text) else {
+                // Finding the match and resolving its groups are two passes.
+                cost.charge(text.len(), 2)?;
+                let mut caps = re.create_captures();
+                re.captures(text.as_str(), &mut caps);
+                if !caps.is_match() {
                     return no_match();
-                };
-                if let Some(error) = materialized_cells_exceed(
-                    1,
-                    re.captures_len() - 1,
-                    ctx.materialized_array_cells(),
-                ) {
+                }
+                if let Some(error) =
+                    materialized_cells_exceed(1, groups - 1, ctx.materialized_array_cells())
+                {
                     return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
                 }
                 let mut text_meter = ArrayTextMeter::new(ctx.materialized_array_text_bytes());
-                let mut row = Vec::with_capacity(re.captures_len() - 1);
-                for group in caps.iter().skip(1) {
-                    let cell =
-                        LiteralValue::Text(group.map_or(String::new(), |m| m.as_str().to_string()));
+                let mut row = Vec::with_capacity(groups - 1);
+                for group in 1..groups {
+                    let cell = LiteralValue::Text(
+                        caps.get_group(group)
+                            .map_or(String::new(), |span| text[span.range()].to_string()),
+                    );
                     if let Err(error) = text_meter.charge(&cell) {
                         return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
                     }
@@ -310,6 +406,22 @@ mod tests {
         assert_eq!(eval(r#"=REGEXEXTRACT("ABC","b",0,1)"#), text("B"));
         assert_eq!(eval(r#"=REGEXEXTRACT("ABC","b",,1)"#), text("B"));
         assert_eq!(eval(r#"=_xlfn.REGEXEXTRACT(12345,"3.")"#), text("34"));
+    }
+
+    #[test]
+    fn unicode_spans_and_empty_matches() {
+        assert_eq!(
+            eval(r#"=REGEXEXTRACT("héllo wörld","\w+",1)"#),
+            row(&["héllo", "wörld"])
+        );
+        assert_eq!(
+            eval(r#"=REGEXEXTRACT("Ünïcode 42","(\w+) (\d+)",2)"#),
+            row(&["Ünïcode", "42"])
+        );
+        assert_eq!(eval(r#"=REGEXEXTRACT("ÄB","ä",0,1)"#), text("Ä"));
+        // An empty match never splits a character and is not repeated.
+        assert_eq!(eval(r#"=REGEXEXTRACT("é","",1)"#), row(&["", ""]));
+        assert_eq!(eval(r#"=REGEXEXTRACT("abc","x*")"#), text(""));
     }
 
     #[test]

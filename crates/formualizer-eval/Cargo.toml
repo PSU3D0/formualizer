@@ -53,6 +53,10 @@ arrow-cast = "60.2.0"
 arrow-string = "60.2.0"
 unicode-normalization = "0.1.24"
 regex = "1"
+# The engine behind `regex`, used directly where a search must be costed before
+# it runs (`meta::Regex::memory_usage`). These features are a subset of the ones
+# `regex`'s default features enable, so no extra code is built.
+regex-automata = { version = "0.4.12", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "unicode"] }
 
 [dependencies.tracing]
 version = "0.1"

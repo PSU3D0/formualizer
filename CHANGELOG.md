@@ -6,7 +6,7 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Added
 
-- Added `REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])` (also via `_xlfn.REGEXEXTRACT`), supporting first match, all matches as a horizontal array, capturing groups, case-insensitive matching, and elementwise array lifting, subject to the regex size, cancellation, and materialized-array budgets.
+- Added `REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])` (also via `_xlfn.REGEXEXTRACT`), supporting first match, all matches as a horizontal array, capturing groups, case-insensitive matching, and elementwise array lifting, subject to the regex size, cancellation, and materialized-array budgets. One regular-expression search cannot be interrupted, so each search is charged against a conservative worst-case estimate (compiled pattern size times text length) before it runs: under a deadline or a work budget, a search whose estimate exceeds the remaining budget stops the request instead of running.
 
 ### Correctness
 
