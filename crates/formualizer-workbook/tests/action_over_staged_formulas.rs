@@ -53,3 +53,49 @@ fn a_failed_action_keeps_the_staged_formula() {
     assert_eq!(wb.get_value("S", 1, 2), Some(LiteralValue::Number(6.0)));
     assert_eq!(wb.get_value("S", 1, 3), Some(LiteralValue::Number(7.0)));
 }
+
+fn logged_book() -> Workbook {
+    let mut wb = Workbook::new_with_config(WorkbookConfig::interactive().with_changelog(true));
+    wb.add_sheet("S").unwrap();
+    wb.begin_action("formula");
+    wb.set_formula("S", 1, 1, "=2*3").unwrap();
+    wb.end_action();
+    assert!(wb.has_staged_formulas());
+    wb
+}
+
+fn undo_original(wb: &mut Workbook) {
+    assert_eq!(wb.get_formula("S", 1, 1).as_deref(), Some("=2 * 3"));
+    wb.undo().unwrap();
+    assert_eq!(wb.get_formula("S", 1, 1), None);
+    assert!(matches!(
+        wb.get_value("S", 1, 1),
+        None | Some(LiteralValue::Empty)
+    ));
+    wb.redo().unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(wb.get_value("S", 1, 1), Some(LiteralValue::Number(6.)));
+}
+
+#[test]
+fn undo_formula_after_unrelated_action() {
+    let mut wb = logged_book();
+    wb.action("other", |a| a.set_value("S", 2, 2, LiteralValue::Int(1)))
+        .unwrap();
+    wb.undo().unwrap();
+    undo_original(&mut wb);
+}
+
+#[test]
+fn undo_formula_after_rolled_back_overwrite() {
+    let mut wb = logged_book();
+    let result: Result<(), _> = wb.action("overwrite", |a| {
+        a.set_value("S", 1, 1, LiteralValue::Int(1))?;
+        Err(formualizer_workbook::IoError::Unsupported {
+            feature: "test".into(),
+            context: "rollback".into(),
+        })
+    });
+    assert!(result.is_err());
+    undo_original(&mut wb);
+}

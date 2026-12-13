@@ -6677,7 +6677,7 @@ where
             let batch = undo.undo(&mut self.graph, log)?;
             for item in batch.iter().rev() {
                 self.apply_inverse_row_visibility_event(&item.event);
-                self.apply_inverse_staged_formula_event(&item.event);
+                self.apply_inverse_staged_formula_event(&item.event)?;
             }
             if !batch.is_empty() {
                 let events = batch
@@ -12457,17 +12457,32 @@ where
         }
     }
 
-    fn apply_inverse_staged_formula_event(&mut self, event: &crate::engine::ChangeEvent) {
+    fn apply_inverse_staged_formula_event(
+        &mut self,
+        event: &crate::engine::ChangeEvent,
+    ) -> Result<(), crate::engine::EditorError> {
         if let crate::engine::ChangeEvent::StagedFormulaCellChanged {
             sheet,
             row,
             col,
             old,
-            ..
+            new,
         } = event
         {
+            // Building the graph consumes the pending text without adding an
+            // edit. Undo must remove the installed formula in that case before
+            // restoring any earlier text. A removal event, in contrast, may
+            // accompany a graph write whose inverse already restored the cell.
+            if new.is_some()
+                && self.get_staged_formula_text(sheet, *row, *col).is_none()
+                && self.read_cell_formula_ast(sheet, *row, *col).is_some()
+            {
+                self.set_cell_value(sheet, *row, *col, LiteralValue::Empty)
+                    .map_err(crate::engine::EditorError::Excel)?;
+            }
             self.apply_staged_formula_cell(sheet, *row, *col, old.as_deref());
         }
+        Ok(())
     }
 
     fn apply_forward_staged_formula_event(&mut self, event: &crate::engine::ChangeEvent) {
