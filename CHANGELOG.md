@@ -19,10 +19,12 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed `UNIQUE` to compare text case-insensitively and numbers by value, return `#CALC!` for an empty result, and account for normalized text keys. (#833)
 - Fixed range parsing around parentheses and mixed-quote sheet spans. Recalculation now tracks edits inside a range formed from two reference expressions, including when a formula changes the endpoints. (#823, #824)
 - Enabled XLOOKUP to return references from bounded worksheet ranges and INDEX and OFFSET to select cells from structured references. (#834, #835)
+- Fixed actions and consecutive redos that overwrite staged formulas, leaving unrelated formula text unprepared. (#821)
 
 ### API
 
 - Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
+- Added `ManifestBindings::with_scalar_passthrough` to preserve native scalar values on selected SheetPort ports. The manifest format and default type checks are unchanged. (#826)
 
 ## [0.17.1] - 2026-12-09
 
