@@ -558,6 +558,31 @@ impl Drop for EvalFrame<'_> {
     }
 }
 
+/// The right operand of a binary operator, evaluated after the left one
+/// succeeded. When the left operand is already an error value, a non-fatal
+/// evaluation failure on the right (an undefined name, a bad reference) is
+/// folded into an error value so the operator applies Excel's left-to-right
+/// error precedence: `=#N/A=Undefined` is `#N/A`, not `#NAME?`. When the left
+/// operand is not an error, the right operand's `Err` channel is preserved
+/// unchanged. Cancellation and resource-limit faults (`is_live_fault`) always
+/// abort evaluation immediately.
+fn right_operand<'a>(
+    left: &crate::traits::CalcValue<'a>,
+    result: Result<crate::traits::CalcValue<'a>, ExcelError>,
+) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+    match result {
+        Err(error)
+            if matches!(
+                left,
+                crate::traits::CalcValue::Scalar(LiteralValue::Error(_))
+            ) && !crate::builtins::logical_ext::is_live_fault(&error) =>
+        {
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)))
+        }
+        other => other,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn nesting_limit_error() -> ExcelError {
@@ -1787,7 +1812,7 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let _frame = self.enter_frame()?;
                     let left_calc = self.evaluate_ast_uncached(left)?;
-                    let right_calc = self.evaluate_ast_uncached(right)?;
+                    let right_calc = right_operand(&left_calc, self.evaluate_ast_uncached(right))?;
                     return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
                 }
                 ASTNodeType::Function { name, args } => {
@@ -2497,8 +2522,10 @@ impl<'a> Interpreter<'a> {
                     let _frame = self.enter_frame()?;
                     let left_calc =
                         self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
-                    let right_calc =
-                        self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry)?;
+                    let right_calc = right_operand(
+                        &left_calc,
+                        self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry),
+                    )?;
                     return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
                 }
                 AstNodeData::Function { name_id, .. } => {
@@ -2697,8 +2724,10 @@ impl<'a> Interpreter<'a> {
 
                 let left_calc =
                     self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
-                let right_calc =
-                    self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry)?;
+                let right_calc = right_operand(
+                    &left_calc,
+                    self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry),
+                )?;
                 self.apply_binary_op_calc(op, left_calc, right_calc)
             }
             AstNodeData::Array { .. } => {
@@ -3325,7 +3354,7 @@ impl<'a> Interpreter<'a> {
             };
         }
         let left_calc = self.evaluate_ast_uncached(left_node)?;
-        let right_calc = self.evaluate_ast_uncached(right_node)?;
+        let right_calc = right_operand(&left_calc, self.evaluate_ast_uncached(right_node))?;
         self.apply_binary_op_calc(op, left_calc, right_calc)
     }
 
