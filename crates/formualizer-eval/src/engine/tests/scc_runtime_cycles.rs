@@ -144,6 +144,8 @@ fn guarded_pair_99_evaluates_to_values_under_runtime() {
     assert_eq!(t.circ_cells_stamped, 0);
     // A2 is ordered first and A3 reads it fresh: exactly one pass.
     assert_eq!(t.settle_passes_total, 1);
+    assert_eq!(t.members_evaluated, 2);
+    assert_eq!(t.member_evaluations, 2);
 }
 
 #[test]

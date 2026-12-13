@@ -1209,7 +1209,7 @@ impl DependencyGraph {
             .expect("graph coordinate must fit PackedSheetCell")
     }
 
-    fn flush_load_packed_mappings(&mut self) {
+    pub(super) fn flush_load_packed_mappings(&mut self) {
         if self.load_packed_to_vertex.is_empty() {
             return;
         }
@@ -1413,40 +1413,41 @@ impl DependencyGraph {
     /// Family members (compression on) become virtual runs with their
     /// formula already set; other targets are mapped as empty vertices and
     /// get their formula when their chunk is planned.
-    /// Returns the number of vertices created.
+    /// Returns the number created and their ids in input order. An invalid
+    /// coordinate leaves id resolution to the ordinary chunk planner.
     pub(crate) fn preallocate_load_targets(
         &mut self,
         sheet: SheetId,
-        mut targets: Vec<(u32, u32, Option<FormulaRef>)>,
-    ) -> usize {
-        if targets.is_empty() {
-            return 0;
-        }
-        // (col, row); the last staging of a cell wins.
-        targets.sort_by_key(|&(r, c, _)| (c, r));
-        let mut dedup: Vec<(u32, u32, Option<FormulaRef>)> = Vec::with_capacity(targets.len());
-        for t in targets {
-            match dedup.last_mut() {
-                Some(last) if (last.0, last.1) == (t.0, t.1) => *last = t,
-                _ => dedup.push(t),
-            }
-        }
+        targets: Vec<(u32, u32, Option<FormulaRef>)>,
+    ) -> (usize, Option<Vec<VertexId>>) {
+        let mut order: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &(row, col, _))| (col, row, i))
+            .collect();
+        order.sort_unstable();
         let compress = self.config.formula_compression;
-        let mut packed = Vec::with_capacity(dedup.len());
-        let mut unmapped = Vec::with_capacity(dedup.len());
-        for &(r, c, f) in &dedup {
-            let Some(p) = PackedSheetCell::try_from_excel_1based(sheet, r, c) else {
-                // Out of range: leave the cell to the chunk (it errors there).
+        let mut packed = Vec::with_capacity(targets.len());
+        let mut unmapped = Vec::with_capacity(targets.len());
+        let mut formulas = Vec::with_capacity(targets.len());
+        let mut positions = Some(vec![0; targets.len()]);
+        for same_cell in order.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            // The final staging of a cell wins regardless of caller order.
+            let &(col, row, last) = same_cell.last().expect("nonempty target group");
+            let formula = targets[last].2;
+            let Some(cell) = PackedSheetCell::try_from_excel_1based(sheet, row, col) else {
+                positions = None;
                 continue;
             };
-            packed.push(p);
-            unmapped.push(compress && matches!(f, Some(FormulaRef::Member { .. })));
+            if let Some(positions) = &mut positions {
+                for &(_, _, i) in same_cell {
+                    positions[i] = packed.len();
+                }
+            }
+            packed.push(cell);
+            formulas.push(formula);
+            unmapped.push(compress && matches!(formula, Some(FormulaRef::Member { .. })));
         }
-        let formulas: Vec<Option<FormulaRef>> = dedup
-            .iter()
-            .filter(|&&(r, c, _)| PackedSheetCell::try_from_excel_1based(sheet, r, c).is_some())
-            .map(|&(_, _, f)| f)
-            .collect();
         let (vids, created) =
             self.ensure_vertices_batch_packed_ordered_unmapped(&packed, &mut unmapped);
         let mut members = Vec::new();
@@ -1458,7 +1459,10 @@ impl DependencyGraph {
             }
         }
         self.install_preallocated_members(members);
-        created.len()
+        (
+            created.len(),
+            positions.map(|positions| positions.into_iter().map(|i| vids[i]).collect()),
+        )
     }
 
     /// [`Self::install_load_members`] for pre-allocated targets: runs get
@@ -2184,6 +2188,20 @@ impl DependencyGraph {
         &self.sheet_reg
     }
 
+    pub(crate) fn specialize_reference_edits(
+        &mut self,
+        template: AstNodeId,
+        edits: Vec<Option<&str>>,
+        dr: i64,
+        dc: i64,
+    ) -> Option<AstNodeId> {
+        let mut edits = edits.into_iter();
+        let result = self
+            .data_store
+            .specialize_reference_edits(template, &mut edits, dr, dc)?;
+        edits.next().is_none().then_some(result)
+    }
+
     pub(crate) fn data_store(&self) -> &DataStore {
         &self.data_store
     }
@@ -2758,7 +2776,13 @@ impl DependencyGraph {
         let Some(index) = self.sheet_indexes.get(&sheet_id) else {
             return Vec::new();
         };
-        let mut out = index.vertices_in_rect(start_row0, end_row0, start_col0, end_col0);
+        let mut out = index.rect_candidates(start_row0, end_row0, start_col0, end_col0);
+        out.retain(|&v| {
+            self.vertex_grid_addr(v).is_some_and(|a| {
+                (start_row0..=end_row0).contains(&a.row())
+                    && (start_col0..=end_col0).contains(&a.col())
+            })
+        });
         // The index holds materialized vertices; virtual family members
         // are indexed by their runs.
         for r in self
@@ -6175,21 +6199,33 @@ impl DependencyGraph {
 
     /// The formula of a formula vertex as a template plus offset.
     pub fn formula_view(&self, vertex_id: VertexId) -> Option<FormulaView> {
-        let f = self.vertex_formulas.get(&vertex_id)?;
-        Some(match f {
-            FormulaRef::Own(template) => FormulaView {
-                template,
-                row_delta: 0,
-                col_delta: 0,
-            },
-            FormulaRef::Member { template, anchor } => {
-                let addr = self.store.grid_addr(vertex_id)?;
-                FormulaView {
-                    template,
-                    row_delta: i64::from(addr.row()) - i64::from(anchor.0),
-                    col_delta: i64::from(addr.col()) - i64::from(anchor.1),
+        let (template, anchor, row, col) = if self.store.is_virtual(vertex_id) {
+            let run = self.vertex_formulas.virt.run_of(vertex_id)?;
+            (
+                run.template,
+                run.anchor,
+                run.row0 + (vertex_id.0 - run.first),
+                run.col,
+            )
+        } else {
+            match *self.vertex_formulas.map.get(&vertex_id)? {
+                FormulaRef::Own(template) => {
+                    return Some(FormulaView {
+                        template,
+                        row_delta: 0,
+                        col_delta: 0,
+                    });
+                }
+                FormulaRef::Member { template, anchor } => {
+                    let addr = self.store.grid_addr(vertex_id)?;
+                    (template, anchor, addr.row(), addr.col())
                 }
             }
+        };
+        Some(FormulaView {
+            template,
+            row_delta: i64::from(row) - i64::from(anchor.0),
+            col_delta: i64::from(col) - i64::from(anchor.1),
         })
     }
 
@@ -6302,8 +6338,7 @@ impl DependencyGraph {
     /// Returns `None` for symbol vertices (names, tables, external sources): they are
     /// identified by name and have no position, so there is no address to return.
     pub(crate) fn get_cell_ref(&self, vertex_id: VertexId) -> Option<CellRef> {
-        let grid = self.store.grid_addr(vertex_id)?;
-        let sheet_id = self.store.sheet_id(vertex_id);
+        let (sheet_id, grid) = self.store.grid_location(vertex_id)?;
         let coord = Coord::new(grid.row(), grid.col(), true, true);
         Some(CellRef::new(sheet_id, coord))
     }
@@ -6766,8 +6801,14 @@ impl DependencyGraph {
         self.store.set_virtual(v, false);
         let addr = CellRef::new(m.sheet, Coord::new(m.row, m.col, true, true));
         self.cell_to_vertex.insert(addr, v);
-        self.sheet_index_mut(m.sheet)
-            .add_vertex(GridAddr::new(m.row, m.col), v);
+        // Match ordinary formula inserts during a lazy bulk load. The loader
+        // builds the complete index once after all members have been assigned.
+        if !self.first_load_assume_new
+            || self.config.sheet_index_mode != crate::engine::SheetIndexMode::Lazy
+        {
+            self.sheet_index_mut(m.sheet)
+                .add_vertex(GridAddr::new(m.row, m.col), v);
+        }
         true
     }
 
@@ -7346,10 +7387,7 @@ impl DependencyGraph {
 
     /// Get the cell reference for a vertex
     pub fn get_cell_ref_for_vertex(&self, id: VertexId) -> Option<CellRef> {
-        let coord = self.store.grid_addr(id)?;
-        let sheet_id = self.store.sheet_id(id);
-        // Find the cell reference in the mapping
-        let cell_ref = CellRef::new(sheet_id, Coord::new(coord.row(), coord.col(), true, true));
+        let cell_ref = self.get_cell_ref(id)?;
         // Verify it actually maps to this vertex
         if self.cell_vertex(&cell_ref) == Some(id) {
             Some(cell_ref)

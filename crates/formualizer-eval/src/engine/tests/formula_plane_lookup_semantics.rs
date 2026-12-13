@@ -378,6 +378,59 @@ fn xlookup_reverse_last_match() {
 }
 
 #[test]
+fn xlookup_over_a_reference_returns_the_matched_cells_as_a_reference() {
+    let mut engine = engine_with_config(EvalConfig::default());
+    // T!A1:A3 keys 1..3; T!B1:B3 a number, a text and a number; T!C1:C3
+    // their tenfold.
+    for row in 1..=3u32 {
+        number(&mut engine, "T", row, 1, row as f64);
+        number(&mut engine, "T", row, 3, row as f64 * 10.0);
+    }
+    number(&mut engine, "T", 1, 2, 5.0);
+    text(&mut engine, "T", 2, 2, "txt");
+    number(&mut engine, "T", 3, 2, 7.0);
+    let formulas = [
+        // a referenced text cell is skipped by SUM; a direct text is #VALUE!
+        "=SUM(XLOOKUP(2,T!A1:A3,T!B1:B3),1)",
+        "=SUM(XLOOKUP(3,T!A1:A3,T!B1:C3))",
+        "=ROW(XLOOKUP(3,T!A1:A3,T!B1:B3))",
+        "=COLUMN(XLOOKUP(5,T!A1:C1,T!A2:C2))",
+        "=ISREF(XLOOKUP(1,T!A1:A3,T!B1:B3))",
+        "=SUM(T!C1:XLOOKUP(2,T!A1:A3,T!C1:C3))",
+        // no match: if_not_found or #N/A, as values
+        "=XLOOKUP(9,T!A1:A3,T!B1:B3,\"none\")",
+        "=SUM(XLOOKUP(9,T!A1:A3,T!B1:B3))",
+        // an array return_array stays a value
+        "=SUM(XLOOKUP(2,T!A1:A3,{\"a\";\"b\";\"c\"}),1)",
+        "=XLOOKUP(2,T!A1:A3,T!B1:B3)",
+    ];
+    for (i, f) in formulas.iter().enumerate() {
+        formula(&mut engine, "Out", i as u32 + 1, 1, f);
+    }
+    engine.evaluate_all().unwrap();
+    let got: Vec<_> = (1..=formulas.len() as u32)
+        .map(|r| engine.get_cell_value("Out", r, 1))
+        .collect();
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let e = |kind| Some(LiteralValue::Error(ExcelError::new(kind)));
+    assert_eq!(
+        got,
+        vec![
+            n(1.0),
+            n(37.0),
+            n(3.0),
+            n(2.0),
+            Some(LiteralValue::Boolean(true)),
+            n(30.0),
+            Some(LiteralValue::Text("none".into())),
+            e(ExcelErrorKind::Na),
+            e(ExcelErrorKind::Value),
+            Some(LiteralValue::Text("txt".into())),
+        ]
+    );
+}
+
+#[test]
 fn match_first_match_with_duplicates() {
     single_formula_parity(
         |engine| {
@@ -1005,6 +1058,8 @@ fn blank_zero_lookup_matrix_engine(
     let mut engine = engine_with_config(EvalConfig {
         formula_plane_mode: FormulaPlaneMode::Off,
         lookup_index_cache_max_bytes: cache_max_bytes,
+        // Keep the lift under test. Run memo hits would bypass the lookup index.
+        family_kernels: false,
         max_threads,
         ..EvalConfig::default()
     });
@@ -1814,7 +1869,8 @@ fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
         n(20.0),
         n(40.0),
         n(20.0),
-        Some(LiteralValue::Text("none".into())),
+        // Excel's narrow fold equates final and medial sigma.
+        n(2.0),
     ];
     let (uncached, report) = run(0);
     assert_eq!(report.builds, 0, "{report:?}");
@@ -2371,18 +2427,49 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         text(&mut engine, "Sheet1", 67, 6, "2");
         text(&mut engine, "Sheet1", 68, 6, "0");
 
+        // Ascending mixed column G1:G68 sorted in Excel text order:
+        // ["10", 99, "2", "3", "4", "z", ...] (numeric 99 is skipped for text needles).
+        text(&mut engine, "Sheet1", 1, 7, "10");
+        engine
+            .set_cell_value("Sheet1", 2, 7, LiteralValue::Number(99.0))
+            .unwrap();
+        text(&mut engine, "Sheet1", 3, 7, "2");
+        text(&mut engine, "Sheet1", 4, 7, "3");
+        text(&mut engine, "Sheet1", 5, 7, "4");
+        for row in 6..=68u32 {
+            text(&mut engine, "Sheet1", row, 7, "z");
+        }
+
+        // Descending mixed column H1:H68 sorted in Excel text order:
+        // ["z", ..., "z", "4", "3", "2", 99, "10"].
+        for row in 1..=63u32 {
+            text(&mut engine, "Sheet1", row, 8, "z");
+        }
+        text(&mut engine, "Sheet1", 64, 8, "4");
+        text(&mut engine, "Sheet1", 65, 8, "3");
+        text(&mut engine, "Sheet1", 66, 8, "2");
+        engine
+            .set_cell_value("Sheet1", 67, 8, LiteralValue::Number(99.0))
+            .unwrap();
+        text(&mut engine, "Sheet1", 68, 8, "10");
+
         let queries = [
-            // Non-numeric-text needles (calls 1..=6 warm ApproxTextProjection on call 4+)
+            // Columns D/E/F are sorted numerically ("2"<"3"<"4"<"10"), NOT as text
+            // ("10"<"2" in Excel's text order), so #283 sortedness check returns #N/A.
             "=MATCH(\"1a\", Sheet1!$D$1:$D$68, 1)",
-            // Numeric-text needles on ascending range
             "=MATCH(\"5\", Sheet1!$D$1:$D$68, 1)",
             "=MATCH(\"10\", Sheet1!$D$1:$D$68, 1)",
-            // Non-numeric-text needles on descending mirror
             "=MATCH(\"1a\", Sheet1!$E$1:$E$68, -1)",
-            // Numeric-text needles on descending mirror
             "=MATCH(\"5\", Sheet1!$E$1:$E$68, -1)",
-            // Non-numeric-text needle on descending mixed column where "10" < "1a" < "2"
             "=MATCH(\"1a\", Sheet1!$F$1:$F$68, -1)",
+            // Columns G/H are mixed numeric+text sorted in Excel text order -> positive answers.
+            "=MATCH(\"1a\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"5\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"10\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"2\", Sheet1!$G$1:$G$68, 1)",
+            "=MATCH(\"1a\", Sheet1!$H$1:$H$68, -1)",
+            "=MATCH(\"5\", Sheet1!$H$1:$H$68, -1)",
+            "=MATCH(\"10\", Sheet1!$H$1:$H$68, -1)",
         ];
 
         for (q_idx, expr) in queries.iter().enumerate() {
@@ -2395,8 +2482,8 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         engine.evaluate_all().unwrap();
         if max_bytes > 0 {
             let report = engine.last_lookup_index_cache_report();
-            assert!(report.builds >= 3, "expected warmed caches: {report:?}");
-            assert!(report.hits >= 3, "expected cache hits: {report:?}");
+            assert!(report.builds >= 5, "expected warmed caches: {report:?}");
+            assert!(report.hits >= 5, "expected cache hits: {report:?}");
         }
 
         (0..queries.len())
@@ -2425,19 +2512,31 @@ fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
         }
     }
 
-    // Verify expected semantics for key cases:
-    // "1a" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
-    assert_eq!(cached[0][0], Some(LiteralValue::Number(4.0)));
-    // "5" on ["2","3","4","10","z",...] -> "4" is at 1-based position 3.
-    assert_eq!(cached[1][0], Some(LiteralValue::Number(3.0)));
-    // "10" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
-    assert_eq!(cached[2][0], Some(LiteralValue::Number(4.0)));
-    // "1a" on ["z", ..., "z", "10", "4", "3", "2"] -> "2" is at 1-based position 68.
-    assert_eq!(cached[3][0], Some(LiteralValue::Number(68.0)));
-    // "5" on ["z", ..., "z", "10", "4", "3", "2"] -> "10" is at 1-based position 65.
-    assert_eq!(cached[4][0], Some(LiteralValue::Number(65.0)));
-    // "1a" on ["z", ..., "z", "20", "10", "2", "0"] -> "2" is at 1-based position 67.
-    assert_eq!(cached[5][0], Some(LiteralValue::Number(67.0)));
+    // D/E/F are not sorted in Excel text order ("10" < "2"), so all six return #N/A.
+    // (In Excel, MATCH("10",{"9","10"},1) is also #N/A; Excel's unsorted binary search
+    // on longer arrays can return arbitrary rows, see task xwzh.)
+    let na = Some(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)));
+    for (q_idx, calls) in cached.iter().enumerate().take(6) {
+        assert_eq!(calls[0], na, "unsorted text query {q_idx}");
+    }
+
+    // Positive answers on mixed numeric+text columns G (asc) and H (desc) sorted as text:
+    // G = ["10", 99, "2", "3", "4", "z", ...]
+    // "1a": "10" < "1a" < "2" -> position 1 ("10")
+    assert_eq!(cached[6][0], Some(LiteralValue::Number(1.0)));
+    // "5": "4" < "5" < "z" -> position 5 ("4")
+    assert_eq!(cached[7][0], Some(LiteralValue::Number(5.0)));
+    // "10": exact match at position 1
+    assert_eq!(cached[8][0], Some(LiteralValue::Number(1.0)));
+    // "2": exact match at position 3 (skipping numeric 99 at position 2)
+    assert_eq!(cached[9][0], Some(LiteralValue::Number(3.0)));
+    // H = ["z", ..., "z", "4", "3", "2", 99, "10"]
+    // "1a": smallest >= "1a" is "2" at position 66
+    assert_eq!(cached[10][0], Some(LiteralValue::Number(66.0)));
+    // "5": smallest >= "5" is "z" (last "z" at position 63)
+    assert_eq!(cached[11][0], Some(LiteralValue::Number(63.0)));
+    // "10": exact match at position 68 (skipping numeric 99 at position 67)
+    assert_eq!(cached[12][0], Some(LiteralValue::Number(68.0)));
 }
 
 #[test]
@@ -2467,4 +2566,56 @@ fn issue_414_deleted_volatile_vertex_restores_has_volatile_in_range_and_caching(
     let report = engine.last_lookup_index_cache_report();
     assert_eq!(report.builds, 1, "{report:?}");
     assert_eq!(report.skipped_volatile, 0, "{report:?}");
+}
+
+#[test]
+fn xlookup_endpoint_tracks_interior_edits() {
+    for targeted in [false, true] {
+        let mut e = engine_with_config(EvalConfig::default());
+        for r in 2..=4 {
+            for (c, scale) in [(1, 1.), (2, 10.), (3, 100.)] {
+                number(&mut e, "Sheet1", r, c, f64::from(r) * scale);
+            }
+        }
+        formula(&mut e, "Sheet1", 4, 6, "=SUM(B2:XLOOKUP(4,A2:A4,C2:C4))");
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(990.))
+        );
+        number(&mut e, "Sheet1", 3, 2, 77.);
+        if targeted {
+            e.evaluate_targets(&[crate::engine::EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 4,
+                col: 6,
+            }])
+            .unwrap();
+        } else {
+            e.evaluate_all().unwrap();
+        }
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(1037.))
+        );
+    }
+}
+
+#[test]
+fn xlookup_rejects_extra_arguments_in_reference_and_value_positions() {
+    let mut e = engine_with_config(EvalConfig::default());
+    number(&mut e, "Sheet1", 2, 2, 20.);
+    number(&mut e, "Sheet1", 3, 2, 30.);
+    for (row, f) in [
+        (1, "=XLOOKUP(2,{1;2},B2:B3,,0,1,7)"),
+        (2, "=SUM(XLOOKUP(2,{1;2},B2:B3,,0,1,7))"),
+    ] {
+        formula(&mut e, "Sheet1", row, 6, f);
+    }
+    e.evaluate_all().unwrap();
+    for row in 1..=2 {
+        assert!(
+            matches!(e.get_cell_value("Sheet1",row,6),Some(LiteralValue::Error(e)) if e.kind==ExcelErrorKind::Value)
+        );
+    }
 }

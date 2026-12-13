@@ -136,6 +136,59 @@ impl TemplateLexeme {
         &self.slots
     }
 
+    /// Whether each reference remains on-grid and every range stays ordered.
+    pub fn can_relocate(&self, dr: i64, dc: i64) -> bool {
+        let mut buf = [0; 32];
+        self.slots
+            .iter()
+            .all(|slot| render_relocated(slot.reference, dr, dc, &mut buf).is_some())
+    }
+
+    /// Match a copy whose reference slots either retain their source spelling
+    /// or move by the placement offset. The returned edits contain only the
+    /// changed coordinate strings. All bytes between references must match.
+    pub fn mixed_reference_edits<'a>(
+        &self,
+        template: &str,
+        candidate: &'a str,
+        dr: i64,
+        dc: i64,
+    ) -> Option<Vec<Option<&'a str>>> {
+        if template.len() != self.template_len || self.slots.len() < 2 {
+            return None;
+        }
+        let mut tail = candidate;
+        let mut fixed = 0;
+        let mut edits = Vec::new();
+        let mut moved = false;
+        let mut buffer = [0; 32];
+        for slot in &self.slots {
+            let start = slot.start as usize;
+            let end = slot.end as usize;
+            tail = tail.strip_prefix(template.get(fixed..start)?)?;
+            let n = tail
+                .bytes()
+                .take_while(|c| {
+                    c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'$' | b':')
+                })
+                .count();
+            let (coordinate, rest) = tail.split_at(n);
+            if coordinate == template.get(start..end)? {
+                edits.push(None);
+            } else {
+                let len = render_relocated(slot.reference, dr, dc, &mut buffer)?;
+                if Some(coordinate.as_bytes()) != buffer.get(..len) {
+                    return None;
+                }
+                edits.push(Some(coordinate));
+                moved = true;
+            }
+            fixed = end;
+            tail = rest;
+        }
+        (moved && template.get(fixed..) == Some(tail)).then_some(edits)
+    }
+
     /// Whether `candidate` is exactly `template` (the text this lexeme was
     /// built from) with every reference relocated by `(dr, dc)`: relative
     /// axes move, absolute axes stay, every other byte is identical.

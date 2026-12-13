@@ -42,6 +42,7 @@ pub fn validate_port_value(
     binding: &PortBinding,
     value: &PortValue,
     scope: ValidationScope,
+    passthrough: bool,
 ) -> Result<(), Vec<ConstraintViolation>> {
     if !binding.required && value.is_empty() {
         return Ok(());
@@ -50,7 +51,7 @@ pub fn validate_port_value(
     let mut violations = Vec::new();
     match (&binding.kind, value) {
         (BoundPort::Scalar(scalar), PortValue::Scalar(lit)) => {
-            validate_scalar(binding, scalar, lit, scope, &mut violations);
+            validate_scalar(binding, scalar, lit, passthrough, &mut violations);
         }
         (BoundPort::Record(record), PortValue::Record(map)) => {
             validate_record(binding, record, map, scope, &mut violations);
@@ -79,7 +80,7 @@ fn validate_scalar(
     binding: &PortBinding,
     scalar: &ScalarBinding,
     value: &LiteralValue,
-    scope: ValidationScope,
+    passthrough: bool,
     violations: &mut Vec<ConstraintViolation>,
 ) {
     let path = binding.id.clone();
@@ -89,7 +90,7 @@ fn validate_scalar(
         scalar.value_type,
         binding.constraints.as_ref(),
         value,
-        scope,
+        passthrough,
         violations,
     );
 }
@@ -106,14 +107,9 @@ fn validate_record(
             for (field_name, field_binding) in &record.fields {
                 let path = format!("{}.{}", binding.id, field_name);
                 match map.get(field_name) {
-                    Some(value) => validate_record_field(
-                        binding,
-                        field_binding,
-                        value,
-                        scope,
-                        &path,
-                        violations,
-                    ),
+                    Some(value) => {
+                        validate_record_field(binding, field_binding, value, &path, violations)
+                    }
                     None => violations.push(ConstraintViolation::new(
                         &binding.id,
                         path,
@@ -127,14 +123,7 @@ fn validate_record(
                 match record.fields.get(field_name) {
                     Some(field_binding) => {
                         let path = format!("{}.{}", binding.id, field_name);
-                        validate_record_field(
-                            binding,
-                            field_binding,
-                            value,
-                            scope,
-                            &path,
-                            violations,
-                        );
+                        validate_record_field(binding, field_binding, value, &path, violations);
                     }
                     None => violations.push(ConstraintViolation::new(
                         &binding.id,
@@ -151,7 +140,6 @@ fn validate_record_field(
     binding: &PortBinding,
     field_binding: &RecordFieldBinding,
     value: &LiteralValue,
-    scope: ValidationScope,
     path: &str,
     violations: &mut Vec<ConstraintViolation>,
 ) {
@@ -161,7 +149,7 @@ fn validate_record_field(
         field_binding.value_type,
         field_binding.constraints.as_ref(),
         value,
-        scope,
+        false,
         violations,
     );
 }
@@ -181,7 +169,7 @@ fn validate_range(
                 range.cell_type,
                 binding.constraints.as_ref(),
                 cell,
-                ValidationScope::Full,
+                false,
                 violations,
             );
         }
@@ -225,7 +213,7 @@ fn validate_table_row(
                 column.value_type,
                 binding.constraints.as_ref(),
                 value,
-                ValidationScope::Full,
+                false,
                 violations,
             ),
             None => violations.push(ConstraintViolation::new(
@@ -243,7 +231,7 @@ fn validate_literal(
     value_type: ValueType,
     constraints: Option<&Constraints>,
     value: &LiteralValue,
-    scope: ValidationScope,
+    passthrough: bool,
     violations: &mut Vec<ConstraintViolation>,
 ) {
     if is_empty(value) {
@@ -258,7 +246,16 @@ fn validate_literal(
         return;
     }
 
-    if let Err(message) = ensure_type(value_type, value) {
+    let type_check = if passthrough {
+        match value {
+            LiteralValue::Pending => Err("pending value is incomplete".into()),
+            LiteralValue::Array(_) => Err("expected scalar spreadsheet value".into()),
+            _ => Ok(()),
+        }
+    } else {
+        ensure_type(value_type, value)
+    };
+    if let Err(message) = type_check {
         violations.push(ConstraintViolation::new(port_id, path.to_string(), message));
         return;
     }
@@ -267,10 +264,6 @@ fn validate_literal(
         && let Err(message) = enforce_constraints(value_type, value, constraints)
     {
         violations.push(ConstraintViolation::new(port_id, path.to_string(), message));
-    }
-
-    if scope == ValidationScope::Partial && is_empty(value) {
-        // Already handled above; included for completeness.
     }
 }
 

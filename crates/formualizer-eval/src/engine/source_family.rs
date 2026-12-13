@@ -154,6 +154,10 @@ pub(crate) struct LexicalTemplate {
 }
 
 impl LexicalTemplate {
+    pub(crate) fn text_len(&self) -> usize {
+        self.text.len()
+    }
+
     pub(crate) fn has_slots(&self) -> bool {
         !self.lexeme.slots().is_empty()
     }
@@ -319,6 +323,7 @@ pub(crate) fn relocation_fingerprint(text: &str, row0: u32, col0: u32) -> u64 {
     }
     hasher.finish()
 }
+const MAX_SOURCE_ANCHORS: usize = 64;
 
 /// Why an unparsed candidate was not staged as a member.
 enum Miss {
@@ -559,6 +564,175 @@ impl<R: EvaluationContext> Engine<R> {
         None
     }
 
+    /// Reuse an ordinary source formula whose selected references shift while
+    /// the remaining reference spellings stay fixed. Returns an owned formula.
+    #[doc(hidden)]
+    pub fn stage_ordinary_from_template(
+        &mut self,
+        grouper: &mut FormulaFamilyGrouper,
+        row: u32,
+        col: u32,
+        text: &str,
+    ) -> Option<FormulaIngestRecord> {
+        self.assert_not_poisoned();
+        if !self.source_families_active() || self.source_family_mode != SourceFamilyMode::On {
+            return None;
+        }
+        let (row0, col0) = (row.saturating_sub(1), col.saturating_sub(1));
+        let candidates = [
+            grouper.mixed_by_col.get(u64::from(col0)).cloned(),
+            grouper
+                .mixed_last
+                .as_ref()
+                .filter(|(r, _)| *r == row0)
+                .and_then(|(_, c)| grouper.mixed_by_col.get(u64::from(*c)).cloned()),
+        ];
+        for family in candidates.into_iter().flatten() {
+            let Some(lexical) = &family.lexical else {
+                continue;
+            };
+            let dr = i64::from(row0) - i64::from(family.anchor.0);
+            let dc = i64::from(col0) - i64::from(family.anchor.1);
+            let Some(edits) = lexical
+                .lexeme
+                .mixed_reference_edits(&lexical.text, text, dr, dc)
+            else {
+                continue;
+            };
+            let Some(ast) = self
+                .graph
+                .specialize_reference_edits(family.template, edits, dr, dc)
+            else {
+                continue;
+            };
+            debug_assert!(formualizer_parse::parser::parse(text).is_ok_and(|parsed| {
+                self.graph
+                    .relocated_member_oracle(ast, (row0, col0), row0, col0, &parsed)
+            }));
+            self.note_staged_formula(grouper, row, col, ast);
+            grouper.note_mixed_template(row0, col0, family);
+            #[cfg(test)]
+            {
+                grouper.specialized_ordinary += 1;
+            }
+            return Some(FormulaIngestRecord::new(row, col, ast, Some(text.into())));
+        }
+        None
+    }
+
+    /// Bind one source anchor after ordinary staging. The adapter supplies the exact
+    /// spans its translator rewrites (in the normalized text, including leading '=').
+    /// A source rectangle only limits placement: membership still requires an
+    /// explicit descendant record for this same shared ID.
+    #[doc(hidden)]
+    pub fn certify_shared_source_anchor(
+        &self,
+        grouper: &mut FormulaFamilyGrouper,
+        shared: u64,
+        anchor: super::SourceCoord,
+        range: Option<super::SourceRect>,
+        text: &str,
+        source_spans: impl FnOnce() -> Vec<(usize, usize)>,
+    ) {
+        self.assert_not_poisoned();
+        grouper.source_anchors.remove(&shared);
+        if !self.source_families_active() || self.source_family_mode != SourceFamilyMode::On {
+            return;
+        }
+        let Some(range) = range.filter(|r| {
+            r.start == anchor
+                && r.end != anchor
+                && r.start.row <= r.end.row
+                && r.start.col <= r.end.col
+                && r.end.row <= formualizer_common::address::PackedSheetCell::MAX_ROW0
+                && r.end.col <= formualizer_common::address::PackedSheetCell::MAX_COL0
+        }) else {
+            return;
+        };
+        let Some((r, c, family)) = &grouper.last else {
+            return;
+        };
+        if (*r, *c) != (anchor.row, anchor.col) {
+            return;
+        }
+        let Some(root) = family.lexical.as_ref() else {
+            return;
+        };
+        let dr = i64::from(anchor.row) - i64::from(family.anchor.0);
+        let dc = i64::from(anchor.col) - i64::from(family.anchor.1);
+        if root.lexeme.match_relocated(&root.text, text, dr, dc) != RelocatedMatch::Match {
+            return;
+        }
+        let relocated;
+        let lexeme = if root.text.as_ref() == text {
+            &root.lexeme
+        } else {
+            let Some(lexeme) =
+                formualizer_parse::template_lex::lex_template_for_certified_ast(text)
+            else {
+                return;
+            };
+            relocated = lexeme;
+            &relocated
+        };
+        // Identical canonical coordinates at identical spans imply identical translations.
+        // Each grid and ordering constraint is affine in just one coordinate, so
+        // checking its minimum and maximum suffices for the entire rectangle.
+        if lexeme
+            .slots()
+            .iter()
+            .map(|s| (s.start as usize, s.end as usize))
+            .eq(source_spans())
+            && lexeme.can_relocate(
+                i64::from(range.end.row - anchor.row),
+                i64::from(range.end.col - anchor.col),
+            )
+        {
+            if grouper.source_anchors.len() == MAX_SOURCE_ANCHORS {
+                // In row-major source order these rectangles are finished. An
+                // out-of-order follower can always use exact replay instead.
+                grouper
+                    .source_anchors
+                    .retain(|_, (range, _)| range.end >= anchor);
+                if grouper.source_anchors.len() == MAX_SOURCE_ANCHORS {
+                    let oldest = *grouper
+                        .source_anchors
+                        .iter()
+                        .min_by_key(|(_, (r, _))| r.end)
+                        .expect("full cache")
+                        .0;
+                    grouper.source_anchors.remove(&oldest);
+                }
+            }
+            grouper
+                .source_anchors
+                .insert(shared, (range, family.clone()));
+        }
+    }
+
+    /// Stage an explicit source descendant covered by its certified source anchor.
+    #[doc(hidden)]
+    pub fn stage_certified_shared_descendant(
+        &mut self,
+        grouper: &mut FormulaFamilyGrouper,
+        shared: u64,
+        coord: super::SourceCoord,
+    ) -> Option<FormulaIngestRecord> {
+        self.assert_not_poisoned();
+        let (range, family) = grouper.source_anchors.get(&shared)?;
+        if !self.source_families_active()
+            || self.source_family_mode != SourceFamilyMode::On
+            || !(range.start.row..=range.end.row).contains(&coord.row)
+            || !(range.start.col..=range.end.col).contains(&coord.col)
+        {
+            return None;
+        }
+        let family = family.clone();
+        grouper.note_formula();
+        grouper.counters.shared_members += 1;
+        Some(self.stage_lexical_member(grouper, coord.row + 1, coord.col + 1, family, None))
+    }
+
     fn match_family(
         &self,
         family: &GroupedFamily,
@@ -685,6 +859,12 @@ impl<R: EvaluationContext> Engine<R> {
                             entry_bytes,
                         );
                     }
+                    if shared.is_none()
+                        && let Some((_, _, family)) = &grouper.last
+                    {
+                        let family = family.clone();
+                        grouper.note_mixed_template(row0, col0, family);
+                    }
                 }
                 None => grouper.counters.templates_uncertified += 1,
             }
@@ -713,6 +893,163 @@ mod tests {
         engine.graph.sheet_id_mut("Sheet2");
         engine.graph.sheet_id_mut("Sheet 2");
         engine
+    }
+
+    #[test]
+    fn wide_ordinary_templates_are_bounded_and_match_after_edit() {
+        use super::super::formula_ingest::{MAX_RECENT_TEMPLATE_BYTES, MAX_RECENT_TEMPLATES};
+        use crate::engine::FormulaIngestBatch;
+        use formualizer_common::LiteralValue;
+
+        let mut results = Vec::new();
+        for mode in [SourceFamilyMode::Off, SourceFamilyMode::On] {
+            let mut engine = engine();
+            engine.set_source_family_mode(mode);
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(3.0))
+                .unwrap();
+            let mut grouper = FormulaFamilyGrouper::new();
+            let mut records = Vec::new();
+            for col in 2..=1025 {
+                // Distinct constants exercise the parsed insertion path across a wide sheet.
+                let text = format!("=A1+{col}");
+                let ast = parse(&text).unwrap();
+                let record = engine.stage_formula_ast(&mut grouper, 2, col, &ast, None);
+                engine.note_parsed_text(&mut grouper, 2, col, &text, &ast, &record, None);
+                records.push(record);
+                assert!(grouper.mixed_by_col.len() <= MAX_RECENT_TEMPLATES);
+                assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            }
+            let text = "=A1+$B1+1026";
+            let ast = parse(text).unwrap();
+            let record = engine.stage_formula_ast(&mut grouper, 2, 1026, &ast, None);
+            engine.note_parsed_text(&mut grouper, 2, 1026, text, &ast, &record, None);
+            records.push(record);
+            // Fixed reference spellings specialize the most recent root into
+            // many columns and exercise the other insertion path through eviction.
+            for col in (2..=1026).rev() {
+                let text = "=A1+$B2+1026";
+                let record = engine
+                    .stage_ordinary_from_template(&mut grouper, 3, col, text)
+                    .unwrap_or_else(|| {
+                        let ast = parse(text).unwrap();
+                        let record = engine.stage_formula_ast(&mut grouper, 3, col, &ast, None);
+                        engine.note_parsed_text(&mut grouper, 3, col, text, &ast, &record, None);
+                        record
+                    });
+                records.push(record);
+                assert!(grouper.mixed_by_col.len() <= MAX_RECENT_TEMPLATES);
+                assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            }
+            if mode == SourceFamilyMode::On {
+                assert!(grouper.specialized_ordinary >= 1024);
+                assert!(grouper.source_anchors.is_empty());
+            }
+            engine.finish_family_grouper(&mut grouper);
+            assert!(grouper.mixed_by_col.is_empty());
+            assert_eq!(grouper.mixed_by_col.bytes(), 0);
+            engine
+                .ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", records)])
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(7.0))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let values: Vec<_> = (2..=3)
+                .flat_map(|row| (2..=1025).map(move |col| (row, col)))
+                .map(|(row, col)| engine.get_cell_value("Sheet1", row, col))
+                .collect();
+            for col in 2..=1025 {
+                assert_eq!(
+                    values[(col - 2) as usize],
+                    Some(LiteralValue::Number(7.0 + f64::from(col)))
+                );
+                assert_eq!(
+                    values[1024 + (col - 2) as usize],
+                    Some(LiteralValue::Number(1042.0))
+                );
+            }
+            results.push(values);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn ordinary_templates_obey_byte_budget_and_skip_long_formulas() {
+        use super::super::formula_ingest::{
+            MAX_RECENT_FORMULA_BYTES, MAX_RECENT_TEMPLATE_BYTES, MAX_RECENT_TEMPLATES,
+        };
+        let mut engine = engine();
+        engine.set_source_family_mode(SourceFamilyMode::On);
+        let mut grouper = FormulaFamilyGrouper::new();
+        let body = vec!["A1"; 64].join("+");
+        for col in 2..=201 {
+            let text = format!("={body}+$B1+{col}");
+            assert!(text.len() <= MAX_RECENT_FORMULA_BYTES);
+            let ast = parse(&text).unwrap();
+            let record = engine.stage_formula_ast(&mut grouper, 2, col, &ast, None);
+            engine.note_parsed_text(&mut grouper, 2, col, &text, &ast, &record, None);
+            assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+        }
+        assert!(grouper.mixed_by_col.len() < MAX_RECENT_TEMPLATES);
+        for col in (2..=201).rev() {
+            engine
+                .stage_ordinary_from_template(&mut grouper, 3, col, &format!("={body}+$B2+201"))
+                .unwrap();
+            assert!(grouper.mixed_by_col.bytes() <= MAX_RECENT_TEMPLATE_BYTES);
+            assert!(grouper.mixed_by_col.len() < MAX_RECENT_TEMPLATES);
+        }
+        let mut grouper = FormulaFamilyGrouper::new();
+        let text = format!("={}", vec!["A1"; 200].join("+"));
+        assert!(text.len() > MAX_RECENT_FORMULA_BYTES);
+        let ast = parse(&text).unwrap();
+        let record = engine.stage_formula_ast(&mut grouper, 1, 2, &ast, None);
+        engine.note_parsed_text(&mut grouper, 1, 2, &text, &ast, &record, None);
+        assert!(grouper.mixed_by_col.is_empty());
+        assert_eq!(grouper.mixed_by_col.bytes(), 0);
+        assert!(grouper.mixed_last.is_none());
+    }
+
+    #[test]
+    fn ordinary_formulas_keep_their_unshifted_references() {
+        let mut engine = engine();
+        engine.set_source_family_mode(SourceFamilyMode::On);
+        let mut grouper = FormulaFamilyGrouper::new();
+        let root = "=IF(A1=Rate,(Sheet2!B2+A1)*2,SUM($D$1:E2))";
+        let ast = parse(root).unwrap();
+        let record = engine.stage_formula_ast(&mut grouper, 1, 3, &ast, None);
+        engine.note_parsed_text(&mut grouper, 1, 3, root, &ast, &record, None);
+        for (row, text) in [
+            (2, "=IF(A2=Rate,(Sheet2!B2+A2)*2,SUM($D$1:E3))"),
+            (3, "=IF(A3=Rate,(Sheet2!B2+A3)*2,SUM($D$1:E4))"),
+        ] {
+            let record = engine
+                .stage_ordinary_from_template(&mut grouper, row, 3, text)
+                .unwrap();
+            assert!(!record.is_family_member());
+            assert_eq!(record.formula_text.as_deref(), Some(text));
+            assert!(engine.graph.relocated_member_oracle(
+                record.ast_id,
+                (row - 1, 2),
+                row - 1,
+                2,
+                &parse(text).unwrap()
+            ));
+        }
+        assert_eq!(grouper.specialized_ordinary, 2);
+        // Different constants, sheet names or reference axes require a real parse.
+        for formula in [
+            "=IF(A4=Rate,(Sheet2!B2+A4)*3,SUM($D$1:E5))",
+            "=IF(A4=Rate,(Sheet1!B2+A4)*2,SUM($D$1:E5))",
+            "=IF(A4=Rate,(Sheet2!B2+A4)*2,SUM($D$1:$E5))",
+        ] {
+            assert!(
+                engine
+                    .stage_ordinary_from_template(&mut grouper, 4, 3, formula)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

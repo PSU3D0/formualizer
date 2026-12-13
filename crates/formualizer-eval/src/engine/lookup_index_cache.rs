@@ -8,10 +8,11 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::builtins::lookup::lookup_utils::{
-    binary_search_f64_slice, binary_search_text_slice, cmp_f64_lookup, cmp_for_lookup,
-    fold_text_boxed, is_searchable_for_approximate, try_parse_f64_fast, value_to_f64_lenient,
+    binary_search_f64_slice, binary_search_text_arena, cmp_f64_lookup, cmp_for_lookup,
+    fold_text_boxed, value_to_f64_lenient,
 };
 use crate::engine::{DateSystem, range_view::RangeView};
+use crate::text_collation::{KeyScratch, write_sort_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct LookupIndexKey {
@@ -352,6 +353,9 @@ impl CacheBudget {
     }
 
     fn try_charge(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
         let mut current = self.bytes_in_use.load(Ordering::Relaxed);
         loop {
             if bytes > self.max_bytes.saturating_sub(current) {
@@ -366,6 +370,114 @@ impl CacheBudget {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
             }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut current = self.bytes_in_use.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_sub(bytes)
+                .expect("CacheBudget underflow on release");
+            match self.bytes_in_use.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+const PROJECTION_RESERVE_CHUNK: usize = 64 * 1024;
+
+/// RAII guard for bytes reserved from a cache generation's [`CacheBudget`].
+///
+/// Tracks reserved bytes with checked arithmetic and releases any uncommitted
+/// bytes on drop so early returns, allocation failures, or unwinds cannot leak
+/// budget. Partial buffers must be declared after the guard (or dropped before
+/// it) so memory is freed before its bytes are returned to other builders.
+struct BudgetReservation {
+    budget: Option<Arc<CacheBudget>>,
+    reserved: usize,
+}
+
+impl BudgetReservation {
+    fn new(budget: Option<&Arc<CacheBudget>>) -> Self {
+        Self {
+            budget: budget.cloned(),
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(next) = self.reserved.checked_add(bytes) else {
+            return false;
+        };
+        if let Some(budget) = &self.budget
+            && !budget.try_charge(bytes)
+        {
+            return false;
+        }
+        self.reserved = next;
+        true
+    }
+
+    /// Reserve a capacity increase for the growing arena: try `preferred_delta`
+    /// (the geometric growth target) first, then halve down to `exact_delta`
+    /// when the shared budget cannot grant the larger growth.
+    fn try_reserve_capacity_growth(
+        &mut self,
+        preferred_delta: usize,
+        exact_delta: usize,
+    ) -> Option<usize> {
+        debug_assert!(preferred_delta >= exact_delta);
+        if self.try_reserve(preferred_delta) {
+            return Some(preferred_delta);
+        }
+        let mut delta = preferred_delta;
+        while delta > exact_delta {
+            delta = (delta / 2).max(exact_delta);
+            if self.try_reserve(delta) {
+                return Some(delta);
+            }
+        }
+        None
+    }
+
+    /// Release unused reserve and transfer `kept_bytes` into the projection's
+    /// permanent charge exactly once.
+    fn commit(mut self, kept_bytes: usize) -> usize {
+        let unused = self
+            .reserved
+            .checked_sub(kept_bytes)
+            .expect("BudgetReservation kept bytes exceed reserved bytes");
+        if unused > 0
+            && let Some(budget) = &self.budget
+        {
+            budget.release(unused);
+        }
+        self.reserved = 0;
+        kept_bytes
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Some(budget) = &self.budget
+        {
+            budget.release(self.reserved);
+            self.reserved = 0;
         }
     }
 }
@@ -458,90 +570,202 @@ impl ApproxNumericProjection {
     }
 }
 
-/// Cached sortedness verdict and pre-lowercased text projection for approximate lookups
-/// with non-numeric text needles.
+/// Cached sortedness verdict and precomputed Excel sort keys for approximate
+/// lookups with text needles, packed into a contiguous byte arena with `u32`
+/// offsets to avoid per-cell heap allocations.
 struct ApproxTextProjection {
-    folded: Box<[Box<str>]>,
+    arena: Box<[u8]>,
+    offsets: Box<[u32]>,
     /// Original indices into the lookup axis, or `None` when every cell was text (1:1).
     positions: Option<Box<[usize]>>,
     sorted_asc: bool,
     sorted_desc: bool,
-    lex_sorted_asc: bool,
-    lex_sorted_desc: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
 }
 
 impl ApproxTextProjection {
-    fn build(cell_values: &[LiteralValue]) -> Self {
-        let mut folded: Vec<Box<str>> = Vec::new();
-        let mut positions: Option<Vec<usize>> = None;
+    fn build(cell_values: &[LiteralValue], budget: Option<&Arc<CacheBudget>>) -> Option<Self> {
+        Self::build_with_observer_and_limit(cell_values, budget, u32::MAX as usize, |_, _, _| true)
+    }
+
+    #[cfg(test)]
+    fn build_with_observer(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        mut on_item: impl FnMut(usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_with_observer_and_limit(
+            cell_values,
+            budget,
+            u32::MAX as usize,
+            |built, _, _| on_item(built),
+        )
+    }
+
+    #[cfg(test)]
+    fn build_with_capacity_observer(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        on_step: impl FnMut(usize, usize, usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_with_observer_and_limit(cell_values, budget, u32::MAX as usize, on_step)
+    }
+
+    fn build_with_observer_and_limit(
+        cell_values: &[LiteralValue],
+        budget: Option<&Arc<CacheBudget>>,
+        max_arena_bytes: usize,
+        mut on_item: impl FnMut(usize, usize, usize) -> bool,
+    ) -> Option<Self> {
+        let max_arena_bytes = max_arena_bytes.min(u32::MAX as usize);
+        // Pass 1 (zero allocations): count text cells and whether positions are needed.
+        let mut text_count = 0usize;
+        for cell in cell_values {
+            if matches!(cell, LiteralValue::Text(_)) {
+                text_count += 1;
+            }
+        }
+        let needs_positions = text_count < cell_values.len() && text_count > 0;
+        let offsets_len = if text_count == 0 {
+            0
+        } else {
+            text_count.checked_add(1)?
+        };
+        let offsets_bytes = offsets_len.checked_mul(std::mem::size_of::<u32>())?;
+        let positions_bytes = if needs_positions {
+            text_count.checked_mul(std::mem::size_of::<usize>())?
+        } else {
+            0
+        };
+        let base_bytes = offsets_bytes.checked_add(positions_bytes)?;
+
+        // Declared before `arena`, `offsets`, `positions`, and reusable scratch so on
+        // refusal, early return, or unwind those partial buffers drop (freeing heap
+        // memory) before `reservation` releases their bytes back to the shared budget.
+        let mut reservation = BudgetReservation::new(budget);
+        if !reservation.try_reserve(base_bytes) {
+            return None;
+        }
+
+        if text_count == 0 {
+            let bytes = reservation.commit(base_bytes);
+            return Some(Self {
+                arena: Box::new([]),
+                offsets: Box::new([]),
+                positions: None,
+                sorted_asc: true,
+                sorted_desc: true,
+                bytes,
+            });
+        }
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(offsets_len);
+        offsets.push(0);
+        let mut positions: Option<Vec<usize>> = if needs_positions {
+            Some(Vec::with_capacity(text_count))
+        } else {
+            None
+        };
+        // Account for capacity above the requested sizes just as for the arena.
+        let actual_offsets = offsets.capacity().checked_mul(std::mem::size_of::<u32>())?;
+        let actual_positions = positions
+            .as_ref()
+            .map_or(0, Vec::capacity)
+            .checked_mul(std::mem::size_of::<usize>())?;
+        let actual_base = actual_offsets.checked_add(actual_positions)?;
+        if actual_base > base_bytes && !reservation.try_reserve(actual_base - base_bytes) {
+            return None;
+        }
+        let mut arena: Vec<u8> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut scratch = KeyScratch::default();
         let mut sorted_asc = true;
         let mut sorted_desc = true;
-        let mut lex_sorted_asc = true;
-        let mut lex_sorted_desc = true;
-        let mut prev_num: Option<f64> = None;
-        let mut text_bytes = 0usize;
+        let min_arena_chunk = text_count
+            .saturating_mul(8)
+            .min(PROJECTION_RESERVE_CHUNK)
+            .min(max_arena_bytes);
 
         for (idx, cell) in cell_values.iter().enumerate() {
-            if let LiteralValue::Text(s) = cell {
-                let curr_folded = fold_text_boxed(s);
-                text_bytes = text_bytes.saturating_add(curr_folded.len());
-                let curr_num = try_parse_f64_fast(s);
-                if let Some(prev_folded) = folded.last() {
-                    let lex_ord = prev_folded.as_ref().cmp(curr_folded.as_ref());
-                    if lex_ord == std::cmp::Ordering::Greater {
-                        lex_sorted_asc = false;
-                    }
-                    if lex_ord == std::cmp::Ordering::Less {
-                        lex_sorted_desc = false;
-                    }
-                    let c = match (prev_num, curr_num) {
-                        (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                        _ => match lex_ord {
-                            std::cmp::Ordering::Less => -1,
-                            std::cmp::Ordering::Equal => 0,
-                            std::cmp::Ordering::Greater => 1,
-                        },
-                    };
-                    if c > 0 {
-                        sorted_asc = false;
-                    }
-                    if c < 0 {
-                        sorted_desc = false;
-                    }
+            let LiteralValue::Text(s) = cell else {
+                continue;
+            };
+            write_sort_key(s, &mut key_buf, &mut scratch);
+            let need = key_buf.len();
+            let next_end = arena.len().checked_add(need)?;
+            if next_end > max_arena_bytes {
+                return None;
+            }
+            let next_end_u32 = u32::try_from(next_end).ok()?;
+
+            // Reserve against the budget by capacity before growing the arena so
+            // live arena capacity never exceeds the budget reservation.
+            let old_cap = arena.capacity();
+            if next_end > old_cap {
+                let exact_delta = next_end - old_cap;
+                let geo_cap = old_cap
+                    .saturating_mul(2)
+                    .max(next_end)
+                    .max(min_arena_chunk)
+                    .min(max_arena_bytes);
+                let geo_delta = geo_cap - old_cap;
+                let reserved_delta =
+                    reservation.try_reserve_capacity_growth(geo_delta, exact_delta)?;
+                let target_cap = old_cap.checked_add(reserved_delta)?;
+                arena.reserve_exact(target_cap - arena.len());
+                let actual_cap = arena.capacity();
+                if actual_cap > target_cap && !reservation.try_reserve(actual_cap - target_cap) {
+                    return None;
                 }
-                prev_num = curr_num;
-                if let Some(pos) = positions.as_mut() {
-                    pos.push(idx);
+            }
+
+            if offsets.len() >= 2 {
+                let prev_start = offsets[offsets.len() - 2] as usize;
+                let prev_end = offsets[offsets.len() - 1] as usize;
+                match arena[prev_start..prev_end].cmp(&key_buf) {
+                    std::cmp::Ordering::Greater => sorted_asc = false,
+                    std::cmp::Ordering::Less => sorted_desc = false,
+                    std::cmp::Ordering::Equal => {}
                 }
-                folded.push(curr_folded);
-            } else if positions.is_none() {
-                let mut pos = Vec::with_capacity(cell_values.len().saturating_sub(1));
-                pos.extend(0..idx);
-                positions = Some(pos);
+            }
+            arena.extend_from_slice(&key_buf);
+            offsets.push(next_end_u32);
+            if let Some(pos) = positions.as_mut() {
+                pos.push(idx);
+            }
+            let live_cap_bytes = offsets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>())
+                .saturating_add(positions.as_ref().map_or(0, |p| {
+                    p.capacity().saturating_mul(std::mem::size_of::<usize>())
+                }))
+                .saturating_add(arena.capacity());
+            debug_assert!(
+                live_cap_bytes <= reservation.reserved,
+                "projection live capacity ({live_cap_bytes}) exceeded reserved bytes ({})",
+                reservation.reserved
+            );
+            if !on_item(offsets.len() - 1, live_cap_bytes, reservation.reserved) {
+                return None;
             }
         }
 
-        let folded = folded.into_boxed_slice();
+        let kept_bytes = base_bytes.checked_add(arena.len())?;
+        // Shrink the arena to its exact length before releasing unused capacity
+        // back to the shared budget, so freed bytes are never handed out early.
+        let arena = arena.into_boxed_slice();
+        let offsets = offsets.into_boxed_slice();
         let positions = positions.map(Vec::into_boxed_slice);
-        let bytes = folded
-            .len()
-            .saturating_mul(std::mem::size_of::<Box<str>>())
-            .saturating_add(text_bytes)
-            .saturating_add(
-                positions
-                    .as_ref()
-                    .map_or(0, |p| p.len().saturating_mul(std::mem::size_of::<usize>())),
-            );
-        Self {
-            folded,
+        let bytes = reservation.commit(kept_bytes);
+        Some(Self {
+            arena,
+            offsets,
             positions,
             sorted_asc,
             sorted_desc,
-            lex_sorted_asc,
-            lex_sorted_desc,
             bytes,
-        }
+        })
     }
 
     #[inline]
@@ -554,41 +778,18 @@ impl ApproxTextProjection {
 
     #[inline]
     fn search(&self, needle_str: &str, mode: i32) -> Option<usize> {
-        let (is_sorted, is_lex_sorted) = match mode {
-            1 => (self.sorted_asc, self.lex_sorted_asc),
-            -1 => (self.sorted_desc, self.lex_sorted_desc),
+        let is_sorted = match mode {
+            1 => self.sorted_asc,
+            -1 => self.sorted_desc,
             _ => return None,
         };
         if !is_sorted {
             return None;
         }
-        let needle_folded = fold_text_boxed(needle_str);
-        if is_lex_sorted {
-            return binary_search_text_slice(&self.folded, &needle_folded, mode)
-                .map(|i| self.original_position(i));
-        }
-        // Mixed numeric-text + non-numeric-text ranges can satisfy numeric
-        // sortedness (`"2" < "10"`) while breaking lexicographic order
-        // (`"10" < "1a" < "2"`). Match `approximate_search_in_view` linearly.
-        let needle_ref = needle_folded.as_ref();
-        if mode == 1 {
-            self.folded
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, item)| item.as_ref() <= needle_ref)
-                .map(|(i, _)| self.original_position(i))
-        } else {
-            let mut best: Option<usize> = None;
-            for (i, item) in self.folded.iter().enumerate() {
-                match item.as_ref().cmp(needle_ref) {
-                    std::cmp::Ordering::Equal => return Some(self.original_position(i)),
-                    std::cmp::Ordering::Greater => best = Some(self.original_position(i)),
-                    std::cmp::Ordering::Less => {}
-                }
-            }
-            best
-        }
+        crate::text_collation::with_sort_key(needle_str, |needle_key| {
+            binary_search_text_arena(&self.arena, &self.offsets, needle_key, mode)
+                .map(|i| self.original_position(i))
+        })
     }
 }
 
@@ -604,13 +805,56 @@ pub struct LookupIndex {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ApproxTextPathCounts {
+    pub(crate) streamed_searches: usize,
+    pub(crate) projection_builds: usize,
+    pub(crate) projection_admitted: usize,
+    pub(crate) projection_rejected: usize,
+    pub(crate) projection_searches: usize,
+    pub(crate) indexed_fallbacks: usize,
+}
+
+#[cfg(test)]
 thread_local! {
     static BUILD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPROX_TEXT_PATHS: std::cell::Cell<ApproxTextPathCounts> =
+        const { std::cell::Cell::new(ApproxTextPathCounts {
+            streamed_searches: 0,
+            projection_builds: 0,
+            projection_admitted: 0,
+            projection_rejected: 0,
+            projection_searches: 0,
+            indexed_fallbacks: 0,
+        }) };
 }
 
 #[cfg(test)]
 pub(crate) fn take_build_attempts() -> usize {
     BUILD_ATTEMPTS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_approx_text_path_counts() -> ApproxTextPathCounts {
+    APPROX_TEXT_PATHS.with(|c| c.replace(ApproxTextPathCounts::default()))
+}
+
+#[cfg(test)]
+pub(crate) fn note_streamed_approx_text_search() {
+    APPROX_TEXT_PATHS.with(|c| {
+        let mut counts = c.get();
+        counts.streamed_searches += 1;
+        c.set(counts);
+    });
+}
+
+#[cfg(test)]
+fn note_approx_text_path(update: impl FnOnce(&mut ApproxTextPathCounts)) {
+    APPROX_TEXT_PATHS.with(|c| {
+        let mut counts = c.get();
+        update(&mut counts);
+        c.set(counts);
+    });
 }
 
 impl LookupIndex {
@@ -700,14 +944,10 @@ impl LookupIndex {
     /// Whether the cell at `idx`, found under `needle`'s key in the exact
     /// table, is an exact match for it.
     ///
-    /// Text is decided by the key alone. The table keys text by the fold
-    /// exact matching compares (`PreparedLookupMatcher`: the whole string
-    /// lowercased), so a cell under the needle's key equals it. Checking it
-    /// again with the ordering comparison is wrong, not just redundant: that
-    /// comparison folds one character at a time, as sorting needs, and the
-    /// two folds differ where lowercasing depends on position. `ΑΣ` is `ας`
-    /// as a whole string and `ασ` by character, so `MATCH("ας", ..)` found
-    /// the cell `ΑΣ` by a scan and lost it once the index was built (#715).
+    /// Text is decided by the narrow exact-match key alone, shared with
+    /// `PreparedLookupMatcher`. The ordering comparison has different
+    /// equivalences (for example it expands ligatures), so it must not
+    /// recheck a text hit under the exact-match key.
     #[inline]
     fn exact_candidate_matches(&self, needle: &LiteralValue, idx: usize) -> bool {
         let candidate = &self.cell_values[idx];
@@ -822,100 +1062,118 @@ impl LookupIndex {
                 }
             }
             LiteralValue::Text(s) => {
-                if try_parse_f64_fast(s).is_none() {
-                    let proj_opt = self
-                        .approx_text
-                        .get_or_init(|| {
-                            let proj = ApproxTextProjection::build(&self.cell_values);
-                            if self.try_charge_derived(proj.bytes) {
-                                Some(proj)
+                let proj_opt = self
+                    .approx_text
+                    .get_or_init(|| {
+                        #[cfg(test)]
+                        note_approx_text_path(|c| c.projection_builds += 1);
+                        let proj =
+                            ApproxTextProjection::build(&self.cell_values, self.budget.as_ref());
+                        #[cfg(test)]
+                        note_approx_text_path(|c| {
+                            if proj.is_some() {
+                                c.projection_admitted += 1;
                             } else {
-                                None
+                                c.projection_rejected += 1;
                             }
-                        })
-                        .as_ref();
-                    if let Some(proj) = proj_opt {
-                        proj.search(s, mode)
-                    } else {
-                        // Tight-budget fallback: single-pass over cell_values matching
-                        // `approximate_search_in_view` without allocating a projection.
-                        let needle_folded = fold_text_boxed(s);
-                        let mut prev_folded: Option<Box<str>> = None;
-                        let mut prev_num: Option<f64> = None;
-                        let mut best: Option<usize> = None;
-                        let mut found_exact_desc = false;
-                        for (idx, cell) in self.cell_values.iter().enumerate() {
-                            let LiteralValue::Text(cell_str) = cell else {
-                                continue;
-                            };
-                            let curr_folded = fold_text_boxed(cell_str);
-                            let curr_num = try_parse_f64_fast(cell_str);
-                            if let Some(pf) = prev_folded.as_ref() {
-                                let c = match (prev_num, curr_num) {
-                                    (Some(x), Some(y)) => cmp_f64_lookup(x, y),
-                                    _ => match pf.as_ref().cmp(curr_folded.as_ref()) {
-                                        std::cmp::Ordering::Less => -1,
-                                        std::cmp::Ordering::Equal => 0,
-                                        std::cmp::Ordering::Greater => 1,
-                                    },
-                                };
-                                if (mode == 1 && c > 0) || (mode == -1 && c < 0) {
-                                    return None;
-                                }
-                            }
-                            if mode == 1 {
-                                if curr_folded.as_ref() <= needle_folded.as_ref() {
-                                    best = Some(idx);
-                                }
-                            } else if !found_exact_desc {
-                                match curr_folded.as_ref().cmp(needle_folded.as_ref()) {
-                                    std::cmp::Ordering::Equal => {
-                                        best = Some(idx);
-                                        found_exact_desc = true;
-                                    }
-                                    std::cmp::Ordering::Greater => {
-                                        best = Some(idx);
-                                    }
-                                    std::cmp::Ordering::Less => {}
-                                }
-                            }
-                            prev_folded = Some(curr_folded);
-                            prev_num = curr_num;
-                        }
-                        best
-                    }
+                        });
+                        proj
+                    })
+                    .as_ref();
+                if let Some(proj) = proj_opt {
+                    #[cfg(test)]
+                    note_approx_text_path(|c| c.projection_searches += 1);
+                    proj.search(s, mode)
                 } else {
-                    // Rare numeric-text needle compares with both numbers and text;
-                    // match `approximate_search_in_view` in one pass without allocation.
-                    let mut prev: Option<&LiteralValue> = None;
+                    #[cfg(test)]
+                    note_approx_text_path(|c| c.indexed_fallbacks += 1);
+                    // Tight-budget fallback: single-pass over cell_values using
+                    // streaming ASCII comparisons and lazily reused key buffers.
+                    let mut scratch = KeyScratch::default();
+                    let mut needle_key: Option<Vec<u8>> = None;
+                    let mut prev_text: Option<&str> = None;
+                    let mut prev_key: Vec<u8> = Vec::new();
+                    let mut curr_key: Vec<u8> = Vec::new();
+                    let mut prev_key_valid = false;
                     let mut best: Option<usize> = None;
                     let mut found_exact_desc = false;
-                    for (idx, val) in self.cell_values.iter().enumerate() {
-                        if !is_searchable_for_approximate(val, needle, self.date_system) {
+                    for (idx, cell) in self.cell_values.iter().enumerate() {
+                        let LiteralValue::Text(cell_str) = cell else {
                             continue;
-                        }
-                        if let Some(p) = prev {
-                            let ok = cmp_for_lookup(p, val, self.date_system)
-                                .is_some_and(|c| if mode == 1 { c <= 0 } else { c >= 0 });
-                            if !ok {
+                        };
+                        let mut curr_key_valid = false;
+                        if let Some(prev) = prev_text {
+                            let ord = match crate::text_collation::compare_ascii_opt(prev, cell_str)
+                            {
+                                Some(ord) => ord,
+                                None => {
+                                    if !prev_key_valid {
+                                        write_sort_key(prev, &mut prev_key, &mut scratch);
+                                    }
+                                    write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                    curr_key_valid = true;
+                                    prev_key.as_slice().cmp(curr_key.as_slice())
+                                }
+                            };
+                            if (mode == 1 && ord == std::cmp::Ordering::Greater)
+                                || (mode == -1 && ord == std::cmp::Ordering::Less)
+                            {
                                 return None;
                             }
                         }
-                        if let Some(c) = cmp_for_lookup(val, needle, self.date_system) {
-                            if mode == 1 {
-                                if c <= 0 {
-                                    best = Some(idx);
+                        if mode == 1 {
+                            let ord = match crate::text_collation::compare_ascii_opt(cell_str, s) {
+                                Some(ord) => ord,
+                                None => {
+                                    if !curr_key_valid {
+                                        write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                        curr_key_valid = true;
+                                    }
+                                    let nk = needle_key.get_or_insert_with(|| {
+                                        let mut buf = Vec::with_capacity(s.len());
+                                        write_sort_key(s, &mut buf, &mut scratch);
+                                        buf
+                                    });
+                                    curr_key.as_slice().cmp(nk.as_slice())
                                 }
-                            } else if !found_exact_desc {
-                                if c == 0 {
+                            };
+                            if ord != std::cmp::Ordering::Greater {
+                                best = Some(idx);
+                            }
+                        } else if !found_exact_desc {
+                            let ord = match crate::text_collation::compare_ascii_opt(cell_str, s) {
+                                Some(ord) => ord,
+                                None => {
+                                    if !curr_key_valid {
+                                        write_sort_key(cell_str, &mut curr_key, &mut scratch);
+                                        curr_key_valid = true;
+                                    }
+                                    let nk = needle_key.get_or_insert_with(|| {
+                                        let mut buf = Vec::with_capacity(s.len());
+                                        write_sort_key(s, &mut buf, &mut scratch);
+                                        buf
+                                    });
+                                    curr_key.as_slice().cmp(nk.as_slice())
+                                }
+                            };
+                            match ord {
+                                std::cmp::Ordering::Equal => {
                                     best = Some(idx);
                                     found_exact_desc = true;
-                                } else if c > 0 {
+                                }
+                                std::cmp::Ordering::Greater => {
                                     best = Some(idx);
                                 }
+                                std::cmp::Ordering::Less => {}
                             }
                         }
-                        prev = Some(val);
+                        prev_text = Some(cell_str.as_str());
+                        if curr_key_valid {
+                            std::mem::swap(&mut prev_key, &mut curr_key);
+                            prev_key_valid = true;
+                        } else {
+                            prev_key_valid = false;
+                        }
                     }
                     best
                 }
@@ -1364,6 +1622,11 @@ mod tests {
             "é",
             "e\u{301}",
             "É",
+            "è",
+            "＊",
+            "*",
+            "？",
+            "?",
             "it's",
             "its",
             "IT'S",
@@ -1814,62 +2077,185 @@ mod tests {
     }
 
     #[test]
-    fn approx_text_projection_matches_uncached_on_mixed_numeric_text_ranges() {
+    fn approximate_text_lookups_use_sort_order_while_exact_lookups_keep_narrow_keys() {
         use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
 
-        let asc_values = vec![
+        let axis = LookupAxis::ColumnInView(0);
+        let system = DateSystem::Excel1900;
+        let check = |needle: &str, mode, values: [&str; 3], expected| {
+            let needle = LiteralValue::Text(needle.into());
+            let view = RangeView::from_owned_rows(
+                values
+                    .into_iter()
+                    .map(|s| vec![LiteralValue::Text(s.into())])
+                    .collect(),
+                system,
+            );
+            let build = || {
+                let BuildOutcome::Built(index) = LookupIndex::build(&view, axis, system).unwrap()
+                else {
+                    panic!("expected built index");
+                };
+                index
+            };
+            let indexed = build();
+            let base = build();
+            let cache = LookupIndexCache::new(base.bytes);
+            let fallback = cache.insert_if_room(key(0), base).unwrap();
+            let streamed = approximate_search_in_view(&view, axis, &needle, mode, system).unwrap();
+            assert_eq!(streamed, expected, "{values:?}, mode {mode}");
+            for index in [&indexed, fallback.as_ref()] {
+                assert_eq!(
+                    index.find_approximate(&needle, mode),
+                    expected,
+                    "{values:?}, mode {mode}"
+                );
+                assert_eq!(index.find_first_exact(&needle), None);
+            }
+            assert!(indexed.approx_text.get().unwrap().is_some());
+            assert!(fallback.approx_text.get().unwrap().is_none());
+        };
+        for (spelling, needle) in [("ﬁx", "fix"), ("ß", "ss"), ("e\u{301}", "é")] {
+            check(needle, 1, [spelling, spelling, "z"], Some(1));
+            check(needle, -1, ["z", spelling, spelling], Some(1));
+            check(needle, 1, ["z", spelling, spelling], None);
+            check(needle, -1, [spelling, spelling, "z"], None);
+        }
+        check("a1", 1, ["a?", "a~*", "a²"], Some(1));
+        check("è", 1, ["e", "é", "ê"], Some(1));
+    }
+
+    #[test]
+    fn approx_text_projection_matches_uncached_on_mixed_numeric_text_ranges() {
+        use crate::builtins::lookup::core::binary_search_match;
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+
+        let check_all_four_paths = |label: &str,
+                                    values: Vec<LiteralValue>,
+                                    mode: i32,
+                                    needles: &[&str]| {
+            let view = RangeView::from_owned_rows(
+                values.iter().cloned().map(|v| vec![v]).collect(),
+                DateSystem::Excel1900,
+            );
+            let build = || {
+                let BuildOutcome::Built(idx) =
+                    LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                        .unwrap()
+                else {
+                    panic!("{label}: expected built index");
+                };
+                idx
+            };
+            let proj_idx = build();
+            let fb_base = build();
+            let fb_cache = LookupIndexCache::new(fb_base.bytes);
+            let fb_idx = fb_cache
+                .insert_if_room(key(0), fb_base)
+                .expect("base index fits");
+
+            for &needle_str in needles {
+                let needle = LiteralValue::Text(needle_str.into());
+                let via_array =
+                    binary_search_match(&values, &needle, mode, DateSystem::Excel1900).unwrap();
+                let via_streamed = approximate_search_in_view(
+                    &view,
+                    LookupAxis::ColumnInView(0),
+                    &needle,
+                    mode,
+                    DateSystem::Excel1900,
+                )
+                .unwrap();
+                let via_proj = proj_idx.find_approximate(&needle, mode);
+                let via_fallback = fb_idx.find_approximate(&needle, mode);
+                assert_eq!(
+                    via_streamed, via_array,
+                    "{label} mode={mode} needle={needle_str:?}: streamed vs array"
+                );
+                assert_eq!(
+                    via_proj, via_array,
+                    "{label} mode={mode} needle={needle_str:?}: projection vs array"
+                );
+                assert_eq!(
+                    via_fallback, via_array,
+                    "{label} mode={mode} needle={needle_str:?}: fallback vs array"
+                );
+            }
+        };
+
+        // Pure text sorted ascending in Excel's order (symbols, digits, hyphens, accents).
+        let pure_text = [
+            LiteralValue::Text("a_1".into()),
+            LiteralValue::Text("a1".into()),
+            LiteralValue::Text("aa".into()),
+            LiteralValue::Text("ab".into()),
+            LiteralValue::Text("a-b".into()),
+            LiteralValue::Text("ac".into()),
+            LiteralValue::Text("e".into()),
+            LiteralValue::Text("é".into()),
+            LiteralValue::Text("f".into()),
+        ];
+        let pure_proj = ApproxTextProjection::build(&pure_text, None).unwrap();
+        assert!(pure_proj.sorted_asc);
+        assert!(!pure_proj.sorted_desc);
+
+        // Numeric-ordered text ["2", "3", "4", "10", "z"] is NOT sorted in Excel text order
+        // because "10" < "2".
+        let numeric_ordered_text = vec![
             LiteralValue::Text("2".into()),
             LiteralValue::Text("3".into()),
             LiteralValue::Text("4".into()),
             LiteralValue::Text("10".into()),
             LiteralValue::Text("z".into()),
         ];
-        let asc_view = RangeView::from_owned_rows(
-            asc_values.into_iter().map(|v| vec![v]).collect(),
-            DateSystem::Excel1900,
+        let unsorted_proj = ApproxTextProjection::build(&numeric_ordered_text, None).unwrap();
+        assert!(!unsorted_proj.sorted_asc);
+        assert!(!unsorted_proj.sorted_desc);
+        check_all_four_paths(
+            "unsorted_numeric_text_asc",
+            numeric_ordered_text,
+            1,
+            &["1", "1a", "2", "3", "5", "10", "10a", "z", "zz"],
         );
-        let BuildOutcome::Built(asc_idx) = LookupIndex::build(
-            &asc_view,
-            LookupAxis::ColumnInView(0),
-            DateSystem::Excel1900,
-        )
-        .unwrap() else {
-            panic!("expected built asc index");
-        };
 
-        let pure_text = [
-            LiteralValue::Text("alpha".into()),
-            LiteralValue::Text("beta".into()),
-            LiteralValue::Text("gamma".into()),
+        // Excel-text-sorted mixed range with numbers/blanks interspersed, symbols, digits,
+        // hyphens, apostrophes, and accents.
+        let asc_sorted = vec![
+            LiteralValue::Text("_sym".into()),
+            LiteralValue::Number(100.0),
+            LiteralValue::Text("10".into()),
+            LiteralValue::Text("2".into()),
+            LiteralValue::Empty,
+            LiteralValue::Text("3".into()),
+            LiteralValue::Text("a_1".into()),
+            LiteralValue::Text("a1".into()),
+            LiteralValue::Text("aa".into()),
+            LiteralValue::Text("ab".into()),
+            LiteralValue::Text("a'b".into()),
+            LiteralValue::Text("a-b".into()),
+            LiteralValue::Text("ac".into()),
+            LiteralValue::Text("e".into()),
+            LiteralValue::Text("é".into()),
+            LiteralValue::Text("f".into()),
+            LiteralValue::Text("z".into()),
         ];
-        let pure_proj = ApproxTextProjection::build(&pure_text);
-        assert!(pure_proj.sorted_asc);
-        assert!(pure_proj.lex_sorted_asc);
-        assert!(!pure_proj.sorted_desc);
-        assert!(!pure_proj.lex_sorted_desc);
+        let asc_proj = ApproxTextProjection::build(&asc_sorted, None).unwrap();
+        assert!(asc_proj.sorted_asc);
+        assert!(!asc_proj.sorted_desc);
+        let needles = [
+            "!", "_sym", "1", "10", "1a", "2", "5", "a_0", "a_1", "a1", "a-b", "a'b", "ab", "ac",
+            "e", "e-a", "é", "è", "f", "z", "zz",
+        ];
+        check_all_four_paths("excel_text_asc", asc_sorted.clone(), 1, &needles);
 
-        let mixed_proj = ApproxTextProjection::build(&asc_idx.cell_values);
-        assert!(mixed_proj.sorted_asc);
-        assert!(!mixed_proj.lex_sorted_asc);
+        let desc_sorted: Vec<LiteralValue> = asc_sorted.into_iter().rev().collect();
+        let desc_proj = ApproxTextProjection::build(&desc_sorted, None).unwrap();
+        assert!(!desc_proj.sorted_asc);
+        assert!(desc_proj.sorted_desc);
+        check_all_four_paths("excel_text_desc", desc_sorted, -1, &needles);
 
-        for needle_str in ["1", "1a", "2", "3", "5", "10", "10a", "z", "zz"] {
-            let needle = LiteralValue::Text(needle_str.into());
-            let expected = approximate_search_in_view(
-                &asc_view,
-                LookupAxis::ColumnInView(0),
-                &needle,
-                1,
-                DateSystem::Excel1900,
-            )
-            .unwrap();
-            assert_eq!(
-                asc_idx.find_approximate(&needle, 1),
-                expected,
-                "ascending mode=1 mismatch for needle {needle_str:?}"
-            );
-        }
-
-        let desc_values = vec![
+        // Unsorted descending numeric-text mirror returns None across all four paths.
+        let desc_unsorted = vec![
             LiteralValue::Text("z".into()),
             LiteralValue::Text("20".into()),
             LiteralValue::Text("10".into()),
@@ -1878,34 +2264,694 @@ mod tests {
             LiteralValue::Text("2".into()),
             LiteralValue::Text("0".into()),
         ];
-        let desc_view = RangeView::from_owned_rows(
-            desc_values.into_iter().map(|v| vec![v]).collect(),
-            DateSystem::Excel1900,
+        check_all_four_paths(
+            "unsorted_numeric_text_desc",
+            desc_unsorted,
+            -1,
+            &["zz", "z", "20", "15", "10", "1a", "3", "0", "-1"],
         );
-        let BuildOutcome::Built(desc_idx) = LookupIndex::build(
-            &desc_view,
-            LookupAxis::ColumnInView(0),
-            DateSystem::Excel1900,
-        )
-        .unwrap() else {
-            panic!("expected built desc index");
+    }
+
+    #[test]
+    fn sparse_axis_under_small_budget_is_refused_without_allocating_positions() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let mut cells = vec![LiteralValue::Empty; 50_000];
+        for i in 0..500 {
+            cells[i * 100] = LiteralValue::Text(format!("item_{i:04}"));
+        }
+        // Budget smaller than slots + positions for 500 text cells.
+        let budget = Arc::new(CacheBudget::new(128));
+        let (proj, used) = measure(None, || ApproxTextProjection::build(&cells, Some(&budget)));
+        assert!(proj.is_none());
+        assert_eq!(used.allocs, 0, "positions/slots must not be allocated");
+        assert_eq!(used.peak, 0);
+        assert_eq!(used.net, 0);
+        assert_eq!(budget.load(), 0);
+    }
+
+    #[test]
+    fn oversized_cell_is_refused_with_nothing_kept() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        for (label, huge) in [
+            ("ascii", "a".repeat(200_000)),
+            ("non_ascii", "É".repeat(50_000)),
+        ] {
+            let mut cells: Vec<LiteralValue> = (0..16)
+                .map(|i| LiteralValue::Text(format!("k{i:02}")))
+                .collect();
+            cells.push(LiteralValue::Text(huge));
+            let budget = Arc::new(CacheBudget::new(64 * 1024));
+            let (proj, used) = measure(None, || ApproxTextProjection::build(&cells, Some(&budget)));
+            assert!(proj.is_none(), "{label}");
+            assert_eq!(used.net, 0, "{label}: partial buffers must not be kept");
+            assert_eq!(budget.load(), 0, "{label}: budget must return to 0");
+        }
+    }
+
+    #[test]
+    fn projection_fitting_only_without_chunk_rounding_is_admitted() {
+        let cells: Vec<LiteralValue> = (0..100)
+            .map(|i| {
+                if i % 5 == 0 {
+                    LiteralValue::Text(format!("ÉLÈVE_{i:03}"))
+                } else {
+                    LiteralValue::Text(format!("row_{i:03}"))
+                }
+            })
+            .collect();
+        let unbudgeted = ApproxTextProjection::build(&cells, None).unwrap();
+        let exact_bytes = unbudgeted.bytes;
+        assert!(
+            exact_bytes < PROJECTION_RESERVE_CHUNK,
+            "fixture must be smaller than one 64 KiB reserve chunk"
+        );
+
+        let exact_budget = Arc::new(CacheBudget::new(exact_bytes));
+        let admitted = ApproxTextProjection::build(&cells, Some(&exact_budget));
+        assert!(
+            admitted.is_some(),
+            "exact-fit projection below chunk size must be admitted"
+        );
+        assert_eq!(exact_budget.load(), exact_bytes);
+
+        let one_short = Arc::new(CacheBudget::new(exact_bytes - 1));
+        assert!(ApproxTextProjection::build(&cells, Some(&one_short)).is_none());
+        assert_eq!(one_short.load(), 0);
+
+        // Single text cell larger than PROJECTION_RESERVE_CHUNK also fits at exact budget.
+        let large_cells = [
+            LiteralValue::Text("a".repeat(70_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        let large_exact = ApproxTextProjection::build(&large_cells, None)
+            .unwrap()
+            .bytes;
+        let large_budget = Arc::new(CacheBudget::new(large_exact));
+        assert!(ApproxTextProjection::build(&large_cells, Some(&large_budget)).is_some());
+        assert_eq!(large_budget.load(), large_exact);
+
+        let large_short = Arc::new(CacheBudget::new(large_exact - 1));
+        assert!(ApproxTextProjection::build(&large_cells, Some(&large_short)).is_none());
+        assert_eq!(large_short.load(), 0);
+    }
+
+    #[test]
+    fn early_return_and_caught_panic_after_charging_leave_budget_unchanged() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let budget = Arc::new(CacheBudget::new(512 * 1024));
+        assert!(budget.try_charge(1024));
+        let initial = budget.load();
+
+        // Direct BudgetReservation early return via `?` and panic unwind.
+        let early = || -> Result<(), ()> {
+            let mut res = BudgetReservation::new(Some(&budget));
+            assert!(res.try_reserve(4096));
+            assert_eq!(budget.load(), initial + 4096);
+            Err(())?;
+            Ok(())
+        };
+        assert!(early().is_err());
+        assert_eq!(budget.load(), initial);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut res = BudgetReservation::new(Some(&budget));
+            assert!(res.try_reserve(8192));
+            assert_eq!(budget.load(), initial + 8192);
+            panic!("simulated unwind after charging");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(budget.load(), initial);
+
+        // Inside ApproxTextProjection::build_with_observer after slots, positions,
+        // and the first chunk have been reserved.
+        let mut cells = Vec::with_capacity(64);
+        for i in 0..32 {
+            cells.push(LiteralValue::Empty);
+            cells.push(LiteralValue::Text(format!("val_{i:03}_payload")));
+        }
+
+        let (proj, used_early) = measure(None, || {
+            ApproxTextProjection::build_with_observer(&cells, Some(&budget), |built| {
+                if built == 10 {
+                    assert!(budget.load() > initial);
+                    false
+                } else {
+                    true
+                }
+            })
+        });
+        assert!(proj.is_none());
+        assert_eq!(budget.load(), initial);
+        assert_eq!(used_early.net, 0);
+
+        // Use `resume_unwind` with a zero-sized payload so Rust unwinds every
+        // drop guard (partial buffers + `BudgetReservation`) without invoking
+        // the test harness panic hook, which allocates into the stdout buffer.
+        let (panicked, used_panic) = measure(None, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ApproxTextProjection::build_with_observer(&cells, Some(&budget), |built| {
+                    if built == 10 {
+                        assert!(budget.load() > initial);
+                        std::panic::resume_unwind(Box::new(()));
+                    }
+                    true
+                });
+            }))
+            .is_err()
+        });
+        assert!(panicked);
+        assert_eq!(budget.load(), initial);
+        assert_eq!(used_panic.net, 0);
+    }
+
+    #[test]
+    fn concurrent_projection_builds_never_exceed_budget_and_match_admitted_sum() {
+        // 64 cells * 512 B = 32 KiB text + 1 KiB slots (~33 KiB per projection).
+        // With 16 threads and max_bytes = 5.5x single (~181 KiB), all 16 slots
+        // together take only 16 KiB, leaving >2 full 64 KiB chunks so concurrent
+        // builders contend sharply without all 16 starving on slots alone.
+        let pad = "x".repeat(500);
+        let cells: Vec<LiteralValue> = (0..64)
+            .map(|i| LiteralValue::Text(format!("key_{i:04}_{pad}")))
+            .collect();
+        let single_bytes = ApproxTextProjection::build(&cells, None).unwrap().bytes;
+        let max_bytes = single_bytes * 5 + single_bytes / 2;
+        let budget = Arc::new(CacheBudget::new(max_bytes));
+        let barrier = std::sync::Barrier::new(16);
+
+        let admitted_bytes: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let cells = &cells;
+                    let budget = Arc::clone(&budget);
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let proj =
+                            ApproxTextProjection::build_with_observer(cells, Some(&budget), |_| {
+                                assert!(
+                                    budget.load() <= max_bytes,
+                                    "budget exceeded max_bytes during concurrent build"
+                                );
+                                true
+                            });
+                        proj.map(|p| p.bytes)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        assert!(
+            (1..=5).contains(&admitted_bytes.len()),
+            "expected partial admission in 1..=5 under contention, got {}",
+            admitted_bytes.len()
+        );
+        let sum: usize = admitted_bytes.iter().sum();
+        assert_eq!(budget.load(), sum);
+        assert!(budget.load() <= max_bytes);
+    }
+
+    #[test]
+    fn deterministic_second_builder_falls_back_when_budget_exhausted() {
+        let build_idx = |prefix: &str| {
+            let rows: Vec<Vec<LiteralValue>> = (0..100)
+                .map(|i| vec![LiteralValue::Text(format!("{prefix}_{i:03}"))])
+                .collect();
+            let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+            let BuildOutcome::Built(idx) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            let proj_bytes = ApproxTextProjection::build(&idx.cell_values, None)
+                .unwrap()
+                .bytes;
+            (idx, proj_bytes)
         };
 
-        for needle_str in ["zz", "z", "20", "15", "10", "1a", "3", "0", "-1"] {
-            let needle = LiteralValue::Text(needle_str.into());
-            let expected = approximate_search_in_view(
-                &desc_view,
-                LookupAxis::ColumnInView(0),
-                &needle,
-                -1,
-                DateSystem::Excel1900,
-            )
-            .unwrap();
+        let (idx1, proj1_bytes) = build_idx("alpha");
+        let (idx2, proj2_bytes) = build_idx("beta");
+        let base_total = idx1.bytes + idx2.bytes;
+        let max_bytes = base_total + proj1_bytes + (proj2_bytes / 2);
+
+        let cache = LookupIndexCache::new(max_bytes);
+        let a1 = cache.insert_if_room(key(0), idx1).expect("idx1 fits");
+        let a2 = cache.insert_if_room(key(1), idx2).expect("idx2 fits");
+        assert_eq!(cache.report().bytes_in_cache, base_total);
+
+        // First builder is admitted.
+        let _ = take_approx_text_path_counts();
+        assert_eq!(
+            a1.find_approximate(&LiteralValue::Text("alpha_050".into()), 1),
+            Some(50)
+        );
+        let c1 = take_approx_text_path_counts();
+        assert_eq!(c1.projection_builds, 1);
+        assert_eq!(c1.projection_admitted, 1);
+        assert_eq!(c1.projection_rejected, 0);
+        assert_eq!(c1.projection_searches, 1);
+        assert_eq!(c1.indexed_fallbacks, 0);
+        assert_eq!(cache.report().bytes_in_cache, base_total + proj1_bytes);
+
+        // Second builder no longer fits and falls back deterministically.
+        assert_eq!(
+            a2.find_approximate(&LiteralValue::Text("beta_050".into()), 1),
+            Some(50)
+        );
+        let c2 = take_approx_text_path_counts();
+        assert_eq!(c2.projection_builds, 1);
+        assert_eq!(c2.projection_admitted, 0);
+        assert_eq!(c2.projection_rejected, 1);
+        assert_eq!(c2.projection_searches, 0);
+        assert_eq!(c2.indexed_fallbacks, 1);
+        assert_eq!(cache.report().bytes_in_cache, base_total + proj1_bytes);
+
+        // Subsequent search on idx2 reuses the cached refusal without rebuilding.
+        assert_eq!(
+            a2.find_approximate(&LiteralValue::Text("beta_075".into()), 1),
+            Some(75)
+        );
+        let c3 = take_approx_text_path_counts();
+        assert_eq!(c3.projection_builds, 0);
+        assert_eq!(c3.indexed_fallbacks, 1);
+    }
+
+    #[test]
+    fn retained_projection_bytes_equal_requested_layouts_apart_from_peak() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let dense: Vec<LiteralValue> = (0..128)
+            .map(|i| match i % 4 {
+                0 => LiteralValue::Text(format!("ASCII_{i:03}")),
+                1 => LiteralValue::Text(format!("lower_{i:03}")),
+                2 => LiteralValue::Text(format!("ÉCOLE_{i:03}")),
+                _ => LiteralValue::Text(String::new()),
+            })
+            .collect();
+        let mut sparse = Vec::with_capacity(256);
+        for (i, cell) in dense.iter().enumerate() {
+            sparse.push(cell.clone());
+            sparse.push(if i % 2 == 0 {
+                LiteralValue::Empty
+            } else {
+                LiteralValue::Number(i as f64)
+            });
+        }
+
+        for (label, cells) in [("dense", &dense), ("sparse", &sparse)] {
+            let budget = Arc::new(CacheBudget::new(1024 * 1024));
+            let (proj, used) = measure(None, || ApproxTextProjection::build(cells, Some(&budget)));
+            let proj = proj.expect("projection should fit");
             assert_eq!(
-                desc_idx.find_approximate(&needle, -1),
-                expected,
-                "descending mode=-1 mismatch for needle {needle_str:?}"
+                used.net, proj.bytes as i64,
+                "{label}: retained bytes must equal requested layouts"
             );
+            assert_eq!(budget.load(), proj.bytes, "{label}: budget charge mismatch");
+            assert!(
+                used.peak >= used.net,
+                "{label}: peak {} must be >= retained {}",
+                used.peak,
+                used.net
+            );
+            drop(proj);
+        }
+    }
+
+    #[test]
+    fn final_sigma_matches_on_all_four_paths() {
+        use crate::builtins::lookup::core::binary_search_match;
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+
+        // Excel treats σ (U+03C3) and ς (U+03C2) as equal, so `ΑΣ001`..`ΑΣ065`
+        // match `αςNNN` at the same positions across array, streamed, projection,
+        // and over-budget indexed fallback paths.
+        let values: Vec<LiteralValue> = (1..=65)
+            .map(|i| LiteralValue::Text(format!("ΑΣ{i:03}")))
+            .collect();
+        let rows: Vec<Vec<LiteralValue>> = values.iter().cloned().map(|v| vec![v]).collect();
+        let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+        let build = || {
+            let BuildOutcome::Built(idx) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            idx
+        };
+
+        let admitted_idx = build();
+        let fallback_base = build();
+        let fallback_cache = LookupIndexCache::new(fallback_base.bytes);
+        let fallback_idx = fallback_cache
+            .insert_if_room(key(0), fallback_base)
+            .expect("base index fits");
+
+        let cases = [("ας001", Some(0)), ("ας033", Some(32)), ("ας065", Some(64))];
+        for (needle_str, want) in cases {
+            let needle = LiteralValue::Text(needle_str.into());
+            assert_eq!(
+                binary_search_match(&values, &needle, 1, DateSystem::Excel1900).unwrap(),
+                want,
+                "array path mismatch for {needle_str}"
+            );
+            assert_eq!(
+                approximate_search_in_view(
+                    &view,
+                    LookupAxis::ColumnInView(0),
+                    &needle,
+                    1,
+                    DateSystem::Excel1900,
+                )
+                .unwrap(),
+                want,
+                "streamed path mismatch for {needle_str}"
+            );
+        }
+
+        let _ = take_approx_text_path_counts();
+        for (needle_str, want) in cases {
+            assert_eq!(
+                admitted_idx.find_approximate(&LiteralValue::Text(needle_str.into()), 1),
+                want,
+                "admitted projection mismatch for {needle_str}"
+            );
+        }
+        let c_admitted = take_approx_text_path_counts();
+        assert_eq!(c_admitted.projection_admitted, 1);
+        assert_eq!(c_admitted.projection_searches, 3);
+        assert_eq!(c_admitted.indexed_fallbacks, 0);
+
+        for (needle_str, want) in cases {
+            assert_eq!(
+                fallback_idx.find_approximate(&LiteralValue::Text(needle_str.into()), 1),
+                want,
+                "forced indexed fallback mismatch for {needle_str}"
+            );
+        }
+        let c_fallback = take_approx_text_path_counts();
+        assert_eq!(c_fallback.projection_rejected, 1);
+        assert_eq!(c_fallback.projection_searches, 0);
+        assert_eq!(c_fallback.indexed_fallbacks, 3);
+    }
+
+    #[test]
+    fn streamed_and_fallback_search_4096_cells_allocates_same_as_64() {
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+        use crate::engine::authority::tests::alloc::measure;
+
+        let make_fixture = |n: usize, kind: &str| {
+            let rows: Vec<Vec<LiteralValue>> = (0..n)
+                .map(|i| {
+                    let s = match kind {
+                        "ascii" => format!("k{i:04}"),
+                        "codes" => format!("AB-{i:07}"),
+                        "accented_hyphen" => format!("é-k{i:04}"),
+                        _ => unreachable!(),
+                    };
+                    vec![LiteralValue::Text(s)]
+                })
+                .collect();
+            let view = RangeView::from_owned_rows(rows, DateSystem::Excel1900);
+            let BuildOutcome::Built(base) =
+                LookupIndex::build(&view, LookupAxis::ColumnInView(0), DateSystem::Excel1900)
+                    .unwrap()
+            else {
+                panic!("expected built index");
+            };
+            let cache = LookupIndexCache::new(base.bytes);
+            let fb_idx = cache.insert_if_room(key(0), base).expect("base fits");
+            (view, fb_idx)
+        };
+
+        for (label, needle_str) in [
+            ("ascii", "k0050"),
+            ("codes", "AB-0000050"),
+            ("accented_hyphen", "é-k0050"),
+        ] {
+            let (view64, fb64) = make_fixture(64, label);
+            let (view4096, fb4096) = make_fixture(4096, label);
+            let needle = LiteralValue::Text(needle_str.into());
+
+            let (r64, u64_stream) = measure(None, || {
+                approximate_search_in_view(
+                    &view64,
+                    LookupAxis::ColumnInView(0),
+                    &needle,
+                    1,
+                    DateSystem::Excel1900,
+                )
+                .unwrap()
+            });
+            let (r4096, u4096_stream) = measure(None, || {
+                approximate_search_in_view(
+                    &view4096,
+                    LookupAxis::ColumnInView(0),
+                    &needle,
+                    1,
+                    DateSystem::Excel1900,
+                )
+                .unwrap()
+            });
+            assert_eq!(r64, Some(50), "{label} streamed 64");
+            assert_eq!(r4096, Some(50), "{label} streamed 4096");
+            assert_eq!(
+                u4096_stream.allocs, u64_stream.allocs,
+                "{label}: streamed search over 4096 cells must allocate no more often than over 64 (4096={}, 64={})",
+                u4096_stream.allocs, u64_stream.allocs
+            );
+
+            let (f64_res, u64_fb) = measure(None, || fb64.find_approximate(&needle, 1));
+            let (f4096_res, u4096_fb) = measure(None, || fb4096.find_approximate(&needle, 1));
+            assert_eq!(f64_res, Some(50), "{label} fallback 64");
+            assert_eq!(f4096_res, Some(50), "{label} fallback 4096");
+            assert_eq!(
+                u4096_fb.allocs, u64_fb.allocs,
+                "{label}: over-budget fallback over 4096 cells must allocate no more often than over 64 (4096={}, 64={})",
+                u4096_fb.allocs, u64_fb.allocs
+            );
+            if label != "accented_hyphen" {
+                assert_eq!(
+                    u4096_fb.allocs, 0,
+                    "{label}: ASCII/codes over-budget fallback must not allocate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn warm_projection_search_does_not_allocate_for_short_needles() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        for (label, rows, needle) in [
+            (
+                "ascii",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("Item {i:07} Bx")))
+                    .collect::<Vec<_>>(),
+                "Item 0000064 Bx",
+            ),
+            (
+                "codes",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+                    .collect::<Vec<_>>(),
+                "AB-0000064",
+            ),
+            (
+                "names",
+                (0..128)
+                    .map(|i| LiteralValue::Text(format!("n{i:07} Émilie Lefèvre")))
+                    .collect::<Vec<_>>(),
+                "n0000064 Émilie Lefèvre",
+            ),
+        ] {
+            let proj = ApproxTextProjection::build(&rows, None).unwrap();
+            let (found, used) = measure(None, || proj.search(needle, 1));
+            assert_eq!(found, Some(64), "{label}");
+            assert_eq!(
+                used.allocs, 0,
+                "{label}: warm projection search should not allocate for short needle"
+            );
+        }
+    }
+
+    #[test]
+    fn arena_offset_overflow_is_refused_and_releases_budget() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let rows: Vec<LiteralValue> = (0..32)
+            .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+            .collect();
+        let budget = Arc::new(CacheBudget::new(1024 * 1024));
+        // Limit smaller than total arena bytes (32 * 19 = 608) simulates u32 offset overflow.
+        let (proj, used) = measure(None, || {
+            ApproxTextProjection::build_with_observer_and_limit(
+                &rows,
+                Some(&budget),
+                256,
+                |_, _, _| true,
+            )
+        });
+        assert!(proj.is_none());
+        assert_eq!(budget.load(), 0, "budget must return to 0 on overflow");
+        assert_eq!(used.net, 0, "no heap bytes may be leaked on overflow");
+    }
+
+    #[test]
+    fn flat_key_arena_avoids_per_cell_allocations() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        let rows: Vec<LiteralValue> = (0..4096)
+            .map(|i| LiteralValue::Text(format!("AB-{i:07}")))
+            .collect();
+        let (proj, used) = measure(None, || ApproxTextProjection::build(&rows, None).unwrap());
+        assert_eq!(proj.search("AB-0002048", 1), Some(2048));
+        // Flat arena + offsets grows logarithmically instead of 1 Box per cell.
+        assert!(
+            used.allocs < 40,
+            "expected flat arena to avoid per-cell allocations, got {} allocs for 4096 rows",
+            used.allocs
+        );
+        // Kept bytes for AB-0000001 (19 B key + 4 B u32 offset = 23 B/cell) stay
+        // below Box<str> (16 B fat ptr + 10 B text = 26 B/cell).
+        assert_eq!(proj.bytes, 4096 * 19 + 4097 * 4);
+    }
+
+    #[test]
+    fn arena_build_live_capacity_never_exceeds_reserved_or_budget() {
+        use crate::engine::authority::tests::alloc::measure;
+
+        // Skewed two-cell fixtures that previously triggered 2x geometric arena
+        // doubling (60,012 B against a 30,112 B budget; 140,012 B against 70,112 B).
+        let skewed_30k = vec![
+            LiteralValue::Text("a".repeat(30_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        let skewed_70k = vec![
+            LiteralValue::Text("a".repeat(70_000)),
+            LiteralValue::Text("b".repeat(100)),
+        ];
+        // Dense and sparse multi-cell fixtures with short (100 B) keys so the
+        // single unreserved key_buf scratch is tiny and counting-allocator peak
+        // directly proves arena capacity never doubled past the tight budget.
+        let pad = "x".repeat(92);
+        let dense_1k: Vec<LiteralValue> = (0..1_000)
+            .map(|i| LiteralValue::Text(format!("k{i:06}_{pad}")))
+            .collect();
+        let mut sparse_1k = Vec::with_capacity(2_000);
+        for (i, cell) in dense_1k.iter().enumerate() {
+            sparse_1k.push(cell.clone());
+            sparse_1k.push(if i % 2 == 0 {
+                LiteralValue::Empty
+            } else {
+                LiteralValue::Number(i as f64)
+            });
+        }
+
+        for (label, cells, max_key_scratch) in [
+            ("skewed_30k", &skewed_30k, 30_000usize),
+            ("skewed_70k", &skewed_70k, 70_000usize),
+            ("dense_1k", &dense_1k, 256usize),
+            ("sparse_1k", &sparse_1k, 256usize),
+        ] {
+            let exact_bytes = ApproxTextProjection::build(cells, None)
+                .expect("unbudgeted build succeeds")
+                .bytes;
+
+            // Exact-fit, tight (+1 KiB), and loose (4x) budgets all admit,
+            // keep live capacity <= reserved <= max_bytes on every step, and
+            // shrink + refund unused capacity back to exact_bytes on commit.
+            for (mode, cap) in [
+                ("exact", exact_bytes),
+                ("tight", exact_bytes + 1024),
+                ("loose", exact_bytes * 4),
+            ] {
+                let budget = Arc::new(CacheBudget::new(cap));
+                let mut peak_live_cap = 0usize;
+                let (proj, used) = measure(None, || {
+                    ApproxTextProjection::build_with_capacity_observer(
+                        cells,
+                        Some(&budget),
+                        |_built, live_cap, reserved| {
+                            assert!(
+                                live_cap <= reserved,
+                                "{label}/{mode}: live capacity {live_cap} exceeded reserved {reserved}"
+                            );
+                            assert!(
+                                reserved <= cap,
+                                "{label}/{mode}: reserved {reserved} exceeded budget {cap}"
+                            );
+                            assert!(
+                                budget.load() <= cap,
+                                "{label}/{mode}: budget load {} exceeded cap {cap}",
+                                budget.load()
+                            );
+                            peak_live_cap = peak_live_cap.max(live_cap);
+                            true
+                        },
+                    )
+                });
+                let proj = proj.unwrap_or_else(|| panic!("{label}/{mode} should fit in {cap}"));
+                assert_eq!(proj.bytes, exact_bytes, "{label}/{mode}: retained bytes");
+                assert_eq!(
+                    budget.load(),
+                    exact_bytes,
+                    "{label}/{mode}: unused capacity must be refunded after into_boxed_slice"
+                );
+                assert_eq!(used.net, exact_bytes as i64, "{label}/{mode}: net bytes");
+                assert!(
+                    peak_live_cap <= cap,
+                    "{label}/{mode}: peak live capacity {peak_live_cap} exceeded budget {cap}"
+                );
+                if mode == "exact" {
+                    assert_eq!(
+                        peak_live_cap, exact_bytes,
+                        "{label}/exact: peak live capacity must match exact budget"
+                    );
+                    // `alloc::Probe::realloc` counts the old and new arena
+                    // buffers simultaneously during copy-on-realloc, so peak
+                    // is bounded by `exact_bytes + exact_arena + max_key_scratch`
+                    // (while 2x geometric doubling on skewed_30k/70k would
+                    // reach `exact_bytes + 2 * first_key + max_key_scratch`).
+                    let exact_arena = proj.arena.len();
+                    assert!(
+                        used.peak <= (exact_bytes + exact_arena + max_key_scratch) as i64 + 256,
+                        "{label}/exact: allocator peak {} exceeded exact budget {exact_bytes} + realloc arena {exact_arena} + scratch {max_key_scratch}",
+                        used.peak
+                    );
+                }
+                drop(proj);
+            }
+
+            // One byte short of exact fit must refuse without exceeding budget
+            // at any point during the build and leave zero budget/heap leak.
+            let short_cap = exact_bytes - 1;
+            let short_budget = Arc::new(CacheBudget::new(short_cap));
+            let (proj, used) = measure(None, || {
+                ApproxTextProjection::build_with_capacity_observer(
+                    cells,
+                    Some(&short_budget),
+                    |_built, live_cap, reserved| {
+                        assert!(
+                            live_cap <= reserved && reserved <= short_cap,
+                            "{label}/short: live={live_cap} reserved={reserved} cap={short_cap}"
+                        );
+                        true
+                    },
+                )
+            });
+            assert!(proj.is_none(), "{label}/short must refuse at exact - 1");
+            assert_eq!(short_budget.load(), 0, "{label}/short must release budget");
+            assert_eq!(used.net, 0, "{label}/short must free all partial buffers");
         }
     }
 }

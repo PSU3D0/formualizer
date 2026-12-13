@@ -25,6 +25,10 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 | `match_mode` | number | Optional | `0` |
 | `search_mode` | number | Optional | `1` |
 
+## Return type
+
+Can return a reference when evaluated in a reference context.
+
 ## Remarks
  - Defaults: `match_mode=0` (exact), `search_mode=1` (first-to-last).
  - In exact and wildcard modes, a blank lookup value selects only a blank candidate; numeric zero and empty text remain distinct.
