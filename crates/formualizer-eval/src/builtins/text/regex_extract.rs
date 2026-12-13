@@ -157,7 +157,9 @@ pub struct RegexExtractFn;
 ///   against a conservative worst-case estimate (compiled pattern size times
 ///   text length) before it runs: under a deadline or a work budget, a search
 ///   whose estimate exceeds the remaining budget stops the request instead of
-///   running.
+///   running. With only a cancellation token, each individual search is
+///   limited to 32,768 work units (4,096 byte pairs per unit). Larger
+///   searches stop the request with a work-limit error before matching.
 ///
 /// # Examples
 ///

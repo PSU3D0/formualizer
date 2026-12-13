@@ -163,12 +163,21 @@ pub(crate) fn checkpoint_uninterruptible(
     units: u64,
     worst_case: Duration,
 ) -> Result<(), ExcelError> {
-    match token {
-        Some(token) if token.charge_work(units) || token.would_overrun_deadline(worst_case) => {
-            Err(ExcelError::new(ExcelErrorKind::Cancelled))
-        }
-        _ => Ok(()),
+    let Some(token) = token else {
+        return Ok(());
+    };
+    if token.charge_work(units) || token.would_overrun_deadline(worst_case) {
+        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
     }
+    if units > MAX_STEP_UNITS
+        && let Some(limits) = &token.limits
+        && !limits.armed()
+    {
+        limits.refused_step.fetch_max(units, Ordering::Relaxed);
+        limits.trip(TRIP_STEP);
+        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+    }
+    Ok(())
 }
 
 /// Work units [`checkpoint_deferred`] holds back before it charges them.
@@ -245,6 +254,12 @@ const NO_LIMIT: u64 = u64::MAX;
 const TRIP_NONE: u8 = 0;
 const TRIP_DEADLINE: u8 = 1;
 const TRIP_WORK: u8 = 2;
+const TRIP_STEP: u8 = 3;
+
+// A token-only request has no deadline or cumulative work budget. Bound
+// each uninterrupted search separately: 32,768 units at 4,096 byte pairs
+// per unit is about 34 ms at the release estimate (537 ms in debug).
+const MAX_STEP_UNITS: u64 = 32_768;
 
 /// The deadline and work budget of the request an engine is running, in a
 /// form functions can poll through `&self` from any evaluation thread.
@@ -266,6 +281,7 @@ pub(crate) struct RequestLimits {
     work_limit: AtomicU64,
     /// Units functions have charged since the last sync.
     work_pending: AtomicU64,
+    refused_step: AtomicU64,
     tripped: AtomicU8,
 }
 
@@ -278,6 +294,7 @@ impl Default for RequestLimits {
             work_base: AtomicU64::new(0),
             work_limit: AtomicU64::new(NO_LIMIT),
             work_pending: AtomicU64::new(0),
+            refused_step: AtomicU64::new(0),
             tripped: AtomicU8::new(TRIP_NONE),
         }
     }
@@ -288,8 +305,7 @@ impl RequestLimits {
         u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(NO_LIMIT - 1)
     }
 
-    /// Whether a deadline or a work limit is set, i.e. whether functions need
-    /// the request-scoped token at all.
+    /// Whether an explicit deadline or work limit is set.
     pub(crate) fn armed(&self) -> bool {
         self.deadline_at_ns.load(Ordering::Relaxed) != NO_LIMIT
             || self.work_limit.load(Ordering::Relaxed) != NO_LIMIT
@@ -416,6 +432,11 @@ impl RequestLimits {
                     limit.saturating_add(over),
                 ))
             }
+            TRIP_STEP => Some((
+                ResourceExhaustionReason::WorkUnits,
+                MAX_STEP_UNITS,
+                self.refused_step.load(Ordering::Relaxed),
+            )),
             TRIP_WORK => Some((
                 ResourceExhaustionReason::WorkUnits,
                 self.work_limit.load(Ordering::Relaxed),

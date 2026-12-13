@@ -632,7 +632,7 @@ fn a_token_kept_from_a_finished_request_does_not_affect_the_next() {
 }
 
 #[test]
-fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
+fn only_requests_with_a_stop_condition_need_a_limit_mirror() {
     // The common request: nothing to mirror, so nothing is allocated or
     // synchronised for it.
     let mut engine = engine_with(EvaluationBudgets::default(), "=SUM(MATCH({2,3},{1,2,3},0))");
@@ -643,7 +643,7 @@ fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
         Some(LiteralValue::Number(5.0))
     );
 
-    // A caller's token alone needs no mirror either, and is still honoured
+    // A token alone enables step admission and is still honoured
     // inside the function: IFERROR cannot turn the stop into a result.
     let mut engine = engine_with(
         EvaluationBudgets::default(),
@@ -662,7 +662,7 @@ fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
     canceller.join().unwrap();
     assert_eq!(error.kind, ExcelErrorKind::Cancelled);
     assert!(started.elapsed() < PROMPT);
-    assert!(engine.request_limits.is_none());
+    assert!(engine.request_limits.is_some());
     assert_ne!(
         engine.get_cell_value("Sheet1", 1, 1),
         Some(LiteralValue::Number(0.0))
@@ -2551,5 +2551,46 @@ fn unique_key_text_budget() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn regexextract_token_only_bounds_individual_searches() {
+    let mut engine = engine_with(
+        EvaluationBudgets::default(),
+        r#"=REGEXEXTRACT(REPT("a",32767),"(?:a{1,100}){1,100}b")"#,
+    );
+    let token = CancelToken::new();
+    let started = Instant::now();
+    let error = engine
+        .evaluate_all_cancellable(token.clone())
+        .expect_err("oversized search must be refused before it starts");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::WorkUnits)
+    );
+    assert!(!token.is_cancelled());
+    assert!(engine.get_cell_value("Sheet1", 1, 1).is_none());
+
+    for (formula, expected) in [
+        (
+            r#"=REGEXEXTRACT("date ٢٠٢٦-١٢-١٣","\d{4}-\d{2}-\d{2}")"#,
+            "٢٠٢٦-١٢-١٣",
+        ),
+        (r#"=REGEXEXTRACT("東京 café","\w{1,20}")"#, "東京"),
+        (
+            r#"=REGEXEXTRACT(REPT("word ",1000)&"order 42","\d+")"#,
+            "42",
+        ),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse(formula).unwrap())
+            .unwrap();
+        engine.evaluate_all_cancellable(token.clone()).unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text(expected.into()))
+        );
     }
 }
