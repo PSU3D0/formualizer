@@ -71,6 +71,12 @@ println!("{payment:?}"); // Some(Number(1266.71...))
 
 `Port::input` and `Port::output` take an id, a location (a string is an A1 reference; `Selector::name` and `Selector::layout` select a defined name or the rows under a header) and a schema (a `ValueType` for a single cell, or `Schema::range`, `Schema::record` and `Schema::table`). The same manifest can be loaded from YAML with `Manifest::from_yaml_str` and written with `Manifest::to_yaml`.
 
+## Accepting mixed scalar values
+
+By default, reads and writes validate each port against its declared type. If a scalar port can carry different kinds of values across calls, use `ManifestBindings::new(manifest)?.with_scalar_passthrough("parameter")?` and pass the bindings to `SheetPortSession::from_parts(workbook, bindings)?` or `SheetPort::from_bindings(&mut workbook, bindings)?`.
+
+The selected port preserves the workbook’s scalar type on read, including numeric date serials. Defaults, requiredness and constraints still apply. The option stays with the runtime bindings. Loading the same 0.3 manifest again restores strict validation.
+
 ## Saving back into the source workbook
 
 A session over a workbook opened with `Workbook::open_preserving` (or `open_preserving_file`) can write its inputs and the recalculated values back into the `.xlsx` it came from. Styles, tables, names, charts and every other part the run did not touch stay byte for byte. This needs the `xlsx-recalc` feature of `formualizer-workbook`, which `formualizer` enables by default.

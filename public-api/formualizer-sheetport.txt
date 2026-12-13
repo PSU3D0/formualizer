@@ -238,6 +238,7 @@ pub fn formualizer_sheetport::ManifestBindings::get(&self, &str) -> core::option
 pub fn formualizer_sheetport::ManifestBindings::into_parts(self) -> (sheetport_spec::manifest::Manifest, alloc::vec::Vec<formualizer_sheetport::PortBinding>)
 pub fn formualizer_sheetport::ManifestBindings::manifest(&self) -> &sheetport_spec::manifest::Manifest
 pub fn formualizer_sheetport::ManifestBindings::new(sheetport_spec::manifest::Manifest) -> core::result::Result<Self, formualizer_sheetport::SheetPortError>
+pub fn formualizer_sheetport::ManifestBindings::with_scalar_passthrough(self, &str) -> core::result::Result<Self, formualizer_sheetport::SheetPortError>
 impl core::clone::Clone for formualizer_sheetport::ManifestBindings
 pub fn formualizer_sheetport::ManifestBindings::clone(&self) -> formualizer_sheetport::ManifestBindings
 impl core::fmt::Debug for formualizer_sheetport::ManifestBindings
