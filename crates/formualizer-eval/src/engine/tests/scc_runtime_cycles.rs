@@ -849,37 +849,7 @@ fn undo_of_the_triggering_edit_restores_pre_recalc_values() {
 
 #[test]
 fn cancellation_is_honored_at_settle_pass_boundaries() {
-    use crate::args::ArgSchema;
-    use crate::function::{FnCaps, Function};
-    use crate::traits::{ArgumentHandle, FunctionContext};
-
-    // TRIP() sets the cancel flag as a side effect of pass 1; the SCC task's
-    // per-settle-pass check must observe it before re-evaluating.
-    #[derive(Debug)]
-    struct TripFn(Arc<AtomicBool>);
-    impl Function for TripFn {
-        fn caps(&self) -> FnCaps {
-            FnCaps::empty()
-        }
-        fn name(&self) -> &'static str {
-            "TRIPCANCEL"
-        }
-        fn arg_schema(&self) -> &'static [ArgSchema] {
-            &[]
-        }
-        fn eval<'a, 'b, 'c>(
-            &self,
-            _args: &'c [ArgumentHandle<'a, 'b>],
-            _ctx: &dyn FunctionContext<'b>,
-        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
-            self.0.store(true, Ordering::Relaxed);
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(0)))
-        }
-    }
-
-    let flag = Arc::new(AtomicBool::new(false));
-    let wb = TestWorkbook::new().with_function(Arc::new(TripFn(flag.clone())));
-    let mut engine = Engine::new(wb, runtime_cfg());
+    let (mut engine, flag) = trip_engine();
     // Stale-reader shape: A1 needs a settle pass, A2's pass-1 evaluation
     // trips the flag.
     set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,A2,0)");
@@ -1573,4 +1543,100 @@ fn settle_sweep_branch_flip_into_backwards_dependency_settles_exactly() {
     assert_eq!(num(&engine, "Sheet1", 2, 1), 10.0);
     assert_eq!(num(&engine, "Sheet1", 1, 1), 11.0);
     assert_eq!(engine.last_cycle_telemetry().phantom_sccs, 1);
+}
+
+fn trip_engine() -> (Engine<TestWorkbook>, Arc<AtomicBool>) {
+    use crate::args::ArgSchema;
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, FunctionContext};
+
+    #[derive(Debug)]
+    struct TripFn(Arc<AtomicBool>);
+    impl Function for TripFn {
+        fn caps(&self) -> FnCaps {
+            FnCaps::empty()
+        }
+        fn name(&self) -> &'static str {
+            "TRIPCANCEL"
+        }
+        fn arg_schema(&self) -> &'static [ArgSchema] {
+            &[]
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
+            assert!(
+                !self.0.swap(true, Ordering::Relaxed),
+                "callback after cancellation"
+            );
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(0)))
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let wb = TestWorkbook::new().with_function(Arc::new(TripFn(flag.clone())));
+    let engine = Engine::new(wb, runtime_cfg());
+    (engine, flag)
+}
+
+#[test]
+fn cancellation_stops_changed_readers_in_sweep() {
+    let (mut engine, flag) = trip_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A128>0,1+TRIPCANCEL(),0)");
+    for r in 2..128 {
+        let prev = r - 1;
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            r,
+            1,
+            &format!("=IF(A{prev}>0,1+TRIPCANCEL(),0)"),
+        );
+    }
+    set_formula(&mut engine, "Sheet1", 128, 1, "=IF(TRUE,1,A127)");
+    let err = engine
+        .evaluate_all_cancellable(crate::engine::CancelToken::from_flag(flag.clone()))
+        .unwrap_err();
+    assert!(flag.load(Ordering::Relaxed));
+    assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+}
+
+#[test]
+fn changed_backward_read_settles_before_temporary_cycle() {
+    use crate::engine::{EvaluationProgress, EvaluationStop};
+    for mode in ["full", "targeted", "resumable"] {
+        let mut e = runtime_engine();
+        for (i, f) in [
+            "=IF(A5>0,A4,0)",
+            "=IF(A1=1,A3,1)",
+            "=A2",
+            "=IF(A5>0,2,1)",
+            "=IF(TRUE,1,A3)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            set_formula(&mut e, "Sheet1", i as u32 + 1, 1, f);
+        }
+        match mode {
+            "full" => {
+                e.evaluate_all().unwrap();
+            }
+            "targeted" => {
+                e.evaluate_cells(&[("Sheet1", 3, 1)]).unwrap();
+            }
+            _ => assert!((0..100).any(|_| {
+                matches!(
+                    e.evaluate_all_until(EvaluationStop::after(std::time::Duration::ZERO))
+                        .unwrap(),
+                    EvaluationProgress::Complete(_)
+                )
+            })),
+        }
+        for (i, v) in [2., 1., 1., 2., 1.].iter().enumerate() {
+            assert_eq!(num(&e, "Sheet1", i as u32 + 1, 1), *v, "{mode}");
+        }
+    }
 }

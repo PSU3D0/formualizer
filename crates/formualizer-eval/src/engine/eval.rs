@@ -22920,10 +22920,16 @@ where
                 if excluded[i] || !scheduled[i] {
                     continue;
                 }
-                edges_changed |= run_member!(i).0;
+                check_cancel(cancel_flag)?;
+                let new_edges = run_member!(i).0;
+                check_cancel(cancel_flag)?;
+                edges_changed |= new_edges;
                 pos[i] = p;
                 p += 1;
-                if changed[i] {
+                // A new dependency may still change later in this sweep.
+                // Leave its readers stale until reclassification orders that
+                // dependency first, so a provisional value cannot open a cycle.
+                if changed[i] && !new_edges {
                     let range = reader_offsets[i]..reader_offsets[i + 1];
                     for &reader in &readers[range] {
                         let reader = reader as usize;
