@@ -1787,7 +1787,7 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let _frame = self.enter_frame()?;
                     let left_calc = self.evaluate_ast_uncached(left)?;
-                    let right_calc = self.evaluate_ast_uncached(right)?;
+                    let right_calc = self.evaluate_ast_uncached(right);
                     return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
                 }
                 ASTNodeType::Function { name, args } => {
@@ -2109,7 +2109,7 @@ impl<'a> Interpreter<'a> {
         &self,
         op: BinaryOperator,
         left_calc: crate::traits::CalcValue<'a>,
-        right_calc: crate::traits::CalcValue<'a>,
+        right_calc: Result<crate::traits::CalcValue<'a>, ExcelError>,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         self.apply_binary_op_calc_with_snap(op, left_calc, right_calc, false)
     }
@@ -2118,14 +2118,33 @@ impl<'a> Interpreter<'a> {
         &self,
         op: BinaryOperator,
         left_calc: crate::traits::CalcValue<'a>,
-        right_calc: crate::traits::CalcValue<'a>,
+        right_calc: Result<crate::traits::CalcValue<'a>, ExcelError>,
         snap_to_zero: bool,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        let left_tailed =
-            matches!(&left_calc, crate::traits::CalcValue::Range(rv) if rv.has_uniform_tail());
-        let right_tailed =
-            matches!(&right_calc, crate::traits::CalcValue::Range(rv) if rv.has_uniform_tail());
-        if !left_tailed && !right_tailed {
+        use crate::traits::CalcValue;
+
+        let right_calc = match right_calc {
+            Ok(value) => value,
+            Err(error) if crate::builtins::logical_ext::is_live_fault(&error) => return Err(error),
+            Err(error) => {
+                // A scalar left error takes precedence over a failed right
+                // expression. Inspect only singleton views, exactly once.
+                let left = match left_calc {
+                    CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => Some(v),
+                    CalcValue::Range(view) => view.as_1x1(),
+                    CalcValue::Callable(_) => None,
+                };
+                return match left {
+                    Some(value @ LiteralValue::Error(_)) => Ok(CalcValue::Scalar(value)),
+                    _ => Err(error),
+                };
+            }
+        };
+
+        // Singleton views scalarize in binary operators even when the value
+        // lives in a uniform tail to preserve error metadata.
+        let needs_tail = |value: &CalcValue<'_>| matches!(value, CalcValue::Range(rv) if rv.has_uniform_tail() && rv.dims() != (1, 1));
+        if !needs_tail(&left_calc) && !needs_tail(&right_calc) {
             // A text joined to every element of an array is in every result.
             // When that alone is over the array text budget, refuse before
             // either operand is copied into a dense array.
@@ -2498,7 +2517,7 @@ impl<'a> Interpreter<'a> {
                     let left_calc =
                         self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
                     let right_calc =
-                        self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry)?;
+                        self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry);
                     return self.apply_binary_op_calc_with_snap(*op, left_calc, right_calc, true);
                 }
                 AstNodeData::Function { name_id, .. } => {
@@ -2698,7 +2717,7 @@ impl<'a> Interpreter<'a> {
                 let left_calc =
                     self.evaluate_arena_ast_inner(*left_id, data_store, sheet_registry)?;
                 let right_calc =
-                    self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry)?;
+                    self.evaluate_arena_ast_inner(*right_id, data_store, sheet_registry);
                 self.apply_binary_op_calc(op, left_calc, right_calc)
             }
             AstNodeData::Array { .. } => {
@@ -3325,7 +3344,7 @@ impl<'a> Interpreter<'a> {
             };
         }
         let left_calc = self.evaluate_ast_uncached(left_node)?;
-        let right_calc = self.evaluate_ast_uncached(right_node)?;
+        let right_calc = self.evaluate_ast_uncached(right_node);
         self.apply_binary_op_calc(op, left_calc, right_calc)
     }
 
@@ -4546,6 +4565,46 @@ mod format_algebra_tests {
     use crate::engine::{EvalConfig, eval::Engine};
     use crate::format::FormatId;
     use crate::test_workbook::TestWorkbook;
+
+    #[test]
+    fn binary_error_precedence_preserves_metadata_and_live_faults() {
+        use crate::traits::CalcValue;
+        use formualizer_common::{
+            ExcelErrorExtra, ResourceExhaustionDetail, ResourceExhaustionReason,
+        };
+
+        let wb = TestWorkbook::new();
+        let interp = wb.interpreter();
+        let error = ExcelError::new_num().with_message("left error");
+        let value = LiteralValue::Error(error);
+        let resource = ExcelError::new_num().with_extra(ExcelErrorExtra::Resource {
+            detail: Box::new(ResourceExhaustionDetail {
+                reason: ResourceExhaustionReason::ScratchMemory,
+                limit: 1,
+                observed: 2,
+                request_id: None,
+            }),
+        });
+        for left in [
+            CalcValue::AnnotatedScalar(value.clone(), FormatId::DATE),
+            crate::builtins::utils::collapse_if_scalar(
+                vec![vec![value.clone()]],
+                crate::engine::DateSystem::Excel1900,
+            ),
+        ] {
+            let apply =
+                |right| interp.apply_binary_op_calc(BinaryOperator::Add, left.clone(), right);
+            let result = apply(Err(ExcelError::new(ExcelErrorKind::Name))).unwrap();
+            let LiteralValue::Error(kept) = result.into_literal() else {
+                panic!("expected the left error");
+            };
+            assert_eq!(kept.message(), Some("left error"));
+            for fault in [ExcelError::new(ExcelErrorKind::Cancelled), resource.clone()] {
+                let err = apply(Err(fault)).unwrap_err();
+                assert!(crate::builtins::logical_ext::is_live_fault(&err));
+            }
+        }
+    }
 
     #[test]
     fn binary_fastpath_preserves_values_and_format_annotations() {

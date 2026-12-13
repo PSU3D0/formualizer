@@ -211,7 +211,10 @@ fn phantom_month_offsets() {
         (Excel1900, "=EDATE(60.75,0)", 60.0),
         (Excel1900, "=EDATE(60,1)", 89.0),
         (Excel1900, "=EDATE(31,1)", 60.0),
-        (Excel1900, "=EOMONTH(59,0)", 60.0),
+        // Excel's EOMONTH ends February 1900 on the 28th, not the phantom
+        // 29th: EOMONTH(59,0) and EOMONTH(60,0) are both 59 in Excel.
+        (Excel1900, "=EOMONTH(59,0)", 59.0),
+        (Excel1900, "=EOMONTH(60,0)", 59.0),
         (Excel1904, "=EOMONTH(59,0)", 59.0),
         (Excel1904, "=EDATE(59,1)", 88.0),
         (Excel1900, "=EDATE(0,0)", 0.0),

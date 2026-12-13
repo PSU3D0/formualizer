@@ -110,3 +110,64 @@ fn defined_name_range_endpoints_bound_the_range() {
         other => panic!("expected #REF!, got {other:?}"),
     }
 }
+
+/// Names match case-insensitively, as formulas and Excel match them: the
+/// address of `Rate` is found as `rate` and `RATE`, workbook- or sheet-scoped.
+#[test]
+fn named_range_address_matches_names_case_insensitively() {
+    let mut workbook = Workbook::new();
+    workbook.add_sheet("Sheet1").unwrap();
+    let rate = RangeAddress::new("Sheet1", 3, 1, 3, 1).expect("address");
+    workbook
+        .define_named_range("Rate", &rate, NamedRangeScope::Workbook)
+        .expect("define workbook name");
+    let local = RangeAddress::new("Sheet1", 4, 2, 5, 3).expect("address");
+    workbook
+        .define_named_range("Local", &local, NamedRangeScope::Sheet)
+        .expect("define sheet name");
+    for name in ["Rate", "rate", "RATE"] {
+        assert_eq!(
+            workbook.named_range_address(name),
+            Some(rate.clone()),
+            "{name}"
+        );
+    }
+    for name in ["Local", "local", "LOCAL"] {
+        assert_eq!(
+            workbook.named_range_address(name),
+            Some(local.clone()),
+            "{name}"
+        );
+    }
+    assert_eq!(workbook.named_range_address("Missing"), None);
+}
+
+#[test]
+fn named_range_address_respects_case_policy_and_scope() {
+    for strict in [true, false] {
+        let mut config = formualizer_workbook::WorkbookConfig::interactive();
+        config.eval.case_sensitive_names = strict;
+        let mut wb = Workbook::new_with_config(config);
+        wb.add_sheet("First").unwrap();
+        wb.add_sheet("Second").unwrap();
+        let a = RangeAddress::new("First", 1, 1, 1, 1).unwrap();
+        let b = RangeAddress::new("Second", 2, 2, 2, 2).unwrap();
+        wb.define_named_range("Ångström", &a, NamedRangeScope::Sheet)
+            .unwrap();
+        assert_eq!(
+            wb.named_range_address("ÅNGSTRÖM"),
+            (!strict).then_some(a.clone())
+        );
+
+        // Two matching locals are ambiguous without a sheet context.
+        wb.define_named_range("ÅNGSTRÖM", &b, NamedRangeScope::Sheet)
+            .unwrap();
+        assert_eq!(wb.named_range_address("Ångström"), strict.then_some(a));
+
+        // A global definition wins the unqualified address lookup.
+        wb.define_named_range("Ångström", &b, NamedRangeScope::Workbook)
+            .unwrap();
+        assert_eq!(wb.named_range_address("Ångström"), Some(b.clone()));
+        assert_eq!(wb.named_range_address("ångström"), (!strict).then_some(b));
+    }
+}

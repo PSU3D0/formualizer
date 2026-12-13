@@ -652,7 +652,15 @@ impl Function for TextJoinFn {
                 LiteralValue::Boolean(b) => b,
                 LiteralValue::Int(i) => i != 0,
                 LiteralValue::Number(f) => f != 0.0,
-                LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
+                // Text is a logical only when it reads TRUE or FALSE; any
+                // other text is #VALUE!, as Excel coerces logical arguments.
+                LiteralValue::Text(t) if t.eq_ignore_ascii_case("TRUE") => true,
+                LiteralValue::Text(t) if t.eq_ignore_ascii_case("FALSE") => false,
+                LiteralValue::Text(_) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_value(),
+                    )));
+                }
                 LiteralValue::Empty => false,
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));

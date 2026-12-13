@@ -272,8 +272,8 @@
     "sha256": "540731cc213ab556eeb7409f0884c1acdd75375a975ce57d944f94f0aae99453"
   },
   "docs-site/content/docs/reference/functions/datetime/eomonth.mdx": {
-    "date": "2026-12-10",
-    "sha256": "4c0867009d871243e045cf91a9ce797b338846516b15fbd1fb0e1e88f1dfed4d"
+    "date": "2026-12-13",
+    "sha256": "c72255be434b620c1ddc5cfbd97bb2c7462749c9b5f2f3ac6de9f798d308d5d8"
   },
   "docs-site/content/docs/reference/functions/datetime/hour.mdx": {
     "date": "2026-12-10",
@@ -860,8 +860,8 @@
     "sha256": "fd2e71bbc4e6f99b4be4f5608616e673f100aec7b27b7b619bdf5e749933edbb"
   },
   "docs-site/content/docs/reference/functions/logical-ext/ifs.mdx": {
-    "date": "2026-12-10",
-    "sha256": "8864679d07457d1868608b77c8ef734b5f9bb18398250511c4351d49f5e3613a"
+    "date": "2026-12-12",
+    "sha256": "e5b3c5b12678de796c1e5df827bbeb37ddace76a47a730005d512807daeeaca7"
   },
   "docs-site/content/docs/reference/functions/logical-ext/index.mdx": {
     "date": "2026-11-18",
@@ -1020,8 +1020,8 @@
     "sha256": "20b32f8386277ee552109a685688ebadbaa958fa7a190a966995289b75dd13a2"
   },
   "docs-site/content/docs/reference/functions/lookup/unique.mdx": {
-    "date": "2026-12-10",
-    "sha256": "251d5561a5493366d1ee54145829de04099d185898286f7df389155a70b10600"
+    "date": "2026-12-12",
+    "sha256": "10f5ce5922c27c782dd0d69658906fe66a6dd892c64278f2b2d77c5b25cf7c55"
   },
   "docs-site/content/docs/reference/functions/lookup/vlookup.mdx": {
     "date": "2026-12-10",

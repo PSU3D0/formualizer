@@ -1120,7 +1120,7 @@
     "shortSummary": "Returns the serial date offset by a whole number of months from a start date.",
     "signature": "=EDATE(start_date, months)",
     "typeName": "EdateFn",
-    "uniqueShare": 0.45161290322580644,
+    "uniqueShare": 0.48847926267281105,
     "variadic": false
   },
   "datetime/eomonth": {
@@ -1168,7 +1168,7 @@
     "shortSummary": "Returns the serial for the last day of the month at a month offset from a start date.",
     "signature": "=EOMONTH(start_date, months)",
     "typeName": "EomonthFn",
-    "uniqueShare": 0.43601895734597157,
+    "uniqueShare": 0.5296610169491526,
     "variadic": false
   },
   "datetime/hour": {
@@ -8181,7 +8181,7 @@
     "shortSummary": "Returns the value for the first TRUE condition in condition-value pairs.",
     "signature": "=IFS(logical_test1, value_if_true1, [(logical_test2, value_if_true2), ...])",
     "typeName": "IfsFn",
-    "uniqueShare": 0.6256684491978609,
+    "uniqueShare": 0.65,
     "variadic": true
   },
   "logical-ext/not": {
@@ -10372,7 +10372,7 @@
     "shortSummary": "Returns distinct rows or columns from a range.",
     "signature": "=UNIQUE(array, [by_col], [exactly_once])",
     "typeName": "UniqueFn",
-    "uniqueShare": 0.7379679144385026,
+    "uniqueShare": 0.7660550458715596,
     "variadic": false
   },
   "lookup/vlookup": {

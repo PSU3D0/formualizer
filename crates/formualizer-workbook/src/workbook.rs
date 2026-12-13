@@ -3914,6 +3914,32 @@ impl Workbook {
     pub fn get_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
         self.engine.get_cell_value(sheet, row, col)
     }
+
+    /// [`Self::get_value`] under an explicit temporal egress policy instead
+    /// of the workbook's configured one, for this read only.
+    ///
+    /// Like [`Self::set_temporal_egress`], native egress is refused on a
+    /// source-preserving workbook while its source is attached: such a
+    /// workbook reads dates and times as serial numbers (an XLSX cache is a
+    /// serial), and a per-read override must not contradict that.
+    /// `TemporalEgress::Serial` is always accepted.
+    pub fn get_value_with_temporal_egress(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        policy: formualizer_eval::engine::TemporalEgress,
+    ) -> Result<Option<LiteralValue>, IoError> {
+        if policy == formualizer_eval::engine::TemporalEgress::Native {
+            self.refuse_on_preserving("native temporal egress", || {
+                "dates and times are read as serial numbers".into()
+            })?;
+        }
+        Ok(self
+            .engine
+            .get_cell_value_with_temporal_egress(sheet, row, col, policy))
+    }
+
     /// Linked workbook indices whose cached values were loaded (never refreshed).
     #[cfg(feature = "xlsx-recalc")]
     pub fn cached_external_link_indices(&self) -> &[usize] {
@@ -5873,19 +5899,27 @@ impl Workbook {
         self.engine.table_metadata(name)
     }
 
+    /// Whether `a` and `b` spell the same defined name, folded as the
+    /// engine folds names: case-insensitively unless `case_sensitive_names`.
+    fn names_match(&self, a: &str, b: &str) -> bool {
+        a == b || (!self.engine.config.case_sensitive_names && a.to_lowercase() == b.to_lowercase())
+    }
+
     /// Resolve a named range (workbook-scoped or unique sheet-scoped) to an absolute address.
+    /// The name is matched as formulas match it: case-insensitively, as in
+    /// Excel, unless the engine is configured with `case_sensitive_names`.
     pub fn named_range_address(&self, name: &str) -> Option<RangeAddress> {
         if let Some((_, named)) = self
             .engine
             .named_ranges_iter()
-            .find(|(n, _)| n.as_str() == name)
+            .find(|(n, _)| self.names_match(n, name))
         {
             return self.named_definition_to_address(&named.definition);
         }
 
         let mut resolved: Option<RangeAddress> = None;
         for ((_sheet_id, candidate), named) in self.engine.sheet_named_ranges_iter() {
-            if candidate == name
+            if self.names_match(candidate, name)
                 && let Some(address) = self.named_definition_to_address(&named.definition)
             {
                 if resolved.is_some() {

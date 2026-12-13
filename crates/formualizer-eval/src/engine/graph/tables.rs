@@ -182,12 +182,8 @@ impl TableEntry {
                     "#This Row structured reference requires a cell context".to_string(),
                 ));
             };
-            if cell.sheet_id != self.sheet_id() {
-                return Err(ExcelError::new(ExcelErrorKind::Value).with_message(
-                    "#This Row structured reference is on a different sheet than the table"
-                        .to_string(),
-                ));
-            }
+            // Like any implicit intersection, the row is the formula's row
+            // number, on whichever sheet the formula is.
             let row0 = cell.coord.row();
             if self.empty_body || row0 < data_sr0 || row0 > data_er0 {
                 return Err(ExcelError::new(ExcelErrorKind::Value).with_message(

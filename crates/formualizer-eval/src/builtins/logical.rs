@@ -570,15 +570,21 @@ impl Function for IfFn {
             )));
         }
 
+        // A single-cell condition (1×1 range or array) selects exactly like a
+        // scalar; only a multi-cell condition takes the elementwise path.
         let condition = match args[0].value()? {
+            crate::traits::CalcValue::Range(view) if view.dims() == (1, 1) => view.get_cell(0, 0),
             crate::traits::CalcValue::Range(view) => {
                 return eval_array_if(args, _ctx, crate::traits::CalcValue::Range(view));
             }
             other => other.into_literal(),
         };
-        if matches!(condition, LiteralValue::Array(_)) {
-            return eval_array_if(args, _ctx, crate::traits::CalcValue::Scalar(condition));
-        }
+        let condition = match single_cell_condition(condition) {
+            Ok(condition) => condition,
+            Err(array) => {
+                return eval_array_if(args, _ctx, crate::traits::CalcValue::Scalar(array));
+            }
+        };
         let b = match crate::coercion::to_logical(&condition) {
             Ok(b) => b,
             Err(error) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
@@ -628,16 +634,17 @@ fn try_resolve_if_reference_or_value<'b>(
             )),
         )));
     }
-    let condition = args[0].value()?;
-    // An array condition selects values elementwise, never a single reference.
-    // Keep ranges borrowed rather than materializing them to discover this.
-    if matches!(condition, crate::traits::CalcValue::Range(_)) {
+    // A multi-cell condition selects values elementwise, never a single
+    // reference. Keep ranges borrowed rather than materializing them to
+    // discover this; a single-cell condition selects like a scalar.
+    let condition = match args[0].value()? {
+        crate::traits::CalcValue::Range(view) if view.dims() == (1, 1) => view.get_cell(0, 0),
+        crate::traits::CalcValue::Range(_) => return Ok(None),
+        other => other.into_literal(),
+    };
+    let Ok(condition) = single_cell_condition(condition) else {
         return Ok(None);
-    }
-    let condition = condition.into_literal();
-    if matches!(condition, LiteralValue::Array(_)) {
-        return Ok(None);
-    }
+    };
     let selected = match crate::coercion::to_logical(&condition) {
         Ok(b) => b,
         Err(error) => {
@@ -656,6 +663,19 @@ fn try_resolve_if_reference_or_value<'b>(
         Ok(Some(FunctionResolution::Value(
             crate::traits::CalcValue::Scalar(LiteralValue::Boolean(false)),
         )))
+    }
+}
+
+/// Unwrap a 1×1 array condition to its scalar; any other array (including an
+/// empty one) is returned as `Err` for the elementwise path.
+fn single_cell_condition(condition: LiteralValue) -> Result<LiteralValue, LiteralValue> {
+    match condition {
+        LiteralValue::Array(mut rows) if rows.len() == 1 && rows[0].len() == 1 => Ok(rows
+            .pop()
+            .and_then(|mut row| row.pop())
+            .unwrap_or(LiteralValue::Empty)),
+        array @ LiteralValue::Array(_) => Err(array),
+        scalar => Ok(scalar),
     }
 }
 

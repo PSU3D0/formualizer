@@ -96,6 +96,39 @@ fn rows_and_columns_pass_on_a_reference_error() {
 }
 
 #[test]
+fn rows_and_columns_pass_on_an_error_argument() {
+    use formualizer_common::ExcelErrorKind;
+
+    let mut engine = new_engine();
+    for (index, expression) in [
+        "=ROWS(1/0)",
+        "=COLUMNS(1/0)",
+        "=ROWS(NA())",
+        "=COLUMNS(NA())",
+    ]
+    .iter()
+    .enumerate()
+    {
+        formula(&mut engine, index as u32 + 1, 1, expression);
+    }
+    engine.evaluate_all().unwrap();
+    for (row, kind) in [
+        (1, ExcelErrorKind::Div),
+        (2, ExcelErrorKind::Div),
+        (3, ExcelErrorKind::Na),
+        (4, ExcelErrorKind::Na),
+    ] {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", row, 1),
+                Some(LiteralValue::Error(e)) if e.kind == kind
+            ),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
 fn error_in_a_single_cell_array_still_has_dimensions() {
     let mut engine = new_engine();
     for (index, expression) in [
@@ -114,6 +147,31 @@ fn error_in_a_single_cell_array_still_has_dimensions() {
         assert_eq!(
             engine.get_cell_value("Sheet1", row, 1),
             Some(LiteralValue::Number(1.0)),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn single_error_array_still_propagates_to_scalar_consumers() {
+    let mut engine = new_engine();
+    for (index, expression) in [
+        "=N(TAKE({#N/A;2},1))",
+        "=NOT(TAKE({#N/A;2},1))",
+        "=IFS(TAKE({#N/A;2},1),1)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        formula(&mut engine, index as u32 + 1, 1, expression);
+    }
+    engine.evaluate_all().unwrap();
+    for row in 1..=3 {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", row, 1),
+                Some(LiteralValue::Error(e)) if e.kind == formualizer_common::ExcelErrorKind::Na
+            ),
             "row {row}"
         );
     }

@@ -17,19 +17,18 @@ use formualizer_macros::func_caps;
 use formualizer_parse::parser::ReferenceType;
 
 fn value_dimensions(arg: &ArgumentHandle<'_, '_>) -> Result<(usize, usize), ExcelError> {
-    // Keep the existing array materialization limits. A deletion leaves a
-    // literal #REF!, but a one-cell array containing #REF! still has a size.
-    match arg.value()?.into_literal() {
+    let value = arg.value()?;
+    let one_cell_array =
+        matches!(&value, crate::traits::CalcValue::Range(view) if view.dims() == (1, 1));
+    // Keep the existing array materialization limits.
+    match value.into_literal() {
         LiteralValue::Array(rows) => Ok((rows.len(), rows.first().map_or(0, Vec::len))),
-        LiteralValue::Error(e)
-            if e.kind == ExcelErrorKind::Ref
-                && matches!(
-                    arg.ast().node_type,
-                    formualizer_parse::parser::ASTNodeType::Literal(LiteralValue::Error(_))
-                ) =>
-        {
-            Err(e)
-        }
+        // An error argument (`1/0`, `NA()`, a deleted reference's `#REF!`,
+        // an array too large to copy) is the result, as in Excel, not a
+        // one-cell shape. A one-cell array still has a size even when its
+        // cell is an error (`ROWS({#REF!})` and `ROWS(TAKE({#REF!;2},1))`
+        // are 1).
+        LiteralValue::Error(e) if !one_cell_array => Err(e),
         _ => Ok((1, 1)),
     }
 }
@@ -1053,5 +1052,40 @@ mod tests {
             .into_literal();
         assert_eq!(r_count, LiteralValue::Int(5));
         assert_eq!(c_count, LiteralValue::Int(3));
+    }
+
+    #[test]
+    fn rows_columns_return_an_error_argument() {
+        // `ROWS(1/0)` / `COLUMNS(NA())`: the error is the result, not a 1x1 shape.
+        let wb = TestWorkbook::new()
+            .with_function(Arc::new(RowsFn))
+            .with_function(Arc::new(ColumnsFn));
+        let ctx = wb.interpreter();
+        for name in ["ROWS", "COLUMNS"] {
+            let f = ctx.context.get_function("", name).unwrap();
+            for kind in [ExcelErrorKind::Div, ExcelErrorKind::Na] {
+                let error = ASTNode::new(
+                    ASTNodeType::Literal(LiteralValue::Error(ExcelError::new(kind))),
+                    None,
+                );
+                let args = vec![ArgumentHandle::new(&error, &ctx)];
+                let result = match f.dispatch(&args, &ctx.function_context(None)) {
+                    Ok(value) => value.into_literal(),
+                    Err(error) => LiteralValue::Error(error),
+                };
+                assert!(
+                    matches!(&result, LiteralValue::Error(e) if e.kind == kind),
+                    "{name}: {result:?}"
+                );
+            }
+            // a scalar value is still one row / column
+            let five = ASTNode::new(ASTNodeType::Literal(LiteralValue::Number(5.0)), None);
+            let args = vec![ArgumentHandle::new(&five, &ctx)];
+            let result = f
+                .dispatch(&args, &ctx.function_context(None))
+                .unwrap()
+                .into_literal();
+            assert_eq!(result, LiteralValue::Int(1), "{name}");
+        }
     }
 }

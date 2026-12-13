@@ -27,7 +27,13 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
  - With `by_col=FALSE`, uniqueness is evaluated by full rows.
  - With `by_col=TRUE`, uniqueness is evaluated by full columns.
  - With `exactly_once=TRUE`, only entries with frequency 1 are returned.
+ - Text compares case-insensitively (`"a"` and `"A"` are duplicates; the first spelling is
+   kept), and numbers compare by value whatever their storage.
  - Result spills as an array.
+
+## Error cases
+
+ - When nothing occurs exactly once, returns `#CALC!`.
 
 ## Examples
 

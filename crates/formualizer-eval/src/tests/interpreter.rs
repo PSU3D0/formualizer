@@ -1221,4 +1221,62 @@ mod tests {
             panic!("Expected numeric result");
         }
     }
+
+    /// Binary operators take the left operand's error first, even when the
+    /// right operand fails to evaluate (an undefined name), while preserving
+    /// the original `Err` channel when the left operand succeeds.
+    #[test]
+    fn binary_operator_left_error_precedes_right_evaluation_failure() {
+        let wb = create_workbook();
+        for (formula, expected) in [
+            ("=#N/A=Undefined", ExcelErrorKind::Na),
+            ("=#DIV/0!+Undefined", ExcelErrorKind::Div),
+            ("=#VALUE!&Undefined", ExcelErrorKind::Value),
+            ("=1/0*Undefined", ExcelErrorKind::Div),
+            ("=#N/A=#DIV/0!", ExcelErrorKind::Na),
+        ] {
+            match evaluate_formula(formula, &wb) {
+                Ok(LiteralValue::Error(e)) => assert_eq!(e.kind, expected, "{formula}"),
+                other => panic!("expected Ok(Error({expected:?})) for {formula}, got {other:?}"),
+            }
+        }
+        // Controls: when the left operand fails, or when the left succeeds and
+        // the right fails, the interpreter preserves the `Err` channel.
+        for (formula, expected) in [
+            ("=Undefined=#N/A", ExcelErrorKind::Name),
+            ("=1+Undefined", ExcelErrorKind::Name),
+        ] {
+            match evaluate_formula(formula, &wb) {
+                Err(e) => assert_eq!(e.kind, expected, "{formula}"),
+                other => panic!("expected Err({expected:?}) for {formula}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn binary_operator_does_not_swallow_right_cancellation_fault() {
+        #[derive(Debug)]
+        struct CancelFn;
+        impl crate::function::Function for CancelFn {
+            fn caps(&self) -> crate::function::FnCaps {
+                crate::function::FnCaps::PURE
+            }
+            fn name(&self) -> &'static str {
+                "TEST_CANCEL_FAULT"
+            }
+            fn eval<'a, 'b, 'c>(
+                &self,
+                _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+                _ctx: &dyn crate::traits::FunctionContext<'b>,
+            ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+                Err(ExcelError::new(ExcelErrorKind::Cancelled))
+            }
+        }
+
+        let wb = create_workbook().with_function(std::sync::Arc::new(CancelFn));
+        match evaluate_formula("=#N/A=TEST_CANCEL_FAULT()", &wb) {
+            Err(e) => assert_eq!(e.kind, ExcelErrorKind::Cancelled),
+            other => panic!("expected Err(Cancelled), got {other:?}"),
+        }
+    }
 }

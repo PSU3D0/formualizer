@@ -346,13 +346,73 @@ pub fn collapse_if_scalar(
     date_system: crate::engine::DateSystem,
 ) -> crate::traits::CalcValue<'static> {
     if rows.len() == 1 && rows[0].len() == 1 {
-        crate::traits::CalcValue::Scalar(rows[0][0].clone())
+        if matches!(rows[0][0], LiteralValue::Error(_)) {
+            // A shape consumer needs a 1x1 view, while into_literal() must
+            // still expose the error to scalar consumers such as N and NOT.
+            // A uniform tail keeps the original error including its metadata.
+            use crate::engine::resource_ledger::{
+                DEFAULT_MATERIALIZED_ARRAY_CELLS, DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
+            };
+            match crate::engine::range_view::build_tailed_range_view(
+                (1, 1),
+                (0, 0),
+                date_system,
+                None,
+                DEFAULT_MATERIALIZED_ARRAY_CELLS,
+                DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
+                |_| Ok(rows[0][0].clone()),
+            ) {
+                Ok(view) => crate::traits::CalcValue::Range(view),
+                Err(error) => crate::traits::CalcValue::Scalar(LiteralValue::Error(error)),
+            }
+        } else {
+            crate::traits::CalcValue::Scalar(rows[0][0].clone())
+        }
     } else {
         // An array too wide to store is the function's error value, not a
         // 1x1 range a shape function (ROWS, COLUMNS) could measure.
         match crate::engine::range_view::RangeView::try_from_owned_rows(rows, date_system, None) {
             Ok(view) => crate::traits::CalcValue::Range(view),
             Err(error) => crate::traits::CalcValue::Scalar(LiteralValue::Error(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod collapse_if_scalar_tests {
+    use super::collapse_if_scalar;
+    use crate::traits::CalcValue;
+    use formualizer_common::{DateSystem, ExcelError, ExcelErrorExtra, LiteralValue};
+
+    #[test]
+    fn one_cell_error_array_keeps_the_error_message_and_metadata() {
+        let error = ExcelError::new_num()
+            .with_message("budget exceeded")
+            .with_location(3, 4)
+            .with_extra(ExcelErrorExtra::Spill {
+                expected_rows: 2,
+                expected_cols: 5,
+            });
+        let rows = vec![vec![LiteralValue::Error(error.clone())]];
+        match collapse_if_scalar(rows, DateSystem::Excel1900) {
+            CalcValue::Range(view) => {
+                assert_eq!(view.dims(), (1, 1));
+                match &view.get_cell(0, 0) {
+                    LiteralValue::Error(kept) => {
+                        assert_eq!(kept, &error);
+                        assert_eq!(kept.message(), Some("budget exceeded"));
+                        assert!(matches!(
+                            kept.extra(),
+                            ExcelErrorExtra::Spill {
+                                expected_rows: 2,
+                                expected_cols: 5
+                            }
+                        ));
+                    }
+                    other => panic!("expected the error, got {other:?}"),
+                }
+            }
+            _ => panic!("expected a one-cell array value"),
         }
     }
 }

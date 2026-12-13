@@ -10,6 +10,16 @@ All notable changes to Formualizer will be documented in this file.
 
 - Fixed `LEN` to count Unicode code points. In a non-DBCS locale, `LENB`, `MIDB`, `REPLACEB`, `FINDB` and `SEARCHB` count UTF-16 units. Splitting a surrogate pair yields U+FFFD. The cell text limit remains 32,767 UTF-16 units. (#724, #783)
 - Fixed `IRR` and `MIRR` to skip blanks, text and logical entries while retaining zero cash flows and propagating errors. (#793)
+- Fixed bulk workbook loading of self-referencing array anchors and one-cell array handling in cyclic formulas. Blocked spills now stay local to the cell. (#816, #819)
+- Fixed shape checks for computed criteria ranges and preserved left-hand scalar errors in binary operators. (#817, #818)
+- Fixed named-range address lookup to respect the workbook’s case policy and structured row references to use the formula’s row across sheets. (#822, #831)
+- Fixed logical text handling in `TEXTJOIN` and `IFS`, and corrected `EOMONTH` at the start of the 1900 date system. (#825, #829, #830)
+- Fixed `ROWS` and `COLUMNS` to propagate scalar errors while measuring arrays containing errors. (#832)
+- Fixed `UNIQUE` to compare text case-insensitively and numbers by value, return `#CALC!` for an empty result, and account for normalized text keys. (#833)
+
+### API
+
+- Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
 
 ## [0.17.1] - 2026-12-09
 

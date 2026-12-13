@@ -703,6 +703,19 @@ where
 // is faster while preserving the same visibility semantics.
 const COMPUTED_WRITE_COALESCING_MIN_LAYER_WIDTH: usize = 8;
 
+/// A 1×1 array result is a scalar for placement purposes: only results with
+/// more than one cell spill. Any other value (including an empty or
+/// multi-cell array) is returned unchanged.
+fn unwrap_single_cell_array(value: LiteralValue) -> LiteralValue {
+    match value {
+        LiteralValue::Array(mut rows) if rows.len() == 1 && rows[0].len() == 1 => rows
+            .pop()
+            .and_then(|mut row| row.pop())
+            .unwrap_or(LiteralValue::Empty),
+        other => other,
+    }
+}
+
 /// Equal values, numbers by bits (debug oracles).
 #[cfg(debug_assertions)]
 fn same_value_bits(a: &LiteralValue, b: &LiteralValue) -> bool {
@@ -15970,17 +15983,40 @@ where
         })
     }
 
-    /// Get a cell value through the single temporal egress boundary.
-    pub fn get_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+    /// [`Self::get_cell_value`] under an explicit temporal egress policy
+    /// instead of the engine's configured one. The engine's configuration is
+    /// not changed.
+    pub fn get_cell_value_with_temporal_egress(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        policy: crate::engine::TemporalEgress,
+    ) -> Option<LiteralValue> {
         let raw = self.read_cell_value(sheet, row, col)?;
         let format = self.effective_format_id(sheet, row, col);
         let class = format.and_then(|id| self.format_registry.class(id));
         Self::normalize_public_cell_read(Self::materialize_temporal_egress(
             raw,
             class,
-            self.config.temporal_egress,
+            policy,
             self.config.date_system,
         ))
+    }
+
+    /// Reads the stored value directly, skipping number format lookup,
+    /// temporal conversion and public read normalization. Dates and times
+    /// are serial numbers even when the engine uses native temporal values.
+    ///
+    /// Use [`Self::get_cell_value_with_temporal_egress`] to override the
+    /// temporal policy while retaining public read normalization.
+    pub fn get_stored_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+        self.read_cell_value(sheet, row, col)
+    }
+
+    /// Get a cell value through the single temporal egress boundary.
+    pub fn get_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+        self.get_cell_value_with_temporal_egress(sheet, row, col, self.config.temporal_egress)
     }
 
     /// [`Self::get_range_values`] for a rectangle the caller did not choose
@@ -22379,16 +22415,25 @@ where
             }
         }
 
-        // ── 2. Pre-scan: spill anchors (FormulaArray) are stamped `#CIRC!`
-        // with full spill teardown (spec §7.9, #115) and excluded from
-        // evaluation. They stay recordable edge TARGETS (readers see `#CIRC!`
-        // and propagate). Non-evaluable defensive members are excluded too.
+        // ── 2. Pre-scan: spill anchors (FormulaArray) whose registered spill
+        // covers more than one cell are stamped `#CIRC!` with full spill
+        // teardown (spec §7.9, #115) and excluded from evaluation. They stay
+        // recordable edge TARGETS (readers see `#CIRC!` and propagate). An
+        // anchor whose 1×1 array result projected only onto itself is a
+        // scalar for evaluation purposes (as in ordinary evaluation), so it
+        // evaluates like any other member. Non-evaluable defensive members
+        // are excluded too.
         let mut excluded = vec![false; n];
         let mut last_value = snapshot.clone();
         let mut stamped = 0usize;
         for (i, m) in members.iter().enumerate() {
             match self.graph.get_vertex_kind(m.vertex) {
-                VertexKind::FormulaArray => {
+                VertexKind::FormulaArray
+                    if self
+                        .graph
+                        .spill_cells_for_anchor(m.vertex)
+                        .is_some_and(|cells| cells.len() > 1) =>
+                {
                     // Deltas for the cleared spill-region cells (non-members)
                     // can only be recorded here; the anchor's own delta is
                     // covered by the end-of-task snapshot comparison (dedup).
@@ -22397,7 +22442,10 @@ where
                     last_value[i] = circ_error.clone();
                     stamped += 1;
                 }
-                VertexKind::FormulaScalar | VertexKind::NamedScalar | VertexKind::NamedArray => {}
+                VertexKind::FormulaScalar
+                | VertexKind::FormulaArray
+                | VertexKind::NamedScalar
+                | VertexKind::NamedArray => {}
                 _ => excluded[i] = true,
             }
         }
@@ -22420,8 +22468,7 @@ where
         let mut changed = vec![false; n];
 
         // Evaluate-and-commit one member; records its live out-edges and
-        // returns `true` if the member's edge set changed relative to the
-        // previous pass.
+        // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
             ($i:expr) => {{
                 let i: usize = $i;
@@ -22439,12 +22486,37 @@ where
                     }
                 };
                 let is_cell_formula = m.cell.is_some();
+                // A 1×1 array result occupies only its own cell (does not spill
+                // into neighbours), so it must not take the would-spill `#CIRC!`
+                // verdict here. Preserve its 1-cell spill identity below so
+                // cold and warm evaluation agree for downstream `#` references.
+                let (value, is_single_cell_array) = match (m.cell, &value) {
+                    (Some(anchor), LiteralValue::Array(rows))
+                        if rows.len() == 1 && rows[0].len() == 1 =>
+                    {
+                        // Apply the same size and table checks as plan_array_effects.
+                        // A blocked anchor is a local error, not a failed recalc.
+                        if self.config.spill.max_spill_cells == 0 {
+                            (Self::spill_error_value("SpillTooLarge", 1, 1), false)
+                        } else if self.graph.table_intersects_spill(
+                            anchor,
+                            anchor.coord.row(),
+                            anchor.coord.col(),
+                        ) {
+                            (Self::spill_error_value("Spill blocked by table", 1, 1), false)
+                        } else {
+                            (unwrap_single_cell_array(value), true)
+                        }
+                    }
+                    _ => (value, false),
+                };
                 let mut member_edges_changed = false;
+                let mut spill_identity_changed = false;
                 if is_cell_formula && matches!(value, LiteralValue::Array(_)) {
                     // A member that *would* spill inside an SCC gets the
-                    // conservative §7.9 verdict. It has never spilled before
-                    // (a prior spill would make it FormulaArray, pre-stamped
-                    // above), so there is no projection to tear down.
+                    // conservative §7.9 verdict. A prior multi-cell spill
+                    // was pre-stamped above; any other prior projection
+                    // (at most the anchor itself) is torn down by the stamp.
                     if i < recordable {
                         collector.discard_current_edges();
                     }
@@ -22469,6 +22541,27 @@ where
                     if let Some(error) = self.function_limit_error() {
                         return Err(error);
                     }
+                    let had_spill = is_cell_formula
+                        && self
+                            .graph
+                            .spill_cells_for_anchor(m.vertex)
+                            .is_some_and(|c| !c.is_empty());
+                    if is_single_cell_array
+                        && let Some(anchor) = m.cell
+                    {
+                        self.graph.set_kind(m.vertex, VertexKind::FormulaArray);
+                        self.commit_spill_and_mirror(
+                            m.vertex,
+                            &[anchor],
+                            vec![vec![value.clone()]],
+                            None,
+                        )?;
+                    } else if had_spill {
+                        // Transitioning from a prior 1×1 array result to a
+                        // scalar clears the stale spill registration, matching
+                        // `plan_scalar_effects`.
+                        self.apply_spill_clear(m.vertex, None, None, None)?;
+                    }
                     self.graph.update_vertex_value_ref(m.vertex, &value);
                     self.mirror_vertex_value_to_overlay(m.vertex, &value);
                     // §7.14 invariant (G2): a formula member must never be
@@ -22489,10 +22582,11 @@ where
                             cell.coord.col() + 1
                         );
                     }
-                    changed[i] = last_value[i] != value;
+                    spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
+                    changed[i] = last_value[i] != value || spill_identity_changed;
                     last_value[i] = value;
                 }
-                member_edges_changed
+                (member_edges_changed, spill_identity_changed)
             }};
         }
 
@@ -22515,7 +22609,7 @@ where
                 if excluded[i] {
                     continue;
                 }
-                edges_changed |= run_member!(i);
+                edges_changed |= run_member!(i).0;
                 pos[i] = p;
                 p += 1;
             }
@@ -22550,6 +22644,7 @@ where
         // settle pass runs (no cross-kind comparisons).
         let mut prev_pass: Vec<LiteralValue> = Vec::new();
         let mut has_prev_pass = false;
+        let mut pass_spill_changed = false;
         // Reusable buffer for acyclic stale-reader selection.
         let mut stale: Vec<usize> = Vec::new();
         // Final-round convergence stats (overwritten per round so the values
@@ -22635,8 +22730,10 @@ where
                         if has_prev_pass {
                             let mut round_max_delta = 0f64;
                             let mut round_nan = 0usize;
-                            let mut all_converged = true;
-                            let mut round_exact = true;
+                            // A reader may have seen the old spill identity even when
+                            // the scalar payload is unchanged or within tolerance.
+                            let mut all_converged = !pass_spill_changed;
+                            let mut round_exact = !pass_spill_changed;
                             for i in 0..n {
                                 if excluded[i] {
                                     // Stamped mid-iteration (array result,
@@ -22701,6 +22798,7 @@ where
                         // below.
                         prev_pass.clone_from(&last_value);
                         has_prev_pass = true;
+                        pass_spill_changed = false;
                         pos.fill(-1);
                         changed.fill(false);
                         passes += 1;
@@ -22709,7 +22807,9 @@ where
                             if excluded[i] {
                                 continue;
                             }
-                            edges_changed |= run_member!(i);
+                            let (new_edges, spill_changed) = run_member!(i);
+                            edges_changed |= new_edges;
+                            pass_spill_changed |= spill_changed;
                             pos[i] = p;
                             p += 1;
                         }
@@ -22765,7 +22865,7 @@ where
             passes += 1;
             settle_passes += 1;
             for (p, &i) in stale.iter().enumerate() {
-                edges_changed |= run_member!(i);
+                edges_changed |= run_member!(i).0;
                 pos[i] = p as i64;
             }
         }

@@ -31,11 +31,12 @@ Can return a reference when evaluated in a reference context.
 
 ## Remarks
  - Conditions accept booleans and numbers (`0` FALSE, non-zero TRUE); blank is FALSE.
+ - Text spelling `TRUE`/`FALSE` (any case) is that logical, as in `IF`.
 
 ## Error cases
 
  - Arguments must be provided as pairs; odd argument counts return `#VALUE!`.
- - Text conditions return `#VALUE!`; error conditions propagate.
+ - Other text conditions return `#VALUE!`; error conditions propagate.
  - If no condition is TRUE, returns `#N/A`.
 
 ## Examples
