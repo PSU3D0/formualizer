@@ -4630,6 +4630,9 @@ where
     }
 
     fn refresh_resolution_snapshots(&mut self) {
+        // Resuming after an edit can replace arena IDs or override a builtin.
+        // Guard literals and the optimized function selection belong to the old snapshot.
+        self.freshness.guard_plans = Default::default();
         if self.resolver.callbacks.failed() {
             self.resolved_functions = Default::default();
         }

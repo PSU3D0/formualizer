@@ -153,13 +153,20 @@ impl Function for IsNumberFn {
                 }
                 // Match the generic lift's shape and operation-error handling.
                 // A computed array needs only one pass over its cells.
+                let mut poll = super::utils::WorkPoll::new(ctx.cancellation_token());
                 for row in &mut rows {
                     row.resize(cols, LiteralValue::Empty);
                     for value in row {
-                        if !matches!(value, LiteralValue::Error(error) if !crate::traits::is_spreadsheet_error(error))
-                        {
-                            *value = LiteralValue::Boolean(is_numeric_value(value));
+                        poll.tick_and_poll()?;
+                        if let LiteralValue::Error(error) = value {
+                            if error.kind == ExcelErrorKind::Cancelled {
+                                return Err(error.clone());
+                            }
+                            if !crate::traits::is_spreadsheet_error(error) {
+                                continue;
+                            }
                         }
+                        *value = LiteralValue::Boolean(is_numeric_value(value));
                     }
                 }
                 return Ok(CalcValue::Range(

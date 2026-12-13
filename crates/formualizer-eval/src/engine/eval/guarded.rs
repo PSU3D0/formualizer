@@ -208,7 +208,7 @@ impl GuardBatch {
                 _ => {
                     let empty = match engine.read_bound_cell_literal(sheet, row, col)? {
                         LiteralValue::Empty => true,
-                        LiteralValue::Text(text) => text.is_empty(),
+                        LiteralValue::Text(text) => crate::text_collation::equal(&text, ""),
                         LiteralValue::Error(_) | LiteralValue::Array(_) | LiteralValue::Pending => {
                             return None;
                         }

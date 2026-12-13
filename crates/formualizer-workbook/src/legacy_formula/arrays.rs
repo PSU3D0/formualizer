@@ -189,7 +189,7 @@ impl ArrayFormula {
         Ok(selectors)
     }
 
-    #[cfg(feature = "umya")]
+    #[cfg(any(feature = "umya", feature = "umya3"))]
     pub fn declare<C: EvaluationContext>(
         &self,
         engine: &mut Engine<C>,

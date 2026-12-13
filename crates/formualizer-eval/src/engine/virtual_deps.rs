@@ -752,8 +752,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
             // Under the authority a reader with an observed read set is
             // planned from it (rdi_dyn, rectangle hints); the pre-probe is
             // for first evaluations only (design §8.2).
-            if self.should_probe(v, range_members)
-            {
+            if self.should_probe(v, range_members) {
                 let dynamic_deps = self.probe(v, self.engine.current_resolved_functions());
                 if deps.is_empty() {
                     deps = dynamic_deps;
