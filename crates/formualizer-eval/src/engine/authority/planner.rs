@@ -1011,8 +1011,10 @@ pub(crate) struct PlanHint {
     pub target: super::geom::Rect,
 }
 
-// Borrowed hints remain the caller's storage. A request transfers its
-// vector, including any unused capacity, to the planner.
+#[expect(
+    clippy::ptr_arg,
+    reason = "Scratch accounting must distinguish borrowed hints from an owned vector and include its spare capacity"
+)]
 fn owned_hint_bytes(hints: &Cow<'_, [PlanHint]>) -> Result<u64, AuthorityError> {
     match hints {
         Cow::Borrowed(_) => Ok(0),
