@@ -15983,17 +15983,48 @@ where
         })
     }
 
-    /// Get a cell value through the single temporal egress boundary.
-    pub fn get_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+    /// [`Self::get_cell_value`] under an explicit temporal egress policy
+    /// instead of the engine's configured one. The engine's configuration is
+    /// not changed.
+    pub fn get_cell_value_with_temporal_egress(
+        &self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        policy: crate::engine::TemporalEgress,
+    ) -> Option<LiteralValue> {
         let raw = self.read_cell_value(sheet, row, col)?;
         let format = self.effective_format_id(sheet, row, col);
         let class = format.and_then(|id| self.format_registry.class(id));
         Self::normalize_public_cell_read(Self::materialize_temporal_egress(
             raw,
             class,
-            self.config.temporal_egress,
+            policy,
             self.config.date_system,
         ))
+    }
+
+    /// The stored cell value as the Arrow store holds it, bypassing the
+    /// public read boundary that [`Self::get_cell_value`] applies:
+    ///
+    /// - no temporal egress: a date or time reads as its serial number
+    ///   whatever the configured [`crate::engine::TemporalEgress`] and the
+    ///   cell's number format;
+    /// - no public-read normalization (`normalize_public_cell_read`). The
+    ///   store already keeps numbers as [`LiteralValue::Number`] and reports
+    ///   a blank cell as `None`, so today this read differs from
+    ///   [`Self::get_cell_value`] only in temporal egress; it makes no
+    ///   promise to apply a normalization added to the public read later.
+    ///
+    /// For callers that need the storage-level value (typed I/O, adapters);
+    /// user-facing reads should use [`Self::get_cell_value`].
+    pub fn get_typed_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+        self.read_cell_value(sheet, row, col)
+    }
+
+    /// Get a cell value through the single temporal egress boundary.
+    pub fn get_cell_value(&self, sheet: &str, row: u32, col: u32) -> Option<LiteralValue> {
+        self.get_cell_value_with_temporal_egress(sheet, row, col, self.config.temporal_egress)
     }
 
     /// [`Self::get_range_values`] for a rectangle the caller did not choose
