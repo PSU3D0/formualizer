@@ -1604,6 +1604,31 @@ where
         self.engine
     }
 
+    // Capture the installed formula as the old graph state for rollback
+    // and undo. Unrelated staged cells must stay lazy, even in strict mode.
+    fn prepare_staged_write(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> Result<(), crate::engine::EditorError> {
+        if self
+            .engine
+            .get_staged_formula_text(sheet, row, col)
+            .is_some()
+        {
+            self.engine.prepare_graph_for_targets(
+                &[crate::engine::EvaluationTarget::Cell {
+                    sheet: sheet.into(),
+                    row,
+                    col,
+                }],
+                Default::default(),
+            )?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn set_cell_value(
         &mut self,
@@ -1615,6 +1640,7 @@ where
         self.engine.ensure_not_poisoned()?;
         if self.capture.is_some() {
             let addr = self.try_addr_for(sheet, row, col)?;
+            self.prepare_staged_write(sheet, row, col)?;
             let old_value = self.engine.read_cell_value(sheet, row, col);
             let mut old_formula = self.engine.read_cell_formula_ast(sheet, row, col);
             let Some(capture_ptr) = self.capture else {
@@ -1734,6 +1760,7 @@ where
             .rearm_xlsx_data_table_writeback(sheet, row, col, &mut ast);
         if self.capture.is_some() {
             let addr = self.try_addr_for(sheet, row, col)?;
+            self.prepare_staged_write(sheet, row, col)?;
             let old_value = self.engine.read_cell_value(sheet, row, col);
             let mut old_formula = self.engine.read_cell_formula_ast(sheet, row, col);
             let Some(capture_ptr) = self.capture else {
@@ -12486,15 +12513,25 @@ where
     }
 
     fn apply_forward_staged_formula_event(&mut self, event: &crate::engine::ChangeEvent) {
-        if let crate::engine::ChangeEvent::StagedFormulaCellChanged {
-            sheet,
-            row,
-            col,
-            new,
-            ..
-        } = event
-        {
-            self.apply_staged_formula_cell(sheet, *row, *col, new.as_deref());
+        match event {
+            ChangeEvent::StagedFormulaCellChanged {
+                sheet,
+                row,
+                col,
+                new,
+                ..
+            } => {
+                self.apply_staged_formula_cell(sheet, *row, *col, new.as_deref());
+            }
+            // An earlier redo may have restored text without an intervening
+            // evaluation. The replayed graph write supersedes that text.
+            ChangeEvent::SetValue { addr, .. } | ChangeEvent::SetFormula { addr, .. }
+                if self.has_staged_formulas() =>
+            {
+                let sheet = self.graph.sheet_name(addr.sheet_id).to_owned();
+                self.clear_staged_formula_text(&sheet, addr.coord.row() + 1, addr.coord.col() + 1);
+            }
+            _ => {}
         }
     }
 
