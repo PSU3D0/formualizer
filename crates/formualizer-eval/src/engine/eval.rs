@@ -22468,8 +22468,7 @@ where
         let mut changed = vec![false; n];
 
         // Evaluate-and-commit one member; records its live out-edges and
-        // returns `true` if the member's edge set changed relative to the
-        // previous pass.
+        // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
             ($i:expr) => {{
                 let i: usize = $i;
@@ -22512,6 +22511,7 @@ where
                     _ => (value, false),
                 };
                 let mut member_edges_changed = false;
+                let mut spill_identity_changed = false;
                 if is_cell_formula && matches!(value, LiteralValue::Array(_)) {
                     // A member that *would* spill inside an SCC gets the
                     // conservative §7.9 verdict. A prior multi-cell spill
@@ -22582,11 +22582,11 @@ where
                             cell.coord.col() + 1
                         );
                     }
-                    let spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
+                    spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
                     changed[i] = last_value[i] != value || spill_identity_changed;
                     last_value[i] = value;
                 }
-                member_edges_changed
+                (member_edges_changed, spill_identity_changed)
             }};
         }
 
@@ -22609,7 +22609,7 @@ where
                 if excluded[i] {
                     continue;
                 }
-                edges_changed |= run_member!(i);
+                edges_changed |= run_member!(i).0;
                 pos[i] = p;
                 p += 1;
             }
@@ -22644,6 +22644,7 @@ where
         // settle pass runs (no cross-kind comparisons).
         let mut prev_pass: Vec<LiteralValue> = Vec::new();
         let mut has_prev_pass = false;
+        let mut pass_spill_changed = false;
         // Reusable buffer for acyclic stale-reader selection.
         let mut stale: Vec<usize> = Vec::new();
         // Final-round convergence stats (overwritten per round so the values
@@ -22729,8 +22730,10 @@ where
                         if has_prev_pass {
                             let mut round_max_delta = 0f64;
                             let mut round_nan = 0usize;
-                            let mut all_converged = true;
-                            let mut round_exact = true;
+                            // A reader may have seen the old spill identity even when
+                            // the scalar payload is unchanged or within tolerance.
+                            let mut all_converged = !pass_spill_changed;
+                            let mut round_exact = !pass_spill_changed;
                             for i in 0..n {
                                 if excluded[i] {
                                     // Stamped mid-iteration (array result,
@@ -22795,6 +22798,7 @@ where
                         // below.
                         prev_pass.clone_from(&last_value);
                         has_prev_pass = true;
+                        pass_spill_changed = false;
                         pos.fill(-1);
                         changed.fill(false);
                         passes += 1;
@@ -22803,7 +22807,9 @@ where
                             if excluded[i] {
                                 continue;
                             }
-                            edges_changed |= run_member!(i);
+                            let (new_edges, spill_changed) = run_member!(i);
+                            edges_changed |= new_edges;
+                            pass_spill_changed |= spill_changed;
                             pos[i] = p;
                             p += 1;
                         }
@@ -22859,7 +22865,7 @@ where
             passes += 1;
             settle_passes += 1;
             for (p, &i) in stale.iter().enumerate() {
-                edges_changed |= run_member!(i);
+                edges_changed |= run_member!(i).0;
                 pos[i] = p as i64;
             }
         }

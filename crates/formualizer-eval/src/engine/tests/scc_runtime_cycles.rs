@@ -1426,3 +1426,52 @@ fn single_cell_array_in_phantom_scc_obeys_spill_admission() {
         }
     }
 }
+
+#[test]
+fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
+    for (formula, ends_as_array) in [
+        ("=IF(C1>=2,42,MODE.MULT(42,42))", false),
+        ("=IF(C1>=2,MODE.MULT(42,42),42)", true),
+    ] {
+        for cap in [3, 10] {
+            let cfg = runtime_cfg().with_cycle(CycleConfig::iterate(cap, 0.001));
+            let mut engine = Engine::new(TestWorkbook::new(), cfg);
+            set_formula(&mut engine, "Sheet1", 1, 1, "=SUM(B1#)");
+            set_formula(&mut engine, "Sheet1", 1, 2, formula);
+            set_formula(
+                &mut engine,
+                "Sheet1",
+                1,
+                3,
+                "=IF(C1>=2,2,C1+1)+IF(ISERROR(A1),0,0)",
+            );
+            set_formula(&mut engine, "Sheet1", 1, 4, "=SUM(B1#)");
+
+            // Pass 3 changes B1's spill identity after A1 read it, with all
+            // scalar values unchanged. Pass 4 repairs A1 and pass 5 confirms.
+            engine.evaluate_all().unwrap();
+            let t = engine.last_cycle_telemetry();
+            if cap == 3 {
+                assert_eq!(t.settle_passes_total, 3);
+                assert_eq!(t.capped_sccs, 1);
+                assert_eq!(t.converged_sccs, 0);
+                engine.evaluate_all().unwrap();
+            } else {
+                assert_eq!(t.settle_passes_total, 5);
+                assert_eq!(t.converged_sccs, 1);
+                assert_eq!(t.capped_sccs, 0);
+            }
+            assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
+            for col in [1, 4] {
+                if ends_as_array {
+                    assert_eq!(num(&engine, "Sheet1", 1, col), 42.0);
+                } else {
+                    assert!(matches!(
+                        engine.get_cell_value("Sheet1", 1, col),
+                        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Ref
+                    ));
+                }
+            }
+        }
+    }
+}
