@@ -1988,12 +1988,12 @@
     "sha256": "e87ab7549a23e88d3feca46125705be36ea464ab20c1997732b7a1e765a0755c"
   },
   "docs-site/content/docs/reference/functions/text/search.mdx": {
-    "date": "2026-12-10",
-    "sha256": "4ea218fa16193095083c3db84a362dacbd8c0ddcfb4713d4e8669eab3b60831e"
+    "date": "2026-12-13",
+    "sha256": "3d364706e86f22e1e32e53e854f953121deb4dc7c1aa0030f721c7bf18076ff6"
   },
   "docs-site/content/docs/reference/functions/text/searchb.mdx": {
-    "date": "2026-12-11",
-    "sha256": "f0c9413f14a5520e3e7b29a0fd52f3740553d6f6d421a2334cba1e381de9b3a7"
+    "date": "2026-12-13",
+    "sha256": "e8ad2c8d4b08146b8c88ebeddfd1d408be5b1c20620d1d440ca7bccd83102520"
   },
   "docs-site/content/docs/reference/functions/text/substitute.mdx": {
     "date": "2026-12-10",

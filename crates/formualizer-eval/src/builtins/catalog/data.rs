@@ -342,7 +342,7 @@ pub(super) static CATALOG: &[F] = &[
     F::new("RSQ", &[], "Returns the coefficient of determination (R^2) for paired x/y data.", 2, Some(2), &[A::new("known_ys", true), A::new("known_xs", true)], None, false, "stats/rsq"),
     F::new("SCAN", &[], "Applies a LAMBDA in row-major order and returns each intermediate accumulator.", 2, Some(3), &[A::new("initial_value", false), A::new("array", true), A::new("lambda", true)], None, false, "lambda/scan"),
     F::new("SEARCH", &[], "Returns the 1-based position of one text string inside another.", 2, Some(3), &[A::new("find_text", true), A::new("within_text", true), A::new("start_num", false)], None, false, "text/search"),
-    F::new("SEARCHB", &[], "Searches text ASCII case-insensitively using 1-based UTF-16 code unit positions and wildcards.", 2, Some(3), &[A::new("find_text", true), A::new("within_text", true), A::new("start_num", false)], None, false, "text/searchb"),
+    F::new("SEARCHB", &[], "Searches text case-insensitively using 1-based UTF-16 code unit positions and wildcards.", 2, Some(3), &[A::new("find_text", true), A::new("within_text", true), A::new("start_num", false)], None, false, "text/searchb"),
     F::new("SEC", &[], "Returns the secant of an angle, defined as 1 / COS(angle).", 1, Some(1), &[A::new("number", true)], None, false, "math/sec"),
     F::new("SECH", &[], "Returns the hyperbolic secant of a number, defined as 1 / COSH(x).", 1, Some(1), &[A::new("number", true)], None, false, "math/sech"),
     F::new("SECOND", &[], "Extracts the second component (0 to 59) from a time or datetime serial.", 1, Some(1), &[A::new("serial_number", true)], None, false, "datetime/second"),

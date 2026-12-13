@@ -147,7 +147,8 @@ pub struct SearchFn;
 ///
 /// # Remarks
 /// - Search is case-insensitive.
-/// - `*` matches any sequence and `?` matches a single character.
+/// - Positions count Unicode scalar values. A match can only start at a character boundary.
+/// - `*` matches any sequence and `?` matches a single UTF-16 code unit.
 /// - `~` before `*`, `?` or `~` matches that character literally.
 /// - `start_num` is 1-based and must be greater than `0`.
 /// - If no match is found, returns `#VALUE!`.
@@ -173,7 +174,7 @@ pub struct SearchFn;
 ///   - SUBSTITUTE
 /// faq:
 ///   - q: "How are case and wildcards handled?"
-///     a: "SEARCH is case-insensitive and supports * for any sequence plus ? for one character."
+///     a: "SEARCH ignores case. An asterisk matches any sequence and a question mark matches one UTF-16 code unit."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: SEARCH
@@ -280,15 +281,6 @@ impl SearchMode {
             ))),
         }
     }
-}
-
-/// Recherche en espace CARACTERES (Excel) : position 0-based du 1er match de `needle`
-/// dans `hay` a partir du caractere `start`. Indexer par char (et non par octet) evite
-/// la panique "byte index is not a char boundary" sur les chaines accentuees.
-fn char_find(hay: &str, needle: &str, start: usize) -> Option<usize> {
-    let hay_chars: Vec<char> = hay.chars().collect();
-    let needle_chars: Vec<char> = needle.chars().collect();
-    find_chars(&hay_chars, &needle_chars, start)
 }
 
 /// Needles shorter than this are found by comparing windows: at most
@@ -448,6 +440,7 @@ fn find_piece<T: TextUnit>(
 /// the answer is that first position or nothing. Each piece is therefore
 /// searched for once, over text no earlier piece used, instead of matching
 /// the whole pattern again at every start position.
+#[cfg(test)]
 fn wildcard_search<T: TextUnit>(
     pat: &[T],
     hay: &[T],

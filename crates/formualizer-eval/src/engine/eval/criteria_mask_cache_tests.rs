@@ -342,8 +342,12 @@ fn wildcard_mask_cancelled_mid_scan_returns_no_partial_result_and_retries() {
     let worker_token = token.clone();
     let worker = std::thread::spawn(move || {
         // Long BMP strings keep the astral-character scan busy after it begins.
-        let values = vec![LiteralValue::Text("a".repeat(4096)); 32_768];
-        let sheet = fixture(&values);
+        let values = vec![LiteralValue::Text("a".repeat(1024)); 32_768];
+        let mut ingest = IngestBuilder::new("S", 1, 2048, DateSystem::Excel1900);
+        for value in &values {
+            ingest.append_row(std::slice::from_ref(value)).unwrap();
+        }
+        let sheet = ingest.finish();
         let cache = CriteriaMaskCache::default();
         let view = sheet.range_view(0, 0, values.len() - 1, 0);
         let cancelled = view.clone().with_cancel_token(Some(worker_token));
