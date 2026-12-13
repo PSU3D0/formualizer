@@ -33,11 +33,6 @@ class TestUndoRedo:
         wb.evaluate_all()
         assert wb.get_value("S1", 1, 1) == 42.0
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="#412: formula undo leaves computed value",
-    )
     def test_undo_formula_on_fresh_cell(self):
         """Undo formula creation clears C1 without changing its inputs."""
         wb = fz.Workbook(enable_changelog=True)
@@ -368,11 +363,6 @@ class TestSheetLevelUndoRedo:
         wb.evaluate_all()
         assert s.get_cell(1, 1).value is None
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="#412: formula undo leaves computed value",
-    )
     def test_sheet_set_formula_undo(self):
         """Sheet-level undo clears the created formula and its computed value."""
         wb = fz.Workbook(enable_changelog=True)
