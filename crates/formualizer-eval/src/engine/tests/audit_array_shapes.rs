@@ -156,9 +156,9 @@ fn unique_columns_exactly_once_and_no_survivors() {
         "=UNIQUE({1,2,1,3;10,20,10,30},TRUE,TRUE)",
         matrix(vec![vec![n(2), n(3)], vec![n(20), n(30)]]),
     );
-    // Preserve the existing empty-result representation.
-    check("=UNIQUE({1,1;2,2},TRUE,TRUE)", matrix(vec![]));
-    check("=UNIQUE({1;1},FALSE,TRUE)", matrix(vec![]));
+    // Excel: nothing occurs exactly once is #CALC! (an empty array).
+    check("=UNIQUE({1,1;2,2},TRUE,TRUE)", err(ExcelErrorKind::Calc));
+    check("=UNIQUE({1;1},FALSE,TRUE)", err(ExcelErrorKind::Calc));
 }
 
 #[test]

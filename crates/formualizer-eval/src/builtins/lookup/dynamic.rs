@@ -3379,6 +3379,9 @@ pub struct UniqueFn;
 /// - With `by_col=FALSE`, uniqueness is evaluated by full rows.
 /// - With `by_col=TRUE`, uniqueness is evaluated by full columns.
 /// - With `exactly_once=TRUE`, only entries with frequency 1 are returned.
+/// - Text compares case-insensitively (`"a"` and `"A"` are duplicates; the first spelling is
+///   kept), and numbers compare by value whatever their storage.
+/// - When nothing occurs exactly once, returns `#CALC!`.
 /// - Result spills as an array.
 ///
 /// # Examples
@@ -3504,20 +3507,18 @@ impl Function for UniqueFn {
             false
         };
 
+        let date_system = _ctx.date_system();
         if by_col {
-            #[derive(Hash, Eq, PartialEq)]
-            struct ColKey(Vec<LiteralValue>);
-
             // The input materialization check above bounds both the keys and
             // the output (which cannot have more columns than the input).
             // Keep first-occurrence indices instead of a second copy of keys.
-            let mut counts: HashMap<ColKey, (usize, usize)> = HashMap::new();
+            let mut counts: HashMap<Vec<UniqueKey>, (usize, usize)> = HashMap::new();
             for c in 0..cols {
-                let mut col_vals: Vec<LiteralValue> = Vec::with_capacity(rows);
+                let mut col_key: Vec<UniqueKey> = Vec::with_capacity(rows);
                 for r in 0..rows {
-                    col_vals.push(view.get_cell(r, c));
+                    col_key.push(UniqueKey::of(&view.get_cell(r, c), date_system));
                 }
-                let entry = counts.entry(ColKey(col_vals)).or_insert((0, c));
+                let entry = counts.entry(col_key).or_insert((0, c));
                 entry.0 += 1;
             }
 
@@ -3529,7 +3530,10 @@ impl Function for UniqueFn {
                 .collect();
             selected.sort_unstable();
             if selected.is_empty() {
-                return Ok(collapse_if_scalar(vec![], _ctx.date_system()));
+                // Excel: nothing occurs exactly once.
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Calc),
+                )));
             }
 
             let mut out = Vec::with_capacity(rows);
@@ -3543,30 +3547,79 @@ impl Function for UniqueFn {
             return Ok(collapse_if_scalar(out, _ctx.date_system()));
         }
 
-        #[derive(Hash, Eq, PartialEq, Clone)]
-        struct RowKey(Vec<LiteralValue>);
-
-        let mut order: Vec<RowKey> = Vec::new();
-        let mut counts: HashMap<RowKey, usize> = HashMap::new();
+        // Excel identity key -> index into `order`; `order` keeps each
+        // distinct row's first spelling and its occurrence count.
+        let mut seen: HashMap<Vec<UniqueKey>, usize> = HashMap::new();
+        let mut order: Vec<(Vec<LiteralValue>, usize)> = Vec::new();
         for r in 0..rows {
             let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
             for c in 0..cols {
                 row_vals.push(view.get_cell(r, c));
             }
-            let key = RowKey(row_vals);
-            if !counts.contains_key(&key) {
-                order.push(key.clone());
+            let key: Vec<UniqueKey> = row_vals
+                .iter()
+                .map(|v| UniqueKey::of(v, date_system))
+                .collect();
+            match seen.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => order[*slot.get()].1 += 1,
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(order.len());
+                    order.push((row_vals, 1));
+                }
             }
-            *counts.entry(key).or_insert(0) += 1;
         }
 
-        let mut out: Vec<Vec<LiteralValue>> = Vec::new();
-        for k in order {
-            if !exactly_once || counts.get(&k) == Some(&1) {
-                out.push(k.0);
-            }
+        let out: Vec<Vec<LiteralValue>> = order
+            .into_iter()
+            .filter(|(_, count)| !exactly_once || *count == 1)
+            .map(|(row, _)| row)
+            .collect();
+        if out.is_empty() {
+            // Excel: nothing occurs exactly once.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new(ExcelErrorKind::Calc),
+            )));
         }
         Ok(collapse_if_scalar(out, _ctx.date_system()))
+    }
+}
+
+/// Excel's value identity for UNIQUE: text compares case-insensitively (the
+/// first spelling is kept), every numeric form (`Int`, `Number`, date/time
+/// serials) compares by value with `-0` folded onto `0`, and errors compare
+/// by kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UniqueKey {
+    Number(u64),
+    Text(String),
+    Bool(bool),
+    Error(ExcelErrorKind),
+    Empty,
+    /// Values with no Excel cell identity (nested arrays, pending).
+    Other(String),
+}
+
+impl UniqueKey {
+    fn of(v: &LiteralValue, date_system: crate::engine::DateSystem) -> Self {
+        let num = |n: f64| UniqueKey::Number(if n == 0.0 { 0f64 } else { n }.to_bits());
+        match v {
+            LiteralValue::Int(i) => num(*i as f64),
+            LiteralValue::Number(n) => num(*n),
+            LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_) => match v.as_serial_number_for(date_system) {
+                Some(n) => num(n),
+                None => UniqueKey::Other(format!("{v:?}")),
+            },
+            // Excel's case-insensitive identity, as text criteria compare it:
+            // `Σ`, `σ` and final `ς` are one letter, which `to_lowercase` misses.
+            LiteralValue::Text(s) => UniqueKey::Text(crate::builtins::utils::text_equality_key(s)),
+            LiteralValue::Boolean(b) => UniqueKey::Bool(*b),
+            LiteralValue::Error(e) => UniqueKey::Error(e.kind),
+            LiteralValue::Empty => UniqueKey::Empty,
+            LiteralValue::Array(_) | LiteralValue::Pending => UniqueKey::Other(format!("{v:?}")),
+        }
     }
 }
 
@@ -4917,6 +4970,92 @@ mod tests {
             }
             other => panic!("expected array got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unique_folds_unicode_case_equivalents() {
+        crate::builtins::load_builtins();
+        let t = |s: &str| LiteralValue::Text(s.into());
+        let wb = TestWorkbook::new()
+            .with_cell_a1("Sheet1", "A1", t("Σ"))
+            .with_cell_a1("Sheet1", "A2", t("σ"))
+            .with_cell_a1("Sheet1", "A3", t("ς"))
+            .with_cell_a1("Sheet1", "A4", t("ΟΔΟΣ"))
+            .with_cell_a1("Sheet1", "A5", t("οδος"))
+            .with_cell_a1("Sheet1", "A6", t("οδοσ"));
+        let ctx = wb.interpreter();
+        let eval = |formula: &str| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .unwrap()
+                .into_literal()
+        };
+        // Capital, medial and final sigma are one letter; the first spelling
+        // of each word is kept.
+        assert_eq!(
+            eval("=UNIQUE(A1:A6)"),
+            LiteralValue::Array(vec![vec![t("Σ")], vec![t("ΟΔΟΣ")]])
+        );
+        match eval("=UNIQUE(A1:A6,FALSE,TRUE)") {
+            LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Calc),
+            other => panic!("expected #CALC!, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unique_folds_text_case_and_keeps_the_first_spelling() {
+        crate::builtins::load_builtins();
+        let wb = TestWorkbook::new()
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Text("x".into()))
+            .with_cell_a1("Sheet1", "A2", LiteralValue::Text("y".into()))
+            .with_cell_a1("Sheet1", "A3", LiteralValue::Text("Y".into()))
+            .with_cell_a1("Sheet1", "A4", LiteralValue::Text("X".into()))
+            .with_cell_a1("Sheet1", "A5", LiteralValue::Text("z".into()))
+            .with_cell_a1("Sheet1", "B1", LiteralValue::Int(1))
+            .with_cell_a1("Sheet1", "B2", LiteralValue::Number(2.0))
+            .with_cell_a1("Sheet1", "B3", LiteralValue::Number(2.0))
+            .with_cell_a1("Sheet1", "B4", LiteralValue::Number(1.0))
+            .with_cell_a1("Sheet1", "B5", LiteralValue::Number(3.0));
+        let ctx = wb.interpreter();
+        let eval = |formula: &str| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .unwrap()
+                .into_literal()
+        };
+        let t = |s: &str| LiteralValue::Text(s.into());
+        // Excel: "x"/"X" and "y"/"Y" are duplicates; the first spelling wins.
+        assert_eq!(
+            eval("=UNIQUE(A1:A5)"),
+            LiteralValue::Array(vec![vec![t("x")], vec![t("y")], vec![t("z")]])
+        );
+        assert_eq!(eval("=UNIQUE(A1:A5,FALSE,TRUE)"), t("z"));
+        // Nothing occurs exactly once: #CALC!, by row and by column.
+        for formula in [
+            "=UNIQUE(A1:A4,FALSE,TRUE)",
+            "=UNIQUE(TRANSPOSE(A1:A4),TRUE,TRUE)",
+        ] {
+            match eval(formula) {
+                LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Calc, "{formula}"),
+                other => panic!("{formula}: expected #CALC!, got {other:?}"),
+            }
+        }
+        // Rows compare field by field under the same identity; Int 1 and
+        // Number 1 are the same value.
+        match eval("=UNIQUE(A1:B5)") {
+            LiteralValue::Array(rows) => assert_eq!(rows.len(), 3, "{rows:?}"),
+            other => panic!("expected array got {other:?}"),
+        }
+        // By column: the columns {"x";"y"} and {"X";"Y"} are duplicates.
+        let wb = TestWorkbook::new()
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Text("x".into()))
+            .with_cell_a1("Sheet1", "A2", LiteralValue::Text("y".into()))
+            .with_cell_a1("Sheet1", "B1", LiteralValue::Text("X".into()))
+            .with_cell_a1("Sheet1", "B2", LiteralValue::Text("Y".into()));
+        let ctx = wb.interpreter();
+        let v = ctx
+            .evaluate_ast(&formualizer_parse::parser::parse("=UNIQUE(A1:B2,TRUE)").unwrap())
+            .unwrap()
+            .into_literal();
+        assert_eq!(v, LiteralValue::Array(vec![vec![t("x")], vec![t("y")]]));
     }
 
     #[test]
