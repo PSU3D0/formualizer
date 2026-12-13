@@ -108,6 +108,10 @@ fn edate_and_eomonth_outside_the_1900_range_are_num_errors() {
             ("=EOMONTH(1,-2)", None),
             ("=EOMONTH(1,1E6)", None),
             ("=EOMONTH(1,-1E6)", None),
+            // A month end before January 1900 is off Excel's calendar: serial 0
+            // is "January 0, 1900", never the end of December 1899.
+            ("=EOMONTH(1,-1)", None),
+            ("=EOMONTH(0,-1)", None),
             // In range: unchanged.
             ("=EDATE(DATE(9999,11,30),1)", Some(2_958_464.0)),
             ("=EDATE(2958465,0)", Some(2_958_465.0)),
@@ -115,8 +119,8 @@ fn edate_and_eomonth_outside_the_1900_range_are_num_errors() {
             ("=EOMONTH(DATE(9999,12,1),0)", Some(2_958_465.0)),
             ("=EOMONTH(DATE(9999,11,15),1)", Some(2_958_465.0)),
             ("=EOMONTH(1,0)", Some(31.0)),
-            // 1899-12-31 is serial 0, the first serial DATE returns (=DATE(1900,1,0)).
-            ("=EOMONTH(1,-1)", Some(0.0)),
+            // Serial 0 counts as January 1900.
+            ("=EOMONTH(0,0)", Some(31.0)),
         ],
     );
 }
