@@ -2521,3 +2521,55 @@ fn issue_414_deleted_volatile_vertex_restores_has_volatile_in_range_and_caching(
     assert_eq!(report.builds, 1, "{report:?}");
     assert_eq!(report.skipped_volatile, 0, "{report:?}");
 }
+
+#[test]
+fn xlookup_endpoint_tracks_interior_edits() {
+    for targeted in [false, true] {
+        let mut e = engine_with_config(EvalConfig::default());
+        for r in 2..=4 {
+            for (c, scale) in [(1, 1.), (2, 10.), (3, 100.)] {
+                number(&mut e, "Sheet1", r, c, f64::from(r) * scale);
+            }
+        }
+        formula(&mut e, "Sheet1", 4, 6, "=SUM(B2:XLOOKUP(4,A2:A4,C2:C4))");
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(990.))
+        );
+        number(&mut e, "Sheet1", 3, 2, 77.);
+        if targeted {
+            e.evaluate_targets(&[crate::engine::EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 4,
+                col: 6,
+            }])
+            .unwrap();
+        } else {
+            e.evaluate_all().unwrap();
+        }
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(1037.))
+        );
+    }
+}
+
+#[test]
+fn xlookup_rejects_extra_arguments_in_reference_and_value_positions() {
+    let mut e = engine_with_config(EvalConfig::default());
+    number(&mut e, "Sheet1", 2, 2, 20.);
+    number(&mut e, "Sheet1", 3, 2, 30.);
+    for (row, f) in [
+        (1, "=XLOOKUP(2,{1;2},B2:B3,,0,1,7)"),
+        (2, "=SUM(XLOOKUP(2,{1;2},B2:B3,,0,1,7))"),
+    ] {
+        formula(&mut e, "Sheet1", row, 6, f);
+    }
+    e.evaluate_all().unwrap();
+    for row in 1..=2 {
+        assert!(
+            matches!(e.get_cell_value("Sheet1",row,6),Some(LiteralValue::Error(e)) if e.kind==ExcelErrorKind::Value)
+        );
+    }
+}

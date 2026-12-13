@@ -9,7 +9,7 @@
 //! Without arguments, ROW and COLUMN return the current cell's position
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::function::Function;
+use crate::function::{Function, FunctionResolution};
 use crate::function_contract::{FunctionContextDependence, FunctionSemanticContract};
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -269,8 +269,8 @@ impl Function for RowsFn {
             )));
         }
 
-        // Try to get reference first, fall back to array literal
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        // Keep the value fallback cached for value_dimensions.
+        if let FunctionResolution::Reference(reference) = args[0].resolve_reference_or_value()? {
             // Calculate number of rows
             let rows = match &reference {
                 ReferenceType::Cell { .. } => 1,
@@ -548,8 +548,8 @@ impl Function for ColumnsFn {
             )));
         }
 
-        // Try to get reference first, fall back to array literal
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        // Keep the value fallback cached for value_dimensions.
+        if let FunctionResolution::Reference(reference) = args[0].resolve_reference_or_value()? {
             // Calculate number of columns
             let cols = match &reference {
                 ReferenceType::Cell { .. } => 1,

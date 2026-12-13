@@ -548,7 +548,7 @@ impl XLookupFn {
 /// `SUM(XLOOKUP(...))` skips a matched text cell like any referenced cell and
 /// `ROW(XLOOKUP(...))` or `A1:XLOOKUP(...)` work.
 ///
-/// `None` hands the call to the value path: too few arguments, an array of
+/// `None` hands the call to the value path: an array of
 /// lookup values (element-wise lifting), or a `return_array` that is not a
 /// bounded cell or range reference. Unmatched lookups and argument errors
 /// resolve to the values the value path returns.
@@ -556,8 +556,9 @@ fn resolve_xlookup_reference<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
 ) -> Option<Result<FunctionResolution<'b>, ExcelError>> {
-    if args.len() < 3 {
-        return None;
+    // Invalid calls must go through the same validation as bare XLOOKUP.
+    if !(XLookupFn.min_args()..=XLookupFn.arg_schema().len()).contains(&args.len()) {
+        return Some(XLookupFn.dispatch(args, ctx).map(FunctionResolution::Value));
     }
     let lookup_value = match args[0].value() {
         Ok(value) => value.into_literal(),
@@ -4479,37 +4480,53 @@ mod tests {
     fn xlookup_in_a_reference_position_evaluates_its_arguments_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         crate::builtins::load_builtins();
-        let formula = "=SUM(XLOOKUP(2,{1;2;3},COUNTINGARRAY()))";
+        for (formula, expected, stored) in [
+            (
+                "=SUM(XLOOKUP(2,{1;2;3},COUNTINGARRAY()))",
+                LiteralValue::Number(20.0),
+                20.,
+            ),
+            (
+                "=ROWS(XLOOKUP(2,{1;2;3},COUNTINGARRAY()))",
+                LiteralValue::Int(1),
+                1.,
+            ),
+            (
+                "=COLUMNS(XLOOKUP(2,{1;2;3},COUNTINGARRAY()))",
+                LiteralValue::Int(1),
+                1.,
+            ),
+        ] {
+            // The interpreter's AST path.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let wb = TestWorkbook::new().with_function(Arc::new(CountingArrayFn(calls.clone())));
+            let ctx = wb.interpreter();
+            let result = ctx
+                .evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .unwrap()
+                .into_literal();
+            assert_eq!(result, expected);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "AST path");
 
-        // The interpreter's AST path.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let wb = TestWorkbook::new().with_function(Arc::new(CountingArrayFn(calls.clone())));
-        let ctx = wb.interpreter();
-        let result = ctx
-            .evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
-            .unwrap()
-            .into_literal();
-        assert_eq!(result, LiteralValue::Number(20.0));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "AST path");
-
-        // The engine's arena path.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let wb = TestWorkbook::new().with_function(Arc::new(CountingArrayFn(calls.clone())));
-        let mut engine = crate::engine::Engine::new(wb, crate::engine::EvalConfig::default());
-        engine
-            .set_cell_formula(
-                "Sheet1",
-                1,
-                1,
-                formualizer_parse::parser::parse(formula).unwrap(),
-            )
-            .unwrap();
-        engine.evaluate_all().unwrap();
-        assert_eq!(
-            engine.get_cell_value("Sheet1", 1, 1),
-            Some(LiteralValue::Number(20.0))
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "arena path");
+            // The engine's arena path.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let wb = TestWorkbook::new().with_function(Arc::new(CountingArrayFn(calls.clone())));
+            let mut engine = crate::engine::Engine::new(wb, crate::engine::EvalConfig::default());
+            engine
+                .set_cell_formula(
+                    "Sheet1",
+                    1,
+                    1,
+                    formualizer_parse::parser::parse(formula).unwrap(),
+                )
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 1, 1),
+                Some(LiteralValue::Number(stored))
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "arena path");
+        }
     }
 
     #[test]
