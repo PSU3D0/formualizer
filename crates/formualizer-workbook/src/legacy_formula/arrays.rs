@@ -167,7 +167,13 @@ impl ArrayFormula {
                 ),
             );
         }
-        engine.set_cell_formula(sheet, self.row, self.col, ast)?;
+        // Restore the loaded formula through the bulk formula path, not the
+        // interactive `set_cell_formula` edit. This is still part of workbook
+        // load: like `ingest_formula_batches`, it must accept a saved
+        // self-reference and leave `#CIRC!` (or iteration) to evaluation under
+        // the loaded cycle policy. The interactive edit-time rejection is a UX
+        // nicety, never a load gate (`tests/cycle_persistence.rs`).
+        engine.bulk_set_formulas(sheet, [(self.row, self.col, ast)])?;
         // Clear only populated cached children, after admission. Using the
         // normal cell edit path removes source caches without leaving an Empty
         // source overlay that would hide freshly calculated spill values.

@@ -797,3 +797,61 @@ fn issue_597_cse_sparse_sheet_over_cap_preservation_and_reader_cache() {
         assert!(wb.engine().formula_parse_diagnostics().is_empty());
     }
 }
+
+fn assert_circ(wb: &Workbook, row: u32, col: u32) {
+    match wb.get_value("Probe", row, col) {
+        Some(LiteralValue::Error(error)) => assert_eq!(
+            error.kind,
+            formualizer_common::ExcelErrorKind::Circ,
+            "expected #CIRC! at r{row}c{col}, got {error:?}"
+        ),
+        other => panic!("expected #CIRC! at r{row}c{col}, got {other:?}"),
+    }
+}
+
+/// Array anchor declaration restores the bulk-loaded formula after discarding
+/// its saved output. That restore is part of the load path, so it must not
+/// apply the interactive edit-time self-reference rejection: a saved
+/// self-referencing array formula loads under the default cycle policy and
+/// evaluates to `#CIRC!` (see `tests/cycle_persistence.rs`).
+#[test]
+fn self_referencing_array_anchors_load_and_evaluate_to_circ() {
+    let cases = [
+        // Single-cell legacy CSE.
+        "<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">A1+1</f><v>7</v></c></row>",
+        // Single-cell dynamic-array anchor (XLDAPR cell metadata).
+        "<row r=\"1\"><c r=\"A1\" cm=\"1\"><f t=\"array\" ref=\"A1\">A1+1</f><v>7</v></c></row>",
+        // Multi-cell fixed CSE whose anchor reads itself.
+        "<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B1\">A1+1</f><v>7</v></c><c r=\"B1\"><v>7</v></c></row>",
+    ];
+    for backend in backends() {
+        for deferred in [false, true] {
+            for rows in cases {
+                // Default config: Runtime detection, non-iterative policy.
+                let mut wb = load(package(rows, false), backend, deferred);
+                assert_eq!(
+                    wb.get_formula("Probe", 1, 1).map(|f| f.replace(' ', "")),
+                    Some("=A1+1".to_string()),
+                    "self-referencing anchor formula survives load ({rows})"
+                );
+                wb.evaluate_all().unwrap();
+                assert_circ(&wb, 1, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn interactive_set_formula_still_rejects_self_reference_after_array_load() {
+    let rows = "<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">A1+1</f><v>7</v></c></row>";
+    for backend in backends() {
+        let mut wb = load(package(rows, false), backend, false);
+        let error = wb
+            .set_formula("Probe", 3, 3, "=C3+1")
+            .expect_err("interactive self-reference stays rejected under the default policy");
+        assert!(
+            format!("{error:?}").contains("Self-reference"),
+            "unexpected error: {error:?}"
+        );
+    }
+}
