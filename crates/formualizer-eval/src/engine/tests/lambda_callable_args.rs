@@ -292,3 +292,11 @@ fn computed_range_records_interior_without_replaying_endpoint() {
         }
     }
 }
+
+#[test]
+fn xlookup_range_endpoint_evaluates_its_key_once() {
+    assert_eq!(
+        eval_engine("=SUM(A1:XLOOKUP(TICK(3),A1:A3,A1:A3))", |_| {}),
+        (LiteralValue::Number(6.0), 1)
+    );
+}
