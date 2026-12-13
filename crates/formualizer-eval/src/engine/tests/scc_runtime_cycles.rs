@@ -1583,10 +1583,17 @@ fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
         2,
         &[one, one, one],
     );
+    // A1 read A2 before it became 1. Once A3 breaks the apparent
+    // cycle, A2 still returns 1, so a last-pass change flag loses A1.
+    check_paths(
+        &["=A2", "=IF(A3=1,1,IF(A1=2,2,1))", "=IF(TRUE,1,A2)"],
+        1,
+        &[one, one, one],
+    );
 }
 
 #[test]
-fn cancellation_stops_transitive_settle_at_first_changed_reader() {
+fn cancellation_stops_transitive_settle_at_the_signalling_reader() {
     use crate::engine::{CancelToken, EvaluationProgress, EvaluationStop, StopReason};
     use crate::function::{FnCaps, Function};
     use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -1596,6 +1603,7 @@ fn cancellation_stops_transitive_settle_at_first_changed_reader() {
     struct CancelChangedReader {
         changed_calls: Arc<AtomicUsize>,
         cancel: CancelToken,
+        stop_at: usize,
     }
     impl Function for CancelChangedReader {
         fn name(&self) -> &'static str {
@@ -1611,7 +1619,7 @@ fn cancellation_stops_transitive_settle_at_first_changed_reader() {
         ) -> Result<CalcValue<'b>, formualizer_common::ExcelError> {
             let value = args[0].value()?.into_literal();
             if crate::coercion::to_number_strict(&value)? > 0.
-                && self.changed_calls.fetch_add(1, Ordering::Relaxed) == 0
+                && self.changed_calls.fetch_add(1, Ordering::Relaxed) + 1 == self.stop_at
             {
                 self.cancel.cancel();
             }
@@ -1619,16 +1627,16 @@ fn cancellation_stops_transitive_settle_at_first_changed_reader() {
         }
     }
 
-    let build = || {
+    let build = |stop_at| {
         let changed_calls = Arc::new(AtomicUsize::new(0));
         let cancel = CancelToken::new();
         let workbook = TestWorkbook::new().with_function(Arc::new(CancelChangedReader {
             changed_calls: changed_calls.clone(),
             cancel: cancel.clone(),
+            stop_at,
         }));
         let mut engine = Engine::new(workbook, runtime_cfg());
         // All 127 readers see zero on pass one. A128 then changes to one.
-        // The first reader to pick up that change signals cancellation.
         for row in 1..128 {
             let input = if row == 1 { 128 } else { row - 1 };
             set_formula(
@@ -1648,35 +1656,37 @@ fn cancellation_stops_transitive_settle_at_first_changed_reader() {
         }
     };
 
-    let (mut full, cancel, calls) = build();
-    let err = full.evaluate_all_cancellable(cancel).unwrap_err();
-    assert_eq!(err.kind, ExcelErrorKind::Cancelled);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    full.evaluate_all().unwrap();
-    check(&full);
+    for stop_at in [1, 64, 127] {
+        let (mut full, cancel, calls) = build(stop_at);
+        let err = full.evaluate_all_cancellable(cancel).unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        full.evaluate_all().unwrap();
+        check(&full);
 
-    let (mut targeted, cancel, calls) = build();
-    let err = targeted
-        .evaluate_until_cancellable(&["A127"], cancel)
-        .unwrap_err();
-    assert_eq!(err.kind, ExcelErrorKind::Cancelled);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    targeted.evaluate_cell("Sheet1", 127, 1).unwrap();
-    check(&targeted);
+        let (mut targeted, cancel, calls) = build(stop_at);
+        let err = targeted
+            .evaluate_until_cancellable(&["A127"], cancel)
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        targeted.evaluate_cell("Sheet1", 127, 1).unwrap();
+        check(&targeted);
 
-    let (mut resumable, cancel, calls) = build();
-    let progress = resumable
-        .evaluate_all_until(EvaluationStop::cancel(cancel))
-        .unwrap();
-    assert!(
-        matches!(progress, EvaluationProgress::Incomplete(p) if p.reason == StopReason::Cancelled)
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(matches!(
-        resumable
-            .evaluate_all_until(EvaluationStop::none())
-            .unwrap(),
-        EvaluationProgress::Complete(_)
-    ));
-    check(&resumable);
+        let (mut resumable, cancel, calls) = build(stop_at);
+        let progress = resumable
+            .evaluate_all_until(EvaluationStop::cancel(cancel))
+            .unwrap();
+        assert!(
+            matches!(progress, EvaluationProgress::Incomplete(p) if p.reason == StopReason::Cancelled)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        assert!(matches!(
+            resumable
+                .evaluate_all_until(EvaluationStop::none())
+                .unwrap(),
+            EvaluationProgress::Complete(_)
+        ));
+        check(&resumable);
+    }
 }

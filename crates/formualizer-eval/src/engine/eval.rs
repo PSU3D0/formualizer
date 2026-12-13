@@ -22840,13 +22840,12 @@ where
         // any member's live out-edge set changes (or a member becomes excluded).
         let mut cached_analysis: Option<crate::engine::live_graph::LiveGraphAnalysis> = None;
         let mut edges_changed = true;
-        // Position of each member in the most recent pass (-1 = did not run).
-        let mut pos: Vec<i64> = vec![-1; n];
-        // Whether each member's committed value changed in the most recent pass.
-        let mut changed = vec![false; n];
-
-        #[cfg(any(test, feature = "benchmark_internal"))]
-        let mut member_evaluations = 0;
+        // A provisional cycle can defer a reader across several sweeps.
+        // Remember when it last ran and when each input last changed, even
+        // if a later evaluation of that input produced the same value.
+        let mut evaluated_at = vec![0usize; n];
+        let mut changed_at = vec![0usize; n];
+        let mut member_evaluations = 0usize;
 
         // Evaluate-and-commit one member; records its live out-edges and
         // returns whether its edge set and spill identity changed, respectively.
@@ -22859,10 +22858,8 @@ where
                 } else {
                     collector.clear_current();
                 }
-                #[cfg(any(test, feature = "benchmark_internal"))]
-                {
-                    member_evaluations += 1;
-                }
+                member_evaluations += 1;
+                evaluated_at[i] = member_evaluations;
                 let value = {
                     let ctx = RecordingContext::new(&*self, &collector);
                     match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
@@ -22913,7 +22910,9 @@ where
                     self.stamp_cycle_error(m.vertex, &circ_error, None);
                     excluded[i] = true;
                     stamped += 1;
-                    changed[i] = last_value[i] != circ_error;
+                    if last_value[i] != circ_error {
+                        changed_at[i] = member_evaluations;
+                    }
                     last_value[i] = circ_error.clone();
                 } else {
                     if i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
@@ -22969,7 +22968,9 @@ where
                         );
                     }
                     spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
-                    changed[i] = last_value[i] != value || spill_identity_changed;
+                    if last_value[i] != value || spill_identity_changed {
+                        changed_at[i] = member_evaluations;
+                    }
                     last_value[i] = value;
                 }
                 (member_edges_changed, spill_identity_changed)
@@ -22990,15 +22991,9 @@ where
         // ── 3. Pass 1: all evaluable members in member order.
         check_cancel(self)?;
         let mut passes = 1usize;
-        {
-            let mut p = 0i64;
-            for i in 0..n {
-                if excluded[i] {
-                    continue;
-                }
+        for i in 0..n {
+            if !excluded[i] {
                 edges_changed |= run_member!(i).0;
-                pos[i] = p;
-                p += 1;
             }
         }
         #[cfg(any(test, feature = "benchmark_internal"))]
@@ -23080,7 +23075,7 @@ where
                     if !excluded[i]
                         && out_edges[i].iter().any(|&t| {
                             let t = t as usize;
-                            changed[t] && pos[i] < pos[t] && !analysis.in_cycle[t]
+                            evaluated_at[i] < changed_at[t] && !analysis.in_cycle[t]
                         })
                     {
                         stale.push(i);
@@ -23207,10 +23202,7 @@ where
                         prev_pass.clone_from(&last_value);
                         has_prev_pass = true;
                         pass_spill_changed = false;
-                        pos.fill(-1);
-                        changed.fill(false);
                         passes += 1;
-                        let mut p = 0i64;
                         for i in 0..n {
                             if excluded[i] {
                                 continue;
@@ -23218,8 +23210,6 @@ where
                             let (new_edges, spill_changed) = run_member!(i);
                             edges_changed |= new_edges;
                             pass_spill_changed |= spill_changed;
-                            pos[i] = p;
-                            p += 1;
                         }
                         continue;
                     }
@@ -23250,8 +23240,6 @@ where
             // so a live cycle (re)appearing afterwards never compares values
             // across mixed pass kinds.
             has_prev_pass = false;
-            pos.fill(-1);
-            changed.fill(false);
             passes += 1;
             settle_passes += 1;
             // Propagate transitively only on a stable DAG. A provisional
@@ -23259,21 +23247,22 @@ where
             // Iteration caps also require the original pass frontier.
             let propagate = policy == CyclePolicy::Error && analysis.cycle_count == 0;
             let mut pending = stale.iter().copied().peekable();
-            for (p, &member) in analysis.topo.iter().enumerate() {
+            for &member in &analysis.topo {
                 let i = member as usize;
                 if pending.peek() == Some(&i) {
                     pending.next();
                 } else if !propagate
                     || edges_changed
                     || excluded[i]
-                    || !out_edges[i].iter().any(|&v| changed[v as usize])
+                    || !out_edges[i]
+                        .iter()
+                        .any(|&v| evaluated_at[i] < changed_at[v as usize])
                 {
                     continue;
                 }
                 check_cancel(self)?;
                 edges_changed |= run_member!(i).0;
                 check_cancel(self)?;
-                pos[i] = p as i64;
             }
         }
 
