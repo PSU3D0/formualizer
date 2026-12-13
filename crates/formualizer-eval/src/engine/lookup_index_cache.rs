@@ -667,6 +667,16 @@ impl ApproxTextProjection {
         } else {
             None
         };
+        // Account for capacity above the requested sizes just as for the arena.
+        let actual_offsets = offsets.capacity().checked_mul(std::mem::size_of::<u32>())?;
+        let actual_positions = positions
+            .as_ref()
+            .map_or(0, Vec::capacity)
+            .checked_mul(std::mem::size_of::<usize>())?;
+        let actual_base = actual_offsets.checked_add(actual_positions)?;
+        if actual_base > base_bytes && !reservation.try_reserve(actual_base - base_bytes) {
+            return None;
+        }
         let mut arena: Vec<u8> = Vec::new();
         let mut key_buf: Vec<u8> = Vec::new();
         let mut scratch = KeyScratch::default();

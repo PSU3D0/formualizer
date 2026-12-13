@@ -1803,7 +1803,7 @@ fn equality_arrays_spill_open_range_and_post_edit_recalc() {
 }
 
 #[test]
-fn pinned_intentional_disagreements_stay_unchanged() {
+fn text_comparison_keeps_function_specific_equality_rules() {
     let mut e = new_engine();
     let na = LiteralValue::Error(ExcelErrorKind::Na.into());
 
@@ -1835,8 +1835,8 @@ fn pinned_intentional_disagreements_stay_unchanged() {
             "=COLUMNS(UNIQUE(HSTACK(UNICHAR(230),\"ae\"),TRUE))",
             LiteralValue::Number(2.0),
         ),
-        // Excel = 1; UNIQUE case sensitivity (task 8h5w)
-        ("=ROWS(UNIQUE({\"ab\";\"AB\"}))", LiteralValue::Number(2.0)),
+        // UNIQUE folds case but keeps the distinct expansion cases above.
+        ("=ROWS(UNIQUE({\"ab\";\"AB\"}))", LiteralValue::Number(1.0)),
         // Excel = 1; exact XMATCH keeps exact-match folding (task 8h5w)
         ("=XMATCH(\"straße\",{\"strasse\"},0)", na.clone()),
         // Excel = 2; XMATCH -1 text search tracked by task 5cm2
