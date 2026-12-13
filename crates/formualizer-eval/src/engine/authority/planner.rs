@@ -1047,13 +1047,18 @@ fn hint_run_edge(first: RefProj, next: RefProj, row: u32) -> Option<RefProj> {
 
 /// Visit the static pieces split only where their hint projections change.
 /// A run never crosses a static piece or a row without its full hint set.
-fn visit_hinted_pieces(
+fn visit_hinted_pieces<C: FnMut(u64) -> Result<(), ExcelError>>(
     source: &PlanningInput,
     hints: &[PlanHint],
     buffers: &mut [Vec<RefProj>; 2],
-    work: &mut u64,
-    control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
-    mut visit: impl FnMut(Slice, u32, PieceIdentity, &[RefProj]) -> Result<(), AuthorityError>,
+    control: &mut PlanControl<C>,
+    mut visit: impl FnMut(
+        Slice,
+        u32,
+        PieceIdentity,
+        &[RefProj],
+        &mut PlanControl<C>,
+    ) -> Result<(), TopologyError>,
 ) -> Result<(), TopologyError> {
     use super::geom::{MAX_COL, MAX_ROW, Rect};
     use super::proj::AxisMap;
@@ -1104,38 +1109,44 @@ fn visit_hinted_pieces(
             if current.is_empty() {
                 continue;
             }
-            let key = |e: &RefProj| (e.sheet, e.cols, e.rows);
-            current.sort_unstable_by(|a, b| {
-                *work += 1;
-                key(a).cmp(&key(b))
-            });
-            *work += current.len() as u64;
-            current.dedup();
+            control.sort_unstable_by_key(current, |e| (e.sheet, e.cols, e.rows))?;
+            let mut unique = 0;
+            for i in 0..current.len() {
+                control.tick()?;
+                if unique == 0 || current[i] != current[unique - 1] {
+                    current[unique] = current[i];
+                    unique += 1;
+                }
+            }
+            current.truncate(unique);
             if run_end + 1 == reader.2 && previous.len() == current.len() {
                 let starts_run = run_start == run_end;
-                let matches = previous.iter().zip(current.iter()).all(|(&a, &b)| {
-                    *work += 1;
-                    if starts_run {
+                let mut matches = true;
+                for (&a, &b) in previous.iter().zip(current.iter()) {
+                    control.tick()?;
+                    let same = if starts_run {
                         hint_run_edge(a, b, run_start).is_some()
                     } else {
                         let (r0, r1) = a.rows.window(reader.2, MAX_ROW);
-                        let Ok(r0) = u32::try_from(r0) else {
-                            return false;
-                        };
-                        let Ok(r1) = u32::try_from(r1) else {
-                            return false;
-                        };
-                        let projected = RefProj {
-                            rows: AxisMap::fixed(r0, r1),
-                            ..a
-                        };
-                        projected == b
+                        match (u32::try_from(r0), u32::try_from(r1)) {
+                            (Ok(r0), Ok(r1)) => {
+                                RefProj {
+                                    rows: AxisMap::fixed(r0, r1),
+                                    ..a
+                                } == b
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !same {
+                        matches = false;
+                        break;
                     }
-                });
+                }
                 if matches {
                     if starts_run {
                         for (a, &b) in previous.iter_mut().zip(current.iter()) {
-                            *work += 1;
+                            control.tick()?;
                             *a = hint_run_edge(*a, b, run_start).expect("verified row pair");
                         }
                     }
@@ -1153,6 +1164,7 @@ fn visit_hinted_pieces(
                     slice.r0,
                     identity,
                     previous,
+                    control,
                 )?;
                 row = run_end + 1;
             }
@@ -1166,6 +1178,7 @@ fn visit_hinted_pieces(
                     slice.r0,
                     identity,
                     &[],
+                    control,
                 )?;
             }
             std::mem::swap(previous, current);
@@ -1182,11 +1195,12 @@ fn visit_hinted_pieces(
                 slice.r0,
                 identity,
                 previous,
+                control,
             )?;
             row = run_end + 1;
         }
         if row <= slice.r1 {
-            visit(Slice { r0: row, ..slice }, slice.r0, identity, &[])?;
+            visit(Slice { r0: row, ..slice }, slice.r0, identity, &[], control)?;
         }
     }
     Ok(())
@@ -1279,7 +1293,7 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
     }
     let mut pieces = 0usize;
     let mut probes = 0usize;
-    let mut work = source.work;
+    let work = source.work;
     let mut control = PlanControl::new(&mut *checkpoint)?;
     let mut previous_reader = None;
     let mut per_reader = 0usize;
@@ -1305,9 +1319,8 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
         &source,
         hints,
         &mut buffers,
-        &mut work,
         &mut control,
-        |slice, _, id, attached| {
+        |slice, _, id, attached, _| {
             pieces = pieces.checked_add(1).ok_or(AuthorityError::Alloc)?;
             probes = probes
                 .checked_add(id.probe_end - id.probe_start)
@@ -1357,14 +1370,12 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
         work: 0,
         peak_heap_bytes: source.peak_heap_bytes.max(live),
     };
-    let mut image_work = 0;
     visit_hinted_pieces(
         &source,
         hints,
         &mut buffers,
-        &mut work,
         &mut control,
-        |slice, original_row, id, attached| {
+        |slice, original_row, id, attached, control| {
             let reader = split.slices.len();
             split.slices.push(slice);
             let start = split.probes.len();
@@ -1377,11 +1388,11 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
                 if slice.r0 == original.r0 && slice.r1 == original.r1 {
                     // Hints often leave a whole static slice intact. Its
                     // projected images are already in the source plan.
-                    image_work += static_edges.len() as u64;
-                    split
-                        .probes
-                        .extend(static_probes.iter().map(|p| Probe { reader, ..*p }));
-                    split.edges.extend_from_slice(static_edges);
+                    for (&probe, &edge) in static_probes.iter().zip(static_edges) {
+                        control.tick()?;
+                        split.probes.push(Probe { reader, ..probe });
+                        split.edges.push(edge);
+                    }
                     static_edges = &[];
                 }
             }
@@ -1390,7 +1401,7 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
                 .map(|edge| edge.proj)
                 .chain(attached.iter().copied())
             {
-                image_work += 1;
+                control.tick()?;
                 if let Some(image) = edge.forward(&domain) {
                     split.probes.push(Probe {
                         reader,
@@ -1409,7 +1420,7 @@ pub(crate) fn plan_input_with_hints_controlled<'a>(
             Ok(())
         },
     )?;
-    split.work = work + control.total() + image_work;
+    split.work = work + control.total();
     drop(buffers);
     drop(source);
     drop(hint_source);
@@ -1610,4 +1621,127 @@ fn plan_prepared(
     }
     debug_assert_eq!(out.cells.len(), count);
     Ok(out)
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use crate::engine::authority::geom::Rect;
+    use crate::engine::authority::tests::support::{Formula, abs, column};
+    use formualizer_common::ExcelErrorKind;
+
+    const HINTS: u32 = 65_536;
+
+    fn fixture(static_points: bool) -> (Store, Cover, Vec<PlanHint>) {
+        let reader = Formula {
+            refs: if static_points {
+                (0..HINTS).map(|row| abs(row, 0, 0)).collect()
+            } else {
+                vec![column(0, 0)]
+            },
+            l: 0,
+            literal: 0,
+        };
+        let store = Store::build(vec![((0, 0, 1), reader.facts())]);
+        let mut cover = Cover::new();
+        cover.insert_rect(0, &Rect::cell(0, 1));
+        let count = if static_points { 1 } else { HINTS };
+        let hints = (0..count)
+            .map(|i| PlanHint {
+                reader: (0, 1, 0),
+                sheet: 0,
+                target: Rect::cell((i * 40_503) % HINTS, 2),
+            })
+            .collect();
+        (store, cover, hints)
+    }
+
+    #[test]
+    fn hint_sort_cancels_before_visiting_the_piece_and_retries() {
+        let (store, cover, hints) = fixture(false);
+        let source = input(&store, &cover, None).unwrap();
+        let mut buffers = [
+            reserve(HINTS as usize).unwrap(),
+            reserve(HINTS as usize).unwrap(),
+        ];
+        let scan_work = 1 + 2 * u64::from(HINTS);
+        let mut charged = 0;
+        let mut control = PlanControl::new(|delta| {
+            assert!(delta <= 4096);
+            charged += delta;
+            if charged > scan_work {
+                return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut visited = false;
+        let result = visit_hinted_pieces(
+            &source,
+            &hints,
+            &mut buffers,
+            &mut control,
+            |_, _, _, _, _| {
+                visited = true;
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(result, Err(TopologyError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled)
+        );
+        assert!(!visited, "sorting must stop before publishing the piece");
+        assert!(
+            !buffers[1].is_sorted_by_key(|e| (e.sheet, e.cols, e.rows)),
+            "cancellation must interrupt the sort itself"
+        );
+        let retry = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+        assert_eq!(retry.prepared.input.references, u64::from(HINTS) + 1);
+        assert_eq!(retry.cells.len(), 1);
+    }
+
+    #[test]
+    fn hint_images_cancel_before_topology_and_retry() {
+        // Exercise both new hint projections and the cached static-image copy.
+        for static_points in [false, true] {
+            let (store, cover, hints) = fixture(static_points);
+            let source = input(&store, &cover, None).unwrap();
+            let mut buffers = [reserve(hints.len()).unwrap(), reserve(hints.len()).unwrap()];
+            let mut control = PlanControl::new(|_| Ok(())).unwrap();
+            visit_hinted_pieces(
+                &source,
+                &hints,
+                &mut buffers,
+                &mut control,
+                |_, _, _, _, _| Ok(()),
+            )
+            .unwrap();
+            // Measure the piece scan directly. Both passes visit the same
+            // hints before the fill pass starts copying/projecting images.
+            let before_images = hints.len() as u64 + 2 * control.total();
+            let stop_at = before_images + 8192;
+            let mut charged = 0;
+            let mut started = false;
+            let result =
+                plan_input_with_hints_controlled(source, &hints, None, None, None, &mut |delta| {
+                    assert!(delta <= 4096);
+                    assert!(charged < stop_at, "checkpoint after cancellation");
+                    assert!(
+                        !started || delta != 0,
+                        "image cancellation must precede topology"
+                    );
+                    started = true;
+                    charged += delta;
+                    if charged >= stop_at {
+                        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+                    }
+                    Ok(())
+                });
+            assert!(
+                matches!(result, Err(TopologyError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled)
+            );
+            let retry = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+            assert_eq!(retry.prepared.input.edges.len(), HINTS as usize + 1);
+            assert_eq!(retry.cells.len(), 1);
+        }
+    }
 }
