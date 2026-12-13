@@ -236,7 +236,12 @@ impl<'a> SheetPort<'a> {
                     BoundPort::Record(_) => ValidationScope::Partial,
                     _ => ValidationScope::Full,
                 };
-                if let Err(violations) = validate_port_value(binding, &value, scope) {
+                if let Err(violations) = validate_port_value(
+                    binding,
+                    &value,
+                    scope,
+                    self.bindings.passes_scalar(binding),
+                ) {
                     return Err(SheetPortError::ConstraintViolation { violations });
                 }
             }
@@ -652,12 +657,17 @@ impl<'a> SheetPort<'a> {
     fn read_port_value(&mut self, binding: &PortBinding) -> Result<PortValue, SheetPortError> {
         let mut value = self.read_port_value_raw(binding)?;
         value = apply_defaults(binding, value);
-        value = crate::validation::coerce_port_value_to_declared(
-            binding,
-            value,
-            self.workbook.engine().config.date_system,
-        );
-        if let Err(violations) = validate_port_value(binding, &value, ValidationScope::Full) {
+        let passthrough = self.bindings.passes_scalar(binding);
+        if !passthrough {
+            value = crate::validation::coerce_port_value_to_declared(
+                binding,
+                value,
+                self.workbook.engine().config.date_system,
+            );
+        }
+        if let Err(violations) =
+            validate_port_value(binding, &value, ValidationScope::Full, passthrough)
+        {
             return Err(SheetPortError::ConstraintViolation { violations });
         }
         Ok(value)
