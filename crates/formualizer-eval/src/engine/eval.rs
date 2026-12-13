@@ -22922,8 +22922,8 @@ where
                     // Members commit write-through, so a value computed by a
                     // function the deadline or the work budget stopped must be
                     // refused here, before it becomes visible. (An explicit
-                    // cancellation keeps its pinned contract: it is honoured
-                    // at the pass boundaries and completed passes stand.)
+                    // cancellation leaves completed writes in place. The
+                    // sweep checks it between changed readers.)
                     if let Some(error) = self.function_limit_error() {
                         return Err(error);
                     }
@@ -22976,18 +22976,19 @@ where
             }};
         }
 
-        let check_cancel = |flag: Option<&AtomicBool>| -> Result<(), ExcelError> {
-            if let Some(flag) = flag
+        let check_cancel = |engine: &Self| -> Result<(), ExcelError> {
+            if let Some(flag) = cancel_flag
                 && flag.load(Ordering::Relaxed)
             {
                 return Err(ExcelError::new(ExcelErrorKind::Cancelled)
                     .with_message("Evaluation cancelled during SCC evaluation".to_string()));
             }
-            Ok(())
+            // Targeted and resumable drivers supply the request token only.
+            engine.live_cancellation_after_work(SCC_CANCELLED)
         };
 
         // ── 3. Pass 1: all evaluable members in member order.
-        check_cancel(cancel_flag)?;
+        check_cancel(self)?;
         let mut passes = 1usize;
         {
             let mut p = 0i64;
@@ -23068,7 +23069,26 @@ where
                 .as_ref()
                 .expect("live graph analysis initialized");
 
-            if analysis.cycle_count > 0 {
+            // A lazy branch can read an input for the first time *before*
+            // that input settles later in the sweep. Even if the new edges
+            // form a cycle, refresh those stale reads before stamping it.
+            // Changes inside the cycle itself cannot justify another pass.
+            stale.clear();
+            if analysis.cycle_count == 0 || policy == CyclePolicy::Error {
+                for &member in &analysis.topo {
+                    let i = member as usize;
+                    if !excluded[i]
+                        && out_edges[i].iter().any(|&t| {
+                            let t = t as usize;
+                            changed[t] && pos[i] < pos[t] && !analysis.in_cycle[t]
+                        })
+                    {
+                        stale.push(i);
+                    }
+                }
+            }
+
+            if analysis.cycle_count > 0 && stale.is_empty() {
                 // Classification repeats whenever edges change under
                 // `Iterate`; record the widest single witness instead of
                 // accumulating so the count stays "distinct live cycles".
@@ -23088,7 +23108,7 @@ where
                                 stamped += 1;
                             }
                         }
-                        check_cancel(cancel_flag)?;
+                        check_cancel(self)?;
                         let order: Vec<usize> = analysis
                             .topo
                             .iter()
@@ -23175,7 +23195,7 @@ where
                             break;
                         }
 
-                        check_cancel(cancel_flag)?;
+                        check_cancel(self)?;
                         // One more full pass over every evaluable member in
                         // member order (Gauss–Seidel: each commit is visible
                         // to later members within the pass). Live edges
@@ -23206,24 +23226,6 @@ where
                 }
             }
 
-            // Acyclic: find stale readers — members whose live read of `to`
-            // happened before `to`'s value changed in the pass that just ran.
-            stale.clear();
-            // Collect directly in dependency order. For a sparse settle
-            // frontier this avoids building an inverse order for every member
-            // and sorting the selected readers on each pass.
-            for &member in &analysis.topo {
-                let i = member as usize;
-                if excluded[i] {
-                    continue;
-                }
-                if out_edges[i].iter().any(|&t| {
-                    let t = t as usize;
-                    changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
-                }) {
-                    stale.push(i);
-                }
-            }
             if stale.is_empty() {
                 break; // values exact — phantom SCC (or dissolved live cycle)
             }
@@ -23241,7 +23243,6 @@ where
                 break;
             }
 
-            check_cancel(cancel_flag)?;
             // Re-evaluate stale readers in live-topo order, recording fresh
             // edges (branches may flip on re-eval — spec §7.3 — which triggers
             // re-classification if any edge changes).
@@ -23253,32 +23254,25 @@ where
             changed.fill(false);
             passes += 1;
             settle_passes += 1;
-            // An iteration cap observes every pass, including the partial
-            // pass in which a cycle first appears. Keep its frontier exact.
-            if policy != CyclePolicy::Error {
-                for (p, &i) in stale.iter().enumerate() {
-                    edges_changed |= run_member!(i).0;
-                    pos[i] = p as i64;
-                }
-                continue;
-            }
-
-            // The live DAG orders inputs before readers. Follow a changed
-            // value down the chain in this sweep instead of advancing one
-            // edge per pass. Once a branch changes the graph, finish only
-            // the original frontier and reclassify before propagating again.
+            // Propagate transitively only on a stable DAG. A provisional
+            // cycle or a change to the graph needs reclassification first.
+            // Iteration caps also require the original pass frontier.
+            let propagate = policy == CyclePolicy::Error && analysis.cycle_count == 0;
             let mut pending = stale.iter().copied().peekable();
             for (p, &member) in analysis.topo.iter().enumerate() {
                 let i = member as usize;
                 if pending.peek() == Some(&i) {
                     pending.next();
-                } else if edges_changed
+                } else if !propagate
+                    || edges_changed
                     || excluded[i]
                     || !out_edges[i].iter().any(|&v| changed[v as usize])
                 {
                     continue;
                 }
+                check_cancel(self)?;
                 edges_changed |= run_member!(i).0;
+                check_cancel(self)?;
                 pos[i] = p as i64;
             }
         }
