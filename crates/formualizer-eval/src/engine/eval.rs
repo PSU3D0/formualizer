@@ -1503,6 +1503,7 @@ where
     arrow_undo: Option<*mut crate::engine::ArrowUndoBatch>,
     // True when this EngineAction must enforce conservative atomic transaction policy.
     atomic_policy: bool,
+    skipped_literal: bool,
     // Incremental action-local ownership history, kept in the current frame.
     // The flag retains mask eligibility for untouched projections and explicit
     // clears. Literal/formula writes revoke it; no-spill edits add nothing.
@@ -1625,6 +1626,7 @@ where
                     .engine
                     .is_unchanged_literal_write(sheet, row, col, &value)
             {
+                self.skipped_literal = true;
                 return Ok(());
             }
             let old_value = self.engine.read_cell_value(sheet, row, col);
@@ -6071,6 +6073,7 @@ where
             capture: None,
             arrow_undo: None,
             atomic_policy: false,
+            skipped_literal: false,
             spill_projection_history: Default::default(),
         };
         f(&mut tx)
@@ -6158,6 +6161,7 @@ where
             capture: Some(capture_ptr),
             arrow_undo: Some(arrow_ptr),
             atomic_policy: true,
+            skipped_literal: false,
             spill_projection_history: Default::default(),
         };
 
@@ -6257,14 +6261,21 @@ where
 
         // Mutation correctness uses the complete private capture. The provided ChangeLog remains
         // an observability sink and is not touched until the action outcome is known.
-        let res = self.action_atomic_impl(&mut capture, start_len, false, name_str, f);
+        let res = self.action_atomic_impl(&mut capture, start_len, false, name_str, |tx| {
+            let value = f(tx)?;
+            Ok((value, tx.skipped_literal))
+        });
         capture.close_compounds();
 
         match res {
-            Ok((v, journal)) => {
-                // The outer compound alone is not an edit. Lazy formula runs
-                // can carry changes even when no plain events were recorded.
-                if capture.len() > 2 || capture.lazy_len() != 0 || !journal.arrow.is_empty() {
+            Ok(((v, skipped_literal), journal)) => {
+                // An explicitly empty action still publishes its group. Suppress
+                // only a compound left empty by the identical-write fast path.
+                if !skipped_literal
+                    || capture.len() > 2
+                    || capture.lazy_len() != 0
+                    || !journal.arrow.is_empty()
+                {
                     log.publish_capture(capture);
                 }
                 Ok(v)
@@ -12741,7 +12752,25 @@ where
         }
 
         let changed = !changes.keys.is_empty();
-        if global_changed && changed || provider_changed {
+        if global_changed && (changed || !changes.complete) || provider_changed {
+            // A resolution snapshot can advance after evaluating just one
+            // input. Invalidate callers before consuming the revision so
+            // untouched rows cannot keep results from the old implementation.
+            let keys = changes.keys.into_iter().collect();
+            let affected: Vec<_> = self
+                .graph
+                .vertices_with_formulas()
+                .filter(|&vertex| {
+                    self.graph.get_formula(vertex).is_some_and(|ast| {
+                        (global_changed
+                            && (!changes.complete || Self::ast_uses_changed_function(&ast, &keys)))
+                            || (provider_changed && Self::ast_contains_function(&ast))
+                    })
+                })
+                .collect();
+            if !affected.is_empty() {
+                self.graph.mark_dirty_many(&affected);
+            }
             self.cached_static_schedule = None;
             self.recent_schedules.clear();
             self.base_schedule = None;
