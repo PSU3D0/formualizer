@@ -3979,8 +3979,8 @@ impl<'a> Interpreter<'a> {
     }
     fn cmp_text(&self, a: &str, b: &str, op: BinaryOperator) -> bool {
         match op {
-            BinaryOperator::Equal => a.to_lowercase() == b.to_lowercase(),
-            BinaryOperator::NotEqual => a.to_lowercase() != b.to_lowercase(),
+            BinaryOperator::Equal => crate::text_collation::equal(a, b),
+            BinaryOperator::NotEqual => !crate::text_collation::equal(a, b),
             _ => self.cmp_f64(crate::text_collation::compare(a, b) as i32 as f64, 0.0, op),
         }
     }

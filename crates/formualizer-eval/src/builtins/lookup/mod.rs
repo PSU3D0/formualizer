@@ -8,7 +8,7 @@
 mod address;
 mod array_shape;
 mod choose;
-mod core;
+pub(crate) mod core;
 mod dynamic;
 mod legacy; // classic LOOKUP function (vector & array forms)
 pub(crate) mod lookup_utils; // shared helper utilities for lookup family

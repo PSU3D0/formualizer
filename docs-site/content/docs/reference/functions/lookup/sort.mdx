@@ -27,6 +27,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
  - Defaults: `sort_index=1`, `sort_order=1` (ascending), `by_col=FALSE`.
  - `sort_index` is 1-based in the active sort axis.
  - `sort_order &lt; 0` sorts descending; otherwise ascending.
+ - Text values are ordered using an invariant approximation of Excel's text order (validated on Windows / en-GB), with punctuation and symbols before digits and letters, accent tie-breaks, and hyphen/apostrophe tie-breaks.
  - Empty input returns an empty spill.
 
 ## Error cases

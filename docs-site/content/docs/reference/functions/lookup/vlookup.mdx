@@ -27,6 +27,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
  - `range_lookup` defaults to `TRUE`, matching Excel and LibreOffice.
  - When `range_lookup=TRUE`, approximate match logic is used against the first column.
  - In exact mode, a blank candidate never matches. A blank lookup value matches a real numeric zero, but not blank, text, or boolean candidates.
+ - Approximate text searches compare text cells only using an invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text needles are not coerced to numbers.
  - Numeric `range_lookup` values use logical coercion: zero is exact and nonzero is approximate.
  - A matched empty target cell is materialized as numeric `0`.
 

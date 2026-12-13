@@ -50,4 +50,4 @@ pub(crate) mod symbols;
 pub mod template;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
