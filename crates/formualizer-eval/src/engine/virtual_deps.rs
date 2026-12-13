@@ -592,6 +592,20 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
         self.build_inner(candidates, false)
     }
 
+    fn needs_probe(&self, v: VertexId, range_members: bool) -> bool {
+        let graph = &self.engine.graph;
+        // Probing a computed range executes its operands (including UDFs)
+        // twice. Let the recording interpreter capture the resolved rectangle
+        // on the first evaluation. The legacy oracle still needs pre-probes
+        // because its range stripes carry no scheduling edges.
+        graph.is_dynamic(v)
+            && (range_members
+                || (graph.authority_host().observed(v).is_none()
+                    && graph.formula_view(v).is_none_or(|view| {
+                        !graph.data_store().ast_has_range_operator(view.template)
+                    })))
+    }
+
     fn build_parallel(
         &self,
         candidates: &[VertexId],
@@ -614,7 +628,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
         let to_probe: Vec<_> = candidates
             .iter()
             .copied()
-            .filter(|&v| graph.is_dynamic(v) && graph.authority_host().observed(v).is_none())
+            .filter(|&v| self.needs_probe(v, false))
             .collect();
         if to_probe.len() < PARALLEL_PROBE_BATCH {
             return None;
@@ -696,9 +710,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
             // Under the authority a reader with an observed read set is
             // planned from it (rdi_dyn, rectangle hints); the pre-probe is
             // for first evaluations only (design §8.2).
-            if self.engine.graph.is_dynamic(v)
-                && (range_members || self.engine.graph.authority_host().observed(v).is_none())
-            {
+            if self.needs_probe(v, range_members) {
                 let dynamic_deps = self.probe(v, self.engine.current_resolved_functions());
                 if deps.is_empty() {
                     deps = dynamic_deps;
@@ -706,6 +718,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
                     deps.extend(dynamic_deps);
                 }
             }
+
             deps.sort_unstable();
             deps.dedup();
 

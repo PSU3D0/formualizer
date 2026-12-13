@@ -9336,7 +9336,7 @@
     "shortSummary": "Looks up a value in the first row of a table and returns a value from another row.",
     "signature": "=HLOOKUP(lookup_value, table_array, row_index_num, [range_lookup])",
     "typeName": "HLookupFn",
-    "uniqueShare": 0.6006825938566553,
+    "uniqueShare": 0.544891640866873,
     "variadic": false
   },
   "lookup/hstack": {
@@ -9512,7 +9512,7 @@
     "shortSummary": "Returns the relative position of a lookup value in a one-dimensional array.",
     "signature": "=MATCH(lookup_value, lookup_array, [match_type])",
     "typeName": "MatchFn",
-    "uniqueShare": 0.8104089219330854,
+    "uniqueShare": 0.7290969899665551,
     "variadic": false
   },
   "lookup/pivotby": {
@@ -9996,7 +9996,7 @@
     "shortSummary": "Sorts an array by a selected row or column and returns a spilled result.",
     "signature": "=SORT(array, [sort_index], [sort_order], [by_col])",
     "typeName": "SortFn",
-    "uniqueShare": 0.715,
+    "uniqueShare": 0.7564102564102564,
     "variadic": false
   },
   "lookup/sortby": {
@@ -10449,7 +10449,7 @@
     "shortSummary": "Looks up a value in the first column of a table and returns a value from another column.",
     "signature": "=VLOOKUP(lookup_value, table_array, col_index_num, [range_lookup])",
     "typeName": "VLookupFn",
-    "uniqueShare": 0.6163934426229508,
+    "uniqueShare": 0.5611940298507463,
     "variadic": false
   },
   "lookup/vstack": {
@@ -10716,7 +10716,8 @@
     ],
     "caps": [
       "PURE",
-      "LOOKUP"
+      "LOOKUP",
+      "RETURNS_REFERENCE"
     ],
     "category": "lookup",
     "implementationSource": "crates/formualizer-eval/src/builtins/lookup/dynamic.rs",
@@ -10728,7 +10729,7 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.6759259259259259,
+    "uniqueShare": 0.6517857142857143,
     "variadic": false
   },
   "lookup/xmatch": {

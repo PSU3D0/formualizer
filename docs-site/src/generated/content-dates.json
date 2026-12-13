@@ -952,8 +952,8 @@
     "sha256": "99ec0cd5c23a0ca3ef1ad9b3536c962a56be0d0b68e9476758650370c01cdbd2"
   },
   "docs-site/content/docs/reference/functions/lookup/hlookup.mdx": {
-    "date": "2026-12-10",
-    "sha256": "8962089f579367d9a080156a321c511df05d0b098813d986e071a630bec1f3a8"
+    "date": "2026-12-12",
+    "sha256": "a33e6d6118f39fb42f50856ef172ffe09cf422516b5e3b5b017d82679f36ec56"
   },
   "docs-site/content/docs/reference/functions/lookup/hstack.mdx": {
     "date": "2026-12-10",
@@ -968,8 +968,8 @@
     "sha256": "715aa47be9588ffb98ff0ca864301c58d5a4bd8af7113f357d2526dd482677f8"
   },
   "docs-site/content/docs/reference/functions/lookup/match.mdx": {
-    "date": "2026-12-10",
-    "sha256": "41da9ccd237de0c639ffbd9f5e1139caa70357d840c8fc6fde7e250064a57558"
+    "date": "2026-12-12",
+    "sha256": "44b7e5315579373b021f21cef6f59d1468842dbc61ab34550b95a106b571f91e"
   },
   "docs-site/content/docs/reference/functions/lookup/meta.json": {
     "date": "2026-11-29",
@@ -996,8 +996,8 @@
     "sha256": "0db2da3fe2e195a54821e9ccc3bc3a3d1eaa3eba7d7ba2071b0cee72c1efe551"
   },
   "docs-site/content/docs/reference/functions/lookup/sort.mdx": {
-    "date": "2026-12-10",
-    "sha256": "a92ad1bf6942993b20cf4b88b30ec4f96aed225f6e17f417e3c7b03cf08c04dd"
+    "date": "2026-12-12",
+    "sha256": "b51f28a25cc71397adf605737c2dd536f3839f08889ea52a2c3a084adbadb423"
   },
   "docs-site/content/docs/reference/functions/lookup/sortby.mdx": {
     "date": "2026-12-10",
@@ -1024,8 +1024,8 @@
     "sha256": "10f5ce5922c27c782dd0d69658906fe66a6dd892c64278f2b2d77c5b25cf7c55"
   },
   "docs-site/content/docs/reference/functions/lookup/vlookup.mdx": {
-    "date": "2026-12-10",
-    "sha256": "4f346eabf65f764e5a83f602cf1aa7063d3a8d91213bc3d1aa783cc18ca854c4"
+    "date": "2026-12-12",
+    "sha256": "28f8628344672785e00c153fcbb93293a681573612c95671cc2baebb14cbc486"
   },
   "docs-site/content/docs/reference/functions/lookup/vstack.mdx": {
     "date": "2026-12-10",
@@ -1040,8 +1040,8 @@
     "sha256": "5bef9d380b11accf7bc8a9fd5f2ee8b56b2159b88e5507d87ce04be224cded1c"
   },
   "docs-site/content/docs/reference/functions/lookup/xlookup.mdx": {
-    "date": "2026-12-10",
-    "sha256": "5d88f93958ed33f299fc1c1c00357da1b8ccc2fcdfdaf713a9afb14f1196dc3f"
+    "date": "2026-12-12",
+    "sha256": "08c95d17d025366ca2c084d9f84e45b03ee5f6fae33f447efce02c09aa6bd7d0"
   },
   "docs-site/content/docs/reference/functions/lookup/xmatch.mdx": {
     "date": "2026-12-10",

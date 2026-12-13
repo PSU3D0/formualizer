@@ -864,6 +864,12 @@ impl<'a> IngestPipeline<'a> {
                 dynamic || args.iter().any(|arg| self.ast_is_dynamic(arg))
             }
             ASTNodeType::UnaryOp { expr, .. } => self.ast_is_dynamic(expr),
+            // Static edges cover only the operands. Record the rectangle
+            // actually read after the range operator resolves both ends.
+            ASTNodeType::BinaryOp {
+                op: formualizer_parse::BinaryOperator::Range,
+                ..
+            } => true,
             ASTNodeType::BinaryOp { left, right, .. } => {
                 self.ast_is_dynamic(left) || self.ast_is_dynamic(right)
             }
