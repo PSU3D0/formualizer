@@ -22647,6 +22647,15 @@ where
         let mut pass_spill_changed = false;
         // Reusable buffer for acyclic stale-reader selection.
         let mut stale: Vec<usize> = Vec::new();
+        // Reusable settle-sweep buffers: the reversed live graph in CSR form
+        // (`readers[reader_offsets[t]..reader_offsets[t + 1]]` are the
+        // members with a live edge to `t`) and the per-sweep schedule.
+        let mut reader_offsets: Vec<usize> = Vec::new();
+        let mut readers: Vec<u32> = Vec::new();
+        let mut reader_cursor: Vec<usize> = Vec::new();
+        let mut scheduled: Vec<bool> = Vec::new();
+        let mut unsettled = vec![false; n];
+        let mut deferred = vec![false; n];
         // Final-round convergence stats (overwritten per round so the values
         // reported are the ones observed at stop).
         let mut iter_max_delta = 0f64;
@@ -22829,7 +22838,7 @@ where
                     let t = t as usize;
                     changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
                 });
-                if is_stale {
+                if is_stale || deferred[i] {
                     stale.push(i);
                 }
             }
@@ -22851,22 +22860,100 @@ where
             }
 
             check_cancel(cancel_flag)?;
-            // Re-evaluate stale readers in live-topo order, recording fresh
-            // edges (branches may flip on re-eval — spec §7.3 — which triggers
-            // re-classification if any edge changes).
+            // Settle sweep: one walk over the members in live-topo order that
+            // re-evaluates the stale readers and, transitively, every reader
+            // of a member whose value changed during the sweep. The live
+            // graph is acyclic here, so each reader of a member sits strictly
+            // later in `topo` and runs later in the SAME sweep; an unchanged
+            // result stops propagation. Without the transitive step a value
+            // could advance only one hop per pass, which costs O(|SCC|)
+            // passes on dependency chains ordered against member order.
+            //
+            // Re-evaluation records fresh edges (branches may flip on re-eval
+            // — spec §7.3). The reader CSR is a snapshot of the classified
+            // graph and is not updated mid-sweep: an edge first recorded
+            // during the sweep (a new backwards dependency or live cycle) is
+            // caught by the re-classification and stale check of the next
+            // loop iteration.
+            //
             // A settle pass is a partial sweep: drop the full-pass baseline
             // so a live cycle (re)appearing afterwards never compares values
             // across mixed pass kinds.
             has_prev_pass = false;
-            let topo_pos = analysis.topo_positions();
-            stale.sort_unstable_by_key(|&i| topo_pos[i]);
+            reader_offsets.clear();
+            reader_offsets.resize(n + 1, 0);
+            for (i, outs) in out_edges.iter().enumerate() {
+                if excluded[i] {
+                    continue;
+                }
+                for &t in outs {
+                    reader_offsets[t as usize + 1] += 1;
+                }
+            }
+            for t in 0..n {
+                reader_offsets[t + 1] += reader_offsets[t];
+            }
+            readers.clear();
+            readers.resize(reader_offsets[n], 0);
+            reader_cursor.clear();
+            reader_cursor.extend_from_slice(&reader_offsets[..n]);
+            for (i, outs) in out_edges.iter().enumerate() {
+                if excluded[i] {
+                    continue;
+                }
+                for &t in outs {
+                    let slot = &mut reader_cursor[t as usize];
+                    readers[*slot] = i as u32;
+                    *slot += 1;
+                }
+            }
+            scheduled.clear();
+            scheduled.resize(n, false);
+            unsettled.fill(false);
+            deferred.fill(false);
+            for &i in &stale {
+                scheduled[i] = true;
+            }
             pos.fill(-1);
             changed.fill(false);
             passes += 1;
             settle_passes += 1;
-            for (p, &i) in stale.iter().enumerate() {
-                edges_changed |= run_member!(i).0;
-                pos[i] = p as i64;
+            let mut p = 0i64;
+            for &i in &analysis.topo {
+                let i = i as usize;
+                if excluded[i] {
+                    continue;
+                }
+                // A different predecessor can schedule this reader even when
+                // one of its inputs acquired a new dependency. Carry that
+                // uncertainty through unscheduled intermediates too.
+                if out_edges[i].iter().any(|&t| unsettled[t as usize]) {
+                    unsettled[i] = true;
+                    deferred[i] = scheduled[i];
+                    continue;
+                }
+                if !scheduled[i] {
+                    continue;
+                }
+                check_cancel(cancel_flag)?;
+                let new_edges = run_member!(i).0;
+                check_cancel(cancel_flag)?;
+                edges_changed |= new_edges;
+                pos[i] = p;
+                p += 1;
+                // A new dependency may still change later in this sweep.
+                // Leave its readers stale until reclassification orders that
+                // dependency first, so a provisional value cannot open a cycle.
+                unsettled[i] = new_edges;
+                if changed[i] && !new_edges {
+                    let range = reader_offsets[i]..reader_offsets[i + 1];
+                    for &reader in &readers[range] {
+                        let reader = reader as usize;
+                        if !excluded[reader] {
+                            scheduled[reader] = true;
+                        }
+                    }
+                }
             }
         }
 

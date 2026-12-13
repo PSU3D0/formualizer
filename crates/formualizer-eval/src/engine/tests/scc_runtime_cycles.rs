@@ -849,37 +849,7 @@ fn undo_of_the_triggering_edit_restores_pre_recalc_values() {
 
 #[test]
 fn cancellation_is_honored_at_settle_pass_boundaries() {
-    use crate::args::ArgSchema;
-    use crate::function::{FnCaps, Function};
-    use crate::traits::{ArgumentHandle, FunctionContext};
-
-    // TRIP() sets the cancel flag as a side effect of pass 1; the SCC task's
-    // per-settle-pass check must observe it before re-evaluating.
-    #[derive(Debug)]
-    struct TripFn(Arc<AtomicBool>);
-    impl Function for TripFn {
-        fn caps(&self) -> FnCaps {
-            FnCaps::empty()
-        }
-        fn name(&self) -> &'static str {
-            "TRIPCANCEL"
-        }
-        fn arg_schema(&self) -> &'static [ArgSchema] {
-            &[]
-        }
-        fn eval<'a, 'b, 'c>(
-            &self,
-            _args: &'c [ArgumentHandle<'a, 'b>],
-            _ctx: &dyn FunctionContext<'b>,
-        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
-            self.0.store(true, Ordering::Relaxed);
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(0)))
-        }
-    }
-
-    let flag = Arc::new(AtomicBool::new(false));
-    let wb = TestWorkbook::new().with_function(Arc::new(TripFn(flag.clone())));
-    let mut engine = Engine::new(wb, runtime_cfg());
+    let (mut engine, flag) = trip_engine();
     // Stale-reader shape: A1 needs a settle pass, A2's pass-1 evaluation
     // trips the flag.
     set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,A2,0)");
@@ -1472,6 +1442,222 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
                     ));
                 }
             }
+        }
+    }
+}
+
+/* ─────────────── transitive settle sweeps (acyclic settle) ─────────────── */
+
+/// A phantom SCC whose live dependency chain runs against member order:
+/// rows 1..=N hold the chain heads, rows N+1..=2N mirror them, and head `r`
+/// reads mirror `r-1` (a later member). Pass 1 sees stale values everywhere;
+/// one transitive settle sweep must finish the whole chain instead of
+/// advancing one hop per pass.
+#[test]
+fn backwards_ordered_phantom_chain_settles_in_one_sweep() {
+    const N: u32 = 50;
+    let mut engine = runtime_engine();
+    // A1's dead branch closes the static cycle through the last mirror.
+    set_formula(
+        &mut engine,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,1,A{})", 2 * N),
+    );
+    for r in 2..=N {
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            r,
+            1,
+            &format!("=IF(TRUE,A{}+1,0)", N + r - 1),
+        );
+    }
+    for r in N + 1..=2 * N {
+        set_formula(&mut engine, "Sheet1", r, 1, &format!("=A{}", r - N));
+    }
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(res.cycle_errors, 0);
+    for r in 1..=N {
+        assert_eq!(num(&engine, "Sheet1", r, 1), r as f64, "head A{r}");
+        assert_eq!(
+            num(&engine, "Sheet1", N + r, 1),
+            r as f64,
+            "mirror A{}",
+            N + r
+        );
+    }
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.static_sccs, 1);
+    assert_eq!(t.phantom_sccs, 1);
+    assert!(
+        t.max_passes_single_scc <= 2,
+        "pass 1 plus one settle sweep expected, got {} passes",
+        t.max_passes_single_scc
+    );
+
+    // Warm recalc through the chain start.
+    set_formula(
+        &mut engine,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,10,A{})", 2 * N),
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", N, 1), (N + 9) as f64);
+    assert_eq!(num(&engine, "Sheet1", 2 * N, 1), (N + 9) as f64);
+    assert!(engine.last_cycle_telemetry().max_passes_single_scc <= 2);
+}
+
+/// A settle sweep re-evaluation flips a branch onto a member that then
+/// reads it back: the new edges are not in the sweep's reader graph, and
+/// the next classification must still witness the live cycle.
+#[test]
+fn settle_sweep_branch_flip_into_live_cycle_is_classified() {
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A3>0,A2+1,5)");
+    set_formula(&mut engine, "Sheet1", 2, 1, "=A1");
+    set_formula(&mut engine, "Sheet1", 3, 1, "=IF(TRUE,1,A1)");
+    let res = engine.evaluate_all().unwrap();
+    assert!(is_circ(&engine, "Sheet1", 1, 1));
+    assert!(is_circ(&engine, "Sheet1", 2, 1));
+    assert_eq!(num(&engine, "Sheet1", 3, 1), 1.0);
+    assert_eq!(res.cycle_errors, 1);
+    assert_eq!(engine.last_cycle_telemetry().live_cycles_witnessed, 1);
+}
+
+/// A settle sweep re-evaluation flips a branch onto a member that is itself
+/// re-evaluated later in the same sweep (a new backwards dependency, no
+/// cycle): the next stale check must re-run the reader so values are exact.
+#[test]
+fn settle_sweep_branch_flip_into_backwards_dependency_settles_exactly() {
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A3>0,A2+1,5)");
+    set_formula(&mut engine, "Sheet1", 2, 1, "=IF(TRUE,A3*10,A1)");
+    set_formula(&mut engine, "Sheet1", 3, 1, "=IF(TRUE,1,A1)");
+    let res = engine.evaluate_all().unwrap();
+    assert_eq!(res.cycle_errors, 0);
+    assert_eq!(num(&engine, "Sheet1", 3, 1), 1.0);
+    assert_eq!(num(&engine, "Sheet1", 2, 1), 10.0);
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 11.0);
+    assert_eq!(engine.last_cycle_telemetry().phantom_sccs, 1);
+}
+
+fn trip_engine() -> (Engine<TestWorkbook>, Arc<AtomicBool>) {
+    use crate::args::ArgSchema;
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, FunctionContext};
+
+    #[derive(Debug)]
+    struct TripFn(Arc<AtomicBool>);
+    impl Function for TripFn {
+        fn caps(&self) -> FnCaps {
+            FnCaps::empty()
+        }
+        fn name(&self) -> &'static str {
+            "TRIPCANCEL"
+        }
+        fn arg_schema(&self) -> &'static [ArgSchema] {
+            &[]
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
+            assert!(
+                !self.0.swap(true, Ordering::Relaxed),
+                "callback after cancellation"
+            );
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(0)))
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let wb = TestWorkbook::new().with_function(Arc::new(TripFn(flag.clone())));
+    let engine = Engine::new(wb, runtime_cfg());
+    (engine, flag)
+}
+
+#[test]
+fn cancellation_stops_changed_readers_in_sweep() {
+    let (mut engine, flag) = trip_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A128>0,1+TRIPCANCEL(),0)");
+    for r in 2..128 {
+        let prev = r - 1;
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            r,
+            1,
+            &format!("=IF(A{prev}>0,1+TRIPCANCEL(),0)"),
+        );
+    }
+    set_formula(&mut engine, "Sheet1", 128, 1, "=IF(TRUE,1,A127)");
+    let err = engine
+        .evaluate_all_cancellable(crate::engine::CancelToken::from_flag(flag.clone()))
+        .unwrap_err();
+    assert!(flag.load(Ordering::Relaxed));
+    assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+}
+
+#[test]
+fn changed_backward_read_settles_before_temporary_cycle() {
+    check_settle_paths(
+        &[
+            "=IF(A5>0,A4,0)",
+            "=IF(A1=1,A3,1)",
+            "=A2",
+            "=IF(A5>0,2,1)",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[2., 1., 1., 2., 1.],
+    );
+}
+
+#[test]
+fn second_predecessor_cannot_schedule_reader_of_unsettled_input() {
+    check_settle_paths(
+        &[
+            "=IF(A6>0,A5,0)",
+            "=IF(A6>0,1,0)",
+            "=IF(A1+A2=2,A4,1)",
+            "=A3",
+            "=IF(A6>0,2,1)",
+            "=IF(TRUE,1,A4)",
+        ],
+        4,
+        &[2., 1., 1., 1., 2., 1.],
+    );
+}
+
+fn check_settle_paths(formulas: &[&str], target: u32, expected: &[f64]) {
+    use crate::engine::{EvaluationProgress, EvaluationStop};
+    for mode in ["full", "targeted", "resumable"] {
+        let mut e = runtime_engine();
+        for (i, f) in formulas.iter().enumerate() {
+            set_formula(&mut e, "Sheet1", i as u32 + 1, 1, f);
+        }
+        match mode {
+            "full" => {
+                e.evaluate_all().unwrap();
+            }
+            "targeted" => {
+                e.evaluate_cells(&[("Sheet1", target, 1)]).unwrap();
+            }
+            _ => assert!((0..100).any(|_| {
+                matches!(
+                    e.evaluate_all_until(EvaluationStop::after(std::time::Duration::ZERO))
+                        .unwrap(),
+                    EvaluationProgress::Complete(_)
+                )
+            })),
+        }
+        for (i, v) in expected.iter().enumerate() {
+            assert_eq!(num(&e, "Sheet1", i as u32 + 1, 1), *v, "{mode}");
         }
     }
 }
