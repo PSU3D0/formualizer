@@ -585,7 +585,7 @@ fn invariant_nested_logical_returns_normalize_signed_zero_through_edits() {
                             "Sheet1",
                             row,
                             2,
-                            parse(&format!("=TEXT({inner},\"General\")")).unwrap(),
+                            parse(format!("=TEXT({inner},\"General\")")).unwrap(),
                         )
                         .unwrap();
                 }
