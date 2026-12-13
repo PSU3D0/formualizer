@@ -1469,17 +1469,12 @@ impl<'a> SpanTokenizer<'a> {
                 // A range end pointing at deleted cells is stored as `#REF!`
                 // (`A1:#REF!`); the `:` next to it is still the range operator.
                 || ref_error_starts_at(self.formula, self.offset + 1)
-                // `Sheet1!A1:Sheet1!B2`, `$A$1:Sheet1!B2`, `A1:'Sheet 1'!B2`,
-                // or `A1:[1]T!B2` cannot be a 3-D sheet span (3-D spans never
-                // start a quoted sheet or external workbook mid-span or contain
-                // `$` unquoted), whereas `Q3:Q1!A1` remains a 3-D sheet span.
+                // A quoted second sheet can still end a 3-D span (Q1:'Q 2'!A1).
+                // An explicit sheet, absolute address or workbook disambiguates.
                 || ((value.contains('!')
                     || (is_grid_cell(value)
                         && (value.contains('$')
-                            || matches!(
-                                self.formula.as_bytes().get(self.offset + 1),
-                                Some(b'\'' | b'[')
-                            ))))
+                            || self.formula.as_bytes().get(self.offset + 1) == Some(&b'['))))
                     && next_reference_has_sheet_qualifier(self.formula, self.offset + 1));
         }
         self.prev_is_reference_producing()

@@ -4950,10 +4950,6 @@ mod double_ref_error_tests {
 
 #[cfg(test)]
 mod range_operator_operands {
-    //! The range operator's left end is never glued into a function name or a
-    //! 3-D sheet span: `A1:(C3)` and `A1:'Sheet 1'!B2` are `A1`, `:` and the
-    //! right end, as in Excel (a sheet named like a cell must be quoted).
-
     use crate::parser::{ASTNode, ASTNodeType, ReferenceType, parse};
 
     fn range_operands(ast: &ASTNode) -> (&ReferenceType, &ASTNode) {
@@ -4993,8 +4989,8 @@ mod range_operator_operands {
     }
 
     #[test]
-    fn a_cell_before_a_quoted_sheet_is_not_a_3d_span() {
-        let ast = parse("=SUM(A1:'Sheet 1'!B2)").unwrap();
+    fn an_absolute_cell_before_a_quoted_sheet_is_not_a_3d_span() {
+        let ast = parse("=SUM($A$1:'Sheet 1'!B2)").unwrap();
         let (left, right) = range_operands(&ast);
         assert!(
             matches!(
@@ -5018,6 +5014,7 @@ mod range_operator_operands {
             "=SUM(Sheet1:Sheet3!A1)",
             "=SUM('Sheet 1:Sheet 3'!A1:B2)",
             "=SUM(Jan:Mar!B2)",
+            "=SUM(Q1:'Q 2'!A1)",
             "=SUM(Q3:Q1!A1)",
         ] {
             let ast = parse(formula).unwrap();
