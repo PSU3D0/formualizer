@@ -153,6 +153,31 @@ fn error_in_a_single_cell_array_still_has_dimensions() {
 }
 
 #[test]
+fn single_error_array_still_propagates_to_scalar_consumers() {
+    let mut engine = new_engine();
+    for (index, expression) in [
+        "=N(TAKE({#N/A;2},1))",
+        "=NOT(TAKE({#N/A;2},1))",
+        "=IFS(TAKE({#N/A;2},1),1)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        formula(&mut engine, index as u32 + 1, 1, expression);
+    }
+    engine.evaluate_all().unwrap();
+    for row in 1..=3 {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", row, 1),
+                Some(LiteralValue::Error(e)) if e.kind == formualizer_common::ExcelErrorKind::Na
+            ),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
 fn vlookup_looks_before_it_checks_the_column() {
     let mut engine = new_engine();
     number(&mut engine, 1, 1, 5.0);

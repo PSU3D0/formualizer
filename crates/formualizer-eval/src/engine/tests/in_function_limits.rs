@@ -2433,3 +2433,49 @@ fn delimiter_lists_respect_materialization_limits() {
     let formula = r#"=TEXTJOIN(B1:XFD1048576,TRUE,"a","b")"#;
     assert!(is_error(&eval_a1(formula), ExcelErrorKind::Num));
 }
+
+#[test]
+fn unique_key_work_budget() {
+    for formula in ["=UNIQUE(B1:B2)", "=UNIQUE(B1:C1,TRUE)"] {
+        let mut engine = engine_with(work(10), formula);
+        engine
+            .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("Σ".repeat(8192)))
+            .unwrap();
+        let error = engine.evaluate_all().expect_err("work budget on text keys");
+        assert_eq!(
+            resource_reason(&error),
+            Some(ResourceExhaustionReason::WorkUnits)
+        );
+    }
+}
+
+#[test]
+fn unique_key_text_budget() {
+    for (formula, row, col) in [("=UNIQUE(B1:B2)", 2, 2), ("=UNIQUE(B1:C1,TRUE)", 1, 3)] {
+        // A dotted capital I folds to i plus a combining dot (2 bytes to 3).
+        // Repeated keys only count once against the retained text budget.
+        for (first, second, fits) in [
+            ("İ".repeat(8), String::new(), false),
+            ("a".repeat(10), "b".repeat(10), false),
+            ("a".repeat(10), "A".repeat(10), true),
+        ] {
+            let mut engine = engine_with(text_budget(Some(16)), formula);
+            engine
+                .set_cell_value("Sheet1", 1, 2, LiteralValue::Text(first.clone()))
+                .unwrap();
+            engine
+                .set_cell_value("Sheet1", row, col, LiteralValue::Text(second))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let value = engine.get_cell_value("Sheet1", 1, 1).unwrap();
+            if fits {
+                assert_eq!(value, LiteralValue::Text(first));
+            } else {
+                assert!(
+                    is_error(&value, ExcelErrorKind::Num),
+                    "{formula}: {value:?}"
+                );
+            }
+        }
+    }
+}

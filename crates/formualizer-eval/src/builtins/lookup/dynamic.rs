@@ -3508,17 +3508,38 @@ impl Function for UniqueFn {
         };
 
         let date_system = _ctx.date_system();
+        // Folding text can expand it. Bound each temporary key and charge
+        // each distinct key once for as long as the map holds it.
+        let limit = _ctx.materialized_array_text_bytes();
+        let mut retained = crate::engine::resource_ledger::ArrayTextMeter::new(limit);
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut key_part = |value: &LiteralValue, bytes: &mut u64| {
+            poll.advance(match value {
+                LiteralValue::Text(s) => (s.len() as u64).max(1),
+                _ => 1,
+            })?;
+            let key = UniqueKey::of(value, date_system);
+            if let UniqueKey::Text(s) | UniqueKey::Other(s) = &key {
+                *bytes = bytes.saturating_add(s.len() as u64);
+                if *bytes > limit {
+                    return Err(crate::engine::resource_ledger::materialization_budget_error());
+                }
+            }
+            Ok(key)
+        };
         if by_col {
-            // The input materialization check above bounds both the keys and
-            // the output (which cannot have more columns than the input).
             // Keep first-occurrence indices instead of a second copy of keys.
             let mut counts: HashMap<Vec<UniqueKey>, (usize, usize)> = HashMap::new();
             for c in 0..cols {
+                let mut bytes = 0;
                 let mut col_key: Vec<UniqueKey> = Vec::with_capacity(rows);
                 for r in 0..rows {
-                    col_key.push(UniqueKey::of(&view.get_cell(r, c), date_system));
+                    col_key.push(key_part(&view.get_cell(r, c), &mut bytes)?);
                 }
                 let entry = counts.entry(col_key).or_insert((0, c));
+                if entry.0 == 0 {
+                    retained.charge_bytes(bytes, 1)?;
+                }
                 entry.0 += 1;
             }
 
@@ -3552,17 +3573,18 @@ impl Function for UniqueFn {
         let mut seen: HashMap<Vec<UniqueKey>, usize> = HashMap::new();
         let mut order: Vec<(Vec<LiteralValue>, usize)> = Vec::new();
         for r in 0..rows {
-            let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
+            let mut row_vals = Vec::with_capacity(cols);
+            let mut key = Vec::with_capacity(cols);
+            let mut bytes = 0;
             for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
+                let value = view.get_cell(r, c);
+                key.push(key_part(&value, &mut bytes)?);
+                row_vals.push(value);
             }
-            let key: Vec<UniqueKey> = row_vals
-                .iter()
-                .map(|v| UniqueKey::of(v, date_system))
-                .collect();
             match seen.entry(key) {
                 std::collections::hash_map::Entry::Occupied(slot) => order[*slot.get()].1 += 1,
                 std::collections::hash_map::Entry::Vacant(slot) => {
+                    retained.charge_bytes(bytes, 1)?;
                     slot.insert(order.len());
                     order.push((row_vals, 1));
                 }

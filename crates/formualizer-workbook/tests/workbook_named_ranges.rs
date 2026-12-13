@@ -141,3 +141,33 @@ fn named_range_address_matches_names_case_insensitively() {
     }
     assert_eq!(workbook.named_range_address("Missing"), None);
 }
+
+#[test]
+fn named_range_address_respects_case_policy_and_scope() {
+    for strict in [true, false] {
+        let mut config = formualizer_workbook::WorkbookConfig::interactive();
+        config.eval.case_sensitive_names = strict;
+        let mut wb = Workbook::new_with_config(config);
+        wb.add_sheet("First").unwrap();
+        wb.add_sheet("Second").unwrap();
+        let a = RangeAddress::new("First", 1, 1, 1, 1).unwrap();
+        let b = RangeAddress::new("Second", 2, 2, 2, 2).unwrap();
+        wb.define_named_range("Ångström", &a, NamedRangeScope::Sheet)
+            .unwrap();
+        assert_eq!(
+            wb.named_range_address("ÅNGSTRÖM"),
+            (!strict).then_some(a.clone())
+        );
+
+        // Two matching locals are ambiguous without a sheet context.
+        wb.define_named_range("ÅNGSTRÖM", &b, NamedRangeScope::Sheet)
+            .unwrap();
+        assert_eq!(wb.named_range_address("Ångström"), strict.then_some(a));
+
+        // A global definition wins the unqualified address lookup.
+        wb.define_named_range("Ångström", &b, NamedRangeScope::Workbook)
+            .unwrap();
+        assert_eq!(wb.named_range_address("Ångström"), Some(b.clone()));
+        assert_eq!(wb.named_range_address("ångström"), (!strict).then_some(b));
+    }
+}

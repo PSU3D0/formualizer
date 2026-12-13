@@ -22499,15 +22499,25 @@ where
                 // into neighbours), so it must not take the would-spill `#CIRC!`
                 // verdict here. Preserve its 1-cell spill identity below so
                 // cold and warm evaluation agree for downstream `#` references.
-                let is_single_cell_array = is_cell_formula
-                    && matches!(
-                        &value,
-                        LiteralValue::Array(rows) if rows.len() == 1 && rows[0].len() == 1
-                    );
-                let value = if is_single_cell_array {
-                    unwrap_single_cell_array(value)
-                } else {
-                    value
+                let (value, is_single_cell_array) = match (m.cell, &value) {
+                    (Some(anchor), LiteralValue::Array(rows))
+                        if rows.len() == 1 && rows[0].len() == 1 =>
+                    {
+                        // Apply the same size and table checks as plan_array_effects.
+                        // A blocked anchor is a local error, not a failed recalc.
+                        if self.config.spill.max_spill_cells == 0 {
+                            (Self::spill_error_value("SpillTooLarge", 1, 1), false)
+                        } else if self.graph.table_intersects_spill(
+                            anchor,
+                            anchor.coord.row(),
+                            anchor.coord.col(),
+                        ) {
+                            (Self::spill_error_value("Spill blocked by table", 1, 1), false)
+                        } else {
+                            (unwrap_single_cell_array(value), true)
+                        }
+                    }
+                    _ => (value, false),
                 };
                 let mut member_edges_changed = false;
                 if is_cell_formula && matches!(value, LiteralValue::Array(_)) {

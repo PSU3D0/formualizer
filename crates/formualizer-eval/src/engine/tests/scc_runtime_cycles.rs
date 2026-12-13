@@ -1391,3 +1391,38 @@ fn same_value_spill_identity_transition_marks_intra_scc_reader_stale() {
     assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
     assert_eq!(num(&engine, "Sheet1", 1, 1), 42.0);
 }
+
+#[test]
+fn single_cell_array_in_phantom_scc_obeys_spill_admission() {
+    for table in [false, true] {
+        let mut engine = one_by_one_engine();
+        let id = engine.add_sheet("S").unwrap();
+        if table {
+            engine
+                .define_table(
+                    "Table1",
+                    RangeRef::new(
+                        CellRef::new(id, Coord::from_excel(1, 2, true, true)),
+                        CellRef::new(id, Coord::from_excel(3, 2, true, true)),
+                    ),
+                    false,
+                    vec!["Qty".into()],
+                    false,
+                )
+                .unwrap();
+        } else {
+            engine.config.spill.max_spill_cells = 0;
+        }
+        set_formula(&mut engine, "S", 1, 1, "=IF(TRUE,5,B1)");
+        set_formula(&mut engine, "S", 1, 2, "=ONEBYONE(42+A1*0)");
+        set_formula(&mut engine, "S", 1, 3, "=SUM(B1#)");
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, "S", 1, 1), 5.0);
+        for (col, kind) in [(2, ExcelErrorKind::Spill), (3, ExcelErrorKind::Ref)] {
+            assert!(matches!(
+                engine.get_cell_value("S", 1, col),
+                Some(LiteralValue::Error(e)) if e.kind == kind
+            ));
+        }
+    }
+}

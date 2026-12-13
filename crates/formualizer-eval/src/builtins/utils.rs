@@ -347,12 +347,24 @@ pub fn collapse_if_scalar(
 ) -> crate::traits::CalcValue<'static> {
     if rows.len() == 1 && rows[0].len() == 1 {
         if matches!(rows[0][0], LiteralValue::Error(_)) {
-            // A one-cell array whose cell is an error stays an array: it is
-            // the function's value, not its error, and a shape function
-            // (ROWS, COLUMNS) still measures it (`ROWS(TAKE({#REF!;2},1))` is
-            // 1). It is kept as an array value rather than a range so the
-            // error keeps its message and metadata.
-            crate::traits::CalcValue::Scalar(LiteralValue::Array(rows))
+            // A shape consumer needs a 1x1 view, while into_literal() must
+            // still expose the error to scalar consumers such as N and NOT.
+            // A uniform tail keeps the original error including its metadata.
+            use crate::engine::resource_ledger::{
+                DEFAULT_MATERIALIZED_ARRAY_CELLS, DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
+            };
+            match crate::engine::range_view::build_tailed_range_view(
+                (1, 1),
+                (0, 0),
+                date_system,
+                None,
+                DEFAULT_MATERIALIZED_ARRAY_CELLS,
+                DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES,
+                |_| Ok(rows[0][0].clone()),
+            ) {
+                Ok(view) => crate::traits::CalcValue::Range(view),
+                Err(error) => crate::traits::CalcValue::Scalar(LiteralValue::Error(error)),
+            }
         } else {
             crate::traits::CalcValue::Scalar(rows[0][0].clone())
         }
@@ -383,10 +395,9 @@ mod collapse_if_scalar_tests {
             });
         let rows = vec![vec![LiteralValue::Error(error.clone())]];
         match collapse_if_scalar(rows, DateSystem::Excel1900) {
-            CalcValue::Scalar(LiteralValue::Array(rows)) => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].len(), 1);
-                match &rows[0][0] {
+            CalcValue::Range(view) => {
+                assert_eq!(view.dims(), (1, 1));
+                match &view.get_cell(0, 0) {
                     LiteralValue::Error(kept) => {
                         assert_eq!(kept, &error);
                         assert_eq!(kept.message(), Some("budget exceeded"));
