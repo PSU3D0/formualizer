@@ -28,6 +28,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
  - Exact matching never selects a blank candidate. A blank lookup value retains numeric-zero semantics and can select a real numeric zero, but not blank, text, or boolean candidates.
  - `match_type=1` looks for the largest value less than or equal to the lookup value.
  - `match_type=-1` looks for the smallest value greater than or equal to the lookup value.
+ - Approximate text searches compare text cells only using an invariant approximation of Excel's text order (validated on Windows / en-GB); numeric-looking text needles are not coerced to numbers.
 
 ## Error cases
 

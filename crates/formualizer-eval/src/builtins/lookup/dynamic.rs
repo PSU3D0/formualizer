@@ -905,6 +905,7 @@ pub struct SortFn;
 /// - Defaults: `sort_index=1`, `sort_order=1` (ascending), `by_col=FALSE`.
 /// - `sort_index` is 1-based in the active sort axis.
 /// - `sort_order < 0` sorts descending; otherwise ascending.
+/// - Text values are ordered using an invariant approximation of Excel's text order (validated on Windows / en-GB), with punctuation and symbols before digits and letters, accent tie-breaks, and hyphen/apostrophe tie-breaks.
 /// - Invalid sort indexes return `#VALUE!`.
 /// - Empty input returns an empty spill.
 ///
