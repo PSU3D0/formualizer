@@ -1214,3 +1214,46 @@ fn nested_index_and_offset_keep_the_current_row_of_a_this_row_reference() {
         );
     }
 }
+
+#[test]
+fn nested_index_range_tracks_interior_edits_across_sheets() {
+    use formualizer_parse::parse;
+
+    let mut engine = calculated_table(5, true);
+    engine.add_sheet("Out").unwrap();
+    for row in 2..=4 {
+        engine
+            .set_cell_value("Sheet1", row, 1, LiteralValue::Number(f64::from(row)))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", row, 2, LiteralValue::Number(f64::from(row) * 10.))
+            .unwrap();
+    }
+    // Neither endpoint includes B3, so only the combined range reads it.
+    let formulas = [
+        ("Sheet1", 6, "=SUM(B2:INDEX(Data[@Cost],1))", 0.),
+        ("Sheet1", 7, "=SUM(B2:INDEX(B4:B5,1))", 0.),
+        // A current-row reference requires the table sheet. Select A4
+        // from Key instead, adding A2:A4 to the resolved rectangle.
+        ("Out", 6, "=SUM(Sheet1!B2:INDEX(Data[Key],3))", 9.),
+        ("Out", 7, "=SUM(Sheet1!B2:INDEX(Sheet1!B4:B5,1))", 0.),
+    ];
+    for (sheet, col, formula, _) in formulas {
+        engine
+            .set_cell_formula(sheet, 4, col, parse(formula).unwrap())
+            .unwrap();
+    }
+    for (cost, expected) in [(30., 90.), (77., 137.)] {
+        engine
+            .set_cell_value("Sheet1", 3, 2, LiteralValue::Number(cost))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        for (sheet, col, formula, extra) in formulas {
+            assert_eq!(
+                engine.get_cell_value(sheet, 4, col),
+                Some(LiteralValue::Number(expected + extra)),
+                "{sheet}: {formula}, B3={cost}"
+            );
+        }
+    }
+}
