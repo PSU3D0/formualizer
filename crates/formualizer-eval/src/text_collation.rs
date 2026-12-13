@@ -2109,7 +2109,6 @@ pub(crate) fn equal_keyed(a: &str, a_key: &str, b: &str, b_key: &str) -> bool {
     a_key == b_key
 }
 
-
 #[cfg(test)]
 mod fold_tests {
     use super::*;
@@ -2194,7 +2193,6 @@ mod fold_tests {
         for &(a, b, wide, _) in CASES {
             assert_eq!(wide_equal(a, b), wide, "= {a:?} vs {b:?}");
             assert_eq!(wide_equal(b, a), wide, "= {b:?} vs {a:?}");
-
         }
     }
 
