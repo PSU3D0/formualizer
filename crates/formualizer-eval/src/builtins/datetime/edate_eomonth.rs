@@ -125,7 +125,8 @@ impl Function for EdateFn {
 /// - `months` is truncated to an integer before offset calculation.
 /// - The returned date is always the month-end date for the target month.
 /// - Serials are interpreted and returned using the workbook's date system (Excel 1900 or Excel 1904).
-/// - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
+/// - In the 1900 system, serial 0 starts in January 1900. A month ending before January 1900 returns `#NUM!`.
+/// - A month ending before the start of the 1904 system in a 1904 workbook, or after 9999-12-31 in either system, returns `#NUM!`.
 ///
 /// # Examples
 /// ```yaml,sandbox

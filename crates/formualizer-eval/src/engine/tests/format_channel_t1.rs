@@ -292,16 +292,16 @@ fn per_read_temporal_egress_overrides_the_configured_policy_without_changing_it(
 }
 
 #[test]
-fn typed_cell_read_skips_temporal_egress() {
+fn stored_cell_read_skips_temporal_egress() {
     for policy in [TemporalEgress::Native, TemporalEgress::Serial] {
         let mut engine = issue_312_engine(policy);
         // A stored date and a computed date both read as their serial.
         assert_eq!(
-            engine.get_typed_cell_value("Sheet1", 10, 6),
+            engine.get_stored_cell_value("Sheet1", 10, 6),
             Some(LiteralValue::Number(45_627.0))
         );
         assert_eq!(
-            engine.get_typed_cell_value("Sheet1", 10, 10),
+            engine.get_stored_cell_value("Sheet1", 10, 10),
             Some(LiteralValue::Number(45_627.0))
         );
         // Non-temporal values read as they are stored; a blank cell is None.
@@ -312,14 +312,14 @@ fn typed_cell_read_skips_temporal_egress() {
             .set_cell_value("Sheet1", 20, 2, LiteralValue::Boolean(true))
             .unwrap();
         assert_eq!(
-            engine.get_typed_cell_value("Sheet1", 20, 1),
+            engine.get_stored_cell_value("Sheet1", 20, 1),
             Some(LiteralValue::Text("x".into()))
         );
         assert_eq!(
-            engine.get_typed_cell_value("Sheet1", 20, 2),
+            engine.get_stored_cell_value("Sheet1", 20, 2),
             Some(LiteralValue::Boolean(true))
         );
-        assert_eq!(engine.get_typed_cell_value("Sheet1", 99, 99), None);
-        assert_eq!(engine.get_typed_cell_value("Missing", 1, 1), None);
+        assert_eq!(engine.get_stored_cell_value("Sheet1", 99, 99), None);
+        assert_eq!(engine.get_stored_cell_value("Missing", 1, 1), None);
     }
 }

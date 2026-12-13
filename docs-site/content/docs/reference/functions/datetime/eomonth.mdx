@@ -28,7 +28,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Error cases
 
- - A result before serial 0 or after 9999-12-31 returns `#NUM!`.
+ - In the 1900 system, serial 0 starts in January 1900. A month ending before January 1900 returns `#NUM!`.
+ - A month ending before the start of the 1904 system in a 1904 workbook, or after 9999-12-31 in either system, returns `#NUM!`.
 
 ## Examples
 

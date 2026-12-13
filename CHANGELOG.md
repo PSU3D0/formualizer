@@ -19,7 +19,7 @@ All notable changes to Formualizer will be documented in this file.
 
 ### API
 
-- Added per-read temporal conversion options and a typed engine accessor without changing the workbook’s configured read policy. (#827)
+- Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
 
 ## [0.17.1] - 2026-12-09
 

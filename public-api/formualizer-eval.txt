@@ -1573,7 +1573,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::get_cell_value_ref(&self, form
 pub fn formualizer_eval::engine::eval::Engine<R>::get_cell_value_with_temporal_egress(&self, &str, u32, u32, formualizer_eval::engine::TemporalEgress) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::get_range_values(&self, &str, u32, u32, u32, u32) -> alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>
 pub fn formualizer_eval::engine::eval::Engine<R>::get_staged_formula_text(&self, &str, u32, u32) -> core::option::Option<alloc::string::String>
-pub fn formualizer_eval::engine::eval::Engine<R>::get_typed_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_eval::engine::eval::Engine<R>::get_stored_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::graph_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::handle_formula_parse_error(&mut self, &str, u32, u32, &str, alloc::string::String) -> core::result::Result<core::option::Option<formualizer_parse::parser::ASTNode>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::has_name(&self, &str, core::option::Option<&str>) -> bool
@@ -6668,7 +6668,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::get_cell_value_ref(&self, form
 pub fn formualizer_eval::engine::eval::Engine<R>::get_cell_value_with_temporal_egress(&self, &str, u32, u32, formualizer_eval::engine::TemporalEgress) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::get_range_values(&self, &str, u32, u32, u32, u32) -> alloc::vec::Vec<alloc::vec::Vec<formualizer_common::value::LiteralValue>>
 pub fn formualizer_eval::engine::eval::Engine<R>::get_staged_formula_text(&self, &str, u32, u32) -> core::option::Option<alloc::string::String>
-pub fn formualizer_eval::engine::eval::Engine<R>::get_typed_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
+pub fn formualizer_eval::engine::eval::Engine<R>::get_stored_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::graph_cell_value(&self, &str, u32, u32) -> core::option::Option<formualizer_common::value::LiteralValue>
 pub fn formualizer_eval::engine::eval::Engine<R>::handle_formula_parse_error(&mut self, &str, u32, u32, &str, alloc::string::String) -> core::result::Result<core::option::Option<formualizer_parse::parser::ASTNode>, formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::has_name(&self, &str, core::option::Option<&str>) -> bool
