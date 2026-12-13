@@ -1417,7 +1417,7 @@ impl<'a> Interpreter<'a> {
                         args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
                     let fctx = DefaultFunctionContext::new_with_sheet(
                         self.context,
-                        None,
+                        self.current_cell,
                         self.current_sheet,
                     );
                     let _origin = self.reference_diagnostic_scope();
@@ -1491,7 +1491,11 @@ impl<'a> Interpreter<'a> {
             .iter()
             .map(|arg| ArgumentHandle::new(arg, self))
             .collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
         let _origin = self.reference_diagnostic_scope();
         self.diagnostic_dispatch(
             name,
@@ -1550,8 +1554,11 @@ impl<'a> Interpreter<'a> {
                     })
                     .collect();
 
-                let fctx =
-                    DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+                let fctx = DefaultFunctionContext::new_with_sheet(
+                    self.context,
+                    self.current_cell,
+                    self.current_sheet,
+                );
 
                 let _origin = self.reference_diagnostic_scope();
                 self.diagnostic_dispatch(
@@ -1752,7 +1759,11 @@ impl<'a> Interpreter<'a> {
             .copied()
             .map(|arg_id| ArgumentHandle::new_arena(arg_id, self, data_store, sheet_registry))
             .collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(self.context, None, self.current_sheet);
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
         let _origin = self.reference_diagnostic_scope();
         self.diagnostic_dispatch(
             data_store.resolve_ast_string(*name_id),
