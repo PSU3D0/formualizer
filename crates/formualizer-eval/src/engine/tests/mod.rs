@@ -232,6 +232,7 @@ mod operation_diagnostics_optimized;
 mod overlay_compaction;
 mod plan_reuse;
 mod provider_mode_coverage;
+mod range_operator_value;
 mod region_lock;
 mod spill_overlay_writeback;
 mod structural_runs;

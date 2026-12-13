@@ -248,3 +248,103 @@ fn failed_range_combination_still_binds_an_error_value() {
         );
     }
 }
+
+#[test]
+fn computed_range_records_interior_without_replaying_endpoint() {
+    for defer_graph_building in [false, true] {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::new(
+            workbook(&ticks),
+            EvalConfig {
+                defer_graph_building,
+                ..Default::default()
+            },
+        );
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(1))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 3, 2, LiteralValue::Int(3))
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                3,
+                parse("=LET(r,A1:INDEX(B1:B3,TICK(3)),SUM(r))").unwrap(),
+            )
+            .unwrap();
+        for (calls, value) in [(1, 2), (2, 9)] {
+            // A2 belongs to neither endpoint expression.
+            engine
+                .set_cell_value("Sheet1", 2, 1, LiteralValue::Int(value))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                calls,
+                "deferred={defer_graph_building}"
+            );
+            assert_eq!(
+                normalize(engine.get_cell_value("Sheet1", 1, 3).unwrap()),
+                LiteralValue::Number((value + 4) as f64)
+            );
+        }
+    }
+}
+
+#[test]
+fn xlookup_range_endpoint_evaluates_its_key_once() {
+    assert_eq!(
+        eval_engine("=SUM(A1:XLOOKUP(TICK(3),A1:A3,A1:A3))", |_| {}),
+        (LiteralValue::Number(6.0), 1)
+    );
+}
+
+#[test]
+fn range_planning_does_not_replay_calls_in_defined_formulas() {
+    for (definition, formula) in [
+        ("=ROW()*0+TICK(2)", "=SUM(A1:INDEX(A1:A3,Pick))"),
+        ("=INDEX($A$1:$A$3,TICK(2))", "=SUM(A1:Pick)"),
+    ] {
+        let result = eval_engine(formula, |engine| {
+            engine
+                .define_caller_relative_name(
+                    "Pick",
+                    parse(definition).unwrap(),
+                    NameScope::Workbook,
+                )
+                .unwrap();
+        });
+        assert_eq!(result, (LiteralValue::Number(3.0), 1), "{definition}");
+    }
+}
+
+#[test]
+fn range_binding_tracks_interior_edits_without_speculative_calls() {
+    for demand in [false, true] {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::new(workbook(&ticks), EvalConfig::default());
+        for (row, col, value) in [(1, 1, 1.), (1, 2, 10.), (2, 2, 20.)] {
+            engine
+                .set_cell_value("Sheet1", row, col, LiteralValue::Number(value))
+                .unwrap();
+        }
+        let ast = parse("=LET(r,A1:INDEX(B1:B2,TICK(2)),SUM(r))").unwrap();
+        engine.set_cell_formula("Sheet1", 1, 3, ast).unwrap();
+        // Neither endpoint depends on A2. Only the resolved rectangle reads it.
+        for (a2, expected) in [(2., 33.), (9., 40.)] {
+            engine
+                .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(a2))
+                .unwrap();
+            let value = if demand {
+                engine.evaluate_cell("Sheet1", 1, 3).unwrap()
+            } else {
+                engine.evaluate_all().unwrap();
+                engine.get_cell_value("Sheet1", 1, 3)
+            };
+            assert_eq!(value.map(normalize), Some(LiteralValue::Number(expected)));
+            assert_eq!(ticks.swap(0, Ordering::SeqCst), 1, "demand={demand}");
+        }
+    }
+}
