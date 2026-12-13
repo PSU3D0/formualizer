@@ -567,10 +567,30 @@ fn resolve_xlookup_reference<'b>(
     if matches!(lookup_value, LiteralValue::Array(_)) {
         return None;
     }
+    let value = |value: LiteralValue| {
+        Some(Ok(FunctionResolution::Value(
+            crate::traits::CalcValue::Scalar(value),
+        )))
+    };
+    // Match locate's argument order before probing the return reference.
+    // The lookup argument is memoized by resolve_once, including for UDFs.
+    if matches!(lookup_value, LiteralValue::Error(_)) {
+        return value(lookup_value);
+    }
+    let argument_error = |error: ExcelError| {
+        if crate::builtins::logical_ext::is_live_fault(&error) {
+            Some(Err(error))
+        } else {
+            value(LiteralValue::Error(error))
+        }
+    };
+    if let Err(error) = args[1].range_view_or_scalar() {
+        return argument_error(error);
+    }
     let base = match args[2].resolve_reference_or_value() {
         Ok(FunctionResolution::Reference(reference)) => reference,
         Ok(_) => return None,
-        Err(error) => return Some(Err(error)),
+        Err(error) => return argument_error(error),
     };
     let (sheet, sr, sc, er, ec) = match base {
         ReferenceType::Cell {
@@ -585,11 +605,6 @@ fn resolve_xlookup_reference<'b>(
             ..
         } if sr <= er && sc <= ec => (sheet, sr, sc, er, ec),
         _ => return None,
-    };
-    let value = |value: LiteralValue| {
-        Some(Ok(FunctionResolution::Value(
-            crate::traits::CalcValue::Scalar(value),
-        )))
     };
     let (idx, vertical) = match XLookupFn::locate(args, ctx, lookup_value) {
         Ok(Located::Found { idx, vertical, .. }) => (idx, vertical),
@@ -4550,6 +4565,63 @@ mod tests {
                     .to_vec(),
             )))
         }
+    }
+
+    #[test]
+    fn xlookup_return_errors_are_values_for_counting_functions() {
+        crate::builtins::load_builtins();
+        let mut engine =
+            crate::engine::Engine::new(TestWorkbook::new(), crate::engine::EvalConfig::default());
+        for (row, formula) in [
+            (1, "=COUNTA(XLOOKUP(1,A1:A3,Undefined()))"),
+            (2, "=COUNTBLANK(XLOOKUP(1,A1:A3,Undefined()))"),
+        ] {
+            engine
+                .set_cell_formula("Sheet1", row, 2, formualizer_parse::parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for (row, expected) in [(1, 1.0), (2, 0.0)] {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", row, 2),
+                Some(LiteralValue::Number(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn xlookup_reference_preserves_earlier_argument_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::builtins::load_builtins();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::new().with_function(Arc::new(CountingArrayFn(calls.clone())));
+        let mut engine = crate::engine::Engine::new(wb, crate::engine::EvalConfig::default());
+        for (i, formula) in [
+            "=SUM(XLOOKUP(1/0,A1:A3,Undefined()))",
+            "=SUM(XLOOKUP(1,1/0,Undefined()))",
+            "=SUM(XLOOKUP(1/0,A1:A3,COUNTINGARRAY()))",
+            "=SUM(XLOOKUP(1,1/0,COUNTINGARRAY()))",
+        ]
+        .iter()
+        .enumerate()
+        {
+            engine
+                .set_cell_formula(
+                    "Sheet1",
+                    i as u32 + 1,
+                    2,
+                    formualizer_parse::parser::parse(formula).unwrap(),
+                )
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for row in 1..=4 {
+            assert!(matches!(
+                engine.get_cell_value("Sheet1", row, 2),
+                Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Div
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
