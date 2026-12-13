@@ -564,7 +564,7 @@ fn structured_ref_complete_specifiers_this_row_spans_and_escaped_headers() {
             "=SUM(Sales[@[Qty]:[Amount]])",
             LiteralValue::Number(125.0),
         ),
-        // #This Row out-of-body (header row 1, totals row 5, below table row 7, other sheet) -> #VALUE!
+        // #This Row out-of-body (header row 1, totals row 5, below table row 7) -> #VALUE!
         (
             "SalesSheet",
             1,
@@ -586,10 +586,40 @@ fn structured_ref_complete_specifiers_this_row_spans_and_escaped_headers() {
             "=Sales[[#This Row],[Amount]]",
             LiteralValue::Error(formualizer_common::ExcelError::new(ExcelErrorKind::Value)),
         ),
+        // On another sheet, #This Row is the formula's row number, as in any
+        // implicit intersection: data rows select, others are #VALUE!.
         (
             "OtherSheet",
             2,
             1,
+            "=Sales[[#This Row],[Amount]]",
+            LiteralValue::Number(100.0),
+        ),
+        (
+            "OtherSheet",
+            3,
+            1,
+            "=Sales[@Qty]+Sales[[#This Row],[Amount]]",
+            LiteralValue::Number(205.0),
+        ),
+        (
+            "OtherSheet",
+            4,
+            1,
+            "=SUM(Sales[@[Qty]:[Unit Cost]])",
+            LiteralValue::Number(63.0),
+        ),
+        (
+            "OtherSheet",
+            5,
+            1,
+            "=Sales[[#This Row],[Amount]]",
+            LiteralValue::Error(formualizer_common::ExcelError::new(ExcelErrorKind::Value)),
+        ),
+        (
+            "OtherSheet",
+            1,
+            2,
             "=Sales[[#This Row],[Amount]]",
             LiteralValue::Error(formualizer_common::ExcelError::new(ExcelErrorKind::Value)),
         ),
@@ -877,10 +907,22 @@ fn current_row_rebinds_at_body_boundaries_and_detects_self_cycles() {
             ExcelErrorKind::Value,
         );
     }
-    expect_error(
+    // On another sheet the formula's row selects the table row.
+    assert_eq!(
         engine.evaluate_cell("Other", 2, 1).unwrap(),
-        ExcelErrorKind::Value,
+        Some(LiteralValue::Number(3.0))
     );
+    engine
+        .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(20.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Other", 2, 1),
+        Some(LiteralValue::Number(21.0))
+    );
+    engine
+        .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(2.0))
+        .unwrap();
     expect_error(
         engine.evaluate_cell("Sheet1", 2, 5).unwrap(),
         ExcelErrorKind::Ref,
