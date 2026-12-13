@@ -1605,19 +1605,40 @@ fn cancellation_stops_changed_readers_in_sweep() {
 
 #[test]
 fn changed_backward_read_settles_before_temporary_cycle() {
-    use crate::engine::{EvaluationProgress, EvaluationStop};
-    for mode in ["full", "targeted", "resumable"] {
-        let mut e = runtime_engine();
-        for (i, f) in [
+    check_settle_paths(
+        &[
             "=IF(A5>0,A4,0)",
             "=IF(A1=1,A3,1)",
             "=A2",
             "=IF(A5>0,2,1)",
             "=IF(TRUE,1,A3)",
-        ]
-        .iter()
-        .enumerate()
-        {
+        ],
+        3,
+        &[2., 1., 1., 2., 1.],
+    );
+}
+
+#[test]
+fn second_predecessor_cannot_schedule_reader_of_unsettled_input() {
+    check_settle_paths(
+        &[
+            "=IF(A6>0,A5,0)",
+            "=IF(A6>0,1,0)",
+            "=IF(A1+A2=2,A4,1)",
+            "=A3",
+            "=IF(A6>0,2,1)",
+            "=IF(TRUE,1,A4)",
+        ],
+        4,
+        &[2., 1., 1., 1., 2., 1.],
+    );
+}
+
+fn check_settle_paths(formulas: &[&str], target: u32, expected: &[f64]) {
+    use crate::engine::{EvaluationProgress, EvaluationStop};
+    for mode in ["full", "targeted", "resumable"] {
+        let mut e = runtime_engine();
+        for (i, f) in formulas.iter().enumerate() {
             set_formula(&mut e, "Sheet1", i as u32 + 1, 1, f);
         }
         match mode {
@@ -1625,7 +1646,7 @@ fn changed_backward_read_settles_before_temporary_cycle() {
                 e.evaluate_all().unwrap();
             }
             "targeted" => {
-                e.evaluate_cells(&[("Sheet1", 3, 1)]).unwrap();
+                e.evaluate_cells(&[("Sheet1", target, 1)]).unwrap();
             }
             _ => assert!((0..100).any(|_| {
                 matches!(
@@ -1635,7 +1656,7 @@ fn changed_backward_read_settles_before_temporary_cycle() {
                 )
             })),
         }
-        for (i, v) in [2., 1., 1., 2., 1.].iter().enumerate() {
+        for (i, v) in expected.iter().enumerate() {
             assert_eq!(num(&e, "Sheet1", i as u32 + 1, 1), *v, "{mode}");
         }
     }

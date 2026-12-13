@@ -22654,6 +22654,8 @@ where
         let mut readers: Vec<u32> = Vec::new();
         let mut reader_cursor: Vec<usize> = Vec::new();
         let mut scheduled: Vec<bool> = Vec::new();
+        let mut unsettled = vec![false; n];
+        let mut deferred = vec![false; n];
         // Final-round convergence stats (overwritten per round so the values
         // reported are the ones observed at stop).
         let mut iter_max_delta = 0f64;
@@ -22836,7 +22838,7 @@ where
                     let t = t as usize;
                     changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
                 });
-                if is_stale {
+                if is_stale || deferred[i] {
                     stale.push(i);
                 }
             }
@@ -22907,6 +22909,8 @@ where
             }
             scheduled.clear();
             scheduled.resize(n, false);
+            unsettled.fill(false);
+            deferred.fill(false);
             for &i in &stale {
                 scheduled[i] = true;
             }
@@ -22917,7 +22921,18 @@ where
             let mut p = 0i64;
             for &i in &analysis.topo {
                 let i = i as usize;
-                if excluded[i] || !scheduled[i] {
+                if excluded[i] {
+                    continue;
+                }
+                // A different predecessor can schedule this reader even when
+                // one of its inputs acquired a new dependency. Carry that
+                // uncertainty through unscheduled intermediates too.
+                if out_edges[i].iter().any(|&t| unsettled[t as usize]) {
+                    unsettled[i] = true;
+                    deferred[i] = scheduled[i];
+                    continue;
+                }
+                if !scheduled[i] {
                     continue;
                 }
                 check_cancel(cancel_flag)?;
@@ -22929,6 +22944,7 @@ where
                 // A new dependency may still change later in this sweep.
                 // Leave its readers stale until reclassification orders that
                 // dependency first, so a provisional value cannot open a cycle.
+                unsettled[i] = new_edges;
                 if changed[i] && !new_edges {
                     let range = reader_offsets[i]..reader_offsets[i + 1];
                     for &reader in &readers[range] {
