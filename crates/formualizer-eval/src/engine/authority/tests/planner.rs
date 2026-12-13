@@ -6,7 +6,8 @@ use crate::engine::authority::arc_topology::TopologyError;
 use crate::engine::authority::geom::{Cover, Rect};
 use crate::engine::authority::plan_graph::GraphError;
 use crate::engine::authority::planner::{
-    PlanHint, plan, plan_with_hints, plan_with_hints_controlled, prepare,
+    PlanHint, input, plan, plan_input_with_hints_controlled, plan_with_hints,
+    plan_with_hints_controlled, prepare,
 };
 use crate::engine::authority::store::{AuthorityError, Store};
 use formualizer_common::{ExcelError, ExcelErrorKind};
@@ -154,6 +155,103 @@ fn dynamic_guard_hints_keep_the_static_family_partition() {
         ordinary.prepared.input.references + 1
     );
     assert!(mixed.prepared.input.slices.len() <= ordinary.prepared.input.slices.len() + 2);
+}
+
+#[test]
+fn owned_hint_capacity_is_admitted_until_the_last_use() {
+    let reader = Formula {
+        refs: vec![column(0, 0)],
+        l: 0,
+        literal: 0,
+    };
+    let store = Store::build(vec![((0, 0, 1), reader.facts())]);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::cell(0, 1));
+    for spare in [0, 4_096] {
+        let run = |limit| {
+            measure(None, || {
+                // B1 already reads A:A. No new edge survives the first pass.
+                let mut hints = Vec::with_capacity(65_536 + spare);
+                hints.extend((0..65_536).map(|row| PlanHint {
+                    reader: (0, 1, 0),
+                    sheet: 0,
+                    target: Rect::cell(row, 0),
+                }));
+                plan_with_hints_controlled(
+                    &store,
+                    &cover,
+                    hints,
+                    limit,
+                    None,
+                    None,
+                    &mut |_| Ok(()),
+                )
+            })
+        };
+        let (result, heap) = run(None);
+        let peak = heap.peak as u64;
+        assert_eq!(result.unwrap().peak_heap_bytes, peak);
+        assert_eq!(run(Some(peak)).0.unwrap().peak_heap_bytes, peak);
+        let (result, heap) = run(Some(peak - 1));
+        assert_eq!(
+            authority_error(result.unwrap_err()),
+            AuthorityError::Admission {
+                resource: "scratch",
+                needed: peak,
+                limit: peak - 1,
+            }
+        );
+        assert_eq!(heap.net, 0);
+    }
+}
+
+#[test]
+fn disjoint_hint_scan_can_stop_in_either_pass_and_retry() {
+    const N: u32 = 4096;
+    let reader = Formula {
+        refs: (0..N).map(|i| abs(2 * i, 0, 0)).collect(),
+        l: 0,
+        literal: 0,
+    };
+    let store = Store::build(vec![((0, 0, 1), reader.facts())]);
+    let mut cover = Cover::new();
+    cover.insert_rect(0, &Rect::cell(0, 1));
+    let hints: Vec<_> = (0..N)
+        .map(|row| PlanHint {
+            reader: (0, 1, 0),
+            sheet: 0,
+            target: Rect::cell(row, 2),
+        })
+        .collect();
+    let comparisons = u64::from(N).pow(2);
+    // Each C-column hint misses all N static A-column points, both while
+    // sizing the output and while filling it. Start after static refinement.
+    for stop_at in [comparisons / 2, comparisons + comparisons / 2] {
+        let mut charged = 0;
+        let result = plan_input_with_hints_controlled(
+            input(&store, &cover, None).unwrap(),
+            &hints,
+            None,
+            None,
+            None,
+            &mut |delta| {
+                assert!(delta <= 4096);
+                assert!(charged < stop_at, "checkpoint after cancellation");
+                charged += delta;
+                if charged >= stop_at {
+                    return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(TopologyError::Runtime(e)) if e.kind == ExcelErrorKind::Cancelled
+        ));
+    }
+    let retry = plan_with_hints(&store, &cover, &hints, None, None, None).unwrap();
+    assert_eq!(retry.prepared.input.references, 2 * u64::from(N));
+    assert_eq!(retry.cells.len(), 1);
 }
 
 #[test]
@@ -817,7 +915,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
     let unchecked = plan(&store, &cover, None, None, None).unwrap();
     let mut calls = 0u64;
     let mut charged = 0u64;
-    let checked = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |work| {
+    let checked = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |work| {
         assert!(work <= 4096, "a checkpoint delta is bounded: {work}");
         calls += 1;
         charged += work;
@@ -834,7 +932,7 @@ fn controlled_planning_checks_during_refinement_and_stops_on_its_error() {
 
     for stop_at in [1, 2, calls / 2, calls] {
         let mut seen = 0u64;
-        let error = plan_with_hints_controlled(&store, &cover, [], None, None, None, &mut |_| {
+        let error = plan_with_hints_controlled(&store, &cover, &[], None, None, None, &mut |_| {
             seen += 1;
             if seen == stop_at {
                 Err(ExcelError::new(ExcelErrorKind::Cancelled))

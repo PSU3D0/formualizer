@@ -10,6 +10,7 @@ use super::plan_control::PlanControl;
 use super::proj::RefProj;
 use super::store::{AuthorityError, Store};
 use formualizer_common::ExcelError;
+use std::borrow::Cow;
 
 /// The planner's request-local checkpoint: called with bounded work deltas
 /// (see [`PlanControl`]); its error stops planning unchanged.
@@ -1010,6 +1011,15 @@ pub(crate) struct PlanHint {
     pub target: super::geom::Rect,
 }
 
+// Borrowed hints remain the caller's storage. A request transfers its
+// vector, including any unused capacity, to the planner.
+fn owned_hint_bytes(hints: &Cow<'_, [PlanHint]>) -> Result<u64, AuthorityError> {
+    match hints {
+        Cow::Borrowed(_) => Ok(0),
+        Cow::Owned(v) => bytes::<PlanHint>(v.capacity()),
+    }
+}
+
 /// Infer the projection for one edge from the first two rows of a run.
 /// Every endpoint can stay fixed or advance by exactly one per reader row.
 fn hint_run_edge(first: RefProj, next: RefProj, row: u32) -> Option<RefProj> {
@@ -1040,20 +1050,21 @@ fn visit_hinted_pieces(
     hints: &[PlanHint],
     buffers: &mut [Vec<RefProj>; 2],
     work: &mut u64,
+    control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
     mut visit: impl FnMut(Slice, u32, PieceIdentity, &[RefProj]) -> Result<(), AuthorityError>,
-) -> Result<(), AuthorityError> {
+) -> Result<(), TopologyError> {
     use super::geom::{MAX_COL, MAX_ROW, Rect};
     use super::proj::AxisMap;
     let grid = Rect::new(0, 0, MAX_ROW, MAX_COL);
     let [previous, current] = buffers;
     let mut hint = 0;
     for (&slice, &identity) in source.slices.iter().zip(&source.identities) {
-        *work += 1;
+        control.tick()?;
         let first = (slice.sheet, slice.col, slice.r0);
         let last = (slice.sheet, slice.col, slice.r1);
         let static_edges = &source.edges[identity.probe_start..identity.probe_end];
         while hint < hints.len() && hints[hint].reader < first {
-            *work += 1;
+            control.tick()?;
             hint += 1;
         }
         let mut row = slice.r0;
@@ -1063,8 +1074,8 @@ fn visit_hinted_pieces(
         while hint < hints.len() && hints[hint].reader <= last {
             let reader = hints[hint].reader;
             current.clear();
-            while hint < hints.len() && hints[hint].reader == reader {
-                *work += 1;
+            'read: while hint < hints.len() && hints[hint].reader == reader {
+                control.tick()?;
                 let read = hints[hint];
                 hint += 1;
                 // Compare this hint's exact row image with the static reads.
@@ -1072,14 +1083,15 @@ fn visit_hinted_pieces(
                 let Some(target) = read.target.intersect(&grid) else {
                     continue;
                 };
-                if static_edges.iter().any(|e| {
-                    *work += 1;
-                    e.proj.sheet == read.sheet
+                for e in static_edges {
+                    control.tick()?;
+                    if e.proj.sheet == read.sheet
                         && e.proj
                             .instantiate(reader.2, reader.1)
                             .is_some_and(|image| image.contains_rect(&target))
-                }) {
-                    continue;
+                    {
+                        continue 'read;
+                    }
                 }
                 current.push(RefProj {
                     sheet: read.sheet,
@@ -1203,16 +1215,22 @@ pub(crate) fn plan_with_hints(
 /// and fallback; its error stops planning and is returned as
 /// [`TopologyError::Runtime`] (or a stage's `Runtime`). Nothing escapes an
 /// interrupted plan.
-pub(crate) fn plan_with_hints_controlled(
+pub(crate) fn plan_with_hints_controlled<'a>(
     store: &Store,
     cover: &Cover,
-    hints: impl AsRef<[PlanHint]>,
+    hints: impl Into<Cow<'a, [PlanHint]>>,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
     checkpoint: PlanCheckpoint<'_>,
 ) -> Result<OrderedPlan, TopologyError> {
-    let input = input_controlled(store, cover, scratch_limit, &mut *checkpoint)?;
+    let hints = hints.into();
+    let input = input_controlled(
+        store,
+        cover,
+        remaining(scratch_limit, owned_hint_bytes(&hints)?)?,
+        &mut *checkpoint,
+    )?;
     plan_input_with_hints_controlled(
         input,
         hints,
@@ -1225,9 +1243,9 @@ pub(crate) fn plan_with_hints_controlled(
 
 /// Static refinement is independent of request-local reads. A caller may
 /// prepare it while discovering the hints, then join the two here.
-pub(crate) fn plan_input_with_hints_controlled(
+pub(crate) fn plan_input_with_hints_controlled<'a>(
     mut source: PlanningInput,
-    hint_source: impl AsRef<[PlanHint]>,
+    hint_source: impl Into<Cow<'a, [PlanHint]>>,
     scratch_limit: Option<u64>,
     arc_limit: Option<u64>,
     discovery_limit: Option<u64>,
@@ -1235,6 +1253,10 @@ pub(crate) fn plan_input_with_hints_controlled(
 ) -> Result<OrderedPlan, TopologyError> {
     // Requests own their hint vector. Once the source or split input is
     // complete, topology and ordering no longer need that allocation.
+    let hint_source = hint_source.into();
+    let hint_bytes = owned_hint_bytes(&hint_source)?;
+    source.peak_heap_bytes = add(source.peak_heap_bytes, hint_bytes)?;
+    remaining(scratch_limit, source.peak_heap_bytes)?;
     let hints = hint_source.as_ref();
     if hints.is_empty() {
         drop(hint_source);
@@ -1256,11 +1278,12 @@ pub(crate) fn plan_input_with_hints_controlled(
     let mut pieces = 0usize;
     let mut probes = 0usize;
     let mut work = source.work;
+    let mut control = PlanControl::new(&mut *checkpoint)?;
     let mut previous_reader = None;
     let mut per_reader = 0usize;
     let mut max_per_reader = 0usize;
     for h in hints {
-        work += 1;
+        control.tick()?;
         if previous_reader != Some(h.reader) {
             previous_reader = Some(h.reader);
             per_reader = 0;
@@ -1272,7 +1295,7 @@ pub(crate) fn plan_input_with_hints_controlled(
         bytes::<RefProj>(max_per_reader)?,
         bytes::<RefProj>(max_per_reader)?,
     )?;
-    let source_and_buffers = add(source.heap_bytes(), buffers_bytes)?;
+    let source_and_buffers = add(add(source.heap_bytes(), hint_bytes)?, buffers_bytes)?;
     remaining(scratch_limit, source_and_buffers)?;
     let mut buffers = [reserve(max_per_reader)?, reserve(max_per_reader)?];
     let mut references = source.references;
@@ -1281,6 +1304,7 @@ pub(crate) fn plan_input_with_hints_controlled(
         hints,
         &mut buffers,
         &mut work,
+        &mut control,
         |slice, _, id, attached| {
             pieces = pieces.checked_add(1).ok_or(AuthorityError::Alloc)?;
             probes = probes
@@ -1295,11 +1319,11 @@ pub(crate) fn plan_input_with_hints_controlled(
         },
     )?;
     if references == source.references {
-        source.work = work;
+        source.work = work + control.total();
         source.peak_heap_bytes = source.peak_heap_bytes.max(source_and_buffers);
         drop(buffers);
         drop(hint_source);
-        checkpoint(0).map_err(TopologyError::Runtime)?;
+        control.flush()?;
         let prepared = prepare_input(
             source,
             scratch_limit,
@@ -1337,6 +1361,7 @@ pub(crate) fn plan_input_with_hints_controlled(
         hints,
         &mut buffers,
         &mut work,
+        &mut control,
         |slice, original_row, id, attached| {
             let reader = split.slices.len();
             split.slices.push(slice);
@@ -1382,11 +1407,11 @@ pub(crate) fn plan_input_with_hints_controlled(
             Ok(())
         },
     )?;
-    split.work = work + image_work;
+    split.work = work + control.total() + image_work;
     drop(buffers);
     drop(source);
     drop(hint_source);
-    checkpoint(0).map_err(TopologyError::Runtime)?;
+    control.flush()?;
     let prepared = prepare_input(
         split,
         scratch_limit,
