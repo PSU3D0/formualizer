@@ -400,20 +400,40 @@ impl DataStore {
     }
 
     pub fn ast_needs_structural_rewrite(&self, id: AstNodeId) -> bool {
+        self.ast_any(id, |node| {
+            matches!(node, super::ast::AstNodeData::Reference { ref_type, .. }
+                if matches!(self.compact_ref(*ref_type), CompactRefType::Table { name_id, .. }
+                    if self.resolve_ast_string(*name_id).is_empty()))
+        })
+    }
+
+    pub(crate) fn ast_has_range_operator(&self, id: AstNodeId) -> bool {
+        self.ast_any(id, |node| {
+            matches!(
+                node,
+                super::ast::AstNodeData::BinaryOp {
+                    operator: formualizer_parse::BinaryOperator::Range,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn ast_any(
+        &self,
+        id: AstNodeId,
+        predicate: impl Fn(&super::ast::AstNodeData<super::ast::RefId>) -> bool,
+    ) -> bool {
         let mut stack = vec![id];
         while let Some(node_id) = stack.pop() {
             let Some(node) = self.get_node(node_id) else {
                 continue;
             };
+            if predicate(node) {
+                return true;
+            }
             match node {
-                super::ast::AstNodeData::Reference { ref_type, .. } => {
-                    let ref_type = self.compact_ref(*ref_type);
-                    if let CompactRefType::Table { name_id, .. } = ref_type
-                        && self.resolve_ast_string(*name_id).is_empty()
-                    {
-                        return true;
-                    }
-                }
+                super::ast::AstNodeData::Reference { .. } => {}
                 super::ast::AstNodeData::UnaryOp { expr_id, .. } => stack.push(*expr_id),
                 super::ast::AstNodeData::BinaryOp {
                     left_id, right_id, ..
