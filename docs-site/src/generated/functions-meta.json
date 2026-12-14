@@ -23249,7 +23249,7 @@
     "shortSummary": "Returns the Unicode character for a given code point.",
     "signature": "=UNICHAR(number)",
     "typeName": "UnicharFn",
-    "uniqueShare": 0.3767123287671233,
+    "uniqueShare": 0.4451219512195122,
     "variadic": false
   },
   "text/unicode": {

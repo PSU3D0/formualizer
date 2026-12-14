@@ -23,6 +23,7 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed repeated formulas to preserve spreadsheet errors and text comparisons in IF guards, including edits to OFFSET targets. (#785)
 - Fixed shared XLSX formulas that shifted sheet names or scientific notation when filled down. Adjacent legacy arrays retain their own extents. (#786)
 - **Unicode criteria, exact lookup, search, length and case conversion.** Criteria equality uses compatibility folding. Exact lookups and `SEARCH` use position-preserving single-character folding. Operators and sorting retain the Windows / en-GB invariant comparison from #592, so their equality can differ from criteria equality (for example `"Ａ"="A"` is false while `COUNTIF({"Ａ"},"A")` is 1). `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
+- Fixed `UNICHAR` to return `#N/A` for a surrogate code point (`0xD800` to `0xDFFF`), as Excel documents; `0` and values above `0x10FFFF` stay `#VALUE!`.
 
 ### API
 
