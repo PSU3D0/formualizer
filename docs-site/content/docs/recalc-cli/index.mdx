@@ -85,6 +85,18 @@ print(ws["B1"].value, [ws[f"C{r}"].value for r in (1, 2, 3)])  # 60 [1, 2, 3]
 
 `SEQUENCE(3)` became a dynamic-array spill over `C1:C3`. Running the command again reports `unchanged` and leaves the file untouched; `formualizer recalc book.xlsx --check` exits 3 when caches are stale and never writes.
 
+## Check a workbook with stale saved results
+
+Use a build that includes the [AutoFilter fix](https://github.com/PSU3D0/formualizer/pull/810) and download this [sample inventory XLSX with stale results](https://spreadsheettoapp.ai/examples/inventory-stale-formula-cache.xlsx). The `Inventory` sheet has an absolute AutoFilter range. Its saved values for `J8` and `K8` are `Reorder` and `20`, even though the updated stock count should produce `OK` and `0`.
+
+```sh
+formualizer recalc inventory-stale-formula-cache.xlsx --check --json
+formualizer recalc inventory-stale-formula-cache.xlsx -o inventory-checked.xlsx --json
+formualizer recalc inventory-checked.xlsx --check --json
+```
+
+The first command exits 3 and reports two stale results. The second writes a separate workbook with the corrected values and preserves the formulas and filter range. The last exits 0 and reports no cache changes.
+
 ## Next
 
 - [Agent workflow](/docs/recalc-cli/agent-workflow): the edit, recalc, inspect, fix loop.
