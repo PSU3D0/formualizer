@@ -295,6 +295,7 @@ mod temporal_lookup_semantics;
 mod xlookup_array_lookup_value;
 mod xlookup_declared_length;
 mod xlookup_excel_parity;
+mod xlookup_next_match;
 mod xlookup_reverse_lanes;
 
 mod blocked_spill_structural_edit;
