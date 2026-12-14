@@ -220,6 +220,7 @@ mod lambda_callable_args;
 mod let_lambda;
 mod lookup_array_lookup_value;
 mod lookup_blank_results;
+mod lookup_cycle_reads;
 mod lookup_excel_search;
 mod npv_variadic;
 mod offset_dynamic;

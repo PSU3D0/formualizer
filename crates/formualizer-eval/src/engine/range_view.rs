@@ -1061,6 +1061,24 @@ impl<'a> RangeView<'a> {
         })
     }
 
+    /// `#NUM!` when [`Self::try_from_owned_rows`] refuses an array of
+    /// `nrows` rows whose widest row has `ncols` cells.
+    ///
+    /// The view is stored by column, and a column has a fixed cost however
+    /// short it is. Every producer checks its result against the
+    /// materialisation budget; this is the backstop for one that builds a
+    /// very wide array without doing so (`=TRANSPOSE(P:P)` is 1,048,576
+    /// columns), applied against the default budget.
+    pub(crate) fn owned_rows_exceed_backstop(nrows: usize, ncols: usize) -> Option<ExcelError> {
+        materialized_cells_exceed(
+            nrows,
+            ncols,
+            DEFAULT_MATERIALIZED_ARRAY_CELLS.max((nrows as u64).saturating_mul(
+                crate::engine::resource_ledger::MATERIALIZED_UNCHARGED_COLS as u64,
+            )),
+        )
+    }
+
     pub(crate) fn try_from_owned_rows(
         rows: Vec<Vec<LiteralValue>>,
         date_system: DateSystem,
@@ -1069,18 +1087,7 @@ impl<'a> RangeView<'a> {
         let nrows = rows.len();
         let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
 
-        // The view is stored by column, and a column has a fixed cost however
-        // short it is. Every producer checks its result against the
-        // materialisation budget; this is the backstop for one that builds a
-        // very wide array without doing so (`=TRANSPOSE(P:P)` is 1,048,576
-        // columns), applied here against the default budget.
-        if let Some(error) = materialized_cells_exceed(
-            nrows,
-            ncols,
-            DEFAULT_MATERIALIZED_ARRAY_CELLS.max((nrows as u64).saturating_mul(
-                crate::engine::resource_ledger::MATERIALIZED_UNCHARGED_COLS as u64,
-            )),
-        ) {
+        if let Some(error) = Self::owned_rows_exceed_backstop(nrows, ncols) {
             return Err(error);
         }
 
