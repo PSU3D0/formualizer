@@ -75,4 +75,6 @@ codegen-units = 1
 lto = true
 
 [patch.crates-io]
-umya-spreadsheet = { git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "4b64d65daf19bba79800951cd38920d7eb95320c" }
+# Keep both optional adapter APIs on their existing releases with zip 9.
+umya-spreadsheet = { git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "9d0a9cc740e1c0c2da1f75d016533eb6e6edb3c2" }
+umya-spreadsheet3 = { package = "umya-spreadsheet", git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "133f12bf584adfe1743988e9854d90385b091b7d" }
