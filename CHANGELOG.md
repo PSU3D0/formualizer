@@ -23,6 +23,7 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed repeated formulas to preserve spreadsheet errors and text comparisons in IF guards, including edits to OFFSET targets. (#785)
 - Fixed shared XLSX formulas that shifted sheet names or scientific notation when filled down. Adjacent legacy arrays retain their own extents. (#786)
 - **Unicode criteria, exact lookup, search, length and case conversion.** Criteria equality uses compatibility folding. Exact lookups and `SEARCH` use position-preserving single-character folding. Operators and sorting retain the Windows / en-GB invariant comparison from #592, so their equality can differ from criteria equality (for example `"Ａ"="A"` is false while `COUNTIF({"Ａ"},"A")` is 1). `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
+- Fixed `T.DIST`, `T.DIST.RT`, `T.DIST.2T`, `TDIST`, `T.TEST`, `T.INV`, `T.INV.2T`, `TINV` and `CONFIDENCE.T` to keep their digits near `t = 0` and far in the tails: `=T.DIST(1E-8,4,TRUE)` is 0.50000000375 (was 0.5) and `=T.INV(1E-30,5)` is -1568392.559 (was -3458.870).
 
 ### API
 
