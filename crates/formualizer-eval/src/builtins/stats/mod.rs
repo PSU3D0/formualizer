@@ -11612,5 +11612,8 @@ mod tests_t_distribution_tails {
             ],
             1e-12,
         );
+        // the TINV example in the function reference; beta_i's continued
+        // fraction stops at a relative change of 1e-14
+        assert_close(&[("=TINV(0.75,10)", 0.327_558_264_952_591_3)], 1e-14);
     }
 }
