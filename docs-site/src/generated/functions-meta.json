@@ -10729,7 +10729,7 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.5524625267665952,
+    "uniqueShare": 0.5386221294363257,
     "variadic": false
   },
   "lookup/xmatch": {
