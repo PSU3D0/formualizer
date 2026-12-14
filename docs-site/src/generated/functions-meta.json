@@ -6847,7 +6847,7 @@
     "shortSummary": "Returns the numeric code for a specific error value.",
     "signature": "=ERROR.TYPE(error_val)",
     "typeName": "ErrorTypeFn",
-    "uniqueShare": 0.6405228758169934,
+    "uniqueShare": 0.7058823529411765,
     "variadic": false
   },
   "info/formulatext": {

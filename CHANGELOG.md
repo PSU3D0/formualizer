@@ -6,6 +6,8 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Correctness
 
+- **`ERROR.TYPE` returns Excel's codes for `#SPILL!` (9) and `#CALC!` (14)**, which were 10 and 11. **Behaviour change:** formualizer's own `#N/IMPL!` and `#CIRC!` now return `#N/A` (were 9 and 12), as Excel does for errors it has no code for.
+
 - **A formula that holds no reference into a linked workbook is no longer refused because a sheet-local name of the same spelling reads one.** With a workbook-level `CurrentCase` and a linked `CurrentCase` local to another sheet, `=SUM(OFFSET(A1,,,,CurrentCase))` on a sheet that sees only the workbook-level name now loads and recalculates (it was `#REF!` on load and refused by `formualizer recalc`). The same formula on the sheet whose own `CurrentCase` reads the link, or a formula that also reads a link, stays refused. (#697)
 
 - Fixed `LEN` to count Unicode code points. In a non-DBCS locale, `LENB`, `MIDB`, `REPLACEB`, `FINDB` and `SEARCHB` count UTF-16 units. Splitting a surrogate pair yields U+FFFD. The cell text limit remains 32,767 UTF-16 units. (#724, #783)
