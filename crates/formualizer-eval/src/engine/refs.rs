@@ -94,6 +94,24 @@ impl RangeReference<'_> {
         ))
     }
 
+    /// Whole-row range such as `1:12` or `$1:$5` (both row bounds present,
+    /// both column bounds open).
+    pub(crate) fn is_whole_rows(self) -> bool {
+        self.start_row.is_some()
+            && self.end_row.is_some()
+            && self.start_col.is_none()
+            && self.end_col.is_none()
+    }
+
+    /// Whole-column range such as `A:C` or `$A:$A` (both column bounds
+    /// present, both row bounds open).
+    pub(crate) fn is_whole_columns(self) -> bool {
+        self.start_col.is_some()
+            && self.end_col.is_some()
+            && self.start_row.is_none()
+            && self.end_row.is_none()
+    }
+
     pub(crate) fn is_reversed(self) -> bool {
         self.finite_bounds()
             .is_some_and(|(sr, sc, er, ec)| sr > er || sc > ec)
@@ -234,29 +252,41 @@ pub(crate) fn builtin_local_binding_style(name: &str) -> LocalBindingStyle {
     }
 }
 
-/// A cell or finite range reference: its geometry is fixed by the formula
-/// text.
-fn is_static_reference(reference: &ReferenceType) -> bool {
+/// A cell or bounded range reference: finite bounds fixed by the formula text
+/// (the endpoint requirement of `combine_references` for binary `:`).
+fn is_finite_static_reference(reference: &ReferenceType) -> bool {
     matches!(
         classify(reference),
         SemanticReference::Cell(_) | SemanticReference::FiniteRange(_)
     )
 }
 
-/// A direct reference or one colon joining two direct references.
-/// Keep the probe bounded, even for deep or shared expression trees.
+/// A reference whose geometry the formula text fixes: a cell, a bounded
+/// range, whole rows (`1:12`) or whole columns (`A:C`).
+fn is_static_reference(reference: &ReferenceType) -> bool {
+    match classify(reference) {
+        SemanticReference::Cell(_) | SemanticReference::FiniteRange(_) => true,
+        SemanticReference::OpenRange(range) => range.is_whole_rows() || range.is_whole_columns(),
+        _ => false,
+    }
+}
+
+/// A direct static reference, or one colon joining two direct finite
+/// references (matching `combine_references`, which requires finite
+/// endpoints). Keep the probe bounded, even for deep or shared expression
+/// trees.
 pub(crate) fn is_static_tree_reference(ast: &ASTNode) -> bool {
-    let direct = |node: &ASTNode| {
+    let direct = |node: &ASTNode, predicate: fn(&ReferenceType) -> bool| {
         matches!(&node.node_type,
-        ASTNodeType::Reference { reference, .. } if is_static_reference(reference))
+        ASTNodeType::Reference { reference, .. } if predicate(reference))
     };
     match &ast.node_type {
         ASTNodeType::BinaryOp {
             op: formualizer_parse::BinaryOperator::Range,
             left,
             right,
-        } => direct(left) && direct(right),
-        _ => direct(ast),
+        } => direct(left, is_finite_static_reference) && direct(right, is_finite_static_reference),
+        _ => direct(ast, is_static_reference),
     }
 }
 
@@ -266,11 +296,11 @@ pub(crate) fn is_static_arena_reference(
     store: &DataStore,
     sheet_registry: &SheetRegistry,
 ) -> bool {
-    let direct = |id| {
+    let direct = |id, predicate: fn(&ReferenceType) -> bool| {
         let Some(AstNodeData::Reference { ref_type, .. }) = store.get_node(id) else {
             return false;
         };
-        is_static_reference(
+        predicate(
             &store
                 .reconstruct_reference_type_for_eval(store.compact_ref(*ref_type), sheet_registry),
         )
@@ -280,8 +310,11 @@ pub(crate) fn is_static_arena_reference(
             operator: formualizer_parse::BinaryOperator::Range,
             left_id,
             right_id,
-        }) => direct(*left_id) && direct(*right_id),
-        _ => direct(ast_id),
+        }) => {
+            direct(*left_id, is_finite_static_reference)
+                && direct(*right_id, is_finite_static_reference)
+        }
+        _ => direct(ast_id, is_static_reference),
     }
 }
 
@@ -815,6 +848,118 @@ mod tests {
             let mut observed = None;
             visit_tree_references(&ast, &mut observed, none, capture).unwrap();
             assert_eq!(observed, Some(expected), "{formula}");
+        }
+    }
+
+    #[test]
+    fn static_reference_accepts_whole_rows_and_columns_only() {
+        let whole_row = ReferenceType::range(None, Some(1), None, Some(12), None);
+        let reversed_whole_row = ReferenceType::range(None, Some(5), None, Some(1), None);
+        let whole_col = ReferenceType::range(None, None, Some(1), None, Some(3));
+        let reversed_whole_col = ReferenceType::range(None, None, Some(3), None, Some(1));
+        let half_open_col_tail = ReferenceType::range(None, Some(5), Some(1), None, Some(1));
+        let half_open_col_head = ReferenceType::range(None, None, Some(1), Some(10), Some(1));
+        let half_open_row_tail = ReferenceType::range(None, Some(2), Some(2), Some(2), None);
+        let half_open_row_head = ReferenceType::range(None, Some(2), None, Some(2), Some(4));
+        let fully_open = ReferenceType::range(None, None, None, None, None);
+
+        for (reference, expect_whole_rows, expect_whole_cols, expect_static) in [
+            (ReferenceType::cell(None, 3, 2), false, false, true),
+            (
+                ReferenceType::range(None, Some(1), Some(1), Some(5), Some(3)),
+                false,
+                false,
+                true,
+            ),
+            (whole_row, true, false, true),
+            (reversed_whole_row, true, false, true),
+            (whole_col, false, true, true),
+            (reversed_whole_col, false, true, true),
+            (half_open_col_tail, false, false, false),
+            (half_open_col_head, false, false, false),
+            (half_open_row_tail, false, false, false),
+            (half_open_row_head, false, false, false),
+            (fully_open, false, false, false),
+            (
+                ReferenceType::NamedRange("MyName".into()),
+                false,
+                false,
+                false,
+            ),
+            (
+                ReferenceType::Range3D {
+                    sheet_first: "S1".into(),
+                    sheet_last: "S3".into(),
+                    start_row: Some(1),
+                    start_col: Some(1),
+                    end_row: Some(5),
+                    end_col: Some(3),
+                    start_row_abs: false,
+                    start_col_abs: false,
+                    end_row_abs: false,
+                    end_col_abs: false,
+                },
+                false,
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                is_static_reference(&reference),
+                expect_static,
+                "{reference:?}"
+            );
+            if let SemanticReference::OpenRange(range) = classify(&reference) {
+                assert_eq!(range.is_whole_rows(), expect_whole_rows, "{reference:?}");
+                assert_eq!(range.is_whole_columns(), expect_whole_cols, "{reference:?}");
+            }
+        }
+
+        // Parsed tree and arena forms match the predicate too, including
+        // binary `:` endpoints (which `combine_references` requires to be
+        // finite cells/ranges, never whole-row/whole-column open ranges).
+        let mut sheet_registry = SheetRegistry::new();
+        sheet_registry.id_for("Sheet1");
+        let mut store = DataStore::default();
+        for (formula, expected) in [
+            // Direct static references (cells, finite ranges, whole rows/columns).
+            ("=A1", true),
+            ("=A1:B2", true),
+            ("=1:12", true),
+            ("=$1:$5", true),
+            ("=(1:5)", true),
+            ("=A:C", true),
+            ("=$A:$A", true),
+            ("=(A:C)", true),
+            ("=Sheet1!1:5", true),
+            // Binary `:` with finite endpoints (positive controls).
+            ("=G1:G9:H2", true),
+            ("=A5:(A1:B2)", true),
+            ("=(A1:B2):A5", true),
+            ("=(A1:B2):(C3:D4)", true),
+            // Binary `:` with whole-row or whole-column endpoints must stay rejected.
+            ("=A5:(1:5)", false),
+            ("=(1:5):A5", false),
+            ("=(1:5):(2:6)", false),
+            ("=B2:(A:C)", false),
+            ("=(A:C):B2", false),
+            ("=(A:C):(D:F)", false),
+            ("=(1:5):(A:C)", false),
+            // Non-whole open ranges and names stay conservative.
+            ("=A5:A", false),
+            ("=A:A10", false),
+            ("=B2:2", false),
+            ("=MyName", false),
+            ("=A1:MyName", false),
+        ] {
+            let ast = parse(formula).unwrap();
+            assert_eq!(is_static_tree_reference(&ast), expected, "tree: {formula}");
+            let ast_id = store.store_ast(&ast, &sheet_registry);
+            assert_eq!(
+                is_static_arena_reference(ast_id, &store, &sheet_registry),
+                expected,
+                "arena: {formula}"
+            );
         }
     }
 }

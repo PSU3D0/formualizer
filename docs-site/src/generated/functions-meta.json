@@ -6847,7 +6847,7 @@
     "shortSummary": "Returns the numeric code for a specific error value.",
     "signature": "=ERROR.TYPE(error_val)",
     "typeName": "ErrorTypeFn",
-    "uniqueShare": 0.6405228758169934,
+    "uniqueShare": 0.7058823529411765,
     "variadic": false
   },
   "info/formulatext": {
@@ -10729,7 +10729,7 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.6517857142857143,
+    "uniqueShare": 0.5386221294363257,
     "variadic": false
   },
   "lookup/xmatch": {
@@ -10806,7 +10806,7 @@
     "shortSummary": "Returns the 1-based position of a value in a one-dimensional lookup array.",
     "signature": "=XMATCH(lookup_value, lookup_array, [match_mode], [search_mode])",
     "typeName": "XMatchFn",
-    "uniqueShare": 0.6007905138339921,
+    "uniqueShare": 0.5533769063180828,
     "variadic": false
   },
   "math/abs": {
@@ -22239,6 +22239,83 @@
     "uniqueShare": 0.3103448275862069,
     "variadic": false
   },
+  "text/regexextract": {
+    "argSchema": "text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; pattern{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; return_mode{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; case_sensitivity{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "text",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "pattern",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "return_mode",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "None",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "any"
+        ],
+        "max": null,
+        "name": "case_sensitivity",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE",
+      "ELEMENTWISE"
+    ],
+    "category": "text",
+    "implementationSource": "crates/formualizer-eval/src/builtins/text/regex_extract.rs",
+    "maxArgs": 4,
+    "minArgs": 2,
+    "name": "REGEXEXTRACT",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/text/regex_extract.rs",
+    "shortSummary": "Extracts substrings matching a regular expression.",
+    "signature": "=REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])",
+    "typeName": "RegexExtractFn",
+    "uniqueShare": 0.8370607028753994,
+    "variadic": false
+  },
   "text/replace": {
     "argSchema": "old_text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; start_num{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; num_chars{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; new_text{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
@@ -23249,7 +23326,7 @@
     "shortSummary": "Returns the Unicode character for a given code point.",
     "signature": "=UNICHAR(number)",
     "typeName": "UnicharFn",
-    "uniqueShare": 0.3767123287671233,
+    "uniqueShare": 0.4451219512195122,
     "variadic": false
   },
   "text/unicode": {

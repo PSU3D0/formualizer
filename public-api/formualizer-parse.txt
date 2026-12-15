@@ -396,6 +396,7 @@ pub struct formualizer_parse::parser::BatchParser
 impl formualizer_parse::parser::BatchParser
 pub fn formualizer_parse::parser::BatchParser::builder() -> formualizer_parse::parser::BatchParserBuilder
 pub fn formualizer_parse::parser::BatchParser::parse(&mut self, &str) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::BatchParser::parse_diagnostic(&mut self, &str) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub struct formualizer_parse::parser::BatchParserBuilder
 impl formualizer_parse::parser::BatchParserBuilder
 pub fn formualizer_parse::parser::BatchParserBuilder::build(self) -> formualizer_parse::parser::BatchParser
@@ -442,6 +443,7 @@ pub fn formualizer_parse::parser::Parser::from_token_stream(&formualizer_parse::
 pub fn formualizer_parse::parser::Parser::new<T: core::convert::AsRef<str>>(T) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::new_with_dialect<T: core::convert::AsRef<str>>(T, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::parse(&mut self) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::Parser::parse_diagnostic(&mut self) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parser::Parser::try_from_formula(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::with_volatility_classifier<F>(self, F) -> Self where F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 impl core::convert::From<&formualizer_parse::tokenizer::TokenStream> for formualizer_parse::parser::Parser
@@ -455,12 +457,28 @@ pub fn formualizer_parse::parser::Parser::try_from(alloc::string::String) -> cor
 pub struct formualizer_parse::parser::ParserBuilder
 impl formualizer_parse::parser::ParserBuilder
 pub fn formualizer_parse::parser::ParserBuilder::build<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::Parser, formualizer_parse::tokenizer::TokenizerError>
+pub fn formualizer_parse::parser::ParserBuilder::build_diagnostic<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::Parser, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::parser::ParserBuilder::dialect(self, formualizer_parse::types::FormulaDialect) -> Self
 pub fn formualizer_parse::parser::ParserBuilder::limits(self, formualizer_parse::ParserLimits) -> Self
 pub fn formualizer_parse::parser::ParserBuilder::parse<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::ParserBuilder::parse_diagnostic<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parser::ParserBuilder::with_volatility_classifier<F>(self, F) -> Self where F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 impl core::default::Default for formualizer_parse::parser::ParserBuilder
 pub fn formualizer_parse::parser::ParserBuilder::default() -> formualizer_parse::parser::ParserBuilder
+#[non_exhaustive] pub struct formualizer_parse::parser::ParserDiagnostic
+pub formualizer_parse::parser::ParserDiagnostic::kind: formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::parser::ParserDiagnostic::message: alloc::string::String
+pub formualizer_parse::parser::ParserDiagnostic::position: core::option::Option<usize>
+impl formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::into_error(self) -> formualizer_parse::parser::ParserError
+pub fn formualizer_parse::parser::ParserDiagnostic::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, core::option::Option<usize>) -> Self
+impl core::convert::From<formualizer_parse::tokenizer::TokenizerDiagnostic> for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::from(formualizer_parse::tokenizer::TokenizerDiagnostic) -> Self
+impl core::error::Error for formualizer_parse::parser::ParserDiagnostic
+impl core::fmt::Debug for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_parse::parser::ParserError
 pub formualizer_parse::parser::ParserError::message: alloc::string::String
 pub formualizer_parse::parser::ParserError::position: core::option::Option<usize>
@@ -493,6 +511,7 @@ impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::parser::TableR
 pub fn formualizer_parse::parser::TableReference::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub fn formualizer_parse::parser::normalise_reference(&str) -> core::result::Result<alloc::string::String, formualizer_parse::types::ParsingError>
 pub fn formualizer_parse::parser::parse<T: core::convert::AsRef<str>>(T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::parse_diagnostic<T: core::convert::AsRef<str>>(T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parser::parse_with_dialect<T: core::convert::AsRef<str>>(T, formualizer_parse::types::FormulaDialect) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::parser::parse_with_dialect_and_volatility_classifier<T, F>(T, formualizer_parse::types::FormulaDialect, F) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError> where T: core::convert::AsRef<str>, F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 pub fn formualizer_parse::parser::parse_with_volatility_classifier<T, F>(T, F) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError> where T: core::convert::AsRef<str>, F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
@@ -500,6 +519,58 @@ pub mod formualizer_parse::pretty
 pub fn formualizer_parse::pretty::canonical_formula(&formualizer_parse::parser::ASTNode) -> alloc::string::String
 pub fn formualizer_parse::pretty::pretty_parse_render(&str) -> core::result::Result<alloc::string::String, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::pretty::pretty_print(&formualizer_parse::parser::ASTNode) -> alloc::string::String
+pub mod formualizer_parse::repair
+#[non_exhaustive] pub enum formualizer_parse::repair::FormulaRepair
+pub formualizer_parse::repair::FormulaRepair::NotFormula
+#[non_exhaustive] pub formualizer_parse::repair::FormulaRepair::Repaired
+pub formualizer_parse::repair::FormulaRepair::Repaired::appended: alloc::string::String
+pub formualizer_parse::repair::FormulaRepair::Repaired::formula: alloc::string::String
+#[non_exhaustive] pub formualizer_parse::repair::FormulaRepair::Unrepairable
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::message: alloc::string::String
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::reason: formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::repair::FormulaRepair::Unrepairable::span: core::option::Option<(usize, usize)>
+pub formualizer_parse::repair::FormulaRepair::Valid
+impl core::clone::Clone for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::clone(&self) -> formualizer_parse::repair::FormulaRepair
+impl core::cmp::Eq for formualizer_parse::repair::FormulaRepair
+impl core::cmp::PartialEq for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::eq(&self, &formualizer_parse::repair::FormulaRepair) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::FormulaRepair
+impl serde_core::ser::Serialize for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::repair::UnrepairableReason::Empty
+pub formualizer_parse::repair::UnrepairableReason::InvalidErrorLiteral
+pub formualizer_parse::repair::UnrepairableReason::InvalidReference
+pub formualizer_parse::repair::UnrepairableReason::LimitExceeded
+pub formualizer_parse::repair::UnrepairableReason::Syntax
+pub formualizer_parse::repair::UnrepairableReason::TrailingOperator
+pub formualizer_parse::repair::UnrepairableReason::UnmatchedBracket
+pub formualizer_parse::repair::UnrepairableReason::UnmatchedCloser
+pub formualizer_parse::repair::UnrepairableReason::UnterminatedQuotedName
+impl formualizer_parse::repair::UnrepairableReason
+pub const fn formualizer_parse::repair::UnrepairableReason::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::clone(&self) -> formualizer_parse::repair::UnrepairableReason
+impl core::cmp::Eq for formualizer_parse::repair::UnrepairableReason
+impl core::cmp::PartialEq for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::eq(&self, &formualizer_parse::repair::UnrepairableReason) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::repair::UnrepairableReason
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::UnrepairableReason
+impl serde_core::ser::Serialize for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub fn formualizer_parse::repair::repair_formula(&str) -> formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::repair_formula_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> formualizer_parse::repair::FormulaRepair
 pub mod formualizer_parse::tokenizer
 pub enum formualizer_parse::tokenizer::Associativity
 pub formualizer_parse::tokenizer::Associativity::Left
@@ -671,6 +742,8 @@ pub fn formualizer_parse::tokenizer::TokenStream::len(&self) -> usize
 pub fn formualizer_parse::tokenizer::TokenStream::new(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::TokenStream::new_best_effort(&str) -> Self
 pub fn formualizer_parse::tokenizer::TokenStream::new_best_effort_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> Self
+pub fn formualizer_parse::tokenizer::TokenStream::new_diagnostic(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
+pub fn formualizer_parse::tokenizer::TokenStream::new_diagnostic_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::tokenizer::TokenStream::new_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::TokenStream::render(&self) -> alloc::string::String
 pub fn formualizer_parse::tokenizer::TokenStream::render_formula(&self) -> alloc::string::String
@@ -703,6 +776,8 @@ pub fn formualizer_parse::tokenizer::Tokenizer::from_token_stream(&formualizer_p
 pub fn formualizer_parse::tokenizer::Tokenizer::new(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::Tokenizer::new_best_effort(&str) -> Self
 pub fn formualizer_parse::tokenizer::Tokenizer::new_best_effort_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> Self
+pub fn formualizer_parse::tokenizer::Tokenizer::new_diagnostic(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
+pub fn formualizer_parse::tokenizer::Tokenizer::new_diagnostic_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::tokenizer::Tokenizer::new_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::Tokenizer::render(&self) -> alloc::string::String
 impl core::convert::TryFrom<&str> for formualizer_parse::tokenizer::Tokenizer
@@ -711,6 +786,20 @@ pub fn formualizer_parse::tokenizer::Tokenizer::try_from(&str) -> core::result::
 impl core::convert::TryFrom<alloc::string::String> for formualizer_parse::tokenizer::Tokenizer
 pub type formualizer_parse::tokenizer::Tokenizer::Error = formualizer_parse::tokenizer::TokenizerError
 pub fn formualizer_parse::tokenizer::Tokenizer::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
+#[non_exhaustive] pub struct formualizer_parse::tokenizer::TokenizerDiagnostic
+pub formualizer_parse::tokenizer::TokenizerDiagnostic::kind: formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::tokenizer::TokenizerDiagnostic::message: alloc::string::String
+pub formualizer_parse::tokenizer::TokenizerDiagnostic::pos: usize
+impl formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::into_error(self) -> formualizer_parse::tokenizer::TokenizerError
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, usize) -> Self
+impl core::convert::From<formualizer_parse::tokenizer::TokenizerDiagnostic> for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::from(formualizer_parse::tokenizer::TokenizerDiagnostic) -> Self
+impl core::error::Error for formualizer_parse::tokenizer::TokenizerDiagnostic
+impl core::fmt::Debug for formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_parse::tokenizer::TokenizerError
 pub formualizer_parse::tokenizer::TokenizerError::message: alloc::string::String
 pub formualizer_parse::tokenizer::TokenizerError::pos: usize
@@ -740,6 +829,38 @@ impl serde_core::ser::Serialize for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::types::ParserErrorKind::Empty
+pub formualizer_parse::types::ParserErrorKind::InvalidErrorLiteral
+pub formualizer_parse::types::ParserErrorKind::InvalidNumber
+pub formualizer_parse::types::ParserErrorKind::InvalidReference
+pub formualizer_parse::types::ParserErrorKind::LimitExceeded
+pub formualizer_parse::types::ParserErrorKind::MismatchedPair
+pub formualizer_parse::types::ParserErrorKind::Other
+pub formualizer_parse::types::ParserErrorKind::RaggedArray
+pub formualizer_parse::types::ParserErrorKind::UnexpectedEnd
+pub formualizer_parse::types::ParserErrorKind::UnexpectedToken
+pub formualizer_parse::types::ParserErrorKind::UnmatchedBracket
+pub formualizer_parse::types::ParserErrorKind::UnmatchedCloser
+pub formualizer_parse::types::ParserErrorKind::UnmatchedOpener
+pub formualizer_parse::types::ParserErrorKind::UnterminatedString
+impl formualizer_parse::types::ParserErrorKind
+pub const fn formualizer_parse::types::ParserErrorKind::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::clone(&self) -> formualizer_parse::types::ParserErrorKind
+impl core::cmp::Eq for formualizer_parse::types::ParserErrorKind
+impl core::cmp::PartialEq for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::eq(&self, &formualizer_parse::types::ParserErrorKind) -> bool
+impl core::fmt::Debug for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::types::ParserErrorKind
+impl core::marker::StructuralPartialEq for formualizer_parse::types::ParserErrorKind
+impl serde_core::ser::Serialize for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum formualizer_parse::types::ParsingError
 pub formualizer_parse::types::ParsingError::InvalidReference(alloc::string::String)
 impl core::clone::Clone for formualizer_parse::types::ParsingError
@@ -842,6 +963,60 @@ impl serde_core::ser::Serialize for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::FormulaDialect
 pub fn formualizer_parse::types::FormulaDialect::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::FormulaRepair
+pub formualizer_parse::FormulaRepair::NotFormula
+#[non_exhaustive] pub formualizer_parse::FormulaRepair::Repaired
+pub formualizer_parse::FormulaRepair::Repaired::appended: alloc::string::String
+pub formualizer_parse::FormulaRepair::Repaired::formula: alloc::string::String
+#[non_exhaustive] pub formualizer_parse::FormulaRepair::Unrepairable
+pub formualizer_parse::FormulaRepair::Unrepairable::message: alloc::string::String
+pub formualizer_parse::FormulaRepair::Unrepairable::reason: formualizer_parse::repair::UnrepairableReason
+pub formualizer_parse::FormulaRepair::Unrepairable::span: core::option::Option<(usize, usize)>
+pub formualizer_parse::FormulaRepair::Valid
+impl core::clone::Clone for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::clone(&self) -> formualizer_parse::repair::FormulaRepair
+impl core::cmp::Eq for formualizer_parse::repair::FormulaRepair
+impl core::cmp::PartialEq for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::eq(&self, &formualizer_parse::repair::FormulaRepair) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::FormulaRepair
+impl serde_core::ser::Serialize for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair::FormulaRepair::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub enum formualizer_parse::ParserErrorKind
+pub formualizer_parse::ParserErrorKind::Empty
+pub formualizer_parse::ParserErrorKind::InvalidErrorLiteral
+pub formualizer_parse::ParserErrorKind::InvalidNumber
+pub formualizer_parse::ParserErrorKind::InvalidReference
+pub formualizer_parse::ParserErrorKind::LimitExceeded
+pub formualizer_parse::ParserErrorKind::MismatchedPair
+pub formualizer_parse::ParserErrorKind::Other
+pub formualizer_parse::ParserErrorKind::RaggedArray
+pub formualizer_parse::ParserErrorKind::UnexpectedEnd
+pub formualizer_parse::ParserErrorKind::UnexpectedToken
+pub formualizer_parse::ParserErrorKind::UnmatchedBracket
+pub formualizer_parse::ParserErrorKind::UnmatchedCloser
+pub formualizer_parse::ParserErrorKind::UnmatchedOpener
+pub formualizer_parse::ParserErrorKind::UnterminatedString
+impl formualizer_parse::types::ParserErrorKind
+pub const fn formualizer_parse::types::ParserErrorKind::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::clone(&self) -> formualizer_parse::types::ParserErrorKind
+impl core::cmp::Eq for formualizer_parse::types::ParserErrorKind
+impl core::cmp::PartialEq for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::eq(&self, &formualizer_parse::types::ParserErrorKind) -> bool
+impl core::fmt::Debug for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::types::ParserErrorKind
+impl core::marker::StructuralPartialEq for formualizer_parse::types::ParserErrorKind
+impl serde_core::ser::Serialize for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::types::ParserErrorKind
+pub fn formualizer_parse::types::ParserErrorKind::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum formualizer_parse::ParsingError
 pub formualizer_parse::ParsingError::InvalidReference(alloc::string::String)
 impl core::clone::Clone for formualizer_parse::types::ParsingError
@@ -959,6 +1134,33 @@ impl serde_core::ser::Serialize for formualizer_parse::parser::UnaryOperator
 pub fn formualizer_parse::parser::UnaryOperator::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::parser::UnaryOperator
 pub fn formualizer_parse::parser::UnaryOperator::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+#[non_exhaustive] pub enum formualizer_parse::UnrepairableReason
+pub formualizer_parse::UnrepairableReason::Empty
+pub formualizer_parse::UnrepairableReason::InvalidErrorLiteral
+pub formualizer_parse::UnrepairableReason::InvalidReference
+pub formualizer_parse::UnrepairableReason::LimitExceeded
+pub formualizer_parse::UnrepairableReason::Syntax
+pub formualizer_parse::UnrepairableReason::TrailingOperator
+pub formualizer_parse::UnrepairableReason::UnmatchedBracket
+pub formualizer_parse::UnrepairableReason::UnmatchedCloser
+pub formualizer_parse::UnrepairableReason::UnterminatedQuotedName
+impl formualizer_parse::repair::UnrepairableReason
+pub const fn formualizer_parse::repair::UnrepairableReason::as_str(self) -> &'static str
+impl core::clone::Clone for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::clone(&self) -> formualizer_parse::repair::UnrepairableReason
+impl core::cmp::Eq for formualizer_parse::repair::UnrepairableReason
+impl core::cmp::PartialEq for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::eq(&self, &formualizer_parse::repair::UnrepairableReason) -> bool
+impl core::fmt::Debug for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for formualizer_parse::repair::UnrepairableReason
+impl core::marker::StructuralPartialEq for formualizer_parse::repair::UnrepairableReason
+impl serde_core::ser::Serialize for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for formualizer_parse::repair::UnrepairableReason
+pub fn formualizer_parse::repair::UnrepairableReason::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct formualizer_parse::ASTNode
 pub formualizer_parse::ASTNode::contains_volatile: bool
 pub formualizer_parse::ASTNode::node_type: formualizer_parse::parser::ASTNodeType
@@ -1008,6 +1210,7 @@ pub fn formualizer_parse::parser::Parser::from_token_stream(&formualizer_parse::
 pub fn formualizer_parse::parser::Parser::new<T: core::convert::AsRef<str>>(T) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::new_with_dialect<T: core::convert::AsRef<str>>(T, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::parse(&mut self) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::Parser::parse_diagnostic(&mut self) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parser::Parser::try_from_formula(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::parser::Parser::with_volatility_classifier<F>(self, F) -> Self where F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 impl core::convert::From<&formualizer_parse::tokenizer::TokenStream> for formualizer_parse::parser::Parser
@@ -1021,12 +1224,28 @@ pub fn formualizer_parse::parser::Parser::try_from(alloc::string::String) -> cor
 pub struct formualizer_parse::ParserBuilder
 impl formualizer_parse::parser::ParserBuilder
 pub fn formualizer_parse::parser::ParserBuilder::build<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::Parser, formualizer_parse::tokenizer::TokenizerError>
+pub fn formualizer_parse::parser::ParserBuilder::build_diagnostic<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::Parser, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::parser::ParserBuilder::dialect(self, formualizer_parse::types::FormulaDialect) -> Self
 pub fn formualizer_parse::parser::ParserBuilder::limits(self, formualizer_parse::ParserLimits) -> Self
 pub fn formualizer_parse::parser::ParserBuilder::parse<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parser::ParserBuilder::parse_diagnostic<T: core::convert::AsRef<str>>(self, T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parser::ParserBuilder::with_volatility_classifier<F>(self, F) -> Self where F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 impl core::default::Default for formualizer_parse::parser::ParserBuilder
 pub fn formualizer_parse::parser::ParserBuilder::default() -> formualizer_parse::parser::ParserBuilder
+#[non_exhaustive] pub struct formualizer_parse::ParserDiagnostic
+pub formualizer_parse::ParserDiagnostic::kind: formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::ParserDiagnostic::message: alloc::string::String
+pub formualizer_parse::ParserDiagnostic::position: core::option::Option<usize>
+impl formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::into_error(self) -> formualizer_parse::parser::ParserError
+pub fn formualizer_parse::parser::ParserDiagnostic::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, core::option::Option<usize>) -> Self
+impl core::convert::From<formualizer_parse::tokenizer::TokenizerDiagnostic> for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::from(formualizer_parse::tokenizer::TokenizerDiagnostic) -> Self
+impl core::error::Error for formualizer_parse::parser::ParserDiagnostic
+impl core::fmt::Debug for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_parse::ParserLimits
 impl formualizer_parse::ParserLimits
 pub const fn formualizer_parse::ParserLimits::ast_height(self) -> usize
@@ -1130,6 +1349,8 @@ pub fn formualizer_parse::tokenizer::TokenStream::len(&self) -> usize
 pub fn formualizer_parse::tokenizer::TokenStream::new(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::TokenStream::new_best_effort(&str) -> Self
 pub fn formualizer_parse::tokenizer::TokenStream::new_best_effort_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> Self
+pub fn formualizer_parse::tokenizer::TokenStream::new_diagnostic(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
+pub fn formualizer_parse::tokenizer::TokenStream::new_diagnostic_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::tokenizer::TokenStream::new_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::TokenStream::render(&self) -> alloc::string::String
 pub fn formualizer_parse::tokenizer::TokenStream::render_formula(&self) -> alloc::string::String
@@ -1162,6 +1383,8 @@ pub fn formualizer_parse::tokenizer::Tokenizer::from_token_stream(&formualizer_p
 pub fn formualizer_parse::tokenizer::Tokenizer::new(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::Tokenizer::new_best_effort(&str) -> Self
 pub fn formualizer_parse::tokenizer::Tokenizer::new_best_effort_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> Self
+pub fn formualizer_parse::tokenizer::Tokenizer::new_diagnostic(&str) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
+pub fn formualizer_parse::tokenizer::Tokenizer::new_diagnostic_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerDiagnostic>
 pub fn formualizer_parse::tokenizer::Tokenizer::new_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> core::result::Result<Self, formualizer_parse::tokenizer::TokenizerError>
 pub fn formualizer_parse::tokenizer::Tokenizer::render(&self) -> alloc::string::String
 impl core::convert::TryFrom<&str> for formualizer_parse::tokenizer::Tokenizer
@@ -1170,6 +1393,20 @@ pub fn formualizer_parse::tokenizer::Tokenizer::try_from(&str) -> core::result::
 impl core::convert::TryFrom<alloc::string::String> for formualizer_parse::tokenizer::Tokenizer
 pub type formualizer_parse::tokenizer::Tokenizer::Error = formualizer_parse::tokenizer::TokenizerError
 pub fn formualizer_parse::tokenizer::Tokenizer::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
+#[non_exhaustive] pub struct formualizer_parse::TokenizerDiagnostic
+pub formualizer_parse::TokenizerDiagnostic::kind: formualizer_parse::types::ParserErrorKind
+pub formualizer_parse::TokenizerDiagnostic::message: alloc::string::String
+pub formualizer_parse::TokenizerDiagnostic::pos: usize
+impl formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::into_error(self) -> formualizer_parse::tokenizer::TokenizerError
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::new(formualizer_parse::types::ParserErrorKind, impl core::convert::Into<alloc::string::String>, usize) -> Self
+impl core::convert::From<formualizer_parse::tokenizer::TokenizerDiagnostic> for formualizer_parse::parser::ParserDiagnostic
+pub fn formualizer_parse::parser::ParserDiagnostic::from(formualizer_parse::tokenizer::TokenizerDiagnostic) -> Self
+impl core::error::Error for formualizer_parse::tokenizer::TokenizerDiagnostic
+impl core::fmt::Debug for formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for formualizer_parse::tokenizer::TokenizerDiagnostic
+pub fn formualizer_parse::tokenizer::TokenizerDiagnostic::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct formualizer_parse::TokenizerError
 pub formualizer_parse::TokenizerError::message: alloc::string::String
 pub formualizer_parse::TokenizerError::pos: usize
@@ -1182,8 +1419,11 @@ impl core::fmt::Display for formualizer_parse::tokenizer::TokenizerError
 pub fn formualizer_parse::tokenizer::TokenizerError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn formualizer_parse::canonical_formula(&formualizer_parse::parser::ASTNode) -> alloc::string::String
 pub fn formualizer_parse::parse<T: core::convert::AsRef<str>>(T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
+pub fn formualizer_parse::parse_diagnostic<T: core::convert::AsRef<str>>(T) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserDiagnostic>
 pub fn formualizer_parse::parse_with_dialect<T: core::convert::AsRef<str>>(T, formualizer_parse::types::FormulaDialect) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::parse_with_dialect_and_volatility_classifier<T, F>(T, formualizer_parse::types::FormulaDialect, F) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError> where T: core::convert::AsRef<str>, F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 pub fn formualizer_parse::parse_with_volatility_classifier<T, F>(T, F) -> core::result::Result<formualizer_parse::parser::ASTNode, formualizer_parse::parser::ParserError> where T: core::convert::AsRef<str>, F: core::ops::function::Fn(&str) -> bool + core::marker::Send + core::marker::Sync + 'static
 pub fn formualizer_parse::pretty_parse_render(&str) -> core::result::Result<alloc::string::String, formualizer_parse::parser::ParserError>
 pub fn formualizer_parse::pretty_print(&formualizer_parse::parser::ASTNode) -> alloc::string::String
+pub fn formualizer_parse::repair_formula(&str) -> formualizer_parse::repair::FormulaRepair
+pub fn formualizer_parse::repair_formula_with_dialect(&str, formualizer_parse::types::FormulaDialect) -> formualizer_parse::repair::FormulaRepair

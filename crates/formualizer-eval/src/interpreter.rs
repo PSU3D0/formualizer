@@ -1409,9 +1409,11 @@ impl<'a> Interpreter<'a> {
         ctx: &dyn crate::traits::FunctionContext<'a>,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         // Range argument preparation opens a view and records a value
-        // read. These builtins need only the written bounds. Their one
-        // Any argument requires no coercion. Keep normal dispatch for
-        // arrays, computed arguments and provider overrides.
+        // read. These builtins need only the fixed written bounds (cells,
+        // finite ranges, whole rows like `1:12`, and whole columns like
+        // `A:C`). Their one Any argument requires no coercion. Keep normal
+        // dispatch for non-whole open ranges, arrays, computed arguments,
+        // and provider overrides.
         if fun.is_sealed_builtin()
             && matches!(fun.name(), "ROWS" | "COLUMNS")
             && let [arg] = args

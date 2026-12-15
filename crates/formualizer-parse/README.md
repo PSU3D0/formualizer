@@ -44,6 +44,27 @@ assert_eq!(canonical_formula(&ast), "=SUM(A1:B3)");
 - **Source spans** — every token and AST node carries byte positions for precise error reporting.
 - **Fingerprinting** — 64-bit structural hashes for formula identity comparison.
 
+## Diagnostics and repair
+
+Existing callers can keep using `parse`, `Tokenizer::new` and the same two-field error structs. For a machine-readable classification, opt in at the call site. The diagnostic keeps the message and UTF-8 byte position. Use `into_error()` to pass it to code that expects the original error type.
+
+```rust
+use formualizer_parse::{FormulaRepair, ParserErrorKind, parse_diagnostic, repair_formula};
+
+let diagnostic = parse_diagnostic("=1+").unwrap_err();
+assert_eq!(diagnostic.kind, ParserErrorKind::UnexpectedEnd);
+assert_eq!(diagnostic.into_error().position, Some(3));
+
+if let FormulaRepair::Repaired { formula, appended, .. } = repair_formula("=SUM(A1") {
+    assert_eq!(formula, "=SUM(A1)");
+    assert_eq!(appended, ")");
+}
+```
+
+Use `Parser::builder().dialect(dialect).parse_diagnostic(input)` for an explicit dialect or custom limits. For strict tokenization, `Tokenizer::new_diagnostic` and `TokenStream::new_diagnostic` return a `TokenizerDiagnostic` on failure. To keep editing incomplete text, inspect `TokenStream::new_best_effort(input).diagnostics_ref()` for recoveries.
+
+`repair_formula_with_dialect` accepts only inputs starting with `=` as formulas. It checks the raw byte limit first, lets the parser decide whether the formula is empty, and only offers appended closers when the result parses under the default limits.
+
 ## Resource limits
 
 Default parsing admits at most 64 KiB of UTF-8 source bytes, 16,384 tokens, 8,192 AST nodes (including omitted arguments), 72 active Pratt frames and AST height 256. Height counts the root as one; parentheses do not add AST nodes. Limits apply independently, so a formula can hit one before another. Errors retain the existing parser/tokenizer error types.

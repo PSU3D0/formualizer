@@ -22,7 +22,7 @@ use crate::engine::eval_delta::{
 use crate::engine::graph::editor::change_log::MutationCapture;
 use crate::engine::graph::prepared_legacy_graph::PreparedLegacyGraphPlan;
 use crate::engine::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
-use crate::engine::live_edges::{LiveEdgeCollector, RecordingContext};
+use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
 use crate::engine::live_graph::analyze_live_graph;
 use crate::engine::lookup_index_cache::{
     BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexCacheReport,
@@ -111,7 +111,7 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             // Previously consumed coordinates are already excluded from residual
             // authority. Edits/deletion must not invalidate untouched fragments.
             return;
@@ -120,17 +120,7 @@ impl StagedSheet {
             && package.families.is_empty()
             && package.partitioned_families.is_empty()
         {
-            if let Some((row0, col0)) = row.checked_sub(1).zip(col.checked_sub(1))
-                && package
-                    .source_coordinates
-                    .binary_search(&crate::engine::SourceCoord {
-                        row: row0,
-                        col: col0,
-                    })
-                    .is_ok()
-            {
-                package.suppressed.insert((row, col));
-            }
+            package.suppressed.insert((row, col));
             return;
         }
         let family = package
@@ -155,7 +145,11 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if self.entries.is_empty() {
+        if !self
+            .entries
+            .iter()
+            .any(|(row, col, _)| package.may_have_formula(*row, *col))
+        {
             return;
         }
 
@@ -173,9 +167,11 @@ impl StagedSheet {
 
         let Ok(records) = replayed else {
             Self::invalidate_all_deferred_families(package);
-            package
-                .suppressed
-                .extend(self.entries.iter().map(|(row, col, _)| (*row, *col)));
+            for &(row, col, _) in &self.entries {
+                if package.may_have_formula(row, col) {
+                    package.suppressed.insert((row, col));
+                }
+            }
             return;
         };
         let mut owners = FxHashMap::default();
@@ -185,6 +181,9 @@ impl StagedSheet {
                 .or_insert(record.partition_owner.or(record.family));
         }
         for (row, col, _) in &self.entries {
+            if !package.may_have_formula(*row, *col) {
+                continue;
+            }
             if let Some(family) = owners.get(&(*row, *col)).copied().flatten() {
                 package.invalidated.insert(family);
             } else {
@@ -246,7 +245,7 @@ impl StagedSheet {
             return Some(text.to_string());
         }
         let package = self.deferred_package.as_ref()?;
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             return None;
         }
         package
@@ -326,10 +325,7 @@ impl StagedSheet {
         self.deferred_package
             .as_ref()
             .map_or(self.entries.len(), |package| {
-                (if package.source_geometry_complete
-                    && (package.coordinates_cover_families
-                        || (package.families.is_empty() && package.partitioned_families.is_empty()))
-                {
+                (if package.has_exact_coordinates() {
                     package.source_coordinates.len()
                 } else {
                     usize::try_from(package.report.source_formula_records_spooled)
@@ -1337,10 +1333,9 @@ pub struct Engine<R> {
     /// Lock-free mirror of the active request's deadline and work budget, polled
     /// by functions through the request-scoped [`CancelToken`](crate::engine::CancelToken).
     ///
-    /// `None` until the request has a deadline or a work budget to mirror
-    /// (see `sync_request_limits`). Most requests never do: with neither set
-    /// there is nothing for a function to run into, functions poll the
-    /// caller's token directly, and the request pays nothing for the mirror.
+    /// Token-only requests also use this to report refused indivisible
+    /// steps without cancelling the caller's token. Unlimited requests
+    /// with no token still allocate nothing.
     pub(in crate::engine) request_limits: Option<Arc<crate::engine::cancel::RequestLimits>>,
 
     /// Engine-level action depth.
@@ -4355,11 +4350,9 @@ where
         let Some(ledger) = self.active_resource_ledger.as_mut() else {
             return Ok(());
         };
-        // Nothing to mirror until the request has a deadline or a work budget
-        // (the composed-request deadline can arrive after the request began).
-        // Without a mirror no function holds a request-scoped token, so there
-        // is no in-function work to account and no trip to report either.
+        // A token alone requires a place to report an oversized step.
         if self.request_limits.is_none()
+            && self.active_cancel_flag.is_none()
             && self.active_evaluation_deadline.is_none()
             && !ledger.limits_time_or_work()
         {
@@ -4990,6 +4983,15 @@ where
         view: &RangeView<'_>,
         axis: LookupAxis,
     ) -> Option<Arc<LookupIndex>> {
+        self.build_lookup_index_with_scc(view, axis, None)
+    }
+
+    pub(crate) fn build_lookup_index_with_scc(
+        &self,
+        view: &RangeView<'_>,
+        axis: LookupAxis,
+        scc: Option<&LiveEdgeCollector>,
+    ) -> Option<Arc<LookupIndex>> {
         if view.tail().is_some() {
             return None;
         }
@@ -5020,12 +5022,27 @@ where
         }
 
         let sheet_id = self.graph.sheet_id(view.sheet_name())?;
+        let start_row = u32::try_from(view.start_row()).ok()?;
+        let start_col = u32::try_from(view.start_col()).ok()?;
+        let end_row = u32::try_from(view.end_row()).ok()?;
+        let end_col = u32::try_from(view.end_col()).ok()?;
+        // During `evaluate_scc_unit`, members commit write-through to the
+        // overlay without bumping `data_snapshot_id`. Skip both cache lookup
+        // and index build when the view intersects any cell member of the
+        // active SCC so mid-settle values are never frozen or reused across
+        // settle passes. Disjoint static axes and freshness `ReadLog` runs
+        // (`scc == None`) keep using the cache.
+        if let Some(scc) = scc
+            && scc.intersects_rect(sheet_id, start_row, start_col, end_row, end_col)
+        {
+            return None;
+        }
         let key = LookupIndexKey {
             sheet_id,
-            start_row: u32::try_from(view.start_row()).ok()?,
-            start_col: u32::try_from(view.start_col()).ok()?,
-            end_row: u32::try_from(view.end_row()).ok()?,
-            end_col: u32::try_from(view.end_col()).ok()?,
+            start_row,
+            start_col,
+            end_row,
+            end_col,
             axis,
             snapshot_id: self.data_snapshot_id(),
         };
@@ -8068,11 +8085,7 @@ where
             .get(sheet)
             .and_then(|s| s.deferred_package.as_ref())
             .unwrap();
-        if !package.source_geometry_complete
-            || ((!package.families.is_empty() || !package.partitioned_families.is_empty())
-                && !package.coordinates_cover_families)
-            || package.reconciliation_replay.is_some()
-        {
+        if !package.has_exact_coordinates() || package.reconciliation_replay.is_some() {
             return Ok(None);
         }
         let selected_points: BTreeSet<_> = coordinates
@@ -11457,11 +11470,15 @@ where
                                 )
                             })
                     }));
+                // Every point suppression in an exact source is a real
+                // producer. A write to a non-formula cell cannot consume one.
+                debug_assert!(source.has_exact_coordinates());
+                debug_assert!(points.iter().all(|&(r, c)| source.may_have_formula(r, c)));
                 source.suppressed.extend(points.iter().copied());
                 source.source_accounted = true;
                 self.staged_formula_index
                     .consume_package_points(&package.sheet, points);
-                if source.suppressed.len() >= source.source_coordinates.len() {
+                if source.suppressed.len() == source.source_coordinates.len() {
                     staged.deferred_package = None;
                     self.staged_formula_index.set_package(&package.sheet, None);
                 }
@@ -21480,7 +21497,11 @@ where
     fn cancellation_token(&self) -> Option<crate::engine::CancelToken> {
         // With a deadline or work budget in force, functions get a token that
         // also reports those, so every poll site honours all three stops.
-        if let Some(limits) = self.request_limits.as_ref().filter(|limits| limits.armed()) {
+        if let Some(limits) = self
+            .request_limits
+            .as_ref()
+            .filter(|limits| limits.armed() || self.active_cancel_flag.is_some())
+        {
             return Some(crate::engine::CancelToken::request_scoped(
                 self.active_cancel_flag.as_ref(),
                 Arc::clone(limits),
@@ -22902,6 +22923,7 @@ where
         let mut changed_at = vec![0usize; n];
         let mut member_evaluations = 0usize;
         let mut pending_spills = vec![false; n];
+        let mut passes = 1usize;
         let mut can_propagate = Vec::new();
         let mut probe_targets = Vec::new();
 
@@ -22920,9 +22942,10 @@ where
                 member_evaluations += 1;
                 let deferred = std::cell::Cell::new(false);
                 let value = {
-                    let ctx = RecordingContext::new(&*self, &collector);
-                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector, $probe.then_some(&deferred))
-                    {
+                    let ctx = SccRecordingContext::new(&*self, &collector);
+                    match self.evaluate_vertex_recorded(
+                        m.vertex, m.cell, m.formula, &ctx, &collector, $probe.then_some(&deferred),
+                    ) {
                         Ok(v) => v,
                         Err(e) => LiteralValue::Error(e),
                     }
@@ -22932,7 +22955,10 @@ where
                     // the original edges and timestamp intact so the reader
                     // runs in the next ordinary pass, before any spill commit.
                     collector.finish_member_targets(&mut probe_targets);
-                    if deferred.get() || probe_targets != out_edges[i] || matches!(value, LiteralValue::Array(_)) {
+                    if deferred.get()
+                        || probe_targets != out_edges[i]
+                        || matches!(value, LiteralValue::Array(_))
+                    {
                         if let Some(error) = self.function_limit_error() {
                             return Err(error);
                         }
@@ -22964,11 +22990,12 @@ where
                             (unwrap_single_cell_array(value), true)
                         }
                     }
-                    // A provisional input can select an array. Keep the
-                    // reads for cycle classification and allow a later scalar
-                    // to replace the error. Excluding this member now could
-                    // break a real cycle and let IFERROR hide a participant.
-                    (Some(_), LiteralValue::Array(_)) if self.config.cycle.policy == CyclePolicy::Error => {
+                    // Pass 1 can select an array before its inputs have run.
+                    // Keep the reads for classification. Later ordinary passes
+                    // retain the usual would-spill verdict at the pass boundary.
+                    (Some(_), LiteralValue::Array(_))
+                        if passes == 1 && self.config.cycle.policy == CyclePolicy::Error =>
+                    {
                         pending_spills[i] = true;
                         (circ_error.clone(), false)
                     }
@@ -23071,7 +23098,6 @@ where
 
         // ── 3. Pass 1: all evaluable members in member order.
         check_cancel(self)?;
-        let mut passes = 1usize;
         for i in 0..n {
             if !excluded[i] {
                 edges_changed |= run_member!(i).0;
@@ -23120,6 +23146,9 @@ where
         // Error flow `1 + settle_passes == passes`, preserving Stage-2
         // behavior exactly).
         let mut settle_passes = 0usize;
+        // Reads made before the latest acyclic pass must not move its
+        // cycle verdict into a later pass. Initially every read is provisional.
+        let mut frontier_start = 0;
         loop {
             // Re-run Tarjan only on Pass 1 or when at least one member's live
             // out-edge set changed (or a member was excluded). Stable-edge
@@ -23164,7 +23193,11 @@ where
                 }
             }
 
-            if analysis.cycle_count > 0 && stale.is_empty() {
+            // Only a reader that ran and then saw an input change in the
+            // same sweep can delay a new cycle verdict. Readers queued for
+            // the next wave cannot undo a cycle witnessed in this one.
+            if analysis.cycle_count > 0 && stale.iter().all(|&i| evaluated_at[i] <= frontier_start)
+            {
                 // Classification repeats whenever edges change under
                 // `Iterate`; record the widest single witness instead of
                 // accumulating so the count stays "distinct live cycles".
@@ -23323,10 +23356,19 @@ where
             has_prev_pass = false;
             passes += 1;
             settle_passes += 1;
-            // Propagate transitively only on a stable DAG. A provisional
-            // cycle or a change to the graph needs reclassification first.
-            // Iteration caps also require the original pass frontier.
-            let propagate = policy == CyclePolicy::Error && analysis.cycle_count == 0;
+            // Only a single chain can advance without changing which
+            // versions of two inputs a downstream reader sees. Branches
+            // that rejoin after different numbers of hops and iteration
+            // limits both require the original pass boundaries.
+            if analysis.cycle_count == 0 {
+                frontier_start = member_evaluations;
+            }
+            let propagate = policy == CyclePolicy::Error
+                && analysis.cycle_count == 0
+                && analysis
+                    .topo
+                    .windows(2)
+                    .all(|pair| out_edges[pair[1] as usize] == [pair[0]]);
             if propagate && can_propagate.is_empty() {
                 can_propagate.extend(members.iter().map(|m| {
                     m.formula
@@ -23335,7 +23377,6 @@ where
             }
             // Advance only scalar results whose reads stay unchanged. A
             // skipped probe leaves its timestamp and outgoing edges intact.
-            let pass_start = member_evaluations;
             if propagate {
                 for &member in &analysis.topo {
                     let i = member as usize;
@@ -23355,7 +23396,7 @@ where
             // Finish deferred members of the original frontier this pass.
             // Newly stale readers wait for fresh inputs and reclassification.
             for &i in &stale {
-                if evaluated_at[i] <= pass_start {
+                if !propagate || evaluated_at[i] <= frontier_start {
                     check_cancel(self)?;
                     edges_changed |= run_member!(i).0;
                     check_cancel(self)?;
@@ -23496,7 +23537,7 @@ where
     }
 
     /// Recorded sibling of [`Self::evaluate_vertex_immutable`]: evaluates one
-    /// SCC member's AST via an [`Interpreter`] over a [`RecordingContext`] so
+    /// SCC member's AST via an [`Interpreter`] over an [`SccRecordingContext`] so
     /// reads that actually occur are captured as live edges. Value semantics
     /// must match `evaluate_vertex_immutable` exactly (including the missing-
     /// AST `Number(0.0)` quirk, G14); named Cell/Range/Literal definitions
@@ -23507,7 +23548,7 @@ where
         vertex_id: VertexId,
         cell: Option<CellRef>,
         formula: Option<crate::engine::graph::FormulaView>,
-        ctx: &RecordingContext<'_, R>,
+        ctx: &SccRecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
         deferred: Option<&std::cell::Cell<bool>>,
     ) -> Result<LiteralValue, ExcelError> {

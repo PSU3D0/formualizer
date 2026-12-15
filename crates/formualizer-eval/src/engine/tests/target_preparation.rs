@@ -2807,6 +2807,69 @@ fn indexed_shared_package() -> DeferredFormulaPackage {
     package
 }
 
+#[test]
+fn indexed_shared_unrelated_writes_preserve_all_remaining_producers() {
+    let mut engine = engine(FormulaPlaneMode::AuthoritativeExperimental);
+    engine
+        .source_formula_ingress()
+        .stage_deferred(indexed_shared_package());
+    // There are 200 formulas in B1:C100. Editing 199 literals used to
+    // make selecting a single producer retire the entire package.
+    for row in 1..=199 {
+        // Workbook point writes clear staged text before writing a value.
+        assert!(engine.clear_staged_formula_text("Inputs", row, 1).is_none());
+        engine
+            .set_cell_value("Inputs", row, 1, LiteralValue::Number(8.))
+            .unwrap();
+    }
+    assert_eq!(engine.staged_formula_count(), 200);
+    let source = engine.deferred_package_for_test("Inputs");
+    assert!(source.suppressed.is_empty());
+    assert!(source.invalidated.is_empty());
+    let report = engine
+        .prepare_graph_for_targets(&[cell("Inputs", 1, 2)], Default::default())
+        .unwrap();
+    assert_eq!(report.selected_staged_cells, 1);
+    assert_eq!(report.retained_staged_cells, 199);
+    assert!(engine.staged_formula_index_is_consistent_for_test());
+    assert_eq!(
+        engine.evaluate_cell("Inputs", 1, 2).unwrap(),
+        Some(LiteralValue::Number(9.))
+    );
+    assert_eq!(
+        engine.evaluate_cell("Inputs", 100, 3).unwrap(),
+        Some(LiteralValue::Number(10.))
+    );
+}
+
+#[test]
+fn attached_indexed_source_only_suppresses_overlapping_ordinary_formulas() {
+    for overlap in [false, true] {
+        let mut engine = engine(FormulaPlaneMode::AuthoritativeExperimental);
+        engine.stage_formula_text("Inputs", 1, 4, "=9".into());
+        if overlap {
+            engine.stage_formula_text("Inputs", 2, 2, "=41".into());
+        }
+        engine
+            .source_formula_ingress()
+            .stage_deferred(indexed_shared_package());
+        let source = engine.deferred_package_for_test("Inputs");
+        assert_eq!(source.suppressed.len(), usize::from(overlap));
+        assert!(!source.suppressed.contains(&(1, 4)));
+        assert_eq!(engine.staged_formula_count(), 201);
+        assert!(engine.staged_formula_index_is_consistent_for_test());
+        assert_eq!(
+            engine.evaluate_cell("Inputs", 1, 4).unwrap(),
+            Some(LiteralValue::Number(9.))
+        );
+        let expected = if overlap { 41. } else { 1. };
+        assert_eq!(
+            engine.evaluate_cell("Inputs", 2, 2).unwrap(),
+            Some(LiteralValue::Number(expected))
+        );
+    }
+}
+
 struct CountSelectedFamilyReplay {
     inner: FamilyReplay,
     selected: Arc<AtomicUsize>,

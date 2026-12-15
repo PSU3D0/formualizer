@@ -46,6 +46,7 @@ use formualizer_common::{ExcelError, ExcelErrorKind, ResourceExhaustionReason};
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    has_caller: bool,
     limits: Option<Arc<RequestLimits>>,
 }
 
@@ -73,7 +74,11 @@ impl CancelToken {
     /// Adopts an existing flag, for callers that already own one or share it with
     /// non-engine code.
     pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
-        Self { flag, limits: None }
+        Self {
+            flag,
+            has_caller: false,
+            limits: None,
+        }
     }
 
     /// Borrows the underlying flag as a legacy/interoperability bridge.
@@ -89,6 +94,7 @@ impl CancelToken {
     /// plus the request's deadline and work budget.
     pub(crate) fn request_scoped(caller: Option<&CancelToken>, limits: Arc<RequestLimits>) -> Self {
         Self {
+            has_caller: caller.is_some(),
             flag: caller.map_or_else(|| Arc::new(AtomicBool::new(false)), |t| t.flag.clone()),
             limits: Some(limits),
         }
@@ -111,6 +117,16 @@ impl CancelToken {
         self.limits
             .as_ref()
             .is_some_and(|limits| limits.work_limit.load(Ordering::Relaxed) != NO_LIMIT)
+    }
+
+    /// Whether a step started now and running for `step` would end at or
+    /// after the request's deadline. A deadline trip is recorded when it
+    /// would, so the request fails with the deadline as its reason.
+    #[inline]
+    fn would_overrun_deadline(&self, step: Duration) -> bool {
+        self.limits
+            .as_ref()
+            .is_some_and(|limits| limits.overruns(step))
     }
 
     /// Adds `units` to the request's work count without a stop check.
@@ -140,6 +156,34 @@ pub(crate) fn checkpoint(token: Option<&CancelToken>, units: u64) -> Result<(), 
         Some(token) if token.charge_work(units) => Err(ExcelError::new(ExcelErrorKind::Cancelled)),
         _ => Ok(()),
     }
+}
+
+/// [`checkpoint`] before one step that cannot be interrupted once it starts,
+/// such as one regular-expression search: charges its `units`, and also stops
+/// when the step, if it ran for its `worst_case` time, would end past the
+/// request's deadline. Such a step is refused rather than run, so a deadline
+/// or a work budget stops the request before the step instead of after it.
+#[inline]
+pub(crate) fn checkpoint_uninterruptible(
+    token: Option<&CancelToken>,
+    units: u64,
+    worst_case: Duration,
+) -> Result<(), ExcelError> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    if token.charge_work(units) || token.would_overrun_deadline(worst_case) {
+        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+    }
+    if units > MAX_STEP_UNITS
+        && let Some(limits) = &token.limits
+        && token.has_caller
+    {
+        limits.refused_step.fetch_max(units, Ordering::Relaxed);
+        limits.trip(TRIP_STEP);
+        return Err(ExcelError::new(ExcelErrorKind::Cancelled));
+    }
+    Ok(())
 }
 
 /// Work units [`checkpoint_deferred`] holds back before it charges them.
@@ -216,6 +260,12 @@ const NO_LIMIT: u64 = u64::MAX;
 const TRIP_NONE: u8 = 0;
 const TRIP_DEADLINE: u8 = 1;
 const TRIP_WORK: u8 = 2;
+const TRIP_STEP: u8 = 3;
+
+// For caller cancellation, even with explicit limits, bound
+// each uninterrupted search separately: 32,768 units at 4,096 byte pairs
+// per unit is about 34 ms at the release estimate (537 ms in debug).
+const MAX_STEP_UNITS: u64 = 32_768;
 
 /// The deadline and work budget of the request an engine is running, in a
 /// form functions can poll through `&self` from any evaluation thread.
@@ -237,6 +287,7 @@ pub(crate) struct RequestLimits {
     work_limit: AtomicU64,
     /// Units functions have charged since the last sync.
     work_pending: AtomicU64,
+    refused_step: AtomicU64,
     tripped: AtomicU8,
 }
 
@@ -249,6 +300,7 @@ impl Default for RequestLimits {
             work_base: AtomicU64::new(0),
             work_limit: AtomicU64::new(NO_LIMIT),
             work_pending: AtomicU64::new(0),
+            refused_step: AtomicU64::new(0),
             tripped: AtomicU8::new(TRIP_NONE),
         }
     }
@@ -259,8 +311,7 @@ impl RequestLimits {
         u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(NO_LIMIT - 1)
     }
 
-    /// Whether a deadline or a work limit is set, i.e. whether functions need
-    /// the request-scoped token at all.
+    /// Whether an explicit deadline or work limit is set.
     pub(crate) fn armed(&self) -> bool {
         self.deadline_at_ns.load(Ordering::Relaxed) != NO_LIMIT
             || self.work_limit.load(Ordering::Relaxed) != NO_LIMIT
@@ -333,6 +384,21 @@ impl RequestLimits {
         false
     }
 
+    /// Whether a step of `step` started now ends at or after the deadline;
+    /// records a deadline trip when it does.
+    fn overruns(&self, step: Duration) -> bool {
+        let deadline = self.deadline_at_ns.load(Ordering::Relaxed);
+        if deadline == NO_LIMIT {
+            return false;
+        }
+        let step = u64::try_from(step.as_nanos()).unwrap_or(NO_LIMIT - 1);
+        if self.now_ns().saturating_add(step) >= deadline {
+            self.trip(TRIP_DEADLINE);
+            return true;
+        }
+        false
+    }
+
     fn charge(&self, units: u64) -> bool {
         if units > 0 {
             let pending = self
@@ -372,6 +438,11 @@ impl RequestLimits {
                     limit.saturating_add(over),
                 ))
             }
+            TRIP_STEP => Some((
+                ResourceExhaustionReason::WorkUnits,
+                MAX_STEP_UNITS,
+                self.refused_step.load(Ordering::Relaxed),
+            )),
             TRIP_WORK => Some((
                 ResourceExhaustionReason::WorkUnits,
                 self.work_limit.load(Ordering::Relaxed),
@@ -455,5 +526,39 @@ mod tests {
         assert!(scoped.is_cancelled());
         assert!(checkpoint(Some(&scoped), 1).is_err());
         assert!(limits.tripped().is_none());
+    }
+
+    #[test]
+    fn an_uninterruptible_step_is_refused_before_it_would_overrun_the_deadline() {
+        let limits = Arc::new(RequestLimits::default());
+        limits.begin_request();
+        let scoped = CancelToken::request_scoped(None, Arc::clone(&limits));
+
+        // No deadline: any step may run.
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_secs(3600)).is_ok());
+
+        // A step that fits before the deadline runs; one that would end past
+        // it is refused, and the request fails on its deadline.
+        limits.sync(
+            Some((Duration::from_secs(60), Duration::from_secs(60))),
+            0,
+            None,
+        );
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_millis(1)).is_ok());
+        assert!(limits.tripped().is_none());
+        assert!(checkpoint_uninterruptible(Some(&scoped), 0, Duration::from_secs(120)).is_err());
+        let (reason, limit, _) = limits.tripped().unwrap();
+        assert_eq!(reason, ResourceExhaustionReason::Deadline);
+        assert_eq!(limit, 60_000_000_000);
+
+        // Its work is charged before it runs.
+        limits.begin_request();
+        limits.sync(None, 0, Some(100));
+        assert!(checkpoint_uninterruptible(Some(&scoped), 100, Duration::ZERO).is_ok());
+        assert!(checkpoint_uninterruptible(Some(&scoped), 1, Duration::ZERO).is_err());
+        assert_eq!(
+            limits.tripped().map(|(reason, ..)| reason),
+            Some(ResourceExhaustionReason::WorkUnits)
+        );
     }
 }

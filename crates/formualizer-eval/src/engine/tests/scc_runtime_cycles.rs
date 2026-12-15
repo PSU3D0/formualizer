@@ -1692,6 +1692,19 @@ fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
             &[one, result, result, two, one],
         );
     }
+    // A1 and A4 are both due. A1 first sees A4's old value in this
+    // pass, so the apparent cycle with A3 must wait for that read.
+    check_settle_paths(
+        &[
+            "=IF(A2=1,IF(A4=1,A3,1),1)",
+            "=IF(A5=1,1,0)",
+            "=A1",
+            "=IF(A5=1,2,1)",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[one, one, one, two, one],
+    );
     // A new backward edge can also invalidate the reader's predecessor.
     check_settle_paths(
         &[

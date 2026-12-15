@@ -4,7 +4,23 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `REGEXEXTRACT` for the first match, all matches or capture groups. Each search is charged before matching. A caller cancellation token limits each individual search to 32,768 work units, including when a deadline or work budget also applies. (#704)
+
 ### Correctness
+
+- Fixed false cycles in bounded `VLOOKUP` and `HLOOKUP` tables and shape-only `ROWS` and `COLUMNS` references. (#852)
+
+- Fixed `ERROR.TYPE` to return 9 for `#SPILL!`, 14 for `#CALC!` and `#N/A` for engine-specific `#CIRC!` and `#N/IMPL!` errors. (#849)
+
+- Fixed approximate `XMATCH` and `XLOOKUP` across numbers, text, booleans, errors and blanks. Linear scans support unsorted data. Binary modes use the declared range and require sorted input for reliable results. Omitted lookup values match blanks, including the unused ends of whole rows and columns. (#839, #848)
+
+- Fixed `UNICHAR` to return `#N/A` for surrogate code points. Zero and values above `0x10FFFF` still return `#VALUE!`. (#847)
+
+- Fixed precision near zero and in the tails of the Student’s t distribution, including inverse and two-tailed functions. (#846)
+
+- Fixed point edits to unrelated cells discarding deferred shared formulas. Evaluating a subset of formulas could otherwise lose later results or panic.
 
 - **A formula that holds no reference into a linked workbook is no longer refused because a sheet-local name of the same spelling reads one.** With a workbook-level `CurrentCase` and a linked `CurrentCase` local to another sheet, `=SUM(OFFSET(A1,,,,CurrentCase))` on a sheet that sees only the workbook-level name now loads and recalculates (it was `#REF!` on load and refused by `formualizer recalc`). The same formula on the sheet whose own `CurrentCase` reads the link, or a formula that also reads a link, stays refused. (#697)
 
@@ -25,6 +41,8 @@ All notable changes to Formualizer will be documented in this file.
 - **Unicode criteria, exact lookup, search, length and case conversion.** Criteria equality uses compatibility folding. Exact lookups and `SEARCH` use position-preserving single-character folding. Operators and sorting retain the Windows / en-GB invariant comparison from #592, so their equality can differ from criteria equality (for example `"Ａ"="A"` is false while `COUNTIF({"Ａ"},"A")` is 1). `LEN` and `SEARCH` count supplementary characters once, as in Excel Compatibility Version 2. `LENB`, `SEARCHB` and the cell text limit still count UTF-16 units. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
 
 ### API
+
+- Added opt-in Rust diagnostics with typed error kinds while preserving existing parser and tokenizer error layouts. Added append-only formula repair in Rust and WebAssembly, plus best-effort tokenization and diagnostics in JavaScript. (#780, #781, #782)
 
 - Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
 - Added `ManifestBindings::with_scalar_passthrough` to preserve native scalar values on selected SheetPort ports. The manifest format and default type checks are unchanged. (#826)

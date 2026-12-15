@@ -131,7 +131,7 @@ await test('setValues packs values, preserves ragged rows, -0.0, Dates, Errors, 
   sheet.setFormula(6, 2, '=ERROR.TYPE(B4)');
   wb.evaluateAll();
   assert.equal(sheet.getValue(4, 1), '#CIRC!');
-  assert.equal(sheet.getValue(6, 1), 12);
+  assert.equal(sheet.getValue(6, 1), '#N/A');
   assert.equal(sheet.getValue(4, 2), '#N/A');
   assert.equal(sheet.getValue(6, 2), 7);
   assert.equal(sheet.getValue(4, 3), 'hello');

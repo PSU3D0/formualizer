@@ -342,6 +342,121 @@ fn num(value: f64) -> Option<LiteralValue> {
     Some(LiteralValue::Number(value))
 }
 
+// ERROR.TYPE returns Excel's codes, #SPILL! = 9 and #CALC! = 14 included, and #N/A
+// for formualizer-only kinds that Excel has no code for.
+#[test]
+fn error_type_matches_excel_codes_in_engine() {
+    let mut engine = Engine::new(
+        TestWorkbook::new(),
+        EvalConfig {
+            family_execution: false,
+            enable_parallel: false,
+            ..EvalConfig::default()
+        },
+    );
+    let mut formula = |row: u32, col: u32, text: &str| {
+        engine
+            .set_cell_formula("Sheet1", row, col, parse(text).unwrap())
+            .unwrap();
+    };
+    // A blocked spill: SEQUENCE(2) in A1 cannot spill over the 1 in A2.
+    formula(1, 1, "=SEQUENCE(2)");
+    formula(1, 2, "=ERROR.TYPE(A1)");
+    // An empty FILTER, inline and through a reference.
+    formula(1, 3, "=ERROR.TYPE(FILTER({1;2},{FALSE;FALSE}))");
+    formula(1, 4, "=FILTER({1;2},{FALSE;FALSE})");
+    formula(1, 5, "=ERROR.TYPE(D1)");
+    let standard = [
+        ("A5:A6 B5:B6", 1.0),
+        ("1/0", 2.0),
+        ("\"a\"+1", 3.0),
+        ("#REF!", 4.0),
+        ("MISSING_NAME", 5.0),
+        ("SQRT(-1)", 6.0),
+        ("NA()", 7.0),
+        // #GETTING_DATA parses to the Error kind, whose code is 8, as in Excel.
+        ("#GETTING_DATA", 8.0),
+    ];
+    for (idx, (arg, _)) in standard.iter().enumerate() {
+        formula(10, idx as u32 + 1, &format!("=ERROR.TYPE({arg})"));
+    }
+    formula(11, 1, "=ERROR.TYPE(42)");
+    // Stored errors: the Error kind from a source other than a literal, and the
+    // formualizer-only kinds.
+    let stored = [
+        (ExcelErrorKind::Error, num(8.0)),
+        (ExcelErrorKind::NImpl, None),
+        (ExcelErrorKind::Circ, None),
+    ];
+    for idx in 0..stored.len() {
+        let letter = (b'A' + idx as u8) as char;
+        formula(21, idx as u32 + 1, &format!("=ERROR.TYPE({letter}20)"));
+    }
+    for (idx, (kind, _)) in stored.iter().enumerate() {
+        let col = idx as u32 + 1;
+        engine
+            .set_cell_value(
+                "Sheet1",
+                20,
+                col,
+                LiteralValue::Error(formualizer_common::ExcelError::new(*kind)),
+            )
+            .unwrap();
+    }
+    engine
+        .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(1.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+
+    assert_eq!(
+        err_kind(engine.get_cell_value("Sheet1", 1, 1)),
+        Some(ExcelErrorKind::Spill),
+        "A1 must be a blocked spill"
+    );
+    assert_eq!(
+        err_kind(engine.get_cell_value("Sheet1", 1, 4)),
+        Some(ExcelErrorKind::Calc),
+        "D1 must be an empty FILTER"
+    );
+    let mut failures = Vec::new();
+    for (col, expected, what) in [
+        (2, 9.0, "ERROR.TYPE(A1) over #SPILL!"),
+        (3, 14.0, "inline ERROR.TYPE(FILTER(...))"),
+        (5, 14.0, "ERROR.TYPE(D1) over #CALC!"),
+    ] {
+        let actual = engine.get_cell_value("Sheet1", 1, col);
+        if actual != num(expected) {
+            failures.push(format!("{what}: {actual:?}, expected {expected}"));
+        }
+    }
+    for (idx, (arg, expected)) in standard.iter().enumerate() {
+        let actual = engine.get_cell_value("Sheet1", 10, idx as u32 + 1);
+        if actual != num(*expected) {
+            failures.push(format!(
+                "ERROR.TYPE({arg}): {actual:?}, expected {expected}"
+            ));
+        }
+    }
+    let non_error = engine.get_cell_value("Sheet1", 11, 1);
+    if err_kind(non_error.clone()) != Some(ExcelErrorKind::Na) {
+        failures.push(format!("ERROR.TYPE(42): {non_error:?}, expected #N/A"));
+    }
+    for (idx, (kind, expected)) in stored.into_iter().enumerate() {
+        let actual = engine.get_cell_value("Sheet1", 21, idx as u32 + 1);
+        let ok = match &expected {
+            Some(_) => actual == expected,
+            None => err_kind(actual.clone()) == Some(ExcelErrorKind::Na),
+        };
+        if !ok {
+            failures.push(format!(
+                "ERROR.TYPE over stored {kind:?}: {actual:?}, expected {:?}",
+                expected.unwrap_or(LiteralValue::Error(formualizer_common::ExcelError::new_na()))
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn context_sheet_metadata_tracks_add_rename_remove_without_name_cloning_api() {
     let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());

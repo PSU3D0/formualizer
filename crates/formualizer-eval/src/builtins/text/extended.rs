@@ -110,7 +110,8 @@ pub struct UnicharFn;
 ///
 /// # Remarks
 /// - Input is truncated to an integer code point.
-/// - Code point `0`, surrogate range, and values above `0x10FFFF` return `#VALUE!`.
+/// - Code point `0` and values above `0x10FFFF` return `#VALUE!`.
+/// - A surrogate code point (`0xD800` to `0xDFFF`) returns `#N/A`, as in Excel.
 /// - Errors are propagated unchanged.
 /// - Non-numeric inputs are coerced with numeric coercion rules.
 ///
@@ -135,7 +136,7 @@ pub struct UnicharFn;
 ///   - CODE
 /// faq:
 ///   - q: "Which code points are invalid?"
-///     a: "0, surrogate values, and anything above 0x10FFFF return #VALUE!."
+///     a: "0 and anything above 0x10FFFF return #VALUE!; a surrogate value (0xD800 to 0xDFFF) returns #N/A."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: UNICHAR
@@ -171,11 +172,16 @@ impl Function for UnicharFn {
 
         let code = n.trunc() as u32;
 
-        // Valid Unicode range (excluding surrogates)
-        if code == 0 || (0xD800..=0xDFFF).contains(&code) || code > 0x10FFFF {
+        if code == 0 || code > 0x10FFFF {
             return Ok(CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
+        }
+        // A lone surrogate is a number in range that is not a character:
+        // Excel returns #N/A for it ("If Unicode numbers are partial
+        // surrogates and data types are not valid, UNICHAR returns #N/A").
+        if (0xD800..=0xDFFF).contains(&code) {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new_na())));
         }
 
         match char::from_u32(code) {
@@ -976,6 +982,24 @@ mod tests {
         {
             LiteralValue::Text(s) => assert_eq!(s, "A"),
             v => panic!("unexpected {v:?}"),
+        }
+
+        for (code, expected) in [
+            (0.0, ExcelErrorKind::Value),
+            (55296.0, ExcelErrorKind::Na),
+            (57343.0, ExcelErrorKind::Na),
+            (1114112.0, ExcelErrorKind::Value),
+        ] {
+            let code = make_num_ast(code);
+            let args = vec![ArgumentHandle::new(&code, &ctx)];
+            match unichar
+                .dispatch(&args, &ctx.function_context(None))
+                .unwrap()
+                .into_literal()
+            {
+                LiteralValue::Error(e) => assert_eq!(e.kind, expected),
+                v => panic!("unexpected {v:?}"),
+            }
         }
 
         // UNICODE

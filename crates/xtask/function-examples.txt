@@ -2173,6 +2173,12 @@ expected-equal | =<FUNCTION>("1.234,56",",",".") | Supply a comma decimal separa
 boundary | =<FUNCTION>("0") | Convert the single digit zero.
 error | =<FUNCTION>("unknown") | Nonnumeric text cannot be parsed as a number.
 
+REGEXEXTRACT:
+ordinary | =<FUNCTION>("Order 42 of 100","[0-9]+") | Extract the first matching run of digits.
+alternate | =<FUNCTION>("Order 42 of 100","[0-9]+",1) | Return every matching run of digits across a row.
+boundary | =<FUNCTION>("ID:abc","id:([a-z]+)",2,1) | Extract a capturing group with case-insensitive matching.
+error | =<FUNCTION>("Order 42","[A-Z]{5}") | No match returns #N/A.
+
 REPLACE:
 ordinary | =<FUNCTION>("East-2024",6,4,"2025") | Replace the final four ASCII characters by position.
 alternate | =<FUNCTION>("East-2024",6,0,"FY") | Insert text without deleting source characters.
