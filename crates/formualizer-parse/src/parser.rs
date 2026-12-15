@@ -1,9 +1,10 @@
 use crate::ParserLimits;
 use crate::structured_ref;
 use crate::tokenizer::{
-    Associativity, Token, TokenSpan, TokenStream, TokenSubType, TokenType, TokenizerError,
+    Associativity, Token, TokenSpan, TokenStream, TokenSubType, TokenType, TokenizerDiagnostic,
+    TokenizerError,
 };
-use crate::types::{FormulaDialect, ParsingError};
+use crate::types::{FormulaDialect, ParserErrorKind, ParsingError};
 use crate::{ExcelError, LiteralValue};
 
 #[cfg(feature = "serde")]
@@ -38,13 +39,57 @@ pub struct ParserError {
     pub position: Option<usize>,
 }
 
+/// A strict parse failure with a machine-readable classification.
+/// The message and byte position match [`ParserError`] for the same input.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ParserDiagnostic {
+    pub kind: ParserErrorKind,
+    pub message: String,
+    pub position: Option<usize>,
+}
+
+impl ParserDiagnostic {
+    pub fn new(kind: ParserErrorKind, message: impl Into<String>, position: Option<usize>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            position,
+        }
+    }
+
+    /// Discard the classification, keeping the original message and position.
+    pub fn into_error(self) -> ParserError {
+        ParserError {
+            message: self.message,
+            position: self.position,
+        }
+    }
+}
+
+impl Display for ParserDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        display_error(f, &self.message, self.position)
+    }
+}
+
+impl Error for ParserDiagnostic {}
+
 impl Display for ParserError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(pos) = self.position {
-            write!(f, "ParserError at position {}: {}", pos, self.message)
-        } else {
-            write!(f, "ParserError: {}", self.message)
-        }
+        display_error(f, &self.message, self.position)
+    }
+}
+
+fn display_error(
+    f: &mut fmt::Formatter<'_>,
+    message: &str,
+    position: Option<usize>,
+) -> fmt::Result {
+    if let Some(pos) = position {
+        write!(f, "ParserError at position {pos}: {message}")
+    } else {
+        write!(f, "ParserError: {message}")
     }
 }
 
@@ -2789,6 +2834,16 @@ impl From<TokenizerError> for ParserError {
     }
 }
 
+impl From<TokenizerDiagnostic> for ParserDiagnostic {
+    fn from(err: TokenizerDiagnostic) -> Self {
+        ParserDiagnostic {
+            message: err.message,
+            position: Some(err.pos),
+            kind: err.kind,
+        }
+    }
+}
+
 /// Source-span-backed parser for converting formulas into an AST.
 ///
 /// This is the canonical parser implementation. It owns the formula source and
@@ -2809,7 +2864,7 @@ pub struct Parser {
     depth: usize,
     limits: ParserLimits,
     nodes: usize,
-    pending_error: Option<ParserError>,
+    pending_error: Option<ParserDiagnostic>,
 }
 
 /// Ephemeral construction metadata; public AST nodes retain no height field.
@@ -2855,14 +2910,14 @@ impl Parser {
         dialect: FormulaDialect,
     ) -> Result<Self, TokenizerError> {
         Self::new_with_limits(formula.as_ref(), dialect, ParserLimits::default())
+            .map_err(TokenizerDiagnostic::into_error)
     }
 
     fn new_with_limits(
         formula: &str,
         dialect: FormulaDialect,
         limits: ParserLimits,
-    ) -> Result<Self, TokenizerError> {
-        limits.check_source(formula)?;
+    ) -> Result<Self, TokenizerDiagnostic> {
         let spans = crate::tokenizer::tokenize_spans_with_limits(formula, dialect, limits)?;
         let mut parser = Self::from_source_and_tokens(
             Arc::from(formula),
@@ -2876,7 +2931,7 @@ impl Parser {
     /// External streams are mutable: validate admission and all spans before copying.
     pub fn from_token_stream(stream: &TokenStream) -> Self {
         let limits = ParserLimits::default();
-        let error = stream.admission_error(limits).map(ParserError::from);
+        let error = stream.admission_error(limits).map(ParserDiagnostic::from);
         if let Some(error) = error {
             let mut parser =
                 Self::from_source_and_tokens(Arc::from(""), Arc::from([]), stream.dialect());
@@ -2924,7 +2979,7 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "child heights are at most the AST height limit and the number of admitted nodes, so 1 + height cannot overflow"
     )]
-    fn unary(&mut self, expr: BuiltNode, span: TokenSpan) -> Result<BuiltNode, ParserError> {
+    fn unary(&mut self, expr: BuiltNode, span: TokenSpan) -> Result<BuiltNode, ParserDiagnostic> {
         let height = 1 + expr.height;
         self.admit(height)?;
         let token = self.span_to_token(&span);
@@ -2934,9 +2989,10 @@ impl Parser {
             node: ASTNode::new_with_volatile(
                 ASTNodeType::UnaryOp {
                     op: UnaryOperator::try_from(token.value.as_str()).map_err(|message| {
-                        ParserError {
+                        ParserDiagnostic {
                             message: message.to_string(),
                             position: Some(span.start),
+                            kind: ParserErrorKind::Other,
                         }
                     })?,
                     expr: Box::new(expr.node),
@@ -2955,24 +3011,26 @@ impl Parser {
         left: BuiltNode,
         right: BuiltNode,
         span: TokenSpan,
-    ) -> Result<BuiltNode, ParserError> {
+    ) -> Result<BuiltNode, ParserDiagnostic> {
         let height = 1 + left.height.max(right.height);
         self.admit(height)?;
         let token = self.span_to_token(&span);
-        let op = BinaryOperator::try_from(token.value.as_str()).map_err(|message| ParserError {
+        let op = BinaryOperator::try_from(token.value.as_str()).map_err(|message| ParserDiagnostic {
             message: if token.value == ";" {
                 "';' is an argument separator, not an operator in this position; OpenFormula union uses '~'".to_string()
             } else {
                 message.to_string()
             },
             position: Some(span.start),
+            kind: ParserErrorKind::UnexpectedToken,
         })?;
         if op == BinaryOperator::Union
             && (is_constant_literal(&left.node) || is_constant_literal(&right.node))
         {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "the union operator joins references; a number, text or logical constant is not a reference".to_string(),
                 position: Some(span.start),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         }
         let volatile = left.contains_volatile || right.contains_volatile;
@@ -2993,7 +3051,7 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "child heights are at most the AST height limit and the number of admitted nodes, so 1 + height cannot overflow"
     )]
-    fn call(&mut self, left: BuiltNode, args: BuiltArgs) -> Result<BuiltNode, ParserError> {
+    fn call(&mut self, left: BuiltNode, args: BuiltArgs) -> Result<BuiltNode, ParserDiagnostic> {
         let height = 1 + left.height.max(args.height);
         self.admit(height)?;
         let volatile = left.contains_volatile || args.volatile;
@@ -3010,7 +3068,7 @@ impl Parser {
         })
     }
     /// The byte offset in the source of the token at `index`, or the source
-    /// length when `index` is past the last token. `ParserError::position`
+    /// length when `index` is past the last token. `ParserDiagnostic::position`
     /// is a byte offset, like the tokenizer's error position.
     fn byte_offset(&self, index: usize) -> usize {
         self.tokens
@@ -3114,17 +3172,18 @@ impl Parser {
     }
 
     #[cold]
-    fn limit_error(&self, budget: &str, limit: usize) -> ParserError {
-        ParserError {
+    fn limit_error(&self, budget: &str, limit: usize) -> ParserDiagnostic {
+        ParserDiagnostic {
             message: format!("Formula {budget} (max {limit})"),
             position: Some(self.byte_offset(self.position)),
+            kind: ParserErrorKind::LimitExceeded,
         }
     }
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "nodes < ast_nodes is checked before the increment"
     )]
-    fn admit(&mut self, height: usize) -> Result<(), ParserError> {
+    fn admit(&mut self, height: usize) -> Result<(), ParserDiagnostic> {
         if self.nodes >= self.limits.ast_nodes {
             return Err(self.limit_error("AST node limit exceeded", self.limits.ast_nodes));
         }
@@ -3134,7 +3193,7 @@ impl Parser {
         self.nodes += 1;
         Ok(())
     }
-    fn omitted(&mut self) -> Result<BuiltNode, ParserError> {
+    fn omitted(&mut self) -> Result<BuiltNode, ParserDiagnostic> {
         self.admit(1)?;
         Ok(BuiltNode {
             node: ASTNode::new(ASTNodeType::Omitted, None),
@@ -3142,25 +3201,34 @@ impl Parser {
         })
     }
     pub fn parse(&mut self) -> Result<ASTNode, ParserError> {
+        self.parse_diagnostic()
+            .map_err(ParserDiagnostic::into_error)
+    }
+
+    /// Like [`Self::parse`], preserving the failure kind.
+    pub fn parse_diagnostic(&mut self) -> Result<ASTNode, ParserDiagnostic> {
         if let Some(error) = &self.pending_error {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: error.message.clone(),
                 position: error.position,
+                kind: error.kind,
             });
         }
         self.nodes = 0;
         if self.tokens.is_empty() {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "No tokens to parse".to_string(),
                 position: None,
+                kind: ParserErrorKind::Empty,
             });
         }
 
         self.skip_whitespace();
         let Some(first) = self.peek() else {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "No tokens to parse".to_string(),
                 position: None,
+                kind: ParserErrorKind::Empty,
             });
         };
 
@@ -3169,9 +3237,10 @@ impl Parser {
             self.advance();
             self.skip_whitespace();
             if let Some(extra) = self.peek() {
-                return Err(ParserError {
+                return Err(ParserDiagnostic {
                     message: format!("Unexpected token at position {}: {extra:?}", extra.start),
                     position: Some(extra.start),
+                    kind: ParserErrorKind::UnexpectedToken,
                 });
             }
 
@@ -3186,15 +3255,16 @@ impl Parser {
         let ast = self.parse_expression()?;
         self.skip_whitespace();
         if let Some(extra) = self.peek() {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: format!("Unexpected token at position {}: {extra:?}", extra.start),
                 position: Some(extra.start),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         }
         Ok(ast.node)
     }
 
-    fn parse_expression(&mut self) -> Result<BuiltNode, ParserError> {
+    fn parse_expression(&mut self) -> Result<BuiltNode, ParserDiagnostic> {
         self.parse_bp(0)
     }
 
@@ -3202,7 +3272,7 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "depth counts active parse_bp frames: it is incremented once per frame and decremented on every exit, so it is bounded by the call stack"
     )]
-    fn parse_bp(&mut self, min_precedence: u8) -> Result<BuiltNode, ParserError> {
+    fn parse_bp(&mut self, min_precedence: u8) -> Result<BuiltNode, ParserDiagnostic> {
         // Bound recursion so deeply nested input (e.g. `=((((...))))`) returns
         // an error instead of overflowing the stack.
         self.depth += 1;
@@ -3219,7 +3289,7 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "precedence comes from the span_precedence table (at most 11), so precedence + 1 fits in u8"
     )]
-    fn parse_bp_inner(&mut self, min_precedence: u8) -> Result<BuiltNode, ParserError> {
+    fn parse_bp_inner(&mut self, min_precedence: u8) -> Result<BuiltNode, ParserDiagnostic> {
         let mut left = self.parse_prefix()?;
 
         loop {
@@ -3283,7 +3353,7 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_prefix(&mut self) -> Result<BuiltNode, ParserError> {
+    fn parse_prefix(&mut self) -> Result<BuiltNode, ParserDiagnostic> {
         self.skip_whitespace();
         if let Some(op_span) = self.peek()
             && op_span.token_type == TokenType::OpPrefix
@@ -3301,12 +3371,13 @@ impl Parser {
         self.parse_primary()
     }
 
-    fn parse_primary(&mut self) -> Result<BuiltNode, ParserError> {
+    fn parse_primary(&mut self) -> Result<BuiltNode, ParserDiagnostic> {
         self.skip_whitespace();
         let Some(token) = self.peek() else {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "Unexpected end of tokens".to_string(),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedEnd,
             });
         };
 
@@ -3324,9 +3395,14 @@ impl Parser {
                 let mut expr = self.parse_expression()?;
                 self.skip_whitespace();
                 if !self.peek_is(TokenType::Paren, TokenSubType::Close) {
-                    return Err(ParserError {
+                    return Err(ParserDiagnostic {
                         message: "Expected closing parenthesis".to_string(),
                         position: Some(self.byte_offset(self.position)),
+                        kind: if self.peek().is_none() {
+                            ParserErrorKind::UnexpectedEnd
+                        } else {
+                            ParserErrorKind::UnexpectedToken
+                        },
                     });
                 }
                 self.advance();
@@ -3342,23 +3418,25 @@ impl Parser {
                 self.advance();
                 self.parse_array()
             }
-            _ => Err(ParserError {
+            _ => Err(ParserDiagnostic {
                 message: format!("Unexpected token: {token:?}"),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             }),
         }
     }
 
-    fn parse_operand(&mut self, span: TokenSpan) -> Result<BuiltNode, ParserError> {
+    fn parse_operand(&mut self, span: TokenSpan) -> Result<BuiltNode, ParserDiagnostic> {
         self.admit(1)?;
         let value = self.span_value(&span);
         let token = self.span_to_token(&span);
 
         match span.subtype {
             TokenSubType::Number => {
-                let value = value.parse::<f64>().map_err(|_| ParserError {
+                let value = value.parse::<f64>().map_err(|_| ParserDiagnostic {
                     message: format!("Invalid number: {value}"),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::InvalidNumber,
                 })?;
                 Ok(BuiltNode {
                     height: 1,
@@ -3397,9 +3475,10 @@ impl Parser {
             }
             TokenSubType::Range => {
                 let reference = ReferenceType::from_string_with_dialect(value, self.dialect)
-                    .map_err(|e| ParserError {
+                    .map_err(|e| ParserDiagnostic {
                         message: format!("Invalid reference '{value}': {e}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::InvalidReference,
                     })?;
                 Ok(BuiltNode {
                     height: 1,
@@ -3412,9 +3491,10 @@ impl Parser {
                     ),
                 })
             }
-            _ => Err(ParserError {
+            _ => Err(ParserDiagnostic {
                 message: format!("Unexpected operand subtype: {:?}", span.subtype),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             }),
         }
     }
@@ -3423,11 +3503,12 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "child heights are at most the AST height limit and the number of admitted nodes, so 1 + height cannot overflow"
     )]
-    fn parse_function(&mut self, func_span: TokenSpan) -> Result<BuiltNode, ParserError> {
+    fn parse_function(&mut self, func_span: TokenSpan) -> Result<BuiltNode, ParserDiagnostic> {
         let Some(name) = self.span_value(&func_span).strip_suffix('(') else {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "Invalid function token".to_string(),
                 position: Some(self.byte_offset(self.position)),
+                kind: ParserErrorKind::UnexpectedToken,
             });
         };
         let name = name.to_string();
@@ -3464,7 +3545,7 @@ impl Parser {
         clippy::arithmetic_side_effects,
         reason = "in_call_args_depth is incremented and decremented once per call, so it counts active calls and is bounded by the Pratt-frame limit"
     )]
-    fn parse_call_arguments(&mut self) -> Result<BuiltArgs, ParserError> {
+    fn parse_call_arguments(&mut self) -> Result<BuiltArgs, ParserDiagnostic> {
         let mut args = BuiltArgs::default();
 
         self.skip_whitespace();
@@ -3474,15 +3555,16 @@ impl Parser {
         }
 
         self.in_call_args_depth += 1;
-        let result = (|| -> Result<BuiltArgs, ParserError> {
+        let result = (|| -> Result<BuiltArgs, ParserDiagnostic> {
             let mut expecting_argument = true;
             let mut saw_argument = false;
             loop {
                 self.skip_whitespace();
                 let Some(token) = self.peek() else {
-                    return Err(ParserError {
+                    return Err(ParserDiagnostic {
                         message: "Unterminated call argument list".to_string(),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedEnd,
                     });
                 };
 
@@ -3516,9 +3598,10 @@ impl Parser {
                     self.advance();
                     return Ok(std::mem::take(&mut args));
                 } else {
-                    return Err(ParserError {
+                    return Err(ParserDiagnostic {
                         message: format!("Expected ',' or ')' in call arguments, got {token:?}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedToken,
                     });
                 }
             }
@@ -3527,7 +3610,7 @@ impl Parser {
         result
     }
 
-    fn parse_function_arguments(&mut self) -> Result<BuiltArgs, ParserError> {
+    fn parse_function_arguments(&mut self) -> Result<BuiltArgs, ParserDiagnostic> {
         let mut args = BuiltArgs::default();
 
         self.skip_whitespace();
@@ -3541,9 +3624,10 @@ impl Parser {
         loop {
             self.skip_whitespace();
             let Some(token) = self.peek() else {
-                return Err(ParserError {
+                return Err(ParserDiagnostic {
                     message: "Unterminated function argument list".to_string(),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::UnexpectedEnd,
                 });
             };
 
@@ -3576,9 +3660,10 @@ impl Parser {
                 self.advance();
                 return Ok(args);
             } else {
-                return Err(ParserError {
+                return Err(ParserDiagnostic {
                     message: format!("Expected ',' or ')' in function arguments, got {token:?}"),
                     position: Some(self.byte_offset(self.position)),
+                    kind: ParserErrorKind::UnexpectedToken,
                 });
             }
         }
@@ -3593,7 +3678,7 @@ impl Parser {
         row: &mut Vec<ASTNode>,
         height: &mut usize,
         volatile: &mut bool,
-    ) -> Result<(), ParserError> {
+    ) -> Result<(), ParserDiagnostic> {
         let child = self.parse_expression()?;
         *height = (*height).max(1 + child.height);
         *volatile |= child.contains_volatile;
@@ -3605,14 +3690,14 @@ impl Parser {
         rows: Vec<Vec<ASTNode>>,
         height: usize,
         volatile: bool,
-    ) -> Result<BuiltNode, ParserError> {
+    ) -> Result<BuiltNode, ParserDiagnostic> {
         self.admit(height)?;
         Ok(BuiltNode {
             height,
             node: ASTNode::new_with_volatile(ASTNodeType::Array(rows), None, volatile),
         })
     }
-    fn parse_array(&mut self) -> Result<BuiltNode, ParserError> {
+    fn parse_array(&mut self) -> Result<BuiltNode, ParserDiagnostic> {
         let mut rows = Vec::new();
         let mut current_row = Vec::new();
         let mut height = 1;
@@ -3652,9 +3737,10 @@ impl Parser {
                     break;
                 }
                 _ => {
-                    return Err(ParserError {
+                    return Err(ParserDiagnostic {
                         message: format!("Unexpected token in array: {token:?}"),
                         position: Some(self.byte_offset(self.position)),
+                        kind: ParserErrorKind::UnexpectedToken,
                     });
                 }
             }
@@ -3666,9 +3752,10 @@ impl Parser {
         if let Some(first) = rows.first()
             && rows.iter().any(|row| row.len() != first.len())
         {
-            return Err(ParserError {
+            return Err(ParserDiagnostic {
                 message: "Array rows must have equal length".to_string(),
                 position: Some(self.byte_offset(self.position.saturating_sub(1))),
+                kind: ParserErrorKind::RaggedArray,
             });
         }
 
@@ -3754,6 +3841,15 @@ impl ParserBuilder {
     }
 
     pub fn build<T: AsRef<str>>(self, formula: T) -> Result<Parser, TokenizerError> {
+        self.build_diagnostic(formula)
+            .map_err(TokenizerDiagnostic::into_error)
+    }
+
+    /// Like [`Self::build`], preserving the kind of tokenization failures.
+    pub fn build_diagnostic<T: AsRef<str>>(
+        self,
+        formula: T,
+    ) -> Result<Parser, TokenizerDiagnostic> {
         let mut parser = Parser::new_with_limits(formula.as_ref(), self.dialect, self.limits)?;
         if let Some(classifier) = self.volatility_classifier {
             parser = parser.with_volatility_classifier(move |name| classifier(name));
@@ -3762,8 +3858,13 @@ impl ParserBuilder {
     }
 
     pub fn parse<T: AsRef<str>>(self, formula: T) -> Result<ASTNode, ParserError> {
-        let mut parser = self.build(formula)?;
-        parser.parse()
+        self.parse_diagnostic(formula)
+            .map_err(ParserDiagnostic::into_error)
+    }
+
+    /// Parse with this dialect, classifier and resource limits, preserving the failure kind.
+    pub fn parse_diagnostic<T: AsRef<str>>(self, formula: T) -> Result<ASTNode, ParserDiagnostic> {
+        self.build_diagnostic(formula)?.parse_diagnostic()
     }
 }
 
@@ -3775,6 +3876,19 @@ pub fn normalise_reference(reference: &str) -> Result<String, ParsingError> {
 
 pub fn parse<T: AsRef<str>>(formula: T) -> Result<ASTNode, ParserError> {
     parse_with_dialect(formula, FormulaDialect::Excel)
+}
+
+/// Parse an Excel formula, preserving the failure kind from tokenization or parsing.
+/// For custom settings use [`ParserBuilder::parse_diagnostic`].
+///
+/// ```
+/// use formualizer_parse::{ParserErrorKind, parse_diagnostic};
+/// let error = parse_diagnostic("=1+").unwrap_err();
+/// assert_eq!(error.kind, ParserErrorKind::UnexpectedEnd);
+/// assert_eq!(error.into_error().position, Some(3));
+/// ```
+pub fn parse_diagnostic<T: AsRef<str>>(formula: T) -> Result<ASTNode, ParserDiagnostic> {
+    Parser::builder().parse_diagnostic(formula)
 }
 
 pub fn parse_with_dialect<T: AsRef<str>>(
@@ -3831,6 +3945,12 @@ impl BatchParser {
 
     /// Parse a formula using the internal cache and configured classifier.
     pub fn parse(&mut self, formula: &str) -> Result<ASTNode, ParserError> {
+        self.parse_diagnostic(formula)
+            .map_err(ParserDiagnostic::into_error)
+    }
+
+    /// Like [`Self::parse`], preserving the failure kind on cache hits and misses.
+    pub fn parse_diagnostic(&mut self, formula: &str) -> Result<ASTNode, ParserDiagnostic> {
         self.limits.check_source(formula)?;
         let (source, spans) = if let Some(pair) = self.token_cache.get(formula) {
             pair
@@ -3853,7 +3973,7 @@ impl BatchParser {
         if let Some(classifier) = self.volatility_classifier.clone() {
             parser = parser.with_volatility_classifier(move |name| classifier(name));
         }
-        parser.parse()
+        parser.parse_diagnostic()
     }
 }
 

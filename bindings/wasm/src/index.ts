@@ -72,6 +72,14 @@ export interface Token {
   end: number;
 }
 
+export type {
+  FormulaRepair,
+  TokenDiagnostic,
+  TokenRecovery,
+  UnrepairableReason,
+} from '../pkg/formualizer_wasm.js';
+import type { FormulaRepair, TokenDiagnostic } from '../pkg/formualizer_wasm.js';
+
 export interface ReferenceData {
   sheet?: string;
   rowStart: number;
@@ -146,6 +154,23 @@ export class Tokenizer {
 
   constructor(formula: string, dialect?: FormulaDialect) {
     this.inner = new wasm.Tokenizer(formula, resolveDialect(dialect));
+  }
+
+  /**
+   * Tokenize text that may not parse. Never throws: malformed spans become
+   * tokens and are reported by `diagnostics()`. For a formula the constructor
+   * accepts, the tokens are the same as the constructor's and `diagnostics()`
+   * is empty. Call after `initializeWasm()`.
+   */
+  static bestEffort(formula: string, dialect?: FormulaDialect): Tokenizer {
+    const tokenizer = Object.create(Tokenizer.prototype) as Tokenizer;
+    tokenizer.inner = wasm.Tokenizer.bestEffort(formula, resolveDialect(dialect));
+    return tokenizer;
+  }
+
+  /** Recovery diagnostics; always empty for the strict constructor. */
+  diagnostics(): TokenDiagnostic[] {
+    return normalizeWasmValue<TokenDiagnostic[]>(this.inner.diagnostics());
   }
 
   get tokens(): Token[] {
@@ -290,6 +315,18 @@ export async function tokenize(
   dialect?: FormulaDialect,
 ): Promise<Tokenizer> {
   return ensureInitialized(() => new Tokenizer(formula, dialect));
+}
+
+/**
+ * Check a typed formula and repair it if only closers are missing: an
+ * unclosed `(`, `{` or `"` is closed, innermost first, and the result is
+ * returned only if it parses. Nothing inside the text is changed.
+ *
+ * Synchronous, so a cell editor can call it in its commit handler; call it
+ * after `initializeWasm()`, like the `Tokenizer` and `Parser` constructors.
+ */
+export function repairFormula(formula: string, dialect?: FormulaDialect): FormulaRepair {
+  return normalizeWasmValue<FormulaRepair>(wasm.repairFormula(formula, resolveDialect(dialect)));
 }
 
 /**

@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::types::FormulaDialect;
+use crate::types::{FormulaDialect, ParserErrorKind};
 
 const TOKEN_ENDERS: &str = ",;}) +-*/^&=><%@";
 
@@ -73,6 +73,17 @@ pub enum Associativity {
 #[derive(Debug)]
 pub struct TokenizerError {
     pub message: String,
+    pub pos: usize,
+}
+
+/// A strict tokenization failure with the classification preserved.
+/// Best-effort tokenization reports recoveries through [`TokenDiagnostic`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TokenizerDiagnostic {
+    pub kind: ParserErrorKind,
+    pub message: String,
+    /// UTF-8 byte offset in the original input.
     pub pos: usize,
 }
 
@@ -145,14 +156,49 @@ enum SpanTokenizerErrorKind {
     InvalidErrorLiteral,
 }
 
-impl From<SpanTokenizerError> for TokenizerError {
+impl From<SpanTokenizerError> for TokenizerDiagnostic {
     fn from(value: SpanTokenizerError) -> Self {
-        TokenizerError {
+        let kind = match value.kind {
+            SpanTokenizerErrorKind::NoMatchingOpener => ParserErrorKind::UnmatchedCloser,
+            SpanTokenizerErrorKind::UnmatchedOpening => ParserErrorKind::UnmatchedOpener,
+            SpanTokenizerErrorKind::UnterminatedString => ParserErrorKind::UnterminatedString,
+            SpanTokenizerErrorKind::UnmatchedBracket => ParserErrorKind::UnmatchedBracket,
+            SpanTokenizerErrorKind::MismatchedPair => ParserErrorKind::MismatchedPair,
+            SpanTokenizerErrorKind::InvalidErrorLiteral => ParserErrorKind::InvalidErrorLiteral,
+        };
+        TokenizerDiagnostic {
             message: value.message,
             pos: value.pos,
+            kind,
         }
     }
 }
+
+impl TokenizerDiagnostic {
+    pub fn new(kind: ParserErrorKind, message: impl Into<String>, pos: usize) -> Self {
+        Self {
+            message: message.into(),
+            pos,
+            kind,
+        }
+    }
+
+    /// Discard the classification, keeping the original message and position.
+    pub fn into_error(self) -> TokenizerError {
+        TokenizerError {
+            message: self.message,
+            pos: self.pos,
+        }
+    }
+}
+
+impl fmt::Display for TokenizerDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TokenizerError: {}", self.message)
+    }
+}
+
+impl Error for TokenizerDiagnostic {}
 
 impl fmt::Display for TokenizerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -398,6 +444,19 @@ impl TokenStream {
         formula: &str,
         dialect: FormulaDialect,
     ) -> Result<Self, TokenizerError> {
+        Self::new_diagnostic_with_dialect(formula, dialect).map_err(TokenizerDiagnostic::into_error)
+    }
+
+    /// Like [`Self::new`], preserving the kind of strict tokenization failures.
+    pub fn new_diagnostic(formula: &str) -> Result<Self, TokenizerDiagnostic> {
+        Self::new_diagnostic_with_dialect(formula, FormulaDialect::Excel)
+    }
+
+    /// Like [`Self::new_diagnostic`] with an explicit dialect.
+    pub fn new_diagnostic_with_dialect(
+        formula: &str,
+        dialect: FormulaDialect,
+    ) -> Result<Self, TokenizerDiagnostic> {
         let spans = tokenize_spans_with_dialect(formula, dialect)?;
         let source: Arc<str> = Arc::from(formula);
         Ok(TokenStream {
@@ -409,10 +468,17 @@ impl TokenStream {
         })
     }
 
+    /// Tokenize in the Excel dialect without failing.
+    ///
+    /// For a formula the strict constructor accepts, this returns the same
+    /// tokens and no diagnostics, so it can replace the strict constructor.
+    /// For one it rejects, malformed spans become tokens and each recovery is
+    /// reported in `diagnostics()`.
     pub fn new_best_effort(formula: &str) -> Self {
         Self::new_best_effort_with_dialect(formula, FormulaDialect::Excel)
     }
 
+    /// Tokenize without failing. See [`Self::new_best_effort`].
     pub fn new_best_effort_with_dialect(formula: &str, dialect: FormulaDialect) -> Self {
         if let Err(error) = crate::ParserLimits::default().check_source(formula) {
             return TokenStream {
@@ -446,20 +512,25 @@ impl TokenStream {
     }
 
     /// Admission for external mutable streams, before any owned materialization.
-    pub(crate) fn admission_error(&self, limits: crate::ParserLimits) -> Option<TokenizerError> {
+    pub(crate) fn admission_error(
+        &self,
+        limits: crate::ParserLimits,
+    ) -> Option<TokenizerDiagnostic> {
         if let Some(message) = &self.pending_error {
-            return Some(TokenizerError {
+            return Some(TokenizerDiagnostic {
                 message: message.clone(),
                 pos: 0,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         if let Err(error) = limits.check_source(&self.source) {
             return Some(error);
         }
         if self.spans.len() > limits.tokens() {
-            return Some(TokenizerError {
+            return Some(TokenizerDiagnostic {
                 message: format!("Formula token limit exceeded (max {})", limits.tokens()),
                 pos: 0,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         let mut previous_end = 0;
@@ -467,9 +538,10 @@ impl TokenStream {
             // Disjoint ordered spans prevent repeating a large source slice
             // thousands of times into otherwise shallow, budget-compliant ASTs.
             if span.start < previous_end || self.source.get(span.start..span.end).is_none() {
-                return Some(TokenizerError {
+                return Some(TokenizerDiagnostic {
                     message: "Invalid external token span sequence".into(),
                     pos: span.start,
+                    kind: ParserErrorKind::Other,
                 });
             }
             previous_end = span.end;
@@ -572,14 +644,14 @@ fn tokens_from_spans(source: &str, spans: &[TokenSpan]) -> Vec<Token> {
 pub(crate) fn tokenize_spans_with_dialect(
     formula: &str,
     dialect: FormulaDialect,
-) -> Result<Vec<TokenSpan>, TokenizerError> {
+) -> Result<Vec<TokenSpan>, TokenizerDiagnostic> {
     tokenize_spans_with_limits(formula, dialect, crate::ParserLimits::default())
 }
 pub(crate) fn tokenize_spans_with_limits(
     formula: &str,
     dialect: FormulaDialect,
     limits: crate::ParserLimits,
-) -> Result<Vec<TokenSpan>, TokenizerError> {
+) -> Result<Vec<TokenSpan>, TokenizerDiagnostic> {
     limits.check_source(formula)?;
     let mut tokenizer = SpanTokenizer::new_with_limit(formula, dialect, limits.tokens());
     tokenizer.parse()?;
@@ -947,12 +1019,13 @@ impl<'a> SpanTokenizer<'a> {
         true
     }
 
-    fn parse(&mut self) -> Result<(), TokenizerError> {
+    fn parse(&mut self) -> Result<(), TokenizerDiagnostic> {
         let result = self.parse_with_recovery(false).map_err(Into::into);
         if self.exceeded {
-            return Err(TokenizerError {
+            return Err(TokenizerDiagnostic {
                 message: format!("Formula token limit exceeded (max {})", self.token_limit),
                 pos: self.offset,
+                kind: ParserErrorKind::LimitExceeded,
             });
         }
         result
@@ -1065,19 +1138,13 @@ impl<'a> SpanTokenizer<'a> {
 
         if !self.token_stack.is_empty() {
             if best_effort {
+                // parse_opener pushes the same span onto both vectors.
                 while let Some(open_token) = self.token_stack.pop() {
-                    if let Some(span) = self.spans.iter().find(|span| {
-                        span.start == open_token.start
-                            && span.end == open_token.end
-                            && span.token_type == open_token.token_type
-                            && span.subtype == open_token.subtype
-                    }) {
-                        self.diagnostics.push(TokenDiagnostic::new(
-                            *span,
-                            "Unmatched opening parenthesis or bracket".to_string(),
-                            RecoveryAction::UnmatchedOpener,
-                        ));
-                    }
+                    self.diagnostics.push(TokenDiagnostic::new(
+                        open_token,
+                        "Unmatched opening parenthesis or bracket".to_string(),
+                        RecoveryAction::UnmatchedOpener,
+                    ));
                 }
             } else {
                 return Err(SpanTokenizerError {
@@ -1801,6 +1868,8 @@ impl Tokenizer {
     /// Recover malformed syntax without returning a Result.
     /// Check [`Self::admission_error`] before using output: resource rejection
     /// produces empty output rather than a silently truncated formula.
+    ///
+    /// For a formula [`Self::new`] accepts, `items` are the same as its own.
     pub fn new_best_effort(formula: &str) -> Self {
         Self::new_best_effort_with_dialect(formula, FormulaDialect::Excel)
     }
@@ -1816,6 +1885,19 @@ impl Tokenizer {
         formula: &str,
         dialect: FormulaDialect,
     ) -> Result<Self, TokenizerError> {
+        Self::new_diagnostic_with_dialect(formula, dialect).map_err(TokenizerDiagnostic::into_error)
+    }
+
+    /// Like [`Self::new`], preserving the kind of strict tokenization failures.
+    pub fn new_diagnostic(formula: &str) -> Result<Self, TokenizerDiagnostic> {
+        Self::new_diagnostic_with_dialect(formula, FormulaDialect::Excel)
+    }
+
+    /// Like [`Self::new_diagnostic`] with an explicit dialect.
+    pub fn new_diagnostic_with_dialect(
+        formula: &str,
+        dialect: FormulaDialect,
+    ) -> Result<Self, TokenizerDiagnostic> {
         let spans = tokenize_spans_with_dialect(formula, dialect)?;
         Ok(Tokenizer {
             items: tokens_from_spans(formula, &spans),
@@ -1825,7 +1907,9 @@ impl Tokenizer {
     }
 
     pub fn from_token_stream(stream: &TokenStream) -> Self {
-        let admission_error = stream.admission_error(crate::ParserLimits::default());
+        let admission_error = stream
+            .admission_error(crate::ParserLimits::default())
+            .map(TokenizerDiagnostic::into_error);
         let items = if admission_error.is_some() {
             Vec::new()
         } else {

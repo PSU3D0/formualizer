@@ -91,14 +91,15 @@ impl ParserLimits {
     pub const fn ast_height(self) -> usize {
         self.ast_height
     }
-    pub(crate) fn check_source(self, source: &str) -> Result<(), crate::TokenizerError> {
+    pub(crate) fn check_source(self, source: &str) -> Result<(), crate::TokenizerDiagnostic> {
         if source.len() > self.source_bytes {
-            return Err(crate::TokenizerError {
+            return Err(crate::TokenizerDiagnostic {
                 message: format!(
                     "Formula source byte limit exceeded (max {})",
                     self.source_bytes
                 ),
                 pos: 0,
+                kind: crate::ParserErrorKind::LimitExceeded,
             });
         }
         Ok(())

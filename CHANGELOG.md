@@ -28,6 +28,8 @@ All notable changes to Formualizer will be documented in this file.
 
 ### API
 
+- Added opt-in Rust diagnostics with typed error kinds while preserving existing parser and tokenizer error layouts. Added append-only formula repair in Rust and WebAssembly, plus best-effort tokenization and diagnostics in JavaScript. (#780, #781, #782)
+
 - Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
 - Added `ManifestBindings::with_scalar_passthrough` to preserve native scalar values on selected SheetPort ports. The manifest format and default type checks are unchanged. (#826)
 - Added `IngestBuilder::with_row_hint` and `CalamineAdapter::with_dynamic_array_anchors` for workbook import. (#786)

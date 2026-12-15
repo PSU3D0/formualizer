@@ -15,6 +15,7 @@ mod recalc;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod recalc_tests;
 mod reference;
+mod repair;
 mod sheetport;
 #[cfg(feature = "xlsx-recalc")]
 mod source_calculation;
@@ -32,6 +33,7 @@ pub use errors::*;
 pub use parser::*;
 pub use recalc::*;
 pub use reference::*;
+pub use repair::*;
 pub use sheetport::*;
 pub use token::*;
 pub use tokenizer::*;
