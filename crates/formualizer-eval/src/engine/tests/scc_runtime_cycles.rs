@@ -1495,52 +1495,192 @@ fn acyclic_sweep_propagates_through_forward_readers_in_one_settle() {
     assert_eq!(t.max_passes_single_scc, 2);
 }
 
-#[test]
-fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
+fn check_settle_paths(formulas: &[&str], target: u32, expected: &[Option<f64>]) {
     use crate::engine::{EvaluationProgress, EvaluationStop};
     use std::time::Duration;
 
-    let check_paths = |formulas: &[&str], target, expected: &[Option<f64>]| {
-        let build = || {
-            let mut engine = runtime_engine();
-            for (row, formula) in formulas.iter().enumerate() {
-                set_formula(&mut engine, "Sheet1", row as u32 + 1, 1, formula);
-            }
-            engine
-        };
-        let check = |engine: &Engine<TestWorkbook>, mode: &str| {
-            for (index, &value) in expected.iter().enumerate() {
-                let row = index as u32 + 1;
-                let actual = if is_circ(engine, "Sheet1", row, 1) {
-                    None
-                } else {
-                    Some(num(engine, "Sheet1", row, 1))
-                };
-                assert_eq!(actual, value, "{mode} A{row} in {formulas:?}");
-            }
-        };
-        let mut full = build();
-        full.evaluate_all().unwrap();
-        check(&full, "full");
+    #[derive(Debug)]
+    struct UnexpectedCall(Arc<AtomicBool>);
+    impl crate::function::Function for UnexpectedCall {
+        fn name(&self) -> &'static str {
+            "UNEXPECTED_CALL"
+        }
+        fn caps(&self) -> crate::function::FnCaps {
+            use crate::function::FnCaps;
+            FnCaps::PURE | FnCaps::RETURNS_REFERENCE
+        }
+        fn eval_reference<'a, 'b, 'c>(
+            &self,
+            _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+            _ctx: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Option<Result<formualizer_parse::parser::ReferenceType, formualizer_common::ExcelError>>
+        {
+            self.0.store(true, Ordering::Relaxed);
+            None
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+            _ctx: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(2)))
+        }
+    }
 
-        let mut targeted = build();
-        targeted.evaluate_cell("Sheet1", target, 1).unwrap();
-        check(&targeted, "targeted");
-
-        let mut resumable = build();
-        assert!((0..100).any(|_| matches!(
-            resumable.evaluate_all_until(EvaluationStop::after(Duration::ZERO)).unwrap(),
-            EvaluationProgress::Complete(_)
-        )));
-        check(&resumable, "resumable");
+    let called = Arc::new(AtomicBool::new(false));
+    let build = || {
+        let workbook = TestWorkbook::new().with_function(Arc::new(UnexpectedCall(called.clone())));
+        let mut engine = Engine::new(workbook, runtime_cfg());
+        for (row, formula) in formulas.iter().enumerate() {
+            set_formula(&mut engine, "Sheet1", row as u32 + 1, 1, formula);
+        }
+        engine
     };
+    let check = |engine: &Engine<TestWorkbook>, mode: &str| {
+        assert_eq!(
+            engine.last_cycle_telemetry().capped_sccs,
+            0,
+            "{mode} in {formulas:?}"
+        );
+        assert!(
+            !called.load(Ordering::Relaxed),
+            "{mode} called user code in {formulas:?}"
+        );
+        for (index, &value) in expected.iter().enumerate() {
+            let row = index as u32 + 1;
+            let actual = if is_circ(engine, "Sheet1", row, 1) {
+                None
+            } else {
+                Some(num(engine, "Sheet1", row, 1))
+            };
+            assert_eq!(actual, value, "{mode} A{row} in {formulas:?}");
+        }
+    };
+    let mut full = build();
+    full.evaluate_all().unwrap();
+    check(&full, "full");
 
+    let mut targeted = build();
+    targeted.evaluate_cell("Sheet1", target, 1).unwrap();
+    check(&targeted, "targeted");
+
+    let mut resumable = build();
+    assert!((0..100).any(|_| matches!(
+        resumable.evaluate_all_until(EvaluationStop::after(Duration::ZERO)).unwrap(),
+        EvaluationProgress::Complete(_)
+    )));
+    check(&resumable, "resumable");
+}
+
+#[test]
+fn unsettled_inputs_do_not_commit_spills_or_call_user_functions() {
+    let one = Some(1.);
+    // A1's correction makes A3 read A2 for the first time. Using A2's
+    // provisional zero would either exclude A3 as a spill or call user code.
+    for branch in ["SEQUENCE(2)", "UNEXPECTED_CALL()", "SUM(UNEXPECTED_CALL())"] {
+        let reader = format!("=IF(A1>0,IF(A2=0,{branch},1),1)");
+        for (guard, fallback) in [
+            ("=IF(A4>0,1,0)", "=IFERROR(A3+0,99)"),
+            (
+                "=IF(A4>0,1,0)",
+                "=IFERROR(IF(TRUE,A3+0,UNEXPECTED_CALL()),99)",
+            ),
+            ("=IF(A4>0,1,0)", "=IFERROR(A3+0,UNEXPECTED_CALL())"),
+            ("=A4+0", "=IFERROR(A3+A3,99)"),
+            ("=A4+0", "=IFERROR(SUM(A3:A3)+0,99)"),
+        ] {
+            check_settle_paths(
+                &[guard, fallback, &reader, "=IF(TRUE,1,A2)"],
+                2,
+                &[one, None, None, one],
+            );
+        }
+        // Both readers can also be stale at the start of the sweep.
+        for first in ["=IFERROR(A2+0,99)", "=IFERROR(A2+0,UNEXPECTED_CALL())"] {
+            check_settle_paths(
+                &[
+                    first,
+                    &format!("=IF(A3>0,IF(A1=0,{branch},1),1)"),
+                    "=IF(TRUE,1,A1)",
+                ],
+                1,
+                &[None, None, one],
+            );
+        }
+    }
+    // A scalar from a new edge can also leak into a callback in A2.
+    check_settle_paths(
+        &[
+            "=IF(A4>0,1,0)",
+            "=IF(A3=2,UNEXPECTED_CALL(),A3+0)",
+            "=IF(A1>0,IF(A2=0,2,1),1)",
+            "=IF(TRUE,1,A2)",
+        ],
+        2,
+        &[one, None, None, one],
+    );
+    // A4 is itself a transitive reader of A1. Refreshing A1 alone
+    // would leave A4 at zero when the branch in A2 opens.
+    check_settle_paths(
+        &[
+            "=IFERROR(A2+0,99)",
+            "=IF(A3>0,IF(A4=0,UNEXPECTED_CALL(),1),1)",
+            "=IF(A5>0,1,0)",
+            r#"=IFERROR(INDIRECT("A1")+0,99)"#,
+            "=IF(TRUE,1,A4)",
+        ],
+        4,
+        &[None, None, one, None, one],
+    );
+}
+
+#[test]
+fn provisional_array_keeps_its_inputs_until_they_settle() {
+    // A1 already opens the branch in pass one, before A2 is current.
+    let one = Some(1.);
+    check_settle_paths(
+        &[
+            "=IF(TRUE,1,A2)",
+            "=IFERROR(A3+0,99)",
+            "=IF(A1>0,IF(A2=0,SEQUENCE(2),1),1)",
+        ],
+        2,
+        &[one, None, None],
+    );
+    // A temporary array need not imply a cycle at all.
+    check_settle_paths(
+        &["=IF(A2=0,SEQUENCE(2),1)", "=IF(TRUE,1,A1)"],
+        1,
+        &[one, one],
+    );
+}
+
+#[test]
+fn stale_callbacks_finish_within_the_settle_budget() {
+    // A formula with a callback in an untaken branch must still
+    // refresh before the next wave. Otherwise this chain hits the cap.
+    check_settle_paths(
+        &[
+            "=SUM(A4)+1",
+            "=SUM(A1)+1",
+            "=SUM(A2)+1",
+            "=IF(TRUE,A5+1,UNEXPECTED_CALL())",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[Some(3.), Some(4.), Some(5.), Some(2.), Some(1.)],
+    );
+}
+
+#[test]
+fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
     let one = Some(1.);
     let two = Some(2.);
     // A2 first reads A4 during the sweep. Only A4's settled value (2)
     // can justify stamping the A2/A3 cycle.
     for (condition, result) in [(1, one), (2, None)] {
-        check_paths(
+        check_settle_paths(
             &[
                 "=IF(A5>0,1,0)",
                 &format!("=IF(A1>0,IF(A4={condition},A3,1),1)"),
@@ -1553,7 +1693,7 @@ fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
         );
     }
     // A new backward edge can also invalidate the reader's predecessor.
-    check_paths(
+    check_settle_paths(
         &[
             "=IF(A5>0,A4,0)",
             "=IF(A1=1,A3,1)",
@@ -1565,7 +1705,7 @@ fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
         &[two, one, one, two, one],
     );
     // A second predecessor can schedule A3 while A1 still depends on A5.
-    check_paths(
+    check_settle_paths(
         &[
             "=IF(A6>0,A5,0)",
             "=IF(A6>0,1,0)",
@@ -1578,14 +1718,14 @@ fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
         &[two, one, one, one, two, one],
     );
     // The guard can also read a provisional value in the first pass.
-    check_paths(
+    check_settle_paths(
         &["=IF(A3>0,1,A2)", "=A1", "=IF(TRUE,1,A2)"],
         2,
         &[one, one, one],
     );
     // A1 read A2 before it became 1. Once A3 breaks the apparent
     // cycle, A2 still returns 1, so a last-pass change flag loses A1.
-    check_paths(
+    check_settle_paths(
         &["=A2", "=IF(A3=1,1,IF(A1=2,2,1))", "=IF(TRUE,1,A2)"],
         1,
         &[one, one, one],

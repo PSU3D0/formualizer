@@ -22603,6 +22603,61 @@ where
         Ok(stamped)
     }
 
+    /// Keep opaque references and dynamic resolvers out of settling probes.
+    /// A user function may occur in an inactive branch. The interpreter
+    /// defers the probe if it would actually dispatch such a call.
+    fn scc_can_propagate(&self, root: AstNodeId) -> bool {
+        use crate::engine::arena::{AstNodeData, CompactRefType};
+        let store = self.graph.data_store();
+        let mut stack: smallvec::SmallVec<[AstNodeId; 8]> = smallvec::smallvec![root];
+        while let Some(id) = stack.pop() {
+            match store.get_node(id) {
+                Some(AstNodeData::Literal(_) | AstNodeData::Omitted) => {}
+                Some(AstNodeData::Reference { ref_type, .. })
+                    if matches!(
+                        store.compact_ref(*ref_type),
+                        CompactRefType::Cell { .. } | CompactRefType::Range { .. }
+                    ) => {}
+                Some(AstNodeData::UnaryOp { expr_id, .. }) => stack.push(*expr_id),
+                Some(AstNodeData::BinaryOp {
+                    left_id, right_id, ..
+                }) => stack.extend([*left_id, *right_id]),
+                Some(AstNodeData::Function { name_id, .. }) => {
+                    if self.resolved_functions.is_user_function(*name_id) {
+                        continue;
+                    }
+                    let Some(caps) = self.resolved_functions.pure_builtin_capabilities(*name_id)
+                    else {
+                        return false;
+                    };
+                    let Some(args) = store.get_args(id) else {
+                        return false;
+                    };
+                    if caps.intersects(
+                        FnCaps::VOLATILE | FnCaps::DYNAMIC_DEPENDENCY | FnCaps::LOCAL_ENVIRONMENT,
+                    ) {
+                        // A literal grid address needs no external name resolver.
+                        // Computed addresses, names and tables must wait.
+                        if store
+                            .resolve_ast_string(*name_id)
+                            .eq_ignore_ascii_case("INDIRECT")
+                            && let &[arg] = args
+                            && let Some(AstNodeData::Literal(v)) = store.get_node(arg)
+                            && let LiteralValue::Text(address) = store.retrieve_value(*v)
+                            && ReferenceType::parse_sheet_ref(&address).is_ok()
+                        {
+                            continue;
+                        }
+                        return false;
+                    }
+                    stack.extend_from_slice(args);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Evaluate one statically-cyclic SCC under `CycleDetection::Runtime`
     /// (design doc `formualizer-stage2-scc-evaluation-design.md` §3; contract
     /// spec §3; Iterate policy arm per RFC #113).
@@ -22846,11 +22901,15 @@ where
         let mut evaluated_at = vec![0usize; n];
         let mut changed_at = vec![0usize; n];
         let mut member_evaluations = 0usize;
+        let mut pending_spills = vec![false; n];
+        let mut can_propagate = Vec::new();
+        let mut probe_targets = Vec::new();
 
         // Evaluate-and-commit one member; records its live out-edges and
         // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
-            ($i:expr) => {{
+            ($i:expr) => { run_member!($i, false) };
+            ($i:expr, $probe:expr) => {'member: {
                 let i: usize = $i;
                 let m = &members[i];
                 if i < recordable {
@@ -22859,20 +22918,34 @@ where
                     collector.clear_current();
                 }
                 member_evaluations += 1;
-                evaluated_at[i] = member_evaluations;
+                let deferred = std::cell::Cell::new(false);
                 let value = {
                     let ctx = RecordingContext::new(&*self, &collector);
-                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
+                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector, $probe.then_some(&deferred))
                     {
                         Ok(v) => v,
                         Err(e) => LiteralValue::Error(e),
                     }
                 };
+                if $probe {
+                    // A newly selected input may still be provisional. Leave
+                    // the original edges and timestamp intact so the reader
+                    // runs in the next ordinary pass, before any spill commit.
+                    collector.finish_member_targets(&mut probe_targets);
+                    if deferred.get() || probe_targets != out_edges[i] || matches!(value, LiteralValue::Array(_)) {
+                        if let Some(error) = self.function_limit_error() {
+                            return Err(error);
+                        }
+                        break 'member (false, false);
+                    }
+                }
+                evaluated_at[i] = member_evaluations;
                 let is_cell_formula = m.cell.is_some();
                 // A 1×1 array result occupies only its own cell (does not spill
                 // into neighbours), so it must not take the would-spill `#CIRC!`
                 // verdict here. Preserve its 1-cell spill identity below so
                 // cold and warm evaluation agree for downstream `#` references.
+                pending_spills[i] = false;
                 let (value, is_single_cell_array) = match (m.cell, &value) {
                     (Some(anchor), LiteralValue::Array(rows))
                         if rows.len() == 1 && rows[0].len() == 1 =>
@@ -22890,6 +22963,14 @@ where
                         } else {
                             (unwrap_single_cell_array(value), true)
                         }
+                    }
+                    // A provisional input can select an array. Keep the
+                    // reads for cycle classification and allow a later scalar
+                    // to replace the error. Excluding this member now could
+                    // break a real cycle and let IFERROR hide a participant.
+                    (Some(_), LiteralValue::Array(_)) if self.config.cycle.policy == CyclePolicy::Error => {
+                        pending_spills[i] = true;
+                        (circ_error.clone(), false)
                     }
                     _ => (value, false),
                 };
@@ -22915,7 +22996,7 @@ where
                     }
                     last_value[i] = circ_error.clone();
                 } else {
-                    if i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
+                    if !$probe && i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
                         member_edges_changed = true;
                     }
                     // Members commit write-through, so a value computed by a
@@ -23246,25 +23327,47 @@ where
             // cycle or a change to the graph needs reclassification first.
             // Iteration caps also require the original pass frontier.
             let propagate = policy == CyclePolicy::Error && analysis.cycle_count == 0;
-            let mut pending = stale.iter().copied().peekable();
-            for &member in &analysis.topo {
-                let i = member as usize;
-                if pending.peek() == Some(&i) {
-                    pending.next();
-                } else if !propagate
-                    || edges_changed
-                    || excluded[i]
-                    || !out_edges[i]
-                        .iter()
-                        .any(|&v| evaluated_at[i] < changed_at[v as usize])
-                {
-                    continue;
+            if propagate && can_propagate.is_empty() {
+                can_propagate.extend(members.iter().map(|m| {
+                    m.formula
+                        .is_some_and(|view| self.scc_can_propagate(view.template))
+                }));
+            }
+            // Advance only scalar results whose reads stay unchanged. A
+            // skipped probe leaves its timestamp and outgoing edges intact.
+            let pass_start = member_evaluations;
+            if propagate {
+                for &member in &analysis.topo {
+                    let i = member as usize;
+                    if can_propagate[i]
+                        && !excluded[i]
+                        && out_edges[i]
+                            .iter()
+                            .any(|&v| evaluated_at[i] < changed_at[v as usize])
+                        && !self.graph.spill_registry_has_anchor(members[i].vertex)
+                    {
+                        check_cancel(self)?;
+                        let _ = run_member!(i, true);
+                        check_cancel(self)?;
+                    }
                 }
-                check_cancel(self)?;
-                edges_changed |= run_member!(i).0;
-                check_cancel(self)?;
+            }
+            // Finish deferred members of the original frontier this pass.
+            // Newly stale readers wait for fresh inputs and reclassification.
+            for &i in &stale {
+                if evaluated_at[i] <= pass_start {
+                    check_cancel(self)?;
+                    edges_changed |= run_member!(i).0;
+                    check_cancel(self)?;
+                }
             }
         }
+
+        // Live cycle members were counted when stamped. Count only the
+        // remaining members whose final result would still spill.
+        stamped += (0..n)
+            .filter(|&i| pending_spills[i] && !excluded[i])
+            .count();
 
         // Post-work boundary: members are committed write-through, so a
         // member that ran across a live cancellation is already visible; the
@@ -23406,6 +23509,7 @@ where
         formula: Option<crate::engine::graph::FormulaView>,
         ctx: &RecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
+        deferred: Option<&std::cell::Cell<bool>>,
     ) -> Result<LiteralValue, ExcelError> {
         // A cell's expression and address stay fixed during an SCC task. Its
         // values and recorded reads still come from the current pass.
@@ -23415,7 +23519,8 @@ where
             };
             let sheet_name = self.graph.sheet_name(cell_ref.sheet_id);
             let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_deferred_call(deferred);
             return interpreter
                 .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
                 .map(|cv| {
