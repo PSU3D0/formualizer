@@ -1093,7 +1093,7 @@ pub struct DeferredFormulaPackage {
     /// Inclusive 1-based Excel rectangles `(r0, r1, c0, c1)` suppressed in bulk
     /// by region writes so large overwrites avoid per-cell hash inserts.
     pub(crate) suppressed_rects: Vec<(u32, u32, u32, u32)>,
-    /// Exact source-record coordinates used only by staged target discovery.
+    /// Sorted, distinct source-record coordinates for discovery and edits.
     /// Legacy producers supply fallback points; indexed exact producers opt into
     /// complete coordinate coverage (including shared members) below.
     pub(crate) source_coordinates: Vec<SourceCoord>,
@@ -1115,6 +1115,27 @@ pub struct DeferredFormulaPackage {
 }
 
 impl DeferredFormulaPackage {
+    pub(crate) fn has_exact_coordinates(&self) -> bool {
+        self.source_geometry_complete
+            && (self.coordinates_cover_families
+                || (self.families.is_empty() && self.partitioned_families.is_empty()))
+    }
+
+    /// A legacy package can list only its fallback records. In that case
+    /// absence proves nothing about shared members and callers must replay.
+    pub(crate) fn may_have_formula(&self, row: u32, col: u32) -> bool {
+        if !self.has_exact_coordinates() {
+            return true;
+        }
+        row.checked_sub(1)
+            .zip(col.checked_sub(1))
+            .is_some_and(|(row, col)| {
+                self.source_coordinates
+                    .binary_search(&SourceCoord { row, col })
+                    .is_ok()
+            })
+    }
+
     #[inline]
     pub(crate) fn is_suppressed(&self, row: u32, col: u32) -> bool {
         self.suppressed.contains(&(row, col))
@@ -1172,10 +1193,7 @@ impl DeferredFormulaPackage {
         if self.suppressed_rects.is_empty() {
             return self.suppressed.len();
         }
-        if self.source_geometry_complete
-            && (self.coordinates_cover_families
-                || (self.families.is_empty() && self.partitioned_families.is_empty()))
-        {
+        if self.has_exact_coordinates() {
             return self
                 .source_coordinates
                 .iter()

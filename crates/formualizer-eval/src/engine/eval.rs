@@ -111,7 +111,7 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             // Previously consumed coordinates are already excluded from residual
             // authority. Edits/deletion must not invalidate untouched fragments.
             return;
@@ -120,17 +120,7 @@ impl StagedSheet {
             && package.families.is_empty()
             && package.partitioned_families.is_empty()
         {
-            if let Some((row0, col0)) = row.checked_sub(1).zip(col.checked_sub(1))
-                && package
-                    .source_coordinates
-                    .binary_search(&crate::engine::SourceCoord {
-                        row: row0,
-                        col: col0,
-                    })
-                    .is_ok()
-            {
-                package.suppressed.insert((row, col));
-            }
+            package.suppressed.insert((row, col));
             return;
         }
         let family = package
@@ -155,7 +145,11 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if self.entries.is_empty() {
+        if !self
+            .entries
+            .iter()
+            .any(|(row, col, _)| package.may_have_formula(*row, *col))
+        {
             return;
         }
 
@@ -173,9 +167,11 @@ impl StagedSheet {
 
         let Ok(records) = replayed else {
             Self::invalidate_all_deferred_families(package);
-            package
-                .suppressed
-                .extend(self.entries.iter().map(|(row, col, _)| (*row, *col)));
+            for &(row, col, _) in &self.entries {
+                if package.may_have_formula(row, col) {
+                    package.suppressed.insert((row, col));
+                }
+            }
             return;
         };
         let mut owners = FxHashMap::default();
@@ -185,6 +181,9 @@ impl StagedSheet {
                 .or_insert(record.partition_owner.or(record.family));
         }
         for (row, col, _) in &self.entries {
+            if !package.may_have_formula(*row, *col) {
+                continue;
+            }
             if let Some(family) = owners.get(&(*row, *col)).copied().flatten() {
                 package.invalidated.insert(family);
             } else {
@@ -246,7 +245,7 @@ impl StagedSheet {
             return Some(text.to_string());
         }
         let package = self.deferred_package.as_ref()?;
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             return None;
         }
         package
@@ -326,10 +325,7 @@ impl StagedSheet {
         self.deferred_package
             .as_ref()
             .map_or(self.entries.len(), |package| {
-                (if package.source_geometry_complete
-                    && (package.coordinates_cover_families
-                        || (package.families.is_empty() && package.partitioned_families.is_empty()))
-                {
+                (if package.has_exact_coordinates() {
                     package.source_coordinates.len()
                 } else {
                     usize::try_from(package.report.source_formula_records_spooled)
@@ -8057,11 +8053,7 @@ where
             .get(sheet)
             .and_then(|s| s.deferred_package.as_ref())
             .unwrap();
-        if !package.source_geometry_complete
-            || ((!package.families.is_empty() || !package.partitioned_families.is_empty())
-                && !package.coordinates_cover_families)
-            || package.reconciliation_replay.is_some()
-        {
+        if !package.has_exact_coordinates() || package.reconciliation_replay.is_some() {
             return Ok(None);
         }
         let selected_points: BTreeSet<_> = coordinates
@@ -11446,11 +11438,15 @@ where
                                 )
                             })
                     }));
+                // Every point suppression in an exact source is a real
+                // producer. A write to a non-formula cell cannot consume one.
+                debug_assert!(source.has_exact_coordinates());
+                debug_assert!(points.iter().all(|&(r, c)| source.may_have_formula(r, c)));
                 source.suppressed.extend(points.iter().copied());
                 source.source_accounted = true;
                 self.staged_formula_index
                     .consume_package_points(&package.sheet, points);
-                if source.suppressed.len() >= source.source_coordinates.len() {
+                if source.suppressed.len() == source.source_coordinates.len() {
                     staged.deferred_package = None;
                     self.staged_formula_index.set_package(&package.sheet, None);
                 }
