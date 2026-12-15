@@ -169,6 +169,487 @@ fn binary_search_searched(
     }
 }
 
+/// Normalized bounds of a worksheet cell or finite range reference eligible
+/// for narrowed `VLOOKUP`/`HLOOKUP` runtime reads (search vector + matched
+/// cell only). Open ranges, defined names, tables, 3D/external references and
+/// out-of-grid coordinates return `None` and stay on the legacy full-view path.
+#[derive(Clone, Debug)]
+struct BoundedTable {
+    sheet: Option<String>,
+    top: u32,
+    left: u32,
+    rows: u32,
+    cols: u32,
+}
+
+impl BoundedTable {
+    fn from_reference(reference: &ReferenceType) -> Option<Self> {
+        const MAX_ROW1: u32 = formualizer_common::PackedSheetCell::MAX_ROW0 + 1;
+        const MAX_COL1: u32 = formualizer_common::PackedSheetCell::MAX_COL0 + 1;
+        match reference {
+            ReferenceType::Cell {
+                sheet, row, col, ..
+            } => {
+                if !(1..=MAX_ROW1).contains(row) || !(1..=MAX_COL1).contains(col) {
+                    return None;
+                }
+                Some(Self {
+                    sheet: sheet.clone(),
+                    top: *row,
+                    left: *col,
+                    rows: 1,
+                    cols: 1,
+                })
+            }
+            ReferenceType::Range {
+                sheet,
+                start_row: Some(sr),
+                start_col: Some(sc),
+                end_row: Some(er),
+                end_col: Some(ec),
+                ..
+            } => {
+                let top = (*sr).min(*er);
+                let bottom = (*sr).max(*er);
+                let left = (*sc).min(*ec);
+                let right = (*sc).max(*ec);
+                if top == 0 || bottom > MAX_ROW1 || left == 0 || right > MAX_COL1 {
+                    return None;
+                }
+                let rows = bottom.checked_sub(top)?.checked_add(1)?;
+                let cols = right.checked_sub(left)?.checked_add(1)?;
+                Some(Self {
+                    sheet: sheet.clone(),
+                    top,
+                    left,
+                    rows,
+                    cols,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The vector a lookup searches: the first row for `HLOOKUP`, the first
+    /// column for `VLOOKUP`.
+    fn search_vector(&self, horizontal: bool) -> ReferenceType {
+        let (rows, cols) = if horizontal {
+            (1, self.cols)
+        } else {
+            (self.rows, 1)
+        };
+        self.sub_range(rows, cols)
+    }
+
+    /// The whole table.
+    fn rectangle(&self) -> ReferenceType {
+        self.sub_range(self.rows, self.cols)
+    }
+
+    fn sub_range(&self, rows: u32, cols: u32) -> ReferenceType {
+        ReferenceType::range(
+            self.sheet.clone(),
+            Some(self.top),
+            Some(self.left),
+            Some(self.top + rows - 1),
+            Some(self.left + cols - 1),
+        )
+    }
+
+    fn cell(&self, row_offset: usize, col_offset: usize) -> Option<ReferenceType> {
+        let row = self.top.checked_add(u32::try_from(row_offset).ok()?)?;
+        let col = self.left.checked_add(u32::try_from(col_offset).ok()?)?;
+        // Resolve as a 1x1 range rather than a bare Cell reference so resolvers
+        // whose `resolve_cell_reference` distinguishes unset cells (like
+        // `TestWorkbook`) still return `Empty` for blank cells inside a range,
+        // while `Engine` maps both to the same 1x1 `RangeView` and single-cell
+        // read record.
+        Some(ReferenceType::range(
+            self.sheet.clone(),
+            Some(row),
+            Some(col),
+            Some(row),
+            Some(col),
+        ))
+    }
+
+    fn work_cost(&self) -> u64 {
+        (self.rows as u64).saturating_mul(self.cols as u64).max(1)
+    }
+}
+
+/// Per-call classification of `table_array` for `VLOOKUP`/`HLOOKUP`, resolved
+/// once without opening a full-table view for eligible bounded references.
+/// Genuine evaluation failures stay distinct from both successful error-valued
+/// tables and failed reference attempts that defer to `args[1].value()` on the
+/// legacy fallback path.
+enum ClassifiedTable<'b> {
+    Bounded(BoundedTable),
+    FullReference(ReferenceType),
+    Value(CalcValue<'b>),
+    DeferredValueFallback,
+    Error(ExcelError),
+}
+
+/// Lazy per-call caches reused across lifted lookup needles so the search axis,
+/// legacy full view, or array table is resolved at most once per call.
+#[derive(Default)]
+struct TableLookupState<'b> {
+    search_view: Option<Result<crate::engine::range_view::RangeView<'b>, ExcelError>>,
+    full_view: Option<Result<crate::engine::range_view::RangeView<'b>, ExcelError>>,
+    array_table: Option<Result<Vec<Vec<LiteralValue>>, ExcelError>>,
+}
+
+fn resolve_search_view<'s, 'b>(
+    table_arg: &ArgumentHandle<'_, 'b>,
+    search_ref: impl FnOnce() -> ReferenceType,
+    ctx: &dyn FunctionContext<'b>,
+    state: &'s mut TableLookupState<'b>,
+) -> &'s Result<crate::engine::range_view::RangeView<'b>, ExcelError> {
+    state.search_view.get_or_insert_with(|| {
+        let reference = search_ref();
+        ctx.resolve_range_view(&reference, ctx.current_sheet())
+            .map(|rv| table_arg.with_context_cancel_token(rv))
+    })
+}
+
+fn classify_table<'b>(arg: &ArgumentHandle<'_, 'b>) -> Result<ClassifiedTable<'b>, ExcelError> {
+    use crate::function::FunctionResolution;
+    match arg.resolve_reference_or_value() {
+        Ok(FunctionResolution::Reference(reference)) => {
+            if let Some(bounded) = BoundedTable::from_reference(&reference) {
+                Ok(ClassifiedTable::Bounded(bounded))
+            } else {
+                Ok(ClassifiedTable::FullReference(reference))
+            }
+        }
+        Ok(FunctionResolution::ReferenceError(error)) => {
+            if error.kind == ExcelErrorKind::Cancelled {
+                Err(error)
+            } else {
+                Ok(ClassifiedTable::DeferredValueFallback)
+            }
+        }
+        Err(error) => {
+            if error.kind == ExcelErrorKind::Cancelled {
+                Err(error)
+            } else {
+                Ok(ClassifiedTable::Error(error))
+            }
+        }
+        Ok(FunctionResolution::Value(value)) => Ok(ClassifiedTable::Value(value)),
+    }
+}
+
+fn resolve_array_table<'s, 'b>(
+    table_arg: &ArgumentHandle<'_, 'b>,
+    table: &ClassifiedTable<'b>,
+    state: &'s mut TableLookupState<'b>,
+) -> &'s Result<Vec<Vec<LiteralValue>>, ExcelError> {
+    state.array_table.get_or_insert_with(|| {
+        let value = match table {
+            ClassifiedTable::Value(value) => value.clone(),
+            ClassifiedTable::DeferredValueFallback => table_arg.value()?,
+            ClassifiedTable::Error(error) => return Err(error.clone()),
+            ClassifiedTable::Bounded(_) | ClassifiedTable::FullReference(_) => {
+                unreachable!("reference tables handled separately")
+            }
+        };
+        Ok(match value.into_literal() {
+            LiteralValue::Array(rows) => rows,
+            other => vec![vec![other]],
+        })
+    })
+}
+
+fn resolve_full_table_view<'s, 'b>(
+    table_arg: &ArgumentHandle<'_, 'b>,
+    table_ref: &ReferenceType,
+    ctx: &dyn FunctionContext<'b>,
+    state: &'s mut TableLookupState<'b>,
+) -> &'s Result<crate::engine::range_view::RangeView<'b>, ExcelError> {
+    state.full_view.get_or_insert_with(|| {
+        ctx.resolve_range_view(table_ref, ctx.current_sheet())
+            .map(|rv| table_arg.with_context_cancel_token(rv))
+    })
+}
+
+/// The work one lookup into `table` is charged, as `lookup_cost` charges it
+/// through `ArgumentHandle::range_view`: the cells of the table, or one unit
+/// when it does not resolve to a view.
+fn table_work_cost<'b>(
+    table_arg: &ArgumentHandle<'_, 'b>,
+    table: &ClassifiedTable<'b>,
+    ctx: &dyn FunctionContext<'b>,
+    state: &mut TableLookupState<'b>,
+    horizontal: bool,
+) -> u64 {
+    match table {
+        // Inspected rather than resolved, so estimating the cost reads no
+        // cell: a missing sheet is an error, as `range_view` was. A context
+        // that cannot inspect references resolves the search vector, which
+        // resolves exactly when the whole table does and is the vector the
+        // lookups search.
+        ClassifiedTable::Bounded(bounded) => match ctx.inspect_reference(&bounded.rectangle()) {
+            Ok(Some(_)) => bounded.work_cost(),
+            Ok(None) => {
+                match resolve_search_view(
+                    table_arg,
+                    || bounded.search_vector(horizontal),
+                    ctx,
+                    state,
+                ) {
+                    Ok(_) => bounded.work_cost(),
+                    Err(_) => 1,
+                }
+            }
+            Err(_) => 1,
+        },
+        ClassifiedTable::FullReference(table_ref) => {
+            match resolve_full_table_view(table_arg, table_ref, ctx, state) {
+                Ok(view) => {
+                    let (rows, cols) = view.dims();
+                    (rows as u64).saturating_mul(cols as u64).max(1)
+                }
+                Err(_) => 1,
+            }
+        }
+        ClassifiedTable::Value(value) => match value {
+            CalcValue::Range(view) => {
+                let (rows, cols) = view.dims();
+                (rows as u64).saturating_mul(cols as u64).max(1)
+            }
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+                // The cells of the view `RangeView::try_from_owned_rows` would
+                // build (ragged rows padded to the widest), or one unit when
+                // that conversion refuses the array.
+                let r = rows.len();
+                let c = rows.iter().map(Vec::len).max().unwrap_or(0);
+                if crate::engine::range_view::RangeView::owned_rows_exceed_backstop(r, c).is_some()
+                {
+                    1
+                } else {
+                    (r as u64).saturating_mul(c as u64).max(1)
+                }
+            }
+            _ => 1,
+        },
+        ClassifiedTable::DeferredValueFallback | ClassifiedTable::Error(_) => 1,
+    }
+}
+
+fn search_in_view<'b>(
+    view: &crate::engine::range_view::RangeView<'b>,
+    axis: LookupAxis,
+    lookup_value: &LiteralValue,
+    approximate: bool,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<Option<usize>, ExcelError> {
+    if !approximate {
+        let wildcard_mode =
+            matches!(lookup_value, LiteralValue::Text(s) if s.contains(['*', '?', '~']));
+        if !wildcard_mode && let Some(index) = ctx.get_lookup_index(view, axis) {
+            return Ok(index.find_first_exact(lookup_value));
+        }
+        let (rows, cols) = view.dims();
+        let axis_view = match axis {
+            LookupAxis::ColumnInView(0) if cols == 1 => None,
+            LookupAxis::RowInView(0) if rows == 1 => None,
+            LookupAxis::ColumnInView(c) => Some(view.sub_view(0, c, rows, 1)),
+            LookupAxis::RowInView(r) => Some(view.sub_view(r, 0, 1, cols)),
+        };
+        let target = axis_view.as_ref().unwrap_or(view);
+        super::lookup_utils::find_exact_index_in_view(
+            target,
+            lookup_value,
+            wildcard_mode,
+            ctx.date_system(),
+        )
+    } else if let Some(index) = ctx.get_lookup_index(view, axis) {
+        // Cached sorted projection on the lookup index: O(1) sortedness guard
+        // and O(log N) binary search with zero per-call materialization.
+        Ok(index.find_approximate(lookup_value, 1))
+    } else {
+        // Below-threshold / uncached approximate mode: single-pass streaming
+        // over Arrow chunks without materializing a Vec.
+        super::lookup_utils::approximate_search_in_view(
+            view,
+            axis,
+            lookup_value,
+            1,
+            ctx.date_system(),
+        )
+    }
+}
+
+fn materialize_bounded_cell<'b>(
+    ctx: &dyn FunctionContext<'b>,
+    table: &BoundedTable,
+    row_offset: usize,
+    col_offset: usize,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let cell_ref = table
+        .cell(row_offset, col_offset)
+        .ok_or_else(ExcelError::new_ref)?;
+    let view = ctx.resolve_range_view(&cell_ref, ctx.current_sheet())?;
+    // Empty stays Empty so enclosing formulas see a blank while bare formula
+    // cells finalize to 0, matching `IndexFn::materialize_reference`.
+    Ok(CalcValue::Scalar(
+        view.as_1x1().unwrap_or(LiteralValue::Empty),
+    ))
+}
+
+/// Shared reference-table lookup for `VLOOKUP` and `HLOOKUP`, handling both
+/// narrowed bounded tables (search vector + matched cell) and legacy full
+/// references so search and error order cannot drift between the two paths.
+#[allow(clippy::too_many_arguments)]
+fn lookup_reference_table<'b>(
+    table_arg: &ArgumentHandle<'_, 'b>,
+    table: &ClassifiedTable<'b>,
+    state: &mut TableLookupState<'b>,
+    ctx: &dyn FunctionContext<'b>,
+    lookup_value: &LiteralValue,
+    index: i64,
+    approximate: bool,
+    horizontal: bool,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let (search_view, extent, bounded_table) = match table {
+        ClassifiedTable::Bounded(bounded) => {
+            let extent = if horizontal {
+                let rows = bounded.rows as usize;
+                if usize::try_from(index).ok().is_none_or(|r| r > rows) {
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                        ExcelErrorKind::Ref,
+                    ))));
+                }
+                rows
+            } else {
+                bounded.cols as usize
+            };
+            let rv =
+                resolve_search_view(table_arg, || bounded.search_vector(horizontal), ctx, state)
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+            (rv, extent, Some(bounded))
+        }
+        ClassifiedTable::FullReference(table_ref) => {
+            let rv = resolve_full_table_view(table_arg, table_ref, ctx, state)
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let (rows, cols) = rv.dims();
+            let extent = if horizontal {
+                if usize::try_from(index).ok().is_none_or(|r| r > rows) {
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                        ExcelErrorKind::Ref,
+                    ))));
+                }
+                rows
+            } else {
+                cols
+            };
+            (rv, extent, None)
+        }
+        ClassifiedTable::Value(_)
+        | ClassifiedTable::DeferredValueFallback
+        | ClassifiedTable::Error(_) => unreachable!("non-reference tables handled separately"),
+    };
+
+    let axis = if horizontal {
+        LookupAxis::RowInView(0)
+    } else {
+        LookupAxis::ColumnInView(0)
+    };
+    let Some(match_idx) = search_in_view(search_view, axis, lookup_value, approximate, ctx)? else {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+            ExcelErrorKind::Na,
+        ))));
+    };
+
+    let target_idx = if horizontal {
+        (index - 1) as usize
+    } else {
+        vlookup_result_column(index, extent)?
+    };
+    let (row_idx, col_idx) = if horizontal {
+        (target_idx, match_idx)
+    } else {
+        (match_idx, target_idx)
+    };
+    if let Some(bounded) = bounded_table
+        && target_idx > 0
+    {
+        materialize_bounded_cell(ctx, bounded, row_idx, col_idx)
+    } else {
+        // An empty matched cell stays Empty, as in Excel: an enclosing
+        // function sees a blank (`ISBLANK` is TRUE, `&""` gives ""), and only
+        // a formula cell holding the result shows 0 (result finalization).
+        Ok(CalcValue::Scalar(search_view.get_cell(row_idx, col_idx)))
+    }
+}
+
+/// Dispatch `VLOOKUP` or `HLOOKUP` while classifying `table_array` once
+/// without opening a full-table view for bounded references, preserving each
+/// function's arity, lookup-value error precedence, and ordered validation on
+/// the remaining arguments (including excess-argument detection after earlier
+/// arguments validate).
+fn dispatch_table_lookup<'a, 'b>(
+    function: &dyn Function,
+    args: &[ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    check_lookup_value_error_first: bool,
+    eval_with_table: fn(
+        &[ArgumentHandle<'a, 'b>],
+        &dyn FunctionContext<'b>,
+        &ClassifiedTable<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let schema = function.arg_schema();
+    let min_args = function.min_args();
+    debug_assert!(schema.len() >= 4 && min_args >= 3);
+    if args.len() < min_args {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new(ExcelErrorKind::Value).with_message(format!(
+                "Too few arguments: expected at least {min_args}, got {}",
+                args.len()
+            )),
+        )));
+    }
+    if check_lookup_value_error_first && (min_args..=schema.len()).contains(&args.len()) {
+        let scalar = match args[0].value()? {
+            CalcValue::Range(view) => view.as_1x1(),
+            CalcValue::Scalar(value) | CalcValue::AnnotatedScalar(value, _) => Some(value),
+            CalcValue::Callable(_) => None,
+        };
+        if let Some(error @ LiteralValue::Error(_)) = scalar {
+            return Ok(CalcValue::Scalar(error));
+        }
+    } else {
+        // Evaluate the lookup value before the table, as argument validation
+        // did before table narrowing. Its outcome is memoized, and the lookup
+        // reports it only after the remaining arguments validate.
+        let _ = args[0].value();
+    }
+
+    // A cancelled table stops the lookup here, before the remaining arguments
+    // are validated. This is intended: the dispatch before table narrowing
+    // reported a validation error of a later argument first.
+    let table = classify_table(&args[1])?;
+
+    if let Err(error) = validate_and_prepare_inline(
+        &args[2..],
+        &schema[2..],
+        ValidationOptions {
+            warn_only: false,
+            min_args: min_args - 2,
+        },
+    ) {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+
+    eval_with_table(args, ctx, &table).map(|value| function.apply_format_propagation(value))
+}
+
 /// Preserve lookup-value errors ahead of validation errors in the optional
 /// match mode or return index.
 fn dispatch_lookup<'a, 'b>(
@@ -651,7 +1132,7 @@ impl Function for VLookupFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        dispatch_lookup(self, args, ctx)
+        dispatch_table_lookup(self, args, ctx, true, VLookupFn::eval_with_table)
     }
     fn eval<'a, 'b, 'c>(
         &self,
@@ -663,17 +1144,8 @@ impl Function for VLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        // An array (or multi-cell range) of lookup values lifts the call, as
-        // in Excel: one VLOOKUP per element, giving an array of results.
-        match args[0].value()?.into_literal() {
-            LiteralValue::Array(needles) => {
-                let cost = super::lookup_utils::lookup_cost(&args[1]);
-                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
-                    VLookupFn::lookup_one(args, ctx, needle)
-                })
-            }
-            lookup_value => VLookupFn::lookup_one(args, ctx, lookup_value),
-        }
+        let table = classify_table(&args[1])?;
+        VLookupFn::eval_with_table(args, ctx, &table)
     }
 }
 
@@ -687,17 +1159,36 @@ fn vlookup_result_column(index: i64, width: usize) -> Result<usize, ExcelError> 
 }
 
 impl VLookupFn {
+    fn eval_with_table<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+        table: &ClassifiedTable<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let mut state = TableLookupState::default();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one VLOOKUP per element, giving an array of results.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = table_work_cost(&args[1], table, ctx, &mut state, false);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    VLookupFn::lookup_one(args, ctx, table, &mut state, needle)
+                })
+            }
+            lookup_value => VLookupFn::lookup_one(args, ctx, table, &mut state, lookup_value),
+        }
+    }
+
     /// One `VLOOKUP` of a single lookup value (the arity is already checked).
     fn lookup_one<'b>(
         args: &[ArgumentHandle<'_, 'b>],
         ctx: &dyn FunctionContext<'b>,
+        table: &ClassifiedTable<'b>,
+        state: &mut TableLookupState<'b>,
         lookup_value: LiteralValue,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(error) = lookup_value {
             return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
         }
-        // Try to get table as reference, fall back to array literal
-        let table_ref_opt = args[1].as_reference_or_eval().ok();
         let col_index = match args[2].value()?.into_literal() {
             LiteralValue::Int(i) => i,
             LiteralValue::Number(n) => n as i64,
@@ -713,100 +1204,71 @@ impl VLookupFn {
             )));
         }
         let approximate = range_lookup_is_approximate(args, true)?;
-        // Handle both cell references and array literals
-        if let Some(table_ref) = table_ref_opt {
-            let current_sheet = ctx.current_sheet();
-            let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
-            let (rows, cols) = rv.dims();
-
-            let row_idx_opt = if !approximate {
-                let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                if !wildcard_mode
-                    && let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::ColumnInView(0))
-                {
-                    index.find_first_exact(&lookup_value)
-                } else {
-                    let first_col_view = rv.sub_view(0, 0, rows, 1);
-                    super::lookup_utils::find_exact_index_in_view(
-                        &first_col_view,
-                        &lookup_value,
-                        wildcard_mode,
-                        ctx.date_system(),
-                    )?
-                }
-            } else if let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::ColumnInView(0)) {
-                // Cached sorted projection on the lookup index: O(1) sortedness
-                // guard and O(log N) binary search with zero per-call materialization.
-                index.find_approximate(&lookup_value, 1)
-            } else {
-                // Below-threshold / uncached approximate mode: single-pass streaming
-                // over Arrow chunks without materializing a column Vec.
-                super::lookup_utils::approximate_search_in_view(
-                    &rv,
-                    LookupAxis::ColumnInView(0),
+        let result = match table {
+            ClassifiedTable::Bounded(_) | ClassifiedTable::FullReference(_) => {
+                lookup_reference_table(
+                    &args[1],
+                    table,
+                    state,
+                    ctx,
                     &lookup_value,
-                    1,
-                    ctx.date_system(),
-                )?
-            };
-
-            match row_idx_opt {
-                Some(i) => {
-                    let target_col_idx = vlookup_result_column(col_index, cols)?;
-                    // An empty matched cell stays Empty, as in Excel: an enclosing
-                    // function sees a blank (`ISBLANK` is TRUE, `&""` gives ""), and
-                    // only a formula cell holding the result shows 0 (result
-                    // finalization). Array tables below hold no blanks in Excel.
-                    let v = rv.get_cell(i, target_col_idx);
-                    Ok(crate::traits::CalcValue::Scalar(v))
-                }
-                None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                ))),
+                    col_index,
+                    approximate,
+                    false,
+                )
             }
-        } else {
-            // Handle array literal
-            let v = args[1].value()?.into_literal();
-            let table: Vec<Vec<LiteralValue>> = match v {
-                LiteralValue::Array(rows) => rows,
-                other => vec![vec![other]],
-            };
-            if table.is_empty() {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                )));
-            }
-            let width = table.first().map(|r| r.len()).unwrap_or(0);
+            ClassifiedTable::Value(_)
+            | ClassifiedTable::DeferredValueFallback
+            | ClassifiedTable::Error(_) => {
+                (|| -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+                    let table = resolve_array_table(&args[1], table, state)
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    if table.is_empty() {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Na),
+                        )));
+                    }
+                    let width = table.first().map(|r| r.len()).unwrap_or(0);
 
-            // First column values for lookup
-            let first_col: Vec<LiteralValue> =
-                table.iter().filter_map(|r| r.first().cloned()).collect();
-            let row_idx_opt = if !approximate {
-                let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                find_exact_index(&first_col, &lookup_value, wildcard_mode, ctx.date_system())
-            } else {
-                binary_search_match(&first_col, &lookup_value, 1, ctx.date_system())?
-            };
-
-            match row_idx_opt {
-                Some(i) => {
-                    let target_col_idx = vlookup_result_column(col_index, width)?;
-                    let val = table
-                        .get(i)
-                        .and_then(|r| r.get(target_col_idx))
-                        .cloned()
-                        .unwrap_or(LiteralValue::Empty);
-                    let val = match val {
-                        LiteralValue::Empty => LiteralValue::Number(0.0),
-                        other => other,
+                    // First column values for lookup
+                    let first_col: Vec<LiteralValue> =
+                        table.iter().filter_map(|r| r.first().cloned()).collect();
+                    let row_idx_opt = if !approximate {
+                        let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
+                        find_exact_index(
+                            &first_col,
+                            &lookup_value,
+                            wildcard_mode,
+                            ctx.date_system(),
+                        )
+                    } else {
+                        binary_search_match(&first_col, &lookup_value, 1, ctx.date_system())?
                     };
-                    Ok(crate::traits::CalcValue::Scalar(val))
-                }
-                None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                ))),
+
+                    match row_idx_opt {
+                        Some(i) => {
+                            let target_col_idx = vlookup_result_column(col_index, width)?;
+                            let val = table
+                                .get(i)
+                                .and_then(|r| r.get(target_col_idx))
+                                .cloned()
+                                .unwrap_or(LiteralValue::Empty);
+                            let val = match val {
+                                LiteralValue::Empty => LiteralValue::Number(0.0),
+                                other => other,
+                            };
+                            Ok(crate::traits::CalcValue::Scalar(val))
+                        }
+                        None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Na),
+                        ))),
+                    }
+                })()
             }
-        }
+        };
+        args[1].record_table_result_diagnostics(&result);
+        result
     }
 }
 
@@ -937,6 +1399,13 @@ impl Function for HLookupFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        dispatch_table_lookup(self, args, ctx, false, HLookupFn::eval_with_table)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -947,29 +1416,39 @@ impl Function for HLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        // An array (or multi-cell range) of lookup values lifts the call, as
-        // in Excel: one HLOOKUP per element, giving an array of results.
-        match args[0].value()?.into_literal() {
-            LiteralValue::Array(needles) => {
-                let cost = super::lookup_utils::lookup_cost(&args[1]);
-                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
-                    HLookupFn::lookup_one(args, ctx, needle)
-                })
-            }
-            lookup_value => HLookupFn::lookup_one(args, ctx, lookup_value),
-        }
+        let table = classify_table(&args[1])?;
+        HLookupFn::eval_with_table(args, ctx, &table)
     }
 }
 
 impl HLookupFn {
+    fn eval_with_table<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+        table: &ClassifiedTable<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let mut state = TableLookupState::default();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one HLOOKUP per element, giving an array of results.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = table_work_cost(&args[1], table, ctx, &mut state, true);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    HLookupFn::lookup_one(args, ctx, table, &mut state, needle)
+                })
+            }
+            lookup_value => HLookupFn::lookup_one(args, ctx, table, &mut state, lookup_value),
+        }
+    }
+
     /// One `HLOOKUP` of a single lookup value (the arity is already checked).
     fn lookup_one<'b>(
         args: &[ArgumentHandle<'_, 'b>],
         ctx: &dyn FunctionContext<'b>,
+        table: &ClassifiedTable<'b>,
+        state: &mut TableLookupState<'b>,
         lookup_value: LiteralValue,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // Try to get table as reference, fall back to array literal
-        let table_ref_opt = args[1].as_reference_or_eval().ok();
         let row_index = match args[2].value()?.into_literal() {
             LiteralValue::Int(i) => i,
             LiteralValue::Number(n) => n as i64,
@@ -985,105 +1464,75 @@ impl HLookupFn {
             )));
         }
         let approximate = range_lookup_is_approximate(args, true)?;
-        // Handle both cell references and array literals
-        if let Some(table_ref) = table_ref_opt {
-            let current_sheet = ctx.current_sheet();
-            let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
-            let (rows, cols) = rv.dims();
-            if row_index as usize > rows {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
+        let result = match table {
+            ClassifiedTable::Bounded(_) | ClassifiedTable::FullReference(_) => {
+                lookup_reference_table(
+                    &args[1],
+                    table,
+                    state,
+                    ctx,
+                    &lookup_value,
+                    row_index,
+                    approximate,
+                    true,
+                )
             }
-            let col_idx_opt = if approximate {
-                if let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::RowInView(0)) {
-                    // Cached sorted projection on the lookup index: O(1) sortedness
-                    // guard and O(log N) binary search.
-                    index.find_approximate(&lookup_value, 1)
-                } else {
-                    super::lookup_utils::approximate_search_in_view(
-                        &rv,
-                        LookupAxis::RowInView(0),
-                        &lookup_value,
-                        1,
-                        ctx.date_system(),
-                    )?
-                }
-            } else {
-                let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                if !wildcard_mode
-                    && let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::RowInView(0))
-                {
-                    index.find_first_exact(&lookup_value)
-                } else {
-                    let first_row_view = rv.sub_view(0, 0, 1, cols);
-                    super::lookup_utils::find_exact_index_in_view(
-                        &first_row_view,
-                        &lookup_value,
-                        wildcard_mode,
-                        ctx.date_system(),
-                    )?
-                }
-            };
+            ClassifiedTable::Value(_)
+            | ClassifiedTable::DeferredValueFallback
+            | ClassifiedTable::Error(_) => {
+                (|| -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+                    let table = resolve_array_table(&args[1], table, state)
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    if table.is_empty() {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Na),
+                        )));
+                    }
+                    let height = table.len();
+                    if usize::try_from(row_index).ok().is_none_or(|r| r > height) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Ref),
+                        )));
+                    }
 
-            match col_idx_opt {
-                Some(i) => {
-                    let target_row_idx = (row_index - 1) as usize;
-                    // Empty stays Empty, as in VLOOKUP.
-                    let v = rv.get_cell(target_row_idx, i);
-                    Ok(crate::traits::CalcValue::Scalar(v))
-                }
-                None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                ))),
-            }
-        } else {
-            // Handle array literal
-            let v = args[1].value()?.into_literal();
-            let table: Vec<Vec<LiteralValue>> = match v {
-                LiteralValue::Array(rows) => rows,
-                other => vec![vec![other]],
-            };
-            if table.is_empty() {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                )));
-            }
-            let height = table.len();
-            if row_index as usize > height {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
-            }
-
-            // First row values for lookup
-            let first_row: Vec<LiteralValue> = table.first().cloned().unwrap_or_default();
-            let col_idx_opt = if approximate {
-                binary_search_match(&first_row, &lookup_value, 1, ctx.date_system())?
-            } else {
-                let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
-                find_exact_index(&first_row, &lookup_value, wildcard_mode, ctx.date_system())
-            };
-
-            match col_idx_opt {
-                Some(i) => {
-                    let target_row_idx = (row_index - 1) as usize;
-                    let val = table
-                        .get(target_row_idx)
-                        .and_then(|r| r.get(i))
-                        .cloned()
-                        .unwrap_or(LiteralValue::Empty);
-                    let val = match val {
-                        LiteralValue::Empty => LiteralValue::Number(0.0),
-                        other => other,
+                    // First row values for lookup
+                    let first_row: Vec<LiteralValue> = table.first().cloned().unwrap_or_default();
+                    let col_idx_opt = if approximate {
+                        binary_search_match(&first_row, &lookup_value, 1, ctx.date_system())?
+                    } else {
+                        let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
+                        find_exact_index(
+                            &first_row,
+                            &lookup_value,
+                            wildcard_mode,
+                            ctx.date_system(),
+                        )
                     };
-                    Ok(crate::traits::CalcValue::Scalar(val))
-                }
-                None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Na),
-                ))),
+
+                    match col_idx_opt {
+                        Some(i) => {
+                            let target_row_idx = (row_index - 1) as usize;
+                            let val = table
+                                .get(target_row_idx)
+                                .and_then(|r| r.get(i))
+                                .cloned()
+                                .unwrap_or(LiteralValue::Empty);
+                            let val = match val {
+                                LiteralValue::Empty => LiteralValue::Number(0.0),
+                                other => other,
+                            };
+                            Ok(crate::traits::CalcValue::Scalar(val))
+                        }
+                        None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new(ExcelErrorKind::Na),
+                        ))),
+                    }
+                })()
             }
-        }
+        };
+        args[1].record_table_result_diagnostics(&result);
+        result
     }
 }
 

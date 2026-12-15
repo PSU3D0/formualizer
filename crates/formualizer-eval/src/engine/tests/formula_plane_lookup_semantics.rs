@@ -1486,9 +1486,12 @@ fn assert_blank_zero_lookup_matrix_cold_and_warm(max_threads: Option<usize>) {
             assert_eq!(first.misses, 160, "threads {max_threads:?}: {first:?}");
             assert_eq!(first.skipped_cap, 160, "threads {max_threads:?}: {first:?}");
         } else {
-            assert_eq!(first.builds, 8, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.hits, 128, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.entries_count, 8, "threads {max_threads:?}: {first:?}");
+            // Bounded VLOOKUP/HLOOKUP search only their 1D key axis, so they
+            // share the 4 lookup-index entries with MATCH/XMATCH/XLOOKUP
+            // instead of building 4 duplicate 2D table entries.
+            assert_eq!(first.builds, 4, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.hits, 144, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.entries_count, 4, "threads {max_threads:?}: {first:?}");
         }
 
         mark_all_formulas_dirty_without_edit(&mut engine);

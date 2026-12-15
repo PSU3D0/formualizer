@@ -1616,31 +1616,35 @@ impl Function for IsOddFn {
 
 #[derive(Debug)]
 pub struct ErrorTypeFn;
-fn error_type_code(kind: ExcelErrorKind) -> i64 {
+/// Excel's ERROR.TYPE code for `kind`, or `None` when Excel has none.
+fn error_type_code(kind: ExcelErrorKind) -> Option<i64> {
     match kind {
-        ExcelErrorKind::Null => 1,
-        ExcelErrorKind::Div => 2,
-        ExcelErrorKind::Value => 3,
-        ExcelErrorKind::Ref => 4,
-        ExcelErrorKind::Name => 5,
-        ExcelErrorKind::Num => 6,
-        ExcelErrorKind::Na => 7,
-        ExcelErrorKind::Error => 8,
-        ExcelErrorKind::NImpl => 9,
-        ExcelErrorKind::Spill => 10,
-        ExcelErrorKind::Calc => 11,
-        ExcelErrorKind::Circ => 12,
-        ExcelErrorKind::Cancelled => 13,
-        _ => 8,
+        ExcelErrorKind::Null => Some(1),
+        ExcelErrorKind::Div => Some(2),
+        ExcelErrorKind::Value => Some(3),
+        ExcelErrorKind::Ref => Some(4),
+        ExcelErrorKind::Name => Some(5),
+        ExcelErrorKind::Num => Some(6),
+        ExcelErrorKind::Na => Some(7),
+        // Holds #GETTING_DATA (Excel's 8) and every other error literal with no kind
+        // of its own; the sources cannot be told apart.
+        ExcelErrorKind::Error => Some(8),
+        ExcelErrorKind::Spill => Some(9),
+        ExcelErrorKind::Calc => Some(14),
+        // Formualizer-only kinds have no Excel code: #N/A, as Excel does for "anything else".
+        // Cancelled never gets here: value_for_error_inspection propagates it.
+        ExcelErrorKind::NImpl | ExcelErrorKind::Circ | ExcelErrorKind::Cancelled => None,
+        _ => None, // ExcelErrorKind is #[non_exhaustive]
     }
 }
 
 /// Returns the numeric code for a specific error value.
 ///
 /// # Remarks
-/// - Standard mappings include: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7.
-/// - Non-error inputs return `#N/A`.
-/// - Additional internal error kinds may map to extended non-standard codes.
+/// - Codes follow Excel: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7, `#SPILL!`=9, `#CALC!`=14.
+/// - `#GETTING_DATA`, and any other unrecognised error value (shown as `#ERROR!`), returns 8.
+/// - Formualizer's own `#N/IMPL!` and `#CIRC!`, which Excel has no code for, return `#N/A`, as do non-error inputs.
+/// - Operation failures (cancellation, resource limits) propagate instead of returning a code.
 ///
 /// # Examples
 ///
@@ -1654,6 +1658,12 @@ fn error_type_code(kind: ExcelErrorKind) -> i64 {
 /// title: "Non-error input returns N/A"
 /// formula: '=ERROR.TYPE(10)'
 /// expected: "#N/A"
+/// ```
+///
+/// ```yaml,sandbox
+/// title: "Empty FILTER result is #CALC!"
+/// formula: '=ERROR.TYPE(FILTER({1;2},{FALSE;FALSE}))'
+/// expected: 14
 /// ```
 ///
 /// ```yaml,docs
@@ -1698,10 +1708,12 @@ impl Function for ErrorTypeFn {
         }
         let v = args[0].value_for_error_inspection()?;
         match v {
-            LiteralValue::Error(e) => {
-                let code = error_type_code(e.kind);
-                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(code)))
-            }
+            LiteralValue::Error(e) => Ok(crate::traits::CalcValue::Scalar(
+                match error_type_code(e.kind) {
+                    Some(code) => LiteralValue::Int(code),
+                    None => LiteralValue::Error(ExcelError::new_na()),
+                },
+            )),
             _ => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
             ))),
@@ -2232,19 +2244,19 @@ mod tests {
     #[test]
     fn error_type_known_mappings_are_stable() {
         let cases = [
-            (ExcelErrorKind::Null, 1),
-            (ExcelErrorKind::Div, 2),
-            (ExcelErrorKind::Value, 3),
-            (ExcelErrorKind::Ref, 4),
-            (ExcelErrorKind::Name, 5),
-            (ExcelErrorKind::Num, 6),
-            (ExcelErrorKind::Na, 7),
-            (ExcelErrorKind::Error, 8),
-            (ExcelErrorKind::NImpl, 9),
-            (ExcelErrorKind::Spill, 10),
-            (ExcelErrorKind::Calc, 11),
-            (ExcelErrorKind::Circ, 12),
-            (ExcelErrorKind::Cancelled, 13),
+            (ExcelErrorKind::Null, Some(1)),
+            (ExcelErrorKind::Div, Some(2)),
+            (ExcelErrorKind::Value, Some(3)),
+            (ExcelErrorKind::Ref, Some(4)),
+            (ExcelErrorKind::Name, Some(5)),
+            (ExcelErrorKind::Num, Some(6)),
+            (ExcelErrorKind::Na, Some(7)),
+            (ExcelErrorKind::Error, Some(8)),
+            (ExcelErrorKind::Spill, Some(9)),
+            (ExcelErrorKind::Calc, Some(14)),
+            (ExcelErrorKind::NImpl, None),
+            (ExcelErrorKind::Circ, None),
+            (ExcelErrorKind::Cancelled, None),
         ];
         for (kind, expected) in cases {
             assert_eq!(error_type_code(kind), expected, "{kind:?}");

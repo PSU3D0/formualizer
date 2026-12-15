@@ -25,7 +25,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Error cases
 
- - Code point `0`, surrogate range, and values above `0x10FFFF` return `#VALUE!`.
+ - Code point `0` and values above `0x10FFFF` return `#VALUE!`.
+ - A surrogate code point (`0xD800` to `0xDFFF`) returns `#N/A`, as in Excel.
 
 ## Examples
 
@@ -73,7 +74,7 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 ## FAQ
 
 ### Which code points are invalid?
-0, surrogate values, and anything above 0x10FFFF return #VALUE!.
+0 and anything above 0x10FFFF return #VALUE!; a surrogate value (0xD800 to 0xDFFF) returns #N/A.
 
 ## Implementation
 

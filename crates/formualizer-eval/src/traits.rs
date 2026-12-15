@@ -1681,6 +1681,23 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         resolved
     }
 
+    /// Record operation-diagnostic input taint for a result produced from a
+    /// table argument resolved via [`Self::resolve_reference_or_value`] rather
+    /// than [`Self::resolve_once`].
+    ///
+    /// Recording against the actually produced lookup outcome avoids both
+    /// full-table resolution and spurious tainting on unresolved symbolic
+    /// references, invalid later-argument short-circuits, or non-`#NIMPL!`
+    /// table values.
+    pub(crate) fn record_table_result_diagnostics(
+        &self,
+        result: &Result<crate::traits::CalcValue<'b>, ExcelError>,
+    ) {
+        if let Some(collector) = self.interp.diagnostics {
+            collector.input(result);
+        }
+    }
+
     fn compute_reference_or_value(
         &self,
     ) -> Result<crate::function::FunctionResolution<'b>, ExcelError> {

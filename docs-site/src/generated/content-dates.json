@@ -164,8 +164,8 @@
     "sha256": "ff5a84ece98c76abc4e066613e6900ce302e817b21056bcc6e6882510b6ae755"
   },
   "docs-site/content/docs/recalc-cli/index.mdx": {
-    "date": "2026-10-07",
-    "sha256": "cebd1e7219ea05036b62a36679e8a05097ad0d717453e810786940c57aa43e65"
+    "date": "2026-12-14",
+    "sha256": "cc080609486dc200c1a4b5fca7844a6060ea0b478018a4f41f43607a3d659779"
   },
   "docs-site/content/docs/recalc-cli/meta.json": {
     "date": "2026-10-03",
@@ -184,8 +184,8 @@
     "sha256": "456e5388dd42ea13517efb497f2533e0a45ee7d7e3ca4df215cc42598c576834"
   },
   "docs-site/content/docs/reference/functions/a-z.mdx": {
-    "date": "2026-11-29",
-    "sha256": "740f9bf169599ef92533538c09ef099b71d3f7e41bb4781b514111ec944db67f"
+    "date": "2026-12-14",
+    "sha256": "9caa918ccc34b09ec510a1c0933c29cec39f1bd5c234d69d42c26f8f83e56306"
   },
   "docs-site/content/docs/reference/functions/database/daverage.mdx": {
     "date": "2026-12-10",
@@ -720,8 +720,8 @@
     "sha256": "22f5b38fd55fd6fe3e1404d1b76da8e67eef6f78d9042b8f7d84241bc46d6975"
   },
   "docs-site/content/docs/reference/functions/info/error-type.mdx": {
-    "date": "2026-12-10",
-    "sha256": "59b36d6395f4065039e317a9e21dbf0330e53b1e3d717b3cb43ed98ec54d9a35"
+    "date": "2026-12-14",
+    "sha256": "41ac326cc37dc3e32627e53fa1ba0667d486e6d3a9891c350a1994c72c793501"
   },
   "docs-site/content/docs/reference/functions/info/formulatext.mdx": {
     "date": "2026-12-10",
@@ -1040,12 +1040,12 @@
     "sha256": "5bef9d380b11accf7bc8a9fd5f2ee8b56b2159b88e5507d87ce04be224cded1c"
   },
   "docs-site/content/docs/reference/functions/lookup/xlookup.mdx": {
-    "date": "2026-12-12",
-    "sha256": "08c95d17d025366ca2c084d9f84e45b03ee5f6fae33f447efce02c09aa6bd7d0"
+    "date": "2026-12-14",
+    "sha256": "b856766d6ada18eaffa7fff08dc2fd3951acd883a93b16566742cce2672f4a5d"
   },
   "docs-site/content/docs/reference/functions/lookup/xmatch.mdx": {
-    "date": "2026-12-10",
-    "sha256": "6955ad5f8a4d10bb0030f27edffc2d179bd41041ba6f45f1bb32ab37c0c1c9c1"
+    "date": "2026-12-14",
+    "sha256": "5248726d30e7ccecfccd613929e74b34625513c91f05492eae086b0422fc34dd"
   },
   "docs-site/content/docs/reference/functions/math/abs.mdx": {
     "date": "2026-12-10",
@@ -1816,32 +1816,32 @@
     "sha256": "289c7d508287d6141674c4c3ac05b1d669db980907d0ade78ced2060f63a1aef"
   },
   "docs-site/content/docs/reference/functions/stats/t-dist-rt.mdx": {
-    "date": "2026-12-10",
-    "sha256": "6b860066c033364a27d79dc626b4dc7fdb7b8a7fc69be869ac06175230d6e4dd"
+    "date": "2026-12-14",
+    "sha256": "87266ce5bec012437e29e1c3153eb1c4646a1153744a9377ad8d238c440aa573"
   },
   "docs-site/content/docs/reference/functions/stats/t-dist.mdx": {
     "date": "2026-12-10",
     "sha256": "5415e0d23b7d50ceab5765969e8fb01b2144fbafc84b361c6d70783720fcc5ec"
   },
   "docs-site/content/docs/reference/functions/stats/t-inv-2t.mdx": {
-    "date": "2026-12-10",
-    "sha256": "7527f6be96c4e398c81ddf58de29b79d50076f2c24595bf6c90fb8d4d97a288b"
+    "date": "2026-12-14",
+    "sha256": "5da4e0fcb7180c7d903fdf581ea8a1e4dabf1db374c0fea5236d02604f7ec9c3"
   },
   "docs-site/content/docs/reference/functions/stats/t-inv.mdx": {
     "date": "2026-12-10",
     "sha256": "e992558e5668324c9c5304bc46b526f8fcce67360cc7115f966ba0fdca08b7f8"
   },
   "docs-site/content/docs/reference/functions/stats/t-test.mdx": {
-    "date": "2026-12-10",
-    "sha256": "d9631d36ac79ae69bee08a1239a8830ce7442297ba0c390729a26002e9d51b6c"
+    "date": "2026-12-14",
+    "sha256": "3e1fd2b50c5a6e5f3a25900ac7dc653df8b34b711952107c4183edb5c45efe85"
   },
   "docs-site/content/docs/reference/functions/stats/tdist.mdx": {
     "date": "2026-12-10",
     "sha256": "18c060044ce4ad062783f1eac79d69fd8c0e7a915b52064c665f56f1fc99f58f"
   },
   "docs-site/content/docs/reference/functions/stats/tinv.mdx": {
-    "date": "2026-12-10",
-    "sha256": "be40ccbc876dccbcecb2eb1c8b4c3abd3697eb49520a1eff251dde3fa79c9766"
+    "date": "2026-12-14",
+    "sha256": "902ed7c0563eb253b19e99e7a19141cfbf412a2de4c4caa3d5cdc22ec5d3bbc3"
   },
   "docs-site/content/docs/reference/functions/stats/trend.mdx": {
     "date": "2026-12-10",
@@ -1924,8 +1924,8 @@
     "sha256": "4615e98e1e379ac1b1327b015d2ae17b33f1e7f1870cdb578b7c28aa61787e6b"
   },
   "docs-site/content/docs/reference/functions/text/index.mdx": {
-    "date": "2026-11-18",
-    "sha256": "50bffdce6de31f7fe2fc6e3e276d001aea48fb016dabaed0c621fac20f651b9b"
+    "date": "2026-12-14",
+    "sha256": "079d69b92a3ee1d22f32dae7b2c8a7abaec96671a7ade250d727aedc204e28ed"
   },
   "docs-site/content/docs/reference/functions/text/left.mdx": {
     "date": "2026-12-10",
@@ -1948,8 +1948,8 @@
     "sha256": "918634cc501eeb68b90172e0fc598f9a60aa55907491936132fcc7b57dbde583"
   },
   "docs-site/content/docs/reference/functions/text/meta.json": {
-    "date": "2026-05-19",
-    "sha256": "209ba7395c314f78b50ea5d1bd953ad89874c081112b95500cb98b1242c0ba4e"
+    "date": "2026-12-14",
+    "sha256": "64c6c0c9104b6a77d9eae4ddcdaff32ca9266a15d03798572f837ef165cb3447"
   },
   "docs-site/content/docs/reference/functions/text/mid.mdx": {
     "date": "2026-12-11",
@@ -1966,6 +1966,10 @@
   "docs-site/content/docs/reference/functions/text/proper.mdx": {
     "date": "2026-12-10",
     "sha256": "93a21583eed36dfb876db18dbe8dda0aca32f9ac84960fe46f3ca2421fe52337"
+  },
+  "docs-site/content/docs/reference/functions/text/regexextract.mdx": {
+    "date": "2026-12-14",
+    "sha256": "6f8ca507c97ecb73c39f062b9d77e6c803653acbdb8afe5a1932fa19358e0a76"
   },
   "docs-site/content/docs/reference/functions/text/replace.mdx": {
     "date": "2026-12-11",
@@ -2024,8 +2028,8 @@
     "sha256": "4d1125ae989b4299c8b16adec9bc687edf8d0ad0643f5856b1933da7f13ab447"
   },
   "docs-site/content/docs/reference/functions/text/unichar.mdx": {
-    "date": "2026-12-10",
-    "sha256": "de86bc80d12406c95f8ca546f1c487a9f09ed4c463e8a97850e914e2ca2d7ee6"
+    "date": "2026-12-14",
+    "sha256": "87854c7fffc8a686a8626de2b21320de6e67b7fbfbfaddc8872a3bbdb4cd1427"
   },
   "docs-site/content/docs/reference/functions/text/unicode.mdx": {
     "date": "2026-12-10",

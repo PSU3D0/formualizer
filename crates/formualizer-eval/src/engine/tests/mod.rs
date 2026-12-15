@@ -220,6 +220,7 @@ mod lambda_callable_args;
 mod let_lambda;
 mod lookup_array_lookup_value;
 mod lookup_blank_results;
+mod lookup_cycle_reads;
 mod lookup_excel_search;
 mod npv_variadic;
 mod offset_dynamic;
@@ -295,6 +296,7 @@ mod temporal_lookup_semantics;
 mod xlookup_array_lookup_value;
 mod xlookup_declared_length;
 mod xlookup_excel_parity;
+mod xlookup_next_match;
 mod xlookup_reverse_lanes;
 
 mod blocked_spill_structural_edit;

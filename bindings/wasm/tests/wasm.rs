@@ -1284,7 +1284,7 @@ fn test_list_builtin_functions_matches_the_rust_catalog() {
     let list: js_sys::Array = list_builtin_functions().unwrap().dyn_into().unwrap();
     let rust = formualizer::eval::builtins::catalog();
     assert_eq!(list.length() as usize, rust.len());
-    assert_eq!(list.length(), 434);
+    assert_eq!(list.length(), 435);
 
     let entries = list
         .iter()
@@ -2558,7 +2558,7 @@ fn test_issue_626_error_objects_date_neg_zero_and_invalid_values() {
         sheet.get_value(1, 1).unwrap().as_string().unwrap(),
         "#CIRC!"
     );
-    assert_eq!(sheet.get_value(1, 2).unwrap().as_f64().unwrap(), 12.0);
+    assert_eq!(sheet.get_value(1, 2).unwrap().as_string().unwrap(), "#N/A");
 
     // 2. inspectCell-style error object { kind: "error", code: "#N/A" } via setValue
     let trace_err = Object::new();

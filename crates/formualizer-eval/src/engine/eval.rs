@@ -22,7 +22,7 @@ use crate::engine::eval_delta::{
 use crate::engine::graph::editor::change_log::MutationCapture;
 use crate::engine::graph::prepared_legacy_graph::PreparedLegacyGraphPlan;
 use crate::engine::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
-use crate::engine::live_edges::{LiveEdgeCollector, RecordingContext};
+use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
 use crate::engine::live_graph::analyze_live_graph;
 use crate::engine::lookup_index_cache::{
     BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexCacheReport,
@@ -1333,10 +1333,9 @@ pub struct Engine<R> {
     /// Lock-free mirror of the active request's deadline and work budget, polled
     /// by functions through the request-scoped [`CancelToken`](crate::engine::CancelToken).
     ///
-    /// `None` until the request has a deadline or a work budget to mirror
-    /// (see `sync_request_limits`). Most requests never do: with neither set
-    /// there is nothing for a function to run into, functions poll the
-    /// caller's token directly, and the request pays nothing for the mirror.
+    /// Token-only requests also use this to report refused indivisible
+    /// steps without cancelling the caller's token. Unlimited requests
+    /// with no token still allocate nothing.
     pub(in crate::engine) request_limits: Option<Arc<crate::engine::cancel::RequestLimits>>,
 
     /// Engine-level action depth.
@@ -4350,11 +4349,9 @@ where
         let Some(ledger) = self.active_resource_ledger.as_mut() else {
             return Ok(());
         };
-        // Nothing to mirror until the request has a deadline or a work budget
-        // (the composed-request deadline can arrive after the request began).
-        // Without a mirror no function holds a request-scoped token, so there
-        // is no in-function work to account and no trip to report either.
+        // A token alone requires a place to report an oversized step.
         if self.request_limits.is_none()
+            && self.active_cancel_flag.is_none()
             && self.active_evaluation_deadline.is_none()
             && !ledger.limits_time_or_work()
         {
@@ -4985,6 +4982,15 @@ where
         view: &RangeView<'_>,
         axis: LookupAxis,
     ) -> Option<Arc<LookupIndex>> {
+        self.build_lookup_index_with_scc(view, axis, None)
+    }
+
+    pub(crate) fn build_lookup_index_with_scc(
+        &self,
+        view: &RangeView<'_>,
+        axis: LookupAxis,
+        scc: Option<&LiveEdgeCollector>,
+    ) -> Option<Arc<LookupIndex>> {
         if view.tail().is_some() {
             return None;
         }
@@ -5015,12 +5021,27 @@ where
         }
 
         let sheet_id = self.graph.sheet_id(view.sheet_name())?;
+        let start_row = u32::try_from(view.start_row()).ok()?;
+        let start_col = u32::try_from(view.start_col()).ok()?;
+        let end_row = u32::try_from(view.end_row()).ok()?;
+        let end_col = u32::try_from(view.end_col()).ok()?;
+        // During `evaluate_scc_unit`, members commit write-through to the
+        // overlay without bumping `data_snapshot_id`. Skip both cache lookup
+        // and index build when the view intersects any cell member of the
+        // active SCC so mid-settle values are never frozen or reused across
+        // settle passes. Disjoint static axes and freshness `ReadLog` runs
+        // (`scc == None`) keep using the cache.
+        if let Some(scc) = scc
+            && scc.intersects_rect(sheet_id, start_row, start_col, end_row, end_col)
+        {
+            return None;
+        }
         let key = LookupIndexKey {
             sheet_id,
-            start_row: u32::try_from(view.start_row()).ok()?,
-            start_col: u32::try_from(view.start_col()).ok()?,
-            end_row: u32::try_from(view.end_row()).ok()?,
-            end_col: u32::try_from(view.end_col()).ok()?,
+            start_row,
+            start_col,
+            end_row,
+            end_col,
             axis,
             snapshot_id: self.data_snapshot_id(),
         };
@@ -21414,7 +21435,11 @@ where
     fn cancellation_token(&self) -> Option<crate::engine::CancelToken> {
         // With a deadline or work budget in force, functions get a token that
         // also reports those, so every poll site honours all three stops.
-        if let Some(limits) = self.request_limits.as_ref().filter(|limits| limits.armed()) {
+        if let Some(limits) = self
+            .request_limits
+            .as_ref()
+            .filter(|limits| limits.armed() || self.active_cancel_flag.is_some())
+        {
             return Some(crate::engine::CancelToken::request_scoped(
                 self.active_cancel_flag.as_ref(),
                 Arc::clone(limits),
@@ -22798,7 +22823,7 @@ where
                     member_evaluations += 1;
                 }
                 let value = {
-                    let ctx = RecordingContext::new(&*self, &collector);
+                    let ctx = SccRecordingContext::new(&*self, &collector);
                     match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
                     {
                         Ok(v) => v,
@@ -23320,7 +23345,7 @@ where
     }
 
     /// Recorded sibling of [`Self::evaluate_vertex_immutable`]: evaluates one
-    /// SCC member's AST via an [`Interpreter`] over a [`RecordingContext`] so
+    /// SCC member's AST via an [`Interpreter`] over an [`SccRecordingContext`] so
     /// reads that actually occur are captured as live edges. Value semantics
     /// must match `evaluate_vertex_immutable` exactly (including the missing-
     /// AST `Number(0.0)` quirk, G14); named Cell/Range/Literal definitions
@@ -23331,7 +23356,7 @@ where
         vertex_id: VertexId,
         cell: Option<CellRef>,
         formula: Option<crate::engine::graph::FormulaView>,
-        ctx: &RecordingContext<'_, R>,
+        ctx: &SccRecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
     ) -> Result<LiteralValue, ExcelError> {
         // A cell's expression and address stay fixed during an SCC task. Its

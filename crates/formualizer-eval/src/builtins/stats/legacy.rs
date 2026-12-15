@@ -15,7 +15,8 @@
 
 use super::{
     beta_i, beta_inv_helper, chisq_inv, coerce_num, f_inv, gamma_cf, gamma_series, hypgeom_pmf,
-    interval_fraction, interval_point, ln_binom, scalar_like_value, std_norm_cdf, t_inv,
+    interval_fraction, interval_point, ln_binom, scalar_like_value, std_norm_cdf, t_cdf,
+    t_inv_upper,
 };
 use crate::args::ArgSchema;
 use crate::function::Function;
@@ -72,7 +73,7 @@ pub(super) fn gamma_q(a: f64, x: f64) -> f64 {
 
 /// `P(T > x)` for `x >= 0`, from `I_{df/(df+x^2)}(df/2, 1/2) = P(|T| > x)`.
 fn t_upper_tail(x: f64, df: f64) -> f64 {
-    0.5 * beta_i(df / (df + x * x), df / 2.0, 0.5)
+    t_cdf(-x, df)
 }
 
 /// `P(F > x)` for `x >= 0`, using the complementary beta argument.
@@ -251,7 +252,7 @@ impl Function for TInvLegacyFn {
             if p == 1.0 {
                 return Ok(0.0);
             }
-            t_inv(1.0 - p / 2.0, df).map_or_else(num_error, Ok)
+            t_inv_upper(p / 2.0, df).map_or_else(num_error, Ok)
         })())
     }
 }

@@ -632,7 +632,7 @@ fn a_token_kept_from_a_finished_request_does_not_affect_the_next() {
 }
 
 #[test]
-fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
+fn only_requests_with_a_stop_condition_need_a_limit_mirror() {
     // The common request: nothing to mirror, so nothing is allocated or
     // synchronised for it.
     let mut engine = engine_with(EvaluationBudgets::default(), "=SUM(MATCH({2,3},{1,2,3},0))");
@@ -643,7 +643,7 @@ fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
         Some(LiteralValue::Number(5.0))
     );
 
-    // A caller's token alone needs no mirror either, and is still honoured
+    // A token alone enables step admission and is still honoured
     // inside the function: IFERROR cannot turn the stop into a result.
     let mut engine = engine_with(
         EvaluationBudgets::default(),
@@ -662,7 +662,7 @@ fn a_request_with_no_deadline_or_work_budget_keeps_no_limit_mirror() {
     canceller.join().unwrap();
     assert_eq!(error.kind, ExcelErrorKind::Cancelled);
     assert!(started.elapsed() < PROMPT);
-    assert!(engine.request_limits.is_none());
+    assert!(engine.request_limits.is_some());
     assert_ne!(
         engine.get_cell_value("Sheet1", 1, 1),
         Some(LiteralValue::Number(0.0))
@@ -1611,6 +1611,80 @@ fn textsplit_finds_a_long_delimiter_in_time_linear_in_the_text() {
 }
 
 #[test]
+fn regexextract_refuses_a_search_it_could_not_finish_within_the_limits() {
+    // #704 review: `size_limit` bounds the compiled program, not the search,
+    // and a search cannot be interrupted once it starts. A 20-character
+    // pattern over a long text ran one search for seconds in a release build
+    // (minutes in a debug build) for one work unit, past a deadline. A search
+    // is now charged `program bytes x text bytes` before it runs, so the
+    // request stops before the search instead of after it.
+    const FORMULAS: &[&str] = &[
+        "=REGEXEXTRACT(REPT(\"a\",32767),\"(?:a{1,100}){1,100}b\")",
+        "=REGEXEXTRACT(REPT(\"01\",16000),\"[01]*1[01]{5000}\")",
+        // Mode 1 runs one search per match.
+        "=REGEXEXTRACT(REPT(\"01\",16000),\"1[01]{12000}0\",1)",
+        // Mode 2 resolves the groups of the match in a second pass.
+        "=REGEXEXTRACT(REPT(\"a\",32767),\"((?:a{1,100}){1,100})b\",2)",
+    ];
+    let limit = Duration::from_secs(1);
+    for formula in FORMULAS {
+        for (budgets, reason) in [
+            (deadline(limit), ResourceExhaustionReason::Deadline),
+            (work(10), ResourceExhaustionReason::WorkUnits),
+            (work(1_000_000), ResourceExhaustionReason::WorkUnits),
+        ] {
+            let mut engine = engine_with(budgets, formula);
+            let started = Instant::now();
+            let error = engine
+                .evaluate_all()
+                .expect_err("the search is refused before it runs");
+            let elapsed = started.elapsed();
+            assert_eq!(
+                resource_reason(&error),
+                Some(reason),
+                "{formula}: {error:?}"
+            );
+            // Only the pattern is compiled; the search never starts.
+            assert!(
+                elapsed < limit,
+                "{formula} under {reason:?} stopped after {elapsed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regexextract_runs_an_ordinary_search_under_a_deadline_and_a_work_budget() {
+    let formula = "=REGEXEXTRACT(REPT(\"word \",1000)&\"order 42\",\"\\d+\")";
+    for budgets in [deadline(Duration::from_secs(5)), work(1_000_000)] {
+        let mut engine = engine_with(budgets, formula);
+        engine
+            .evaluate_all()
+            .unwrap_or_else(|error| panic!("{formula}: {error:?}"));
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text("42".into()))
+        );
+    }
+}
+
+#[test]
+fn regexextract_mode_1_charges_overlapping_empty_match_searches() {
+    // Mode 1 with `a.*b|` triggers repeated empty-match advances across `a`s.
+    // Every internal `find` call must be charged against the work budget.
+    let formula = "=REGEXEXTRACT(REPT(\"a\",2000),\"a.*b|\",1)";
+    let mut engine = engine_with(work(100_000), formula);
+    let error = engine
+        .evaluate_all()
+        .expect_err("repeated overlapping-empty searches must exhaust the work budget");
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::WorkUnits),
+        "{formula}: {error:?}"
+    );
+}
+
+#[test]
 fn every_lambda_call_is_a_stop_check() {
     // #681: the helpers polled every 4,096 cells, so a small array of
     // expensive calls was never polled. One work unit is charged per call:
@@ -2475,6 +2549,76 @@ fn unique_key_text_budget() {
                     is_error(&value, ExcelErrorKind::Num),
                     "{formula}: {value:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn regexextract_token_only_bounds_individual_searches() {
+    let mut engine = engine_with(
+        EvaluationBudgets::default(),
+        r#"=REGEXEXTRACT(REPT("a",32767),"(?:a{1,100}){1,100}b")"#,
+    );
+    let token = CancelToken::new();
+    let started = Instant::now();
+    let error = engine
+        .evaluate_all_cancellable(token.clone())
+        .expect_err("oversized search must be refused before it starts");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        resource_reason(&error),
+        Some(ResourceExhaustionReason::WorkUnits)
+    );
+    assert!(!token.is_cancelled());
+    assert!(engine.get_cell_value("Sheet1", 1, 1).is_none());
+
+    for (formula, expected) in [
+        (
+            r#"=REGEXEXTRACT("date ٢٠٢٦-١٢-١٣","\d{4}-\d{2}-\d{2}")"#,
+            "٢٠٢٦-١٢-١٣",
+        ),
+        (r#"=REGEXEXTRACT("東京 café","\w{1,20}")"#, "東京"),
+        (
+            r#"=REGEXEXTRACT(REPT("word ",1000)&"order 42","\d+")"#,
+            "42",
+        ),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse(formula).unwrap())
+            .unwrap();
+        engine.evaluate_all_cancellable(token.clone()).unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text(expected.into()))
+        );
+    }
+}
+
+#[test]
+fn regexextract_caller_step_bound_is_independent_of_explicit_limits() {
+    for work in [None, Some(100_000_000)] {
+        for elapsed in [None, Some(Duration::from_secs(120))] {
+            for cancellable in [false, true] {
+                let mut budgets = EvaluationBudgets::default();
+                budgets.work.max_work_units = work;
+                budgets.deadline.max_elapsed = elapsed;
+                let mut engine = engine_with(
+                    budgets,
+                    r#"=REGEXEXTRACT(REPT("a",32767),"\d{4}-\d{2}-\d{2}")"#,
+                );
+                if cancellable {
+                    let error = engine
+                        .evaluate_all_cancellable(CancelToken::new())
+                        .unwrap_err();
+                    assert_eq!(
+                        resource_reason(&error),
+                        Some(ResourceExhaustionReason::WorkUnits)
+                    );
+                    assert!(engine.get_cell_value("Sheet1", 1, 1).is_none());
+                } else {
+                    engine.evaluate_all().unwrap();
+                }
             }
         }
     }
