@@ -25,9 +25,14 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 
 ## Remarks
  - Defaults: `match_mode=0` (exact), `search_mode=1` (first-to-last).
- - In exact and wildcard modes, a blank lookup value selects only a blank candidate; numeric zero and empty text remain distinct.
+ - A blank or omitted lookup value selects a blank candidate; numeric zero and empty text remain distinct.
  - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard.
- - `search_mode`: `1` forward, `-1` reverse, `2` ascending binary intent, `-2` descending binary intent.
+ - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1` and `1` only).
+ - Match modes `-1` and `1` compare across types in Excel's order: numbers and dates &lt; text &lt; `FALSE` &lt; `TRUE` &lt; errors &lt; blank cells. Text uses Excel's collation and is never read as a number. A blank lookup value ranks above every value.
+ - Search modes `1` and `-1` need no sorted data: the first equal cell wins, otherwise the closest value, the first one met among equals.
+ - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the position the search lands on, and the search can still find no match (`#N/A`).
+ - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
+ - Exact and wildcard modes scan: `2` first-to-last, `-2` last-to-first.
 
 ## Error cases
 
@@ -78,6 +83,13 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
   expected={"3"}
 />
 
+<FunctionExample
+  title={"Next smaller text"}
+  formula={"=XMATCH(\"Bz\",{\"Ana\";\"Bo\";\"Cy\"},-1)"}
+  grid={{}}
+  expected={"2"}
+/>
+
 ## Related functions
 
 - [XLOOKUP](/docs/reference/functions/lookup/xlookup)
@@ -90,8 +102,8 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 ### How do search_mode values affect duplicate matches?
 search_mode=1 returns the first qualifying match, while search_mode=-1 scans from the end and returns the last qualifying match.
 
-### When do binary-intent search modes (2 or -2) return #N/A?
-For approximate modes they require sorted data in the expected direction; unsorted arrays are treated as no valid match and return #N/A.
+### Do search modes 2 and -2 need sorted data?
+In match modes -1 and 1 they binary-search, as in Excel, and do not reject data because it is unsorted: on data sorted in the search direction the result is the exact or next value; on unsorted data it is the position the search lands on, and the search can still find no match (#N/A). Exact and wildcard modes scan instead. Search modes 1 and -1 need no order.
 
 ## Implementation
 

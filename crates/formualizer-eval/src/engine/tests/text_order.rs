@@ -1812,13 +1812,6 @@ fn text_comparison_keeps_function_specific_equality_rules() {
         .unwrap();
     e.set_cell_value("Sheet1", 2, 8, LiteralValue::Text("ae".into()))
         .unwrap();
-    // E2:E4 = aa, ab, ac
-    e.set_cell_value("Sheet1", 2, 5, LiteralValue::Text("aa".into()))
-        .unwrap();
-    e.set_cell_value("Sheet1", 3, 5, LiteralValue::Text("ab".into()))
-        .unwrap();
-    e.set_cell_value("Sheet1", 4, 5, LiteralValue::Text("ac".into()))
-        .unwrap();
 
     let pinned: &[(&str, LiteralValue)] = &[
         // Excel = 2; criteria `=` keeps exact-match folding (task 8h5w)
@@ -1839,18 +1832,6 @@ fn text_comparison_keeps_function_specific_equality_rules() {
         ("=ROWS(UNIQUE({\"ab\";\"AB\"}))", LiteralValue::Number(1.0)),
         // Excel = 1; exact XMATCH keeps exact-match folding (task 8h5w)
         ("=XMATCH(\"straße\",{\"strasse\"},0)", na.clone()),
-        // Excel = 2; XMATCH -1 text search tracked by task 5cm2
-        ("=XMATCH(\"a-b\",E2:E4,-1)", na.clone()),
-        // Excel = 3; XLOOKUP -1 text search tracked by task 5cm2
-        (
-            "=XLOOKUP(\"a-b\",{\"ac\",\"aa\",\"ab\"},{1,2,3},,-1,1)",
-            na.clone(),
-        ),
-        // Excel = #N/A; XMATCH -1 numeric-text coercion tracked by task 5cm2
-        (
-            "=XMATCH(\"10\",{\"2\",\"9\"},-1,1)",
-            LiteralValue::Number(2.0),
-        ),
         // Excel = #N/A; numeric needle approximate lookup coercion tracked by task bp4s
         ("=MATCH(5,{\"1\",\"10\"},1)", LiteralValue::Number(1.0)),
         // Excel = #N/A; numeric needle vs booleans tracked by task bp4s

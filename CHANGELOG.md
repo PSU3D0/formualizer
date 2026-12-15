@@ -4,7 +4,21 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `REGEXEXTRACT` for the first match, all matches or capture groups. Each search is charged before matching. A caller cancellation token limits each individual search to 32,768 work units, including when a deadline or work budget also applies. (#704)
+
 ### Correctness
+
+- Fixed false cycles in bounded `VLOOKUP` and `HLOOKUP` tables and shape-only `ROWS` and `COLUMNS` references. (#852)
+
+- Fixed `ERROR.TYPE` to return 9 for `#SPILL!`, 14 for `#CALC!` and `#N/A` for engine-specific `#CIRC!` and `#N/IMPL!` errors. (#849)
+
+- Fixed approximate `XMATCH` and `XLOOKUP` across numbers, text, booleans, errors and blanks. Linear scans support unsorted data. Binary modes use the declared range and require sorted input for reliable results. Omitted lookup values match blanks, including the unused ends of whole rows and columns. (#839, #848)
+
+- Fixed `UNICHAR` to return `#N/A` for surrogate code points. Zero and values above `0x10FFFF` still return `#VALUE!`. (#847)
+
+- Fixed precision near zero and in the tails of the Student’s t distribution, including inverse and two-tailed functions. (#846)
 
 - Fixed point edits to unrelated cells discarding deferred shared formulas. Evaluating a subset of formulas could otherwise lose later results or panic.
 

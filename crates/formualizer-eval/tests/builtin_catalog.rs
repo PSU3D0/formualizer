@@ -42,7 +42,7 @@ fn every_builtin_is_listed_once_in_name_order() {
             .collect::<BTreeSet<_>>(),
         "the catalog lists exactly the registered builtins; run cargo run -p xtask -- ref --apply"
     );
-    assert_eq!(names.len(), 434);
+    assert_eq!(names.len(), 435);
 }
 
 #[test]
