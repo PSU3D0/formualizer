@@ -9632,7 +9632,15 @@ impl Function for GammaFn {
                 ExcelError::new_num(),
             )));
         }
-        let result = ln_gamma(x).exp();
+        let result = if x < 0.0 {
+            // Reflection, Γ(x) = π / (sin(πx) Γ(1 − x)), keeps the sign:
+            // Γ is negative on (−1, 0), (−3, −2), … and exp(ln_gamma) is not.
+            // `x % 2.0` is exact and keeps sin(πx) accurate for large |x|.
+            let pi = std::f64::consts::PI;
+            pi / ((pi * (x % 2.0)).sin() * ln_gamma(1.0 - x).exp())
+        } else {
+            ln_gamma(x).exp()
+        };
         if result.is_infinite() || result.is_nan() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
