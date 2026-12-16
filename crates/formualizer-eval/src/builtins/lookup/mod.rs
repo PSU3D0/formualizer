@@ -29,10 +29,7 @@ pub fn register_builtins() {
     use crate::function_registry::register_builtin;
     use std::sync::Arc;
 
-    // Classic lookup functions (from parent lookup.rs)
-    register_builtin(Arc::new(core::MatchFn));
-    register_builtin(Arc::new(core::VLookupFn));
-    register_builtin(Arc::new(core::HLookupFn));
+    core::register_builtins();
 
     // Legacy LOOKUP (vector & array forms)
     register_builtin(Arc::new(legacy::LookupFn));
