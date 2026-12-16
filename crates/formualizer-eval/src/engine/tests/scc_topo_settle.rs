@@ -278,10 +278,11 @@ fn assert_handback_record(
     }
 }
 
-/// Populate an auxiliary sheet so a warming `evaluate_all` genuinely warms both
+/// Populate an auxiliary sheet so a warming evaluation genuinely warms both
 /// `lookup_index_cache` and `criteria_mask_cache` with hit counters > 0.
 fn install_warm_cache_aux<R: EvaluationContext>(engine: &mut Engine<R>) {
     engine.add_sheet("WarmAux").unwrap();
+    set_v(engine, "WarmAux", 1, 4, 1.0); // D1 trigger to re-warm WarmAux!C1:C6 on demand
     for r in 1..=80u32 {
         set_v(engine, "WarmAux", r, 1, f64::from(r));
         set_v(engine, "WarmAux", r, 2, f64::from(r * 10));
@@ -292,9 +293,26 @@ fn install_warm_cache_aux<R: EvaluationContext>(engine: &mut Engine<R>) {
             "WarmAux",
             r,
             3,
-            "=MATCH(10,$A$1:$A$80,0)+SUMIF($A$1:$A$80,\">50\",$B$1:$B$80)",
+            "=MATCH(10,$A$1:$A$80,0)+SUMIF($A$1:$A$80,\">50\",$B$1:$B$80)+0*$D$1",
         );
     }
+}
+
+/// Warm both `lookup_index_cache` and `criteria_mask_cache` on both engines at the
+/// current `snapshot_id` (after any SCC trigger edit), leaving the dirty SCC untouched,
+/// and assert both hit counters are > 0 before the warm SCC run begins.
+fn warm_caches_now<R: EvaluationContext>(
+    ep: &mut Engine<R>,
+    ef: &mut Engine<R>,
+    bump: f64,
+    label: &str,
+) {
+    set_v(ep, "WarmAux", 1, 4, bump);
+    set_v(ef, "WarmAux", 1, 4, bump);
+    let targets: Vec<(&str, u32, u32)> = (1..=6u32).map(|r| ("WarmAux", r, 3)).collect();
+    ep.evaluate_cells(&targets).unwrap();
+    ef.evaluate_cells(&targets).unwrap();
+    assert_caches_proven_warm(ep, label);
 }
 
 fn assert_caches_proven_warm<R: EvaluationContext>(engine: &Engine<R>, label: &str) {
@@ -2167,9 +2185,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                         ep.evaluate_all().unwrap();
                         ef.evaluate_all().unwrap();
                         ep.topo_test_hooks.force_frontier = false;
-                        assert_caches_proven_warm(&ep, "R1_warm");
                         set_v(&mut ep, "Sheet1", 1, 3, 100.0);
                         set_v(&mut ef, "Sheet1", 1, 3, 100.0);
+                        warm_caches_now(&mut ep, &mut ef, 2.0, "R1_warm");
                     }
                     let (_, dp) = ep.evaluate_all_with_delta().unwrap();
                     let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -2213,9 +2231,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                     ep.evaluate_all().unwrap();
                     ef.evaluate_all().unwrap();
                     ep.topo_test_hooks.force_frontier = false;
-                    assert_caches_proven_warm(&ep, "R2_warm");
                     set_v(&mut ep, "Sheet1", 1, 3, 100.0);
                     set_v(&mut ef, "Sheet1", 1, 3, 100.0);
+                    warm_caches_now(&mut ep, &mut ef, 2.0, "R2_warm");
                 }
                 let (_, dp) = ep.evaluate_all_with_delta().unwrap();
                 let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -2308,9 +2326,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                     ep.evaluate_all().unwrap();
                     ef.evaluate_all().unwrap();
                     ep.topo_test_hooks.force_frontier = false;
-                    assert_caches_proven_warm(&ep, "late_k_hop_warm");
                     set_v(&mut ep, "Sheet1", 1, 3, 100.0);
                     set_v(&mut ef, "Sheet1", 1, 3, 100.0);
+                    warm_caches_now(&mut ep, &mut ef, 2.0, "late_k_hop_warm");
                 }
                 let (_, dp) = ep.evaluate_all_with_delta().unwrap();
                 let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -2369,9 +2387,9 @@ fn handback_pr820_lazy_provisional_reads_cold_warm_and_targeted() {
                         ep.evaluate_all().unwrap();
                         ef.evaluate_all().unwrap();
                         ep.topo_test_hooks.force_frontier = false;
-                        assert_caches_proven_warm(&ep, "pr820_warm");
                         set_v(&mut ep, "Sheet1", 1, 3, 1.0);
                         set_v(&mut ef, "Sheet1", 1, 3, 1.0);
+                        warm_caches_now(&mut ep, &mut ef, 2.0, "pr820_warm");
                     }
                     let (dp, df) = if targeted {
                         ep.evaluate_cell("Sheet1", 2, 1).unwrap();
@@ -2461,9 +2479,9 @@ fn handback_array_mid_sweep_multi_and_1x1_cold_and_warm() {
                     ep.evaluate_all().unwrap();
                     ef.evaluate_all().unwrap();
                     ep.topo_test_hooks.force_frontier = false;
-                    assert_caches_proven_warm(&ep, "array_mid_sweep_warm");
                     set_v(&mut ep, "Sheet1", 1, 3, 10.0);
                     set_v(&mut ef, "Sheet1", 1, 3, 10.0);
+                    warm_caches_now(&mut ep, &mut ef, 2.0, "array_mid_sweep_warm");
                 }
                 let (_, dp) = ep.evaluate_all_with_delta().unwrap();
                 let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -2520,9 +2538,9 @@ fn handback_format_only_mid_sweep_and_format_map_drop_cold_and_warm() {
                 ep.evaluate_all().unwrap();
                 ef.evaluate_all().unwrap();
                 ep.topo_test_hooks.force_frontier = false;
-                assert_caches_proven_warm(&ep, "format_only_warm");
                 set_v(&mut ep, "Sheet1", 1, 3, 10.0);
                 set_v(&mut ef, "Sheet1", 1, 3, 10.0);
+                warm_caches_now(&mut ep, &mut ef, 2.0, "format_only_warm");
             }
             let (_, dp) = ep.evaluate_all_with_delta().unwrap();
             let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -2799,9 +2817,9 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
                 ep.evaluate_all().unwrap();
                 ef.evaluate_all().unwrap();
                 ep.topo_test_hooks.force_frontier = false;
-                assert_caches_proven_warm(&ep, c.name);
                 set_v(&mut ep, "Sheet1", 1, 3, 10.0);
                 set_v(&mut ef, "Sheet1", 1, 3, 10.0);
+                warm_caches_now(&mut ep, &mut ef, 2.0, c.name);
             }
             ep.topo_test_hooks.eval_budget_override = c.eval_cap;
             ep.topo_test_hooks.visit_budget_override = c.visit_cap;
@@ -2881,9 +2899,9 @@ fn handback_failed_end_check_real_staleness_cold_and_warm() {
                 ep.evaluate_all().unwrap();
                 ef.evaluate_all().unwrap();
                 ep.topo_test_hooks.force_frontier = false;
-                assert_caches_proven_warm(&ep, "real_staleness_warm");
                 set_v(&mut ep, "Sheet1", 1, 3, 10.0);
                 set_v(&mut ef, "Sheet1", 1, 3, 10.0);
+                warm_caches_now(&mut ep, &mut ef, 2.0, "real_staleness_warm");
             }
             ep.topo_test_hooks.inject_real_staleness_before_end_check = true;
             let (_, dp) = ep.evaluate_all_with_delta().unwrap();
@@ -2926,9 +2944,9 @@ fn handback_forced_after_k_small_and_large_on_wide_chain_cold_and_warm() {
                 ep.evaluate_all().unwrap();
                 ef.evaluate_all().unwrap();
                 ep.topo_test_hooks.force_frontier = false;
-                assert_caches_proven_warm(&ep, "forced_k_wide");
                 set_v(&mut ep, "Sheet1", 1, periods + 2, 9.0);
                 set_v(&mut ef, "Sheet1", 1, periods + 2, 9.0);
+                warm_caches_now(&mut ep, &mut ef, 2.0, "forced_k_wide");
             }
             ep.topo_test_hooks.force_handback_after = Some(k);
             let (_, dp) = ep.evaluate_all_with_delta().unwrap();
@@ -3334,9 +3352,9 @@ fn sweep_wide_synthetic_chain_cold_and_proven_warm() {
 
             for phase in ["cold", "warm"] {
                 if phase == "warm" {
-                    assert_caches_proven_warm(&ep, &format!("wide_P{periods}"));
                     set_v(&mut ep, "Sheet1", 1, periods + 2, 12.0);
                     set_v(&mut ef, "Sheet1", 1, periods + 2, 12.0);
+                    warm_caches_now(&mut ep, &mut ef, 2.0, &format!("wide_P{periods}"));
                 }
                 let (_, dp) = ep.evaluate_all_with_delta().unwrap();
                 let (_, df) = ef.evaluate_all_with_delta().unwrap();
@@ -3347,7 +3365,18 @@ fn sweep_wide_synthetic_chain_cold_and_proven_warm() {
                 assert_eq!(tp.topo_settled_sccs, 1, "{lbl}");
                 assert_eq!(tp.settle_fallbacks, 0, "{lbl}");
                 assert_eq!(tp.phantom_sccs, 1, "{lbl}");
-                assert_eq!(tp.settle_passes_total, 2, "{lbl}: pinned pass count");
+                // Cold run flips Row 7 from FALSE to TRUE on each period with `p % 7 == 0`
+                // (`periods / 7` acyclic back-edge reclassifications -> `2 + periods / 7` passes);
+                // warm run keeps those guards TRUE from Pass 1 and settles in 2 passes.
+                let expected_passes = if phase == "cold" {
+                    2 + (periods / 7) as usize
+                } else {
+                    2
+                };
+                assert_eq!(
+                    tp.settle_passes_total, expected_passes,
+                    "{lbl}: pinned pass count ({rec:?})"
+                );
                 assert!(
                     rec.sweep_evals <= 4 * members,
                     "{lbl}: sweep_evals {} > 4*n {}",
@@ -3440,10 +3469,12 @@ fn sweep_barriers_forward_only_no_reclass_and_acyclic_flip_reclass() {
             let mut ef = mk_frontier_engine(CyclePolicy::Error, family);
             for e in [&mut ep, &mut ef] {
                 set_v(e, "Sheet1", 1, 3, 10.0);
-                // Pass 1 topo: [A4, A3, A1, A2]. A1 reads A4 (10), A2 reads A1 then flips to also read A3 (lower rank!)
-                set_f(e, "Sheet1", 1, 1, "=IF(TRUE,A4,A2)");
-                set_f(e, "Sheet1", 2, 1, "=IF(A1=10,A3+A1,A1)");
-                set_f(e, "Sheet1", 3, 1, "=IF(TRUE,A4+5,A2)");
+                // Pass 1 live edges: A1->A4, A2->A4, A3->A2, A4->[].
+                // Tarjan emission order (DFS from 0): [A4 (rank 0), A1 (rank 1), A2 (rank 2), A3 (rank 3)].
+                // During sweep: A3 flips to read A1 + A2 (both strictly lower rank than A3 -> forward-only!).
+                set_f(e, "Sheet1", 1, 1, "=IF(TRUE,A4+5,A3)");
+                set_f(e, "Sheet1", 2, 1, "=IF(TRUE,A4,A3)");
+                set_f(e, "Sheet1", 3, 1, "=IF(A2=10,A1+A2,A2)");
                 set_f(e, "Sheet1", 4, 1, "=IF(TRUE,C1,A3)");
             }
             ep.evaluate_all().unwrap();
@@ -3616,7 +3647,7 @@ fn sweep_early_cutoff_skips_downstream_readers() {
         set_f(&mut ec, "Sheet1", 3, 1, "=A2+1");
         set_f(&mut ec, "Sheet1", 4, 1, "=A3+1");
         set_f(&mut ec, "Sheet1", 5, 1, "=A6");
-        set_f(&mut ec, "Sheet1", 6, 1, "=IF(TRUE,10,A4)");
+        set_f(&mut ec, "Sheet1", 6, 1, "=IF(TRUE,10,A4+A5)");
         ec.evaluate_all().unwrap();
         let rec_c = ec.last_topo_scc_record().expect("cutoff rec");
         let tc = ec.last_cycle_telemetry();

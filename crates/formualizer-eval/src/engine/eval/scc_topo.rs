@@ -23,11 +23,12 @@
 
 use super::{Engine, unwrap_single_cell_array};
 use crate::SheetId;
+use crate::arrow_store::{NotReplaceable, Overlay, OverlayValue};
 use crate::engine::arena::ast::{
     AstNodeData, CALL_NODE_NAME, CompactRefType, SheetKey, XLSX_DATA_TABLE_DISPLAY_NAME,
     XLSX_DATA_TABLE_NODE_NAME,
 };
-use crate::engine::arena::{AstNodeId, DataStore};
+use crate::engine::arena::{AstNodeId, DataStore, ValueRef};
 use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
 use crate::engine::live_graph::{LiveGraphAnalysis, analyze_live_graph};
 use crate::engine::named_range::NamedDefinition;
@@ -39,7 +40,7 @@ use crate::traits::EvaluationContext;
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_parse::UnaryOperator;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 use crate::arrow_store::OverlayRawSnapshot;
@@ -241,7 +242,6 @@ impl SccTask {
     }
 }
 
-#[allow(dead_code)]
 pub(super) struct TouchedChunkInfo {
     pub(super) sheet_id: SheetId,
     pub(super) col0: usize,
@@ -250,7 +250,6 @@ pub(super) struct TouchedChunkInfo {
     pub(super) fold_count_before: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(super) struct MemberOverlayLoc {
     pub(super) sheet_id: SheetId,
@@ -259,7 +258,6 @@ pub(super) struct MemberOverlayLoc {
     pub(super) in_off: usize,
 }
 
-#[allow(dead_code)]
 pub(super) struct TopoGatePlan {
     pub(super) mirroring_active: bool,
     pub(super) member_locs: Vec<Option<MemberOverlayLoc>>,
@@ -421,9 +419,40 @@ pub(crate) struct TopoTestHooks {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TopoSweepOutcome {
-    #[allow(dead_code)]
     Settled,
     HandedBack,
+}
+
+const SWEEP_EVAL_BUDGET_FACTOR: usize = 4;
+const SWEEP_VISIT_BUDGET_FACTOR: usize = 32;
+const SWEEP_UNDO_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const UNDO_ENTRY_FIXED_BYTES: usize = 64;
+
+#[inline]
+fn estimate_literal_bytes(value: &LiteralValue) -> usize {
+    match value {
+        LiteralValue::Text(s) => s.len(),
+        LiteralValue::Error(e) => e.message().map_or(0, str::len),
+        _ => 0,
+    }
+}
+
+struct EvaluatedUndoEntry {
+    member_idx: usize,
+    cell: CellRef,
+    derived_format: Option<FormatId>,
+    out_edges: Vec<u32>,
+    last_value: LiteralValue,
+    pos: i64,
+    changed: bool,
+}
+
+struct CommittedUndoEntry {
+    vertex: VertexId,
+    graph_value: Option<ValueRef>,
+    overlay_loc: Option<MemberOverlayLoc>,
+    overlay_value: Option<OverlayValue>,
+    overlay_format: Option<FormatId>,
 }
 
 impl<R: EvaluationContext> Engine<R> {
@@ -815,14 +844,620 @@ impl<R: EvaluationContext> Engine<R> {
         })
     }
 
-    /// Topological sweep and checked-write hand-back (parts 3–4). Out-of-line
-    /// stub in step 4 (implemented in step 5).
+    /// Topological sweep and checked-write hand-back (parts 3–4).
+    ///
+    /// Runs stale members in live-topological order using checked replace-only
+    /// overlay writes, pre-charged budgets, early cutoff, release end checks
+    /// with per-overlay fold counters, and exact two-tier rollback (poisoning
+    /// the engine if an undo write is ever refused).
     #[inline(never)]
     pub(super) fn scc_topo_try_sweep(
         &mut self,
-        _task: &mut SccTask,
-        _plan: TopoGatePlan,
+        task: &mut SccTask,
+        plan: TopoGatePlan,
     ) -> TopoSweepOutcome {
+        let n = task.members.len();
+        debug_assert!(plan.any_stale_after_pass1);
+
+        #[cfg(test)]
+        let pass1_evals = task.member_evaluations;
+
+        #[cfg(test)]
+        let mut oracle_before = self
+            .topo_test_hooks
+            .verify_rollback_oracle
+            .then(|| PostPass1OracleSnapshot::capture(self, task));
+
+        let pass1_analysis = task
+            .cached_analysis
+            .take()
+            .expect("pass-1 live graph analysis initialized");
+        let pass1_edges: usize = task.out_edges.iter().map(Vec::len).sum();
+        let mut current_edges = pass1_edges;
+
+        #[cfg(test)]
+        let eval_budget = self
+            .topo_test_hooks
+            .eval_budget_override
+            .unwrap_or_else(|| n.saturating_mul(SWEEP_EVAL_BUDGET_FACTOR));
+        #[cfg(not(test))]
+        let eval_budget = n.saturating_mul(SWEEP_EVAL_BUDGET_FACTOR);
+
+        #[cfg(test)]
+        let visit_budget = self
+            .topo_test_hooks
+            .visit_budget_override
+            .unwrap_or_else(|| {
+                n.saturating_add(pass1_edges)
+                    .saturating_mul(SWEEP_VISIT_BUDGET_FACTOR)
+            });
+        #[cfg(not(test))]
+        let visit_budget = n
+            .saturating_add(pass1_edges)
+            .saturating_mul(SWEEP_VISIT_BUDGET_FACTOR);
+
+        #[cfg(test)]
+        let undo_budget = self
+            .topo_test_hooks
+            .undo_budget_override
+            .unwrap_or(SWEEP_UNDO_BUDGET_BYTES);
+        #[cfg(not(test))]
+        let undo_budget = SWEEP_UNDO_BUDGET_BYTES;
+
+        #[cfg(test)]
+        let sweep_cap = self
+            .topo_test_hooks
+            .sweep_cap_override
+            .unwrap_or_else(|| n.saturating_add(2));
+        #[cfg(not(test))]
+        let sweep_cap = n.saturating_add(2);
+
+        #[cfg(test)]
+        let force_handback_after = self.topo_test_hooks.force_handback_after;
+        #[cfg(not(test))]
+        let force_handback_after: Option<usize> = None;
+
+        // Seed staleness timestamps directly from pass 1's exact frontier rule:
+        // `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
+        let mut ran_at: Vec<u64> = task
+            .pos
+            .iter()
+            .map(|&p| if p >= 0 { (p as u64) + 1 } else { 0 })
+            .collect();
+        let mut changed_at: Vec<u64> = task
+            .pos
+            .iter()
+            .zip(&task.changed)
+            .map(|(&p, &ch)| if ch && p >= 0 { (p as u64) + 1 } else { 0 })
+            .collect();
+        let mut step: u64 = (n as u64) + 1;
+
+        let mut current_eff_formats = plan.post_pass1_formats;
+        let mut rank = vec![0usize; n];
+        let mut current_analysis: Option<LiveGraphAnalysis> = None;
+
+        let mut evaluated_saved = vec![false; n];
+        let mut committed_saved = vec![false; n];
+        let mut evaluated_undo: Vec<EvaluatedUndoEntry> = Vec::new();
+        let mut committed_undo: Vec<CommittedUndoEntry> = Vec::new();
+
+        let mut sweep_evals = 0usize;
+        let mut sweep_visits = 0usize;
+        let mut undo_bytes = 0usize;
+        let mut sweeps = 0usize;
+        #[cfg(test)]
+        let mut reclassifications = 0usize;
+        let mut commit_write_count = 0usize;
+        #[cfg(test)]
+        let mut last_stale_remaining = 0usize;
+        #[cfg(test)]
+        let mut last_folds_during_sweep = 0u64;
+
+        let _reason: TopoFallbackReason = 'sweep_loop: loop {
+            if sweeps >= sweep_cap {
+                break 'sweep_loop TopoFallbackReason::SweepCap;
+            }
+
+            // Pre-charge rank building (n visits) before touching `rank`.
+            if sweep_visits.saturating_add(n) > visit_budget {
+                break 'sweep_loop TopoFallbackReason::VisitBudget;
+            }
+            sweep_visits += n;
+
+            let topo: &[u32] = current_analysis
+                .as_ref()
+                .map_or(pass1_analysis.topo.as_slice(), |a| a.topo.as_slice());
+            for (r, &member) in topo.iter().enumerate() {
+                rank[member as usize] = r;
+            }
+            sweeps += 1;
+
+            let mut back_edge_found = false;
+            for idx_in_topo in 0..n {
+                let i = current_analysis
+                    .as_ref()
+                    .map_or(pass1_analysis.topo[idx_in_topo], |a| a.topo[idx_in_topo])
+                    as usize;
+
+                // Pre-charge member visit (1) + staleness scan (out_edges[i].len()).
+                let scan_cost = 1usize.saturating_add(task.out_edges[i].len());
+                if sweep_visits.saturating_add(scan_cost) > visit_budget {
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                }
+                sweep_visits += scan_cost;
+
+                let is_stale = task.out_edges[i]
+                    .iter()
+                    .any(|&t| changed_at[t as usize] > ran_at[i]);
+                if !is_stale {
+                    continue;
+                }
+
+                // Pre-charge evaluation budget before running member `i`.
+                if sweep_evals >= eval_budget {
+                    break 'sweep_loop TopoFallbackReason::EvalBudget;
+                }
+
+                let cell = task.members[i]
+                    .cell
+                    .expect("eligible sweep member is a cell formula");
+                let vertex = task.members[i].vertex;
+                let formula = task.members[i].formula;
+
+                // Pre-charge evaluated undo entry from borrowed data before cloning or evaluating.
+                if !evaluated_saved[i] {
+                    let est = UNDO_ENTRY_FIXED_BYTES
+                        .saturating_add(task.out_edges[i].len().saturating_mul(4))
+                        .saturating_add(estimate_literal_bytes(&task.last_value[i]));
+                    if undo_bytes.saturating_add(est) > undo_budget {
+                        break 'sweep_loop TopoFallbackReason::UndoBudget;
+                    }
+                    undo_bytes += est;
+                    let old_derived_format = self.derived_formats.get(&cell);
+                    evaluated_undo.push(EvaluatedUndoEntry {
+                        member_idx: i,
+                        cell,
+                        derived_format: old_derived_format,
+                        out_edges: task.out_edges[i].clone(),
+                        last_value: task.last_value[i].clone(),
+                        pos: task.pos[i],
+                        changed: task.changed[i],
+                    });
+                    evaluated_saved[i] = true;
+                }
+
+                // Evaluate member `i` without committing yet.
+                task.collector.begin_member(i as u32);
+                sweep_evals += 1;
+                #[cfg(any(test, feature = "benchmark_internal"))]
+                {
+                    task.member_evaluations += 1;
+                }
+                let value = {
+                    let ctx = SccRecordingContext::new(&*self, &task.collector);
+                    match self.evaluate_vertex_recorded(
+                        vertex,
+                        Some(cell),
+                        formula,
+                        &ctx,
+                        &task.collector,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => LiteralValue::Error(e),
+                    }
+                };
+
+                // Check function-limit errors FIRST so a resource stop never
+                // becomes an array fallback (part 4).
+                if self.function_limit_error().is_some() {
+                    task.collector.discard_current_edges();
+                    break 'sweep_loop TopoFallbackReason::EvalBudget;
+                }
+
+                // Any array result (multi-cell or 1×1) stops the sweep BEFORE commit.
+                if matches!(value, LiteralValue::Array(_)) {
+                    task.collector.discard_current_edges();
+                    break 'sweep_loop TopoFallbackReason::ArrayResult;
+                }
+
+                // Finish recording live edges and keep `current_edges` exact.
+                let old_edge_len = task.out_edges[i].len();
+                let _ = task.collector.finish_member_targets(&mut task.out_edges[i]);
+                current_edges = current_edges - old_edge_len + task.out_edges[i].len();
+
+                // Commit write through `Overlay::replace_point` (never `write_computed_cell_0based`).
+                let commit_idx_this = commit_write_count;
+                if plan.mirroring_active {
+                    let loc = plan.member_locs[i].expect("member overlay location recorded");
+
+                    // Fault injection hook: remove this member's point right before `replace_point`
+                    // and mirror that single removal in the test oracle snapshot.
+                    #[cfg(test)]
+                    if self.topo_test_hooks.inject_missing_point_before_write_idx
+                        == Some(commit_idx_this)
+                    {
+                        let removed_bytes = self
+                            .arrow_sheet_by_id_mut(loc.sheet_id)
+                            .and_then(|s| s.columns.get_mut(loc.col0))
+                            .and_then(|c| c.chunk_mut(loc.chunk_idx))
+                            .map_or(0, |ch| ch.computed_overlay.debug_remove_point(loc.in_off));
+                        self.adjust_computed_overlay_bytes(-(removed_bytes as isize));
+                        if let Some(snap) = oracle_before.as_mut() {
+                            snap.apply_injected_point_removal(
+                                loc.sheet_id,
+                                loc.col0,
+                                loc.chunk_idx,
+                                loc.in_off,
+                                removed_bytes,
+                            );
+                        }
+                    }
+
+                    // Pre-charge committed undo entry from BORROWED overlay point before mutating.
+                    if !committed_saved[i] {
+                        let borrowed_point_est = self
+                            .arrow_sheet_by_id(loc.sheet_id)
+                            .and_then(|s| s.columns.get(loc.col0))
+                            .and_then(|c| c.chunk(loc.chunk_idx))
+                            .and_then(|ch| ch.computed_overlay.raw_point(loc.in_off))
+                            .map(Overlay::point_estimate_bytes);
+                        let Some(ov_est) = borrowed_point_est else {
+                            break 'sweep_loop TopoFallbackReason::OverlayPointMissing;
+                        };
+                        let est = UNDO_ENTRY_FIXED_BYTES.saturating_add(ov_est);
+                        if undo_bytes.saturating_add(est) > undo_budget {
+                            break 'sweep_loop TopoFallbackReason::UndoBudget;
+                        }
+                        undo_bytes += est;
+                    }
+
+                    let fmt = self.derived_formats.get(&cell);
+                    let replace_res = self.arrow_sheet_by_id_mut(loc.sheet_id).and_then(|asheet| {
+                        let ov = Self::literal_to_overlay_value(&value, asheet.date_system);
+                        let ch = asheet.columns.get_mut(loc.col0)?.chunk_mut(loc.chunk_idx)?;
+                        Some(ch.computed_overlay.replace_point(loc.in_off, ov, fmt))
+                    });
+                    match replace_res {
+                        Some(Ok((old_ov, old_fmt, delta_bytes))) => {
+                            self.adjust_computed_overlay_bytes(delta_bytes);
+                            let old_graph_ref = self.graph.raw_vertex_value_ref(vertex);
+                            self.graph.update_vertex_value_ref(vertex, &value);
+                            if !committed_saved[i] {
+                                committed_undo.push(CommittedUndoEntry {
+                                    vertex,
+                                    graph_value: old_graph_ref,
+                                    overlay_loc: Some(loc),
+                                    overlay_value: Some(old_ov),
+                                    overlay_format: old_fmt,
+                                });
+                                committed_saved[i] = true;
+                            }
+                        }
+                        Some(Err(NotReplaceable)) | None => {
+                            break 'sweep_loop TopoFallbackReason::OverlayPointMissing;
+                        }
+                    }
+                } else {
+                    if !committed_saved[i] {
+                        let est = UNDO_ENTRY_FIXED_BYTES;
+                        if undo_bytes.saturating_add(est) > undo_budget {
+                            break 'sweep_loop TopoFallbackReason::UndoBudget;
+                        }
+                        undo_bytes += est;
+                    }
+                    let old_graph_ref = self.graph.raw_vertex_value_ref(vertex);
+                    self.graph.update_vertex_value_ref(vertex, &value);
+                    if !committed_saved[i] {
+                        committed_undo.push(CommittedUndoEntry {
+                            vertex,
+                            graph_value: old_graph_ref,
+                            overlay_loc: None,
+                            overlay_value: None,
+                            overlay_format: None,
+                        });
+                        committed_saved[i] = true;
+                    }
+                }
+
+                commit_write_count += 1;
+                #[cfg(test)]
+                if let Some(cb) = &self.topo_test_hooks.on_after_member_commit {
+                    cb(commit_write_count);
+                }
+
+                let value_changed = task.last_value[i] != value;
+                let sheet_name = self.graph.sheet_name(cell.sheet_id);
+                let new_eff_fmt = self.effective_format_id(
+                    sheet_name,
+                    cell.coord.row() + 1,
+                    cell.coord.col() + 1,
+                );
+                let fmt_changed = new_eff_fmt != current_eff_formats[i];
+
+                task.last_value[i] = value;
+                task.changed[i] = value_changed;
+
+                // Format-only change without a value change hands back (part 3).
+                if !value_changed && fmt_changed {
+                    break 'sweep_loop TopoFallbackReason::FormatOnlyChange;
+                }
+
+                current_eff_formats[i] = new_eff_fmt;
+                step += 1;
+                ran_at[i] = step;
+                if value_changed {
+                    changed_at[i] = step;
+                }
+
+                // Forced hand-back debug/test switch (after `k` sweep evaluations).
+                if force_handback_after.is_some_and(|k| sweep_evals >= k) {
+                    break 'sweep_loop TopoFallbackReason::ForcedHandback;
+                }
+
+                // Pre-charge rank check over member `i`'s current targets.
+                let rank_cost = task.out_edges[i].len();
+                if sweep_visits.saturating_add(rank_cost) > visit_budget {
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                }
+                sweep_visits += rank_cost;
+
+                let my_rank = rank[i];
+                if task.out_edges[i]
+                    .iter()
+                    .any(|&t| rank[t as usize] >= my_rank)
+                {
+                    back_edge_found = true;
+                    break;
+                }
+            }
+
+            if back_edge_found {
+                // Pre-charge Tarjan reclassification (`n + E`) before running it.
+                let tarjan_cost = n.saturating_add(current_edges);
+                if sweep_visits.saturating_add(tarjan_cost) > visit_budget {
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                }
+                sweep_visits += tarjan_cost;
+
+                task.edges_buf.clear();
+                for (i, outs) in task.out_edges.iter().enumerate() {
+                    for &t in outs {
+                        task.edges_buf.push((i as u32, t));
+                    }
+                }
+                let next_analysis = analyze_live_graph(n, &task.edges_buf);
+                #[cfg(test)]
+                {
+                    reclassifications += 1;
+                }
+                if next_analysis.cycle_count > 0 {
+                    break 'sweep_loop TopoFallbackReason::LiveCycleMidSweep;
+                }
+                current_analysis = Some(next_analysis);
+                continue 'sweep_loop;
+            }
+
+            // Full sweep completed without a back-edge: run release end checks.
+            #[cfg(test)]
+            if self.topo_test_hooks.inject_real_staleness_before_end_check {
+                if let Some(&target) = task.out_edges.iter().find_map(|outs| outs.first()) {
+                    changed_at[target as usize] = step + 1;
+                }
+            }
+
+            // Pre-charge final staleness scan (`n + E`) before running it.
+            let end_scan_cost = n.saturating_add(current_edges);
+            if sweep_visits.saturating_add(end_scan_cost) > visit_budget {
+                break 'sweep_loop TopoFallbackReason::VisitBudget;
+            }
+            sweep_visits += end_scan_cost;
+            let _ = sweep_visits;
+
+            let mut stale_remaining = 0usize;
+            for i in 0..n {
+                if task.out_edges[i]
+                    .iter()
+                    .any(|&t| changed_at[t as usize] > ran_at[i])
+                {
+                    stale_remaining += 1;
+                }
+            }
+
+            let mut folds_during_sweep = 0u64;
+            for tc in &plan.touched_chunks {
+                let fold_now = self
+                    .arrow_sheet_by_id(tc.sheet_id)
+                    .and_then(|s| s.columns.get(tc.col0))
+                    .and_then(|c| c.chunk(tc.chunk_idx))
+                    .map_or(0, |ch| ch.computed_overlay.fold_count());
+                folds_during_sweep = folds_during_sweep
+                    .saturating_add(fold_now.saturating_sub(tc.fold_count_before));
+            }
+
+            #[cfg(test)]
+            {
+                last_stale_remaining = stale_remaining;
+                last_folds_during_sweep = folds_during_sweep;
+            }
+
+            if stale_remaining > 0 || folds_during_sweep > 0 {
+                break 'sweep_loop TopoFallbackReason::EndCheckFailed;
+            }
+
+            #[cfg(debug_assertions)]
+            {
+                task.edges_buf.clear();
+                for (i, outs) in task.out_edges.iter().enumerate() {
+                    for &t in outs {
+                        task.edges_buf.push((i as u32, t));
+                    }
+                }
+                let verify = analyze_live_graph(n, &task.edges_buf);
+                debug_assert_eq!(
+                    verify.cycle_count, 0,
+                    "successful topological sweep must end acyclic"
+                );
+            }
+
+            // Success!
+            task.passes += sweeps;
+            task.cached_analysis = Some(current_analysis.unwrap_or(pass1_analysis));
+            task.edges_changed = false;
+            task.collector.clear_current();
+
+            #[cfg(test)]
+            self.topo_scc_records.push(TopoSccRecord {
+                members: n,
+                request_bypassed: false,
+                format_snapshot_taken: true,
+                gate_ran: true,
+                eligible: true,
+                bypass_reason: None,
+                already_settled: false,
+                sweep_attempted: true,
+                sweep_succeeded: true,
+                fallback_reason: None,
+                pass1_evals,
+                sweeps,
+                sweep_evals,
+                sweep_visits,
+                peak_undo_bytes: undo_bytes,
+                reclassifications,
+                committed_writes_undone: 0,
+                evaluated_entries_undone: 0,
+                folds_during_sweep,
+                folds_during_undo: 0,
+                stale_remaining,
+                rollback_oracle_checked: false,
+                rollback_oracle_diff: None,
+            });
+            return TopoSweepOutcome::Settled;
+        };
+
+        // ── Hand-back: restore committed writes through `replace_point`, then
+        // drop newly-allocated empty format maps, then restore evaluated state.
+        #[cfg(test)]
+        let committed_writes_undone = committed_undo.len();
+        #[cfg(test)]
+        let evaluated_entries_undone = evaluated_undo.len();
+
+        #[cfg(test)]
+        let fold_counts_before_undo: Vec<u64> = plan
+            .touched_chunks
+            .iter()
+            .map(|tc| {
+                self.arrow_sheet_by_id(tc.sheet_id)
+                    .and_then(|s| s.columns.get(tc.col0))
+                    .and_then(|c| c.chunk(tc.chunk_idx))
+                    .map_or(0, |ch| ch.computed_overlay.fold_count())
+            })
+            .collect();
+
+        for (undo_idx, entry) in committed_undo.into_iter().rev().enumerate() {
+            if let Some(loc) = entry.overlay_loc {
+                #[cfg(test)]
+                if self.topo_test_hooks.inject_refuse_undo_write_idx == Some(undo_idx) {
+                    self.poisoned.store(true, Ordering::Release);
+                    panic!(
+                        "internal invariant failure: injected refused undo write during SCC topological sweep rollback"
+                    );
+                }
+                let _ = undo_idx;
+                let old_ov = entry
+                    .overlay_value
+                    .expect("committed overlay entry holds previous value");
+                let undo_res = self
+                    .arrow_sheet_by_id_mut(loc.sheet_id)
+                    .and_then(|asheet| asheet.columns.get_mut(loc.col0)?.chunk_mut(loc.chunk_idx))
+                    .map(|ch| {
+                        ch.computed_overlay
+                            .replace_point(loc.in_off, old_ov, entry.overlay_format)
+                    });
+                match undo_res {
+                    Some(Ok((_, _, undo_delta))) => {
+                        self.adjust_computed_overlay_bytes(undo_delta);
+                    }
+                    Some(Err(NotReplaceable)) | None => {
+                        self.poisoned.store(true, Ordering::Release);
+                        panic!(
+                            "internal invariant failure: refused undo write during SCC topological sweep rollback"
+                        );
+                    }
+                }
+            }
+            self.graph
+                .restore_vertex_value_ref(entry.vertex, entry.graph_value);
+        }
+
+        for tc in &plan.touched_chunks {
+            if !tc.had_format_map
+                && let Some(ch) = self
+                    .arrow_sheet_by_id_mut(tc.sheet_id)
+                    .and_then(|s| s.columns.get_mut(tc.col0))
+                    .and_then(|c| c.chunk_mut(tc.chunk_idx))
+            {
+                ch.computed_overlay.drop_format_map_if_empty();
+            }
+        }
+
+        for entry in evaluated_undo.into_iter().rev() {
+            self.derived_formats.set(entry.cell, entry.derived_format);
+            task.out_edges[entry.member_idx] = entry.out_edges;
+            task.last_value[entry.member_idx] = entry.last_value;
+            task.pos[entry.member_idx] = entry.pos;
+            task.changed[entry.member_idx] = entry.changed;
+        }
+
+        task.cached_analysis = Some(pass1_analysis);
+        task.edges_changed = false;
+        task.passes = 1;
+        task.collector.clear_current();
+
+        #[cfg(test)]
+        {
+            let mut folds_during_undo = 0u64;
+            for (tc, before) in plan.touched_chunks.iter().zip(fold_counts_before_undo) {
+                let now = self
+                    .arrow_sheet_by_id(tc.sheet_id)
+                    .and_then(|s| s.columns.get(tc.col0))
+                    .and_then(|c| c.chunk(tc.chunk_idx))
+                    .map_or(0, |ch| ch.computed_overlay.fold_count());
+                folds_during_undo = folds_during_undo.saturating_add(now.saturating_sub(before));
+            }
+            let (rollback_oracle_checked, rollback_oracle_diff) =
+                if let Some(before) = oracle_before {
+                    let after = PostPass1OracleSnapshot::capture(self, task);
+                    (true, before.diff(&after))
+                } else {
+                    (false, None)
+                };
+            self.topo_scc_records.push(TopoSccRecord {
+                members: n,
+                request_bypassed: false,
+                format_snapshot_taken: true,
+                gate_ran: true,
+                eligible: true,
+                bypass_reason: None,
+                already_settled: false,
+                sweep_attempted: true,
+                sweep_succeeded: false,
+                fallback_reason: Some(_reason),
+                pass1_evals,
+                sweeps,
+                sweep_evals,
+                sweep_visits,
+                peak_undo_bytes: undo_bytes,
+                reclassifications,
+                committed_writes_undone,
+                evaluated_entries_undone,
+                folds_during_sweep: last_folds_during_sweep,
+                folds_during_undo,
+                stale_remaining: last_stale_remaining,
+                rollback_oracle_checked,
+                rollback_oracle_diff,
+            });
+        }
+
         TopoSweepOutcome::HandedBack
     }
 }
@@ -928,6 +1563,44 @@ pub(crate) struct PostPass1OracleSnapshot {
 
 #[cfg(test)]
 impl PostPass1OracleSnapshot {
+    /// Mirror a single fault-injected point removal into the expected post-pass-1
+    /// snapshot so the missing-point fault-injection test can assert exact raw
+    /// parity with that one point absent and no replacement created.
+    pub(crate) fn apply_injected_point_removal(
+        &mut self,
+        sheet_id: SheetId,
+        col_idx: usize,
+        chunk_idx: usize,
+        off: usize,
+        removed_bytes: usize,
+    ) {
+        self.computed_overlay_bytes_estimate = self
+            .computed_overlay_bytes_estimate
+            .saturating_sub(removed_bytes);
+        if let Some((_, _, _, snap)) = self
+            .overlay_chunks
+            .iter_mut()
+            .find(|(s, c, ch, _)| *s == sheet_id && *c == col_idx && *ch == chunk_idx)
+        {
+            if let Ok(pos) = snap.points.binary_search_by_key(&off, |(o, _)| *o) {
+                snap.points.remove(pos);
+                snap.estimated_bytes = snap.estimated_bytes.saturating_sub(removed_bytes);
+                let covered_by_frag = snap.fragments.iter().any(|f| match &f.encoding {
+                    crate::arrow_store::RawFragmentEncoding::SparseOffsets { offsets, .. } => {
+                        u32::try_from(off).is_ok_and(|o| offsets.binary_search(&o).is_ok())
+                    }
+                    crate::arrow_store::RawFragmentEncoding::DenseRange { start, len, .. }
+                    | crate::arrow_store::RawFragmentEncoding::RunRange { start, len, .. } => {
+                        off >= *start as usize && off < (*start as usize + *len as usize)
+                    }
+                });
+                if covered_by_frag {
+                    snap.shadowed = snap.shadowed.saturating_sub(1);
+                }
+            }
+        }
+    }
+
     pub(crate) fn capture<R: EvaluationContext>(engine: &Engine<R>, task: &SccTask) -> Self {
         let mut sheet_ids: Vec<SheetId> = task
             .members
