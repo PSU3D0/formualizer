@@ -170,6 +170,17 @@ fn legacy_chi_and_f_are_right_tailed() {
 }
 
 #[test]
+fn gamma_of_negative_non_integers() {
+    // Γ(x) for x < 0 off the poles, from mpmath: the sign alternates
+    // between consecutive integers.
+    check("=GAMMA(-0.5)", -3.544907701811032, 1e-12);
+    check("=GAMMA(-1.5)", 2.363271801207355, 1e-12);
+    check("=GAMMA(-2.5)", -0.9453087204829419, 1e-12);
+    check("=GAMMA(-0.1)", -10.686287021193193, 1e-11);
+    check("=GAMMA(-10.5)", -2.640121820547716e-7, 1e-19);
+}
+
+#[test]
 fn legacy_beta_gamma_and_discrete_examples() {
     check("=BETADIST(2,8,10,1,3)", 0.6854706, 1e-7);
     check("=BETADIST(0.5,2,2)", 0.5, 1e-12);
@@ -200,6 +211,10 @@ fn legacy_beta_gamma_and_discrete_domain_errors() {
     check_err("=BETAINV(0,2,3)", ExcelErrorKind::Num);
     check_err("=BETAINV(1.2,2,3)", ExcelErrorKind::Num);
     check_err("=GAMMADIST(-1,2,1,TRUE)", ExcelErrorKind::Num);
+    // GAMMA: only 0 and the negative integers are poles.
+    check_err("=GAMMA(0)", ExcelErrorKind::Num);
+    check_err("=GAMMA(-1)", ExcelErrorKind::Num);
+    check_err("=GAMMA(-2)", ExcelErrorKind::Num);
     check_err("=POISSON(-1,2,TRUE)", ExcelErrorKind::Num);
     check_err("=BINOMDIST(3,2,0.5,TRUE)", ExcelErrorKind::Num);
     check_err("=EXPONDIST(1,0,TRUE)", ExcelErrorKind::Num);
