@@ -3,10 +3,10 @@ use crate::traits::{
     AccessGranularity, AdapterLoadStats, BackendCaps, CellData, NamedRange, NamedRangeScope,
     SheetData, SpreadsheetReader, SpreadsheetWriter,
 };
-use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue, RangeAddress};
+use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::{FormulaIngestBatch, FormulaIngestRecord};
 use formualizer_eval::instant::FzInstant as Instant;
-use formualizer_parse::parser::ReferenceType;
+use super::defined_names::{Bounds, range_address};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -54,9 +54,6 @@ pub struct UmyaAdapter {
 }
 
 impl UmyaAdapter {
-    const EXCEL_MAX_ROWS: u32 = 1_048_576;
-    const EXCEL_MAX_COLS: u32 = 16_384;
-
     pub fn new_empty() -> Self {
         Self {
             workbook: RwLock::new(umya_spreadsheet::new_file()),
@@ -127,75 +124,6 @@ impl UmyaAdapter {
             Some(v) => v.parse::<u32>().ok().map(|n| n != 0).unwrap_or(true),
         };
         Some((name, header_row))
-    }
-
-    #[inline]
-    fn clamp_excel_row(row_1based: u32) -> u32 {
-        row_1based.clamp(1, Self::EXCEL_MAX_ROWS)
-    }
-
-    #[inline]
-    fn clamp_excel_col(col_1based: u32) -> u32 {
-        col_1based.clamp(1, Self::EXCEL_MAX_COLS)
-    }
-
-    #[inline]
-    fn clamp_excel_cell(row_1based: u32, col_1based: u32) -> (u32, u32) {
-        (
-            Self::clamp_excel_row(row_1based),
-            Self::clamp_excel_col(col_1based),
-        )
-    }
-
-    fn normalize_open_ended_bounds(
-        start_row: Option<u32>,
-        start_col: Option<u32>,
-        end_row: Option<u32>,
-        end_col: Option<u32>,
-    ) -> Option<(u32, u32, u32, u32)> {
-        let mut sr = start_row;
-        let mut sc = start_col;
-        let mut er = end_row;
-        let mut ec = end_col;
-
-        if sr.is_none() && er.is_none() {
-            sr = Some(1);
-            er = Some(Self::EXCEL_MAX_ROWS);
-        }
-        if sc.is_none() && ec.is_none() {
-            sc = Some(1);
-            ec = Some(Self::EXCEL_MAX_COLS);
-        }
-
-        if sr.is_some() && er.is_none() {
-            er = Some(Self::EXCEL_MAX_ROWS);
-        }
-        if er.is_some() && sr.is_none() {
-            sr = Some(1);
-        }
-
-        if sc.is_some() && ec.is_none() {
-            ec = Some(Self::EXCEL_MAX_COLS);
-        }
-        if ec.is_some() && sc.is_none() {
-            sc = Some(1);
-        }
-
-        let mut sr = sr?;
-        let mut sc = sc?;
-        let mut er = er?;
-        let mut ec = ec?;
-
-        sr = Self::clamp_excel_row(sr);
-        sc = Self::clamp_excel_col(sc);
-        er = Self::clamp_excel_row(er);
-        ec = Self::clamp_excel_col(ec);
-
-        if er < sr || ec < sc {
-            return None;
-        }
-
-        Some((sr, sc, er, ec))
     }
 
     fn read_table_header_rows_from_reader<R: Read + Seek>(
@@ -953,13 +881,6 @@ impl UmyaAdapter {
         if let Some(rest) = trimmed.strip_prefix('=') {
             trimmed = rest.trim();
         }
-        if trimmed.is_empty() || super::has_union_comma(trimmed) {
-            return None;
-        }
-
-        // Only support cell/range references for Stage 1.
-        let reference = ReferenceType::from_string(trimmed).ok()?;
-
         // Scope is determined solely by the presence of local_sheet_id in the OOXML.
         // declared_on_sheet is only used as a fallback for resolving an address that
         // omits its sheet prefix — it must not influence the scope classification.
@@ -977,31 +898,7 @@ impl UmyaAdapter {
         };
 
         let base_sheet = scope_sheet.as_deref().or(declared_on_sheet);
-        let (sheet_name, start_row, start_col, end_row, end_col) = match reference {
-            ReferenceType::Cell {
-                sheet, row, col, ..
-            } => {
-                let sheet = sheet.or_else(|| base_sheet.map(|s| s.to_string()))?;
-                let (row, col) = Self::clamp_excel_cell(row, col);
-                (sheet, row, col, row, col)
-            }
-            ReferenceType::Range {
-                sheet,
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                ..
-            } => {
-                let (sr, sc, er, ec) =
-                    Self::normalize_open_ended_bounds(start_row, start_col, end_row, end_col)?;
-                let sheet = sheet.or_else(|| base_sheet.map(|s| s.to_string()))?;
-                (sheet, sr, sc, er, ec)
-            }
-            _ => return None,
-        };
-
-        let address = RangeAddress::new(sheet_name, start_row, start_col, end_row, end_col).ok()?;
+        let address = range_address(trimmed, base_sheet, Bounds::ClampToGrid)?;
 
         Some(WorkbookDefinedName {
             name: defined.get_name().to_string(),
@@ -1073,38 +970,8 @@ impl UmyaAdapter {
 
     fn convert_defined_name(defined: &UmyaDefinedName, current_sheet: &str) -> Option<NamedRange> {
         let raw = defined.get_address();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || super::has_union_comma(trimmed) {
-            return None;
-        }
-
-        let reference = ReferenceType::from_string(trimmed).ok()?;
-
-        let (sheet_name, start_row, start_col, end_row, end_col) = match reference {
-            ReferenceType::Cell {
-                sheet, row, col, ..
-            } => {
-                let sheet = sheet.unwrap_or_else(|| current_sheet.to_string());
-                let (row, col) = Self::clamp_excel_cell(row, col);
-                (sheet, row, col, row, col)
-            }
-            ReferenceType::Range {
-                sheet,
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                ..
-            } => {
-                let (sr, sc, er, ec) =
-                    Self::normalize_open_ended_bounds(start_row, start_col, end_row, end_col)?;
-                let sheet = sheet.unwrap_or_else(|| current_sheet.to_string());
-                (sheet, sr, sc, er, ec)
-            }
-            _ => return None,
-        };
-
-        if sheet_name != current_sheet {
+        let address = range_address(raw.trim(), Some(current_sheet), Bounds::ClampToGrid)?;
+        if address.sheet != current_sheet {
             return None;
         }
 
@@ -1113,8 +980,6 @@ impl UmyaAdapter {
         } else {
             NamedRangeScope::Workbook
         };
-
-        let address = RangeAddress::new(sheet_name, start_row, start_col, end_row, end_col).ok()?;
 
         Some(NamedRange {
             name: defined.get_name().to_string(),

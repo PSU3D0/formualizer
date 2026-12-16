@@ -588,6 +588,18 @@ fn umya_named_range_out_of_bounds_is_clamped_for_ingest() {
     sheet1.get_cell_mut((2, 1)).set_formula("=SUM(TooFar)"); // B1
     umya_spreadsheet::writer::xlsx::write(&book, &path).expect("write workbook");
 
+    // Native metadata retains the explicit end row. Umya clamps it for ingest.
+    #[cfg(feature = "xlsx-recalc")]
+    {
+        let mut native = formualizer_workbook::CalamineAdapter::open_path(&path).unwrap();
+        let names = native.defined_names().unwrap();
+        let name = names.iter().find(|n| n.name == "TooFar").unwrap();
+        assert!(matches!(
+            &name.definition,
+            DefinedNameDefinition::Range { address } if address.end_row == 1_048_577
+        ));
+    }
+
     let mut adapter = UmyaAdapter::open_path(&path).expect("open workbook");
     let names = adapter.defined_names().expect("read defined names");
     let toofar = names
