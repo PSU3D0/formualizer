@@ -279,8 +279,11 @@ fn assert_handback_record(
 }
 
 /// Populate an auxiliary sheet so a warming evaluation genuinely warms both
-/// `lookup_index_cache` and `criteria_mask_cache` with hit counters > 0.
+/// `lookup_index_cache` and `criteria_mask_cache` on `WarmAux!$A$1:$B$80`.
 fn install_warm_cache_aux<R: EvaluationContext>(engine: &mut Engine<R>) {
+    if engine.graph.sheet_id("WarmAux").is_some() {
+        return;
+    }
     engine.add_sheet("WarmAux").unwrap();
     set_v(engine, "WarmAux", 1, 4, 1.0); // D1 trigger to re-warm WarmAux!C1:C6 on demand
     for r in 1..=80u32 {
@@ -298,9 +301,16 @@ fn install_warm_cache_aux<R: EvaluationContext>(engine: &mut Engine<R>) {
     }
 }
 
-/// Warm both `lookup_index_cache` and `criteria_mask_cache` on both engines at the
+/// Zero-valued expression that makes an SCC member actually read the warmed
+/// external range `WarmAux!$A$1:$B$80` through both `lookup_index_cache` (`MATCH`)
+/// and `criteria_mask_cache` (`SUMIF`) without adding SCC edges or altering values.
+const WARM_AUX_SCC_READ_ZERO: &str =
+    "+0*(MATCH(10,WarmAux!$A$1:$A$80,0)+SUMIF(WarmAux!$A$1:$A$80,\">50\",WarmAux!$B$1:$B$80))";
+
+/// Warm both `lookup_index_cache` and `criteria_mask_cache` on BOTH engines at the
 /// current `snapshot_id` (after any SCC trigger edit), leaving the dirty SCC untouched,
-/// and assert both hit counters are > 0 before the warm SCC run begins.
+/// and assert phase-local hit deltas > 0 on BOTH engines (never relying on cumulative
+/// pre-SCC counters).
 fn warm_caches_now<R: EvaluationContext>(
     ep: &mut Engine<R>,
     ef: &mut Engine<R>,
@@ -310,21 +320,46 @@ fn warm_caches_now<R: EvaluationContext>(
     set_v(ep, "WarmAux", 1, 4, bump);
     set_v(ef, "WarmAux", 1, 4, bump);
     let targets: Vec<(&str, u32, u32)> = (1..=6u32).map(|r| ("WarmAux", r, 3)).collect();
-    ep.evaluate_cells(&targets).unwrap();
-    ef.evaluate_cells(&targets).unwrap();
-    assert_caches_proven_warm(ep, label);
+    for (tag, engine) in [("candidate", ep), ("frontier", ef)] {
+        let crit_before = engine.debug_criteria_mask_cache_hits();
+        engine.evaluate_cells(&targets).unwrap();
+        let lookup_delta = engine.last_lookup_index_cache_report().hits;
+        let crit_delta = engine
+            .debug_criteria_mask_cache_hits()
+            .saturating_sub(crit_before);
+        assert!(
+            lookup_delta > 0,
+            "{label} ({tag}): warming pass must produce phase-local lookup_index_cache hits > 0 (got {lookup_delta})"
+        );
+        assert!(
+            crit_delta > 0,
+            "{label} ({tag}): warming pass must produce phase-local criteria_mask_cache hits > 0 (got {crit_delta})"
+        );
+    }
 }
 
-fn assert_caches_proven_warm<R: EvaluationContext>(engine: &Engine<R>, label: &str) {
-    let lookup_hits = engine.last_lookup_index_cache_report().hits;
-    let criteria_hits = engine.debug_criteria_mask_cache_hits();
+fn assert_warm_sweep_cache_hits(rec: &TopoSccRecord, label: &str) {
     assert!(
-        lookup_hits > 0,
-        "{label}: lookup_index_cache must have hits > 0 before warm run (got {lookup_hits})"
+        rec.sweep_lookup_cache_hits > 0,
+        "{label}: expected phase-local lookup_index_cache hits during sweep on SCC read range: {rec:?}"
     );
     assert!(
-        criteria_hits > 0,
-        "{label}: criteria_mask_cache must have hits > 0 before warm run (got {criteria_hits})"
+        rec.sweep_criteria_cache_hits > 0,
+        "{label}: expected phase-local criteria_mask_cache hits during sweep on SCC read range: {rec:?}"
+    );
+}
+
+fn assert_warm_handback_cache_hits(rec: &TopoSccRecord, expect_sweep_hits: bool, label: &str) {
+    if expect_sweep_hits {
+        assert_warm_sweep_cache_hits(rec, label);
+    }
+    assert!(
+        rec.post_handback_lookup_cache_hits > 0,
+        "{label}: expected phase-local lookup_index_cache hits during resumed frontier after hand-back: {rec:?}"
+    );
+    assert!(
+        rec.post_handback_criteria_cache_hits > 0,
+        "{label}: expected phase-local criteria_mask_cache hits during resumed frontier after hand-back: {rec:?}"
     );
 }
 
@@ -547,6 +582,7 @@ fn populate_wide_chain<R: EvaluationContext>(
     periods: u32,
     use_admitted_names: bool,
 ) {
+    install_warm_cache_aux(e);
     let last_col = col_letters(periods);
     let sid = e.graph.sheet_id("Sheet1").unwrap();
     // Row 1: period index 1..=P (headers for SCC HLOOKUP table $A$1:$<last>$9)
@@ -637,7 +673,7 @@ fn populate_wide_chain<R: EvaluationContext>(
                 2,
                 p,
                 &format!(
-                    "=HLOOKUP({c}1+1,{scc_hlookup_tbl},9,FALSE)+HLOOKUP({c}1,{ext_tbl},2,FALSE)+{bonus}"
+                    "=HLOOKUP({c}1+1,{scc_hlookup_tbl},9,FALSE)+HLOOKUP({c}1,{ext_tbl},2,FALSE)+{bonus}+0*MATCH(10,WarmAux!$A$1:$A$80,0)"
                 ),
             );
         }
@@ -653,13 +689,15 @@ fn populate_wide_chain<R: EvaluationContext>(
             p,
             &format!("=MIN({c}2,{c}3)+MAX({c}3,{c}4)*0.25"),
         );
-        // Row 6: SUMIF over external static table + current row
+        // Row 6: SUMIF over external static table + warmed disjoint range + current row
         set_f(
             e,
             "Sheet1",
             6,
             p,
-            &format!("={c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,{ext_crit})*0.1"),
+            &format!(
+                "={c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,{ext_crit})*0.1+0*SUMIF(WarmAux!$A$1:$A$80,\">50\",WarmAux!$B$1:$B$80)"
+            ),
         );
         // Row 7: IF/AND/OR guard flipping between earlier rows based on settled value
         set_f(
@@ -2083,6 +2121,7 @@ fn bypass_cyclic_after_pass1_never_reaches_gate() {
 
 fn build_r1(policy: CyclePolicy, family: bool, external_cell_name: bool) -> Engine<TestWorkbook> {
     let mut e = mk_engine(policy, family);
+    install_warm_cache_aux(&mut e);
     set_v(&mut e, "Sheet1", 1, 3, 100.0); // C1 trigger
     if external_cell_name {
         let sid = e.graph.sheet_id("Sheet1").unwrap();
@@ -2093,7 +2132,13 @@ fn build_r1(policy: CyclePolicy, family: bool, external_cell_name: bool) -> Engi
         )
         .unwrap();
     }
-    set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A5,A2)");
+    set_f(
+        &mut e,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,A5,A2){WARM_AUX_SCC_READ_ZERO}"),
+    );
     set_f(
         &mut e,
         "Sheet1",
@@ -2123,8 +2168,15 @@ fn build_r1(policy: CyclePolicy, family: bool, external_cell_name: bool) -> Engi
 
 fn build_r2(policy: CyclePolicy, family: bool) -> Engine<TestWorkbook> {
     let mut e = mk_engine(policy, family);
+    install_warm_cache_aux(&mut e);
     set_v(&mut e, "Sheet1", 1, 3, 100.0);
-    set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A5,A2)");
+    set_f(
+        &mut e,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(TRUE,A5,A2){WARM_AUX_SCC_READ_ZERO}"),
+    );
     set_f(&mut e, "Sheet1", 2, 1, "=IF(A1=C1,A4,A1+1)");
     set_f(&mut e, "Sheet1", 3, 1, "=IF(TRUE,A2+10,A4)");
     set_f(&mut e, "Sheet1", 4, 1, "=IF(TRUE,A3+1,A5)");
@@ -2137,6 +2189,7 @@ fn build_late_k_hop_cycle(policy: CyclePolicy, family: bool, hops: u32) -> Engin
     // Chain propagates upward through `hops` cells before flipping A1 onto A_{hops+2},
     // closing a real non-convergent live cycle A1 <-> A_{hops+2}.
     let mut e = mk_engine(policy, family);
+    install_warm_cache_aux(&mut e);
     set_v(&mut e, "Sheet1", 1, 3, 100.0);
     // Row 1: flips into cycle once Row 2 reaches 100
     set_f(
@@ -2148,7 +2201,17 @@ fn build_late_k_hop_cycle(policy: CyclePolicy, family: bool, hops: u32) -> Engin
     );
     // Rows 2..=hops: hop chain upward from Row hops+1
     for r in 2..=hops {
-        set_f(&mut e, "Sheet1", r, 1, &format!("=A{}", r + 1));
+        if r == hops {
+            set_f(
+                &mut e,
+                "Sheet1",
+                r,
+                1,
+                &format!("=A{}{WARM_AUX_SCC_READ_ZERO}", r + 1),
+            );
+        } else {
+            set_f(&mut e, "Sheet1", r, 1, &format!("=A{}", r + 1));
+        }
     }
     // Row hops+1: reads C1 (with dead branch back to A1 to form one SCC)
     set_f(&mut e, "Sheet1", hops + 1, 1, "=IF(TRUE,C1,A1)");
@@ -2194,6 +2257,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                     let rec = ep.last_topo_scc_record().expect("rec");
                     let lbl = format!("R1(family={family},ext={ext_name},{policy:?},{phase})");
                     assert_handback_record(rec, TopoFallbackReason::LiveCycleMidSweep, true, &lbl);
+                    if phase == "warm" {
+                        assert_warm_handback_cache_hits(rec, true, &lbl);
+                    }
                     assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
                     assert_eq!(ep.last_cycle_telemetry().topo_settled_sccs, 0, "{lbl}");
                     assert_publication_parity(
@@ -2240,6 +2306,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                 let rec = ep.last_topo_scc_record().expect("rec");
                 let lbl = format!("R2(family={family},cap={max_iter},{phase})");
                 assert_handback_record(rec, TopoFallbackReason::LiveCycleMidSweep, true, &lbl);
+                if phase == "warm" {
+                    assert_warm_handback_cache_hits(rec, true, &lbl);
+                }
                 assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
                 assert_publication_parity(
                     &lbl,
@@ -2335,6 +2404,9 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
                 let rec = ep.last_topo_scc_record().expect("rec");
                 let lbl = format!("late_k_hop(family={family},cap={max_iter},{phase})");
                 assert_handback_record(rec, TopoFallbackReason::LiveCycleMidSweep, true, &lbl);
+                if phase == "warm" {
+                    assert_warm_handback_cache_hits(rec, true, &lbl);
+                }
                 assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
                 assert_publication_parity(
                     &lbl,
@@ -2348,8 +2420,15 @@ fn handback_back_edge_cycles_r1_r2_late_cycle_cold_and_warm() {
 
 fn build_pr820(policy: CyclePolicy, family: bool, real_cycle: bool) -> Engine<TestWorkbook> {
     let mut e = mk_engine(policy, family);
+    install_warm_cache_aux(&mut e);
     set_v(&mut e, "Sheet1", 1, 3, 1.0); // C1 trigger
-    set_f(&mut e, "Sheet1", 1, 1, "=IF(A5>0,1,0)");
+    set_f(
+        &mut e,
+        "Sheet1",
+        1,
+        1,
+        &format!("=IF(A5>0,1,0){WARM_AUX_SCC_READ_ZERO}"),
+    );
     set_f(
         &mut e,
         "Sheet1",
@@ -2405,6 +2484,9 @@ fn handback_pr820_lazy_provisional_reads_cold_warm_and_targeted() {
                         "pr820(family={family},real={real_cycle},targeted={targeted},{phase})"
                     );
                     assert_handback_record(rec, TopoFallbackReason::LiveCycleMidSweep, true, &lbl);
+                    if phase == "warm" {
+                        assert_warm_handback_cache_hits(rec, true, &lbl);
+                    }
                     assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
                     assert_publication_parity(
                         &lbl,
@@ -2433,12 +2515,19 @@ fn handback_array_mid_sweep_multi_and_1x1_cold_and_warm() {
         for single_cell in [false, true] {
             let build = || {
                 let mut e = mk_engine(CyclePolicy::Error, family);
+                install_warm_cache_aux(&mut e);
                 set_v(&mut e, "Sheet1", 1, 3, 10.0); // C1 trigger
                 set_v(&mut e, "Sheet1", 1, 4, 1.0);
                 set_v(&mut e, "Sheet1", 1, 5, 2.0);
                 set_v(&mut e, "Sheet1", 2, 4, 3.0);
                 set_v(&mut e, "Sheet1", 2, 5, 4.0);
-                set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A3,A2)");
+                set_f(
+                    &mut e,
+                    "Sheet1",
+                    1,
+                    1,
+                    &format!("=IF(TRUE,A3,A2){WARM_AUX_SCC_READ_ZERO}"),
+                );
                 set_f(
                     &mut e,
                     "Sheet1",
@@ -2488,6 +2577,9 @@ fn handback_array_mid_sweep_multi_and_1x1_cold_and_warm() {
                 let rec = ep.last_topo_scc_record().expect("rec");
                 let lbl = format!("array_mid_sweep(family={family},1x1={single_cell},{phase})");
                 assert_handback_record(rec, TopoFallbackReason::ArrayResult, true, &lbl);
+                if phase == "warm" {
+                    assert_warm_handback_cache_hits(rec, true, &lbl);
+                }
                 assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
                 assert_publication_parity(
                     &lbl,
@@ -2517,11 +2609,17 @@ fn handback_format_only_mid_sweep_and_format_map_drop_cold_and_warm() {
     for family in FAMILY_MODES {
         let build = || {
             let mut e = mk_engine(CyclePolicy::Error, family);
+            install_warm_cache_aux(&mut e);
             set_v(&mut e, "Sheet1", 1, 3, 10.0);
-            set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A3,A2)");
+            set_f(
+                &mut e,
+                "Sheet1",
+                1,
+                1,
+                &format!("=IF(TRUE,A3,A2){WARM_AUX_SCC_READ_ZERO}"),
+            );
             set_f(&mut e, "Sheet1", 2, 1, "=IF(A1=10,DATE(2024,1,1),45292)");
             set_f(&mut e, "Sheet1", 3, 1, "=IF(TRUE,C1,A1)");
-            install_warm_cache_aux(&mut e);
             e
         };
         let cells = col_a_cells("Sheet1", 3);
@@ -2547,6 +2645,9 @@ fn handback_format_only_mid_sweep_and_format_map_drop_cold_and_warm() {
             let rec = ep.last_topo_scc_record().expect("rec");
             let lbl = format!("format_only_mid_sweep(family={family},{phase})");
             assert_handback_record(rec, TopoFallbackReason::FormatOnlyChange, true, &lbl);
+            if phase == "warm" {
+                assert_warm_handback_cache_hits(rec, true, &lbl);
+            }
             assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
             assert_publication_parity(
                 &lbl,
@@ -2985,6 +3086,19 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
         ef.topo_test_hooks.verify_rollback_oracle = false;
         install_warm_cache_aux(&mut ep);
         install_warm_cache_aux(&mut ef);
+        for e in [&mut ep, &mut ef] {
+            if c.acyclic_flip {
+                set_f(
+                    e,
+                    "Sheet1",
+                    1,
+                    1,
+                    &format!("=IF(TRUE,A5,A2){WARM_AUX_SCC_READ_ZERO}"),
+                );
+            } else {
+                set_f(e, "Sheet1", 5, 1, &format!("=A6+1{WARM_AUX_SCC_READ_ZERO}"));
+            }
+        }
 
         for phase in ["cold", "warm"] {
             if phase == "warm" {
@@ -3008,6 +3122,9 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             let rec = ep.last_topo_scc_record().expect("rec");
             let lbl = format!("{}({phase})", c.name);
             assert_handback_record(rec, c.expected_reason, c.expect_committed, &lbl);
+            if phase == "warm" {
+                assert_warm_handback_cache_hits(rec, rec.sweep_evals > 0, &lbl);
+            }
             assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
             assert_publication_parity(
                 &lbl,
@@ -3072,6 +3189,9 @@ fn handback_failed_end_check_real_staleness_cold_and_warm() {
         ef.topo_test_hooks.verify_rollback_oracle = false;
         install_warm_cache_aux(&mut ep);
         install_warm_cache_aux(&mut ef);
+        for e in [&mut ep, &mut ef] {
+            set_f(e, "Sheet1", 5, 1, &format!("=A6+1{WARM_AUX_SCC_READ_ZERO}"));
+        }
         let cells = col_a_cells("Sheet1", 6);
 
         for phase in ["cold", "warm"] {
@@ -3092,6 +3212,9 @@ fn handback_failed_end_check_real_staleness_cold_and_warm() {
             let rec = ep.last_topo_scc_record().expect("rec");
             let lbl = format!("real_staleness(family={family},{phase})");
             assert_handback_record(rec, TopoFallbackReason::EndCheckFailed, true, &lbl);
+            if phase == "warm" {
+                assert_warm_handback_cache_hits(rec, true, &lbl);
+            }
             assert!(
                 rec.stale_remaining > 0,
                 "{lbl}: final release staleness scan must detect genuine stale member: {rec:?}"
@@ -3137,6 +3260,9 @@ fn handback_forced_after_k_small_and_large_on_wide_chain_cold_and_warm() {
             let rec = ep.last_topo_scc_record().expect("rec");
             let lbl = format!("forced_handback(k={k},{phase})");
             assert_handback_record(rec, TopoFallbackReason::ForcedHandback, true, &lbl);
+            if phase == "warm" {
+                assert_warm_handback_cache_hits(rec, true, &lbl);
+            }
             assert_eq!(rec.sweep_evals, k, "{lbl}: must stop at exact k");
             assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{lbl}");
             assert_publication_parity(
@@ -3248,62 +3374,189 @@ fn handback_fold_counter_isolated_across_engines() {
 
 #[test]
 fn handback_undo_completeness_derived_format_growing_value_error_meta_and_attestation() {
+    let rich_err = ExcelError::new(ExcelErrorKind::Div)
+        .with_message("seeded div metadata")
+        .with_location(3, 4)
+        .with_origin(Some("Sheet1".to_string()), 3, 4)
+        .with_extra(ExcelErrorExtra::Spill {
+            expected_rows: 2,
+            expected_cols: 3,
+        });
+    // Positive control: RawLiteralValue::Error preserves message, context, and extra metadata.
+    assert_ne!(
+        RawLiteralValue::from_literal(&LiteralValue::Error(rich_err.clone())),
+        RawLiteralValue::from_literal(&LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)))
+    );
+
     for family in FAMILY_MODES {
-        let build = |force_frontier: bool| {
-            let mut e = mk_engine(CyclePolicy::Error, family);
-            e.topo_test_hooks.force_frontier = force_frontier;
-            e.topo_test_hooks.verify_rollback_oracle = !force_frontier;
-            if !force_frontier {
-                e.topo_test_hooks.force_handback_after = Some(4);
-            }
-            set_v(&mut e, "Sheet1", 1, 3, 10.0);
-            // A1: derived DATE format that changes value and stays DATE
-            set_f(&mut e, "Sheet1", 1, 1, "=DATE(2024,1,1)+A2");
-            // A2: value grows in size (number -> long text when A3 settles)
-            set_f(
-                &mut e,
-                "Sheet1",
-                2,
-                1,
-                "=IF(A3=10,REPT(\"long-growth-\",12),1)",
-            );
-            // A3: error -> number transition (Pass 1 produces #DIV/0! error, sweep produces 10)
-            set_f(&mut e, "Sheet1", 3, 1, "=IF(A4=0,1/0,A4)");
-            // A4: chain to A5
-            set_f(&mut e, "Sheet1", 4, 1, "=A5");
-            // A5: seed with dead edge back to A1
-            set_f(&mut e, "Sheet1", 5, 1, "=IF(TRUE,C1,A1)");
-            e
-        };
-        let mut ep = build(false);
-        let mut ef = build(true);
-        let (_, dp) = ep.evaluate_all_with_delta().unwrap();
-        let (_, df) = ef.evaluate_all_with_delta().unwrap();
-        let rec = ep.last_topo_scc_record().expect("rec");
-        assert_handback_record(
-            rec,
-            TopoFallbackReason::ForcedHandback,
-            true,
-            "undo_completeness",
-        );
-        // Attestation of every eligible member was already withdrawn during Pass 1
-        let host = ep.graph.authority_host();
-        let sid = ep.graph.sheet_id("Sheet1").unwrap();
-        for r in 0..5u32 {
-            let v = ep
+        for graph_value_cache in [false, true] {
+            let build = |force_frontier: bool| {
+                let mut e = mk_engine(CyclePolicy::Error, family);
+                e.graph.debug_set_value_cache_enabled(graph_value_cache);
+                e.topo_test_hooks.force_frontier = force_frontier;
+                e.topo_test_hooks.verify_rollback_oracle = !force_frontier;
+                set_v(&mut e, "Sheet1", 1, 3, 0.0); // C1 starts 0 for initial Ready sync
+                // A1: derived DATE format that changes value and keeps derived DATE format
+                set_f(&mut e, "Sheet1", 1, 1, "=DATE(2024,1,1+LEN(A2))");
+                // A2: value grows in size (small number 1 in Pass 1 -> 144-byte text when A3 settles)
+                set_f(
+                    &mut e,
+                    "Sheet1",
+                    2,
+                    1,
+                    "=IF(IFERROR(A3,0)=10,REPT(\"long-growth-\",12),1)",
+                );
+                // A3: Pass 1 produces #DIV/0! (enriched with non-default context/extra before
+                // sweep via test hook); sweep replaces it with Number(10.0)
+                set_f(&mut e, "Sheet1", 3, 1, "=IF(A4=0,1/0,A4)");
+                // A4: chain to A5
+                set_f(&mut e, "Sheet1", 4, 1, "=A5");
+                // A5: seed with dead edge back to A1
+                set_f(&mut e, "Sheet1", 5, 1, "=IF(TRUE,C1,A1)");
+                e
+            };
+            let mut ep = build(false);
+            let mut ef = build(true);
+
+            // Run an initial frontier pass so the authority host is `HostState::Ready`, then
+            // re-dirty the SCC and seed a REAL pre-pass attestation on A3 as a positive control.
+            ep.topo_test_hooks.force_frontier = true;
+            ep.evaluate_all().unwrap();
+            ef.evaluate_all().unwrap();
+            ep.topo_test_hooks.force_frontier = false;
+            ep.topo_test_hooks.force_handback_after = Some(4);
+            // Seed non-default error message/context/extra on A3 (member index 2) right after
+            // Pass 1 so rollback restoration of error metadata is demonstrated in both
+            // `task.last_value` and `graph.vertex_values`.
+            ep.topo_test_hooks.inject_post_pass1_member_error = Some((2, rich_err.clone()));
+
+            set_v(&mut ep, "Sheet1", 1, 3, 10.0);
+            set_v(&mut ef, "Sheet1", 1, 3, 10.0);
+            ep.graph.authority_sync();
+            ef.graph.authority_sync();
+
+            let sid = ep.graph.sheet_id("Sheet1").unwrap();
+            let v_a1 = ep
                 .graph
-                .get_vertex_id_for_address(&CellRef::new_absolute(sid, r, 0))
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 0, 0))
                 .unwrap();
+            let v_a2 = ep
+                .graph
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 1, 0))
+                .unwrap();
+            let v_a3 = ep
+                .graph
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 2, 0))
+                .unwrap();
+            let v_a3_f = ef
+                .graph
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 2, 0))
+                .unwrap();
+            let seeded_rect = (sid, 0u32, 3u32, 0u32, 3u32); // Sheet1!D1 (0-based)
+            ep.graph
+                .authority_host_mut()
+                .set_observed(v_a3, vec![seeded_rect]);
+            ef.graph
+                .authority_host_mut()
+                .set_observed(v_a3_f, vec![seeded_rect]);
+
+            // Positive control BEFORE the SCC runs: A3 holds a committed attestation.
+            assert_eq!(
+                ep.graph.authority_host().committed_observed(v_a3),
+                Some(std::slice::from_ref(&seeded_rect)),
+                "positive control: A3 must hold a committed pre-pass attestation before SCC eval"
+            );
+            assert_eq!(
+                ep.graph.authority_host().observed(v_a3),
+                Some(std::slice::from_ref(&seeded_rect)),
+            );
+            let rev_before_scc = ep.graph.authority_host().observed_value_revision();
+
+            let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+            let (_, df) = ef.evaluate_all_with_delta().unwrap();
+            let rec = ep.last_topo_scc_record().expect("rec");
+            let lbl = format!("undo_completeness(family={family},vcache={graph_value_cache})");
+            assert_handback_record(rec, TopoFallbackReason::ForcedHandback, true, &lbl);
+
+            // Positive controls on the captured post-pass-1 oracle snapshot (which matched
+            // the post-rollback snapshot bit-for-bit before the frontier resumed!):
+            let before = rec
+                .rollback_oracle_before
+                .as_ref()
+                .expect("oracle snapshot captured");
             assert!(
-                host.committed_observed(v).is_none(),
-                "eligible member attestation must already be withdrawn"
+                before.observed_value_revision > rev_before_scc,
+                "{lbl}: Pass 1 write must have incremented observed_value_revision (before={rev_before_scc}, post_pass1={})",
+                before.observed_value_revision
+            );
+            let idx_a1 = before
+                .members
+                .iter()
+                .position(|m| m.vertex == v_a1)
+                .expect("A1 in oracle");
+            let idx_a2 = before
+                .members
+                .iter()
+                .position(|m| m.vertex == v_a2)
+                .expect("A2 in oracle");
+            let idx_a3 = before
+                .members
+                .iter()
+                .position(|m| m.vertex == v_a3)
+                .expect("A3 in oracle");
+            assert!(
+                before.members[idx_a1].derived_format.is_some(),
+                "{lbl}: positive control: A1 must hold a derived DATE format in post-pass-1/post-rollback snapshot"
+            );
+            assert_eq!(
+                before.task.last_value[idx_a2],
+                RawLiteralValue::Number(1.0_f64.to_bits()),
+                "{lbl}: positive control: A2 must hold small number 1.0 before sweep grows it to long text"
+            );
+            assert_eq!(
+                before.task.last_value[idx_a3],
+                RawLiteralValue::Error(rich_err.clone()),
+                "{lbl}: positive control: A3 task.last_value post-pass-1 (and restored post-rollback) must preserve non-default message, context, and extra data"
+            );
+            if graph_value_cache {
+                // `DataStore::store_value` stores `(kind, message)` in the graph arena;
+                // verify `restore_vertex_value_ref` restores the non-default message too.
+                let expected_graph_err =
+                    ExcelError::new(ExcelErrorKind::Div).with_message("seeded div metadata");
+                assert_eq!(
+                    before.members[idx_a3].graph_value.as_ref(),
+                    Some(&RawLiteralValue::Error(expected_graph_err)),
+                    "{lbl}: positive control: A3 graph.vertex_values post-pass-1 (and restored post-rollback) must preserve non-default error message"
+                );
+            }
+            assert!(
+                before.members[idx_a3].committed_observed.is_none(),
+                "{lbl}: Pass 1 write must have withdrawn A3's pre-pass committed attestation"
+            );
+            assert_eq!(
+                before.members[idx_a3].observed.as_deref(),
+                Some(std::slice::from_ref(&seeded_rect)),
+                "{lbl}: last-known observed routing must survive Pass 1, sweep, and rollback"
+            );
+
+            // Attestation of every eligible member remains withdrawn after completion.
+            let host = ep.graph.authority_host();
+            for r in 0..5u32 {
+                let v = ep
+                    .graph
+                    .get_vertex_id_for_address(&CellRef::new_absolute(sid, r, 0))
+                    .unwrap();
+                assert!(
+                    host.committed_observed(v).is_none(),
+                    "{lbl}: eligible member attestation must already be withdrawn"
+                );
+            }
+            assert_publication_parity(
+                &lbl,
+                &capture_publication(&ep, &col_a_cells("Sheet1", 5), dp.changed_cells),
+                &capture_publication(&ef, &col_a_cells("Sheet1", 5), df.changed_cells),
             );
         }
-        assert_publication_parity(
-            "undo_completeness",
-            &capture_publication(&ep, &col_a_cells("Sheet1", 5), dp.changed_cells),
-            &capture_publication(&ef, &col_a_cells("Sheet1", 5), df.changed_cells),
-        );
     }
 }
 
@@ -3545,6 +3798,9 @@ fn sweep_wide_synthetic_chain_cold_and_proven_warm() {
                 let tp = ep.last_cycle_telemetry();
                 let lbl = format!("wide_chain(family={family},P={periods},{phase})");
                 assert!(rec.sweep_succeeded, "{lbl}: {rec:?}");
+                if phase == "warm" {
+                    assert_warm_sweep_cache_hits(rec, &lbl);
+                }
                 assert_eq!(tp.topo_settled_sccs, 1, "{lbl}");
                 assert_eq!(tp.settle_fallbacks, 0, "{lbl}");
                 assert_eq!(tp.phantom_sccs, 1, "{lbl}");

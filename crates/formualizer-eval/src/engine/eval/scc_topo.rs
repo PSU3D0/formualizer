@@ -410,8 +410,13 @@ pub(crate) struct TopoSccRecord {
     pub(crate) folds_during_sweep: u64,
     pub(crate) folds_during_undo: u64,
     pub(crate) stale_remaining: usize,
+    pub(crate) sweep_lookup_cache_hits: usize,
+    pub(crate) sweep_criteria_cache_hits: usize,
+    pub(crate) post_handback_lookup_cache_hits: usize,
+    pub(crate) post_handback_criteria_cache_hits: usize,
     pub(crate) rollback_oracle_checked: bool,
     pub(crate) rollback_oracle_diff: Option<String>,
+    pub(crate) rollback_oracle_before: Option<PostPass1OracleSnapshot>,
 }
 
 #[cfg(test)]
@@ -435,6 +440,10 @@ pub(crate) struct TopoTestHooks {
     pub(crate) inject_decrease_fold_count_before_handback: bool,
     /// Remove the first touched chunk right before the hand-back guard.
     pub(crate) inject_remove_touched_chunk_before_handback: bool,
+    /// `(member_idx, error)`: seed a rich post-pass-1 `ExcelError` (non-default message,
+    /// context, extra) onto `task.last_value[member_idx]` and `graph.vertex_values` right
+    /// before capturing the post-pass-1 oracle, to test metadata restoration on hand-back.
+    pub(crate) inject_post_pass1_member_error: Option<(usize, ExcelError)>,
     pub(crate) on_gate_boundary: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
     pub(crate) on_after_member_commit: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
 }
@@ -886,6 +895,20 @@ impl<R: EvaluationContext> Engine<R> {
 
         #[cfg(test)]
         let pass1_evals = task.member_evaluations;
+        #[cfg(test)]
+        let lookup_hits_before_sweep = self.lookup_index_cache.report().hits;
+        #[cfg(test)]
+        let criteria_hits_before_sweep = self.criteria_mask_cache.hits();
+
+        #[cfg(test)]
+        if let Some((idx, ref err)) = self.topo_test_hooks.inject_post_pass1_member_error
+            && idx < n
+        {
+            let val = LiteralValue::Error(err.clone());
+            task.last_value[idx] = val.clone();
+            self.graph
+                .update_vertex_value_ref(task.members[idx].vertex, &val);
+        }
 
         #[cfg(test)]
         let mut oracle_before = self
@@ -1386,8 +1409,20 @@ impl<R: EvaluationContext> Engine<R> {
                 folds_during_sweep: 0,
                 folds_during_undo: 0,
                 stale_remaining,
+                sweep_lookup_cache_hits: self
+                    .lookup_index_cache
+                    .report()
+                    .hits
+                    .saturating_sub(lookup_hits_before_sweep),
+                sweep_criteria_cache_hits: self
+                    .criteria_mask_cache
+                    .hits()
+                    .saturating_sub(criteria_hits_before_sweep),
+                post_handback_lookup_cache_hits: 0,
+                post_handback_criteria_cache_hits: 0,
                 rollback_oracle_checked: false,
                 rollback_oracle_diff: None,
+                rollback_oracle_before: None,
             });
             return TopoSweepOutcome::Settled;
         };
@@ -1524,12 +1559,13 @@ impl<R: EvaluationContext> Engine<R> {
                     .map_or(0, |ch| ch.computed_overlay.fold_count());
                 folds_during_undo = folds_during_undo.saturating_add(now.saturating_sub(before));
             }
-            let (rollback_oracle_checked, rollback_oracle_diff) =
+            let (rollback_oracle_checked, rollback_oracle_diff, rollback_oracle_before) =
                 if let Some(before) = oracle_before {
                     let after = PostPass1OracleSnapshot::capture(self, task);
-                    (true, before.diff(&after))
+                    let diff = before.diff(&after);
+                    (true, diff, Some(before))
                 } else {
-                    (false, None)
+                    (false, None, None)
                 };
             self.topo_scc_records.push(TopoSccRecord {
                 members: n,
@@ -1554,8 +1590,20 @@ impl<R: EvaluationContext> Engine<R> {
                 folds_during_sweep: last_folds_during_sweep,
                 folds_during_undo,
                 stale_remaining: last_stale_remaining,
+                sweep_lookup_cache_hits: self
+                    .lookup_index_cache
+                    .report()
+                    .hits
+                    .saturating_sub(lookup_hits_before_sweep),
+                sweep_criteria_cache_hits: self
+                    .criteria_mask_cache
+                    .hits()
+                    .saturating_sub(criteria_hits_before_sweep),
+                post_handback_lookup_cache_hits: 0,
+                post_handback_criteria_cache_hits: 0,
                 rollback_oracle_checked,
                 rollback_oracle_diff,
+                rollback_oracle_before,
             });
         }
 
@@ -1741,7 +1789,7 @@ impl PostPass1OracleSnapshot {
         }
     }
 
-    pub(crate) fn capture<R: EvaluationContext>(engine: &Engine<R>, task: &SccTask) -> Self {
+    pub(super) fn capture<R: EvaluationContext>(engine: &Engine<R>, task: &SccTask) -> Self {
         let mut sheet_ids: Vec<SheetId> = task
             .members
             .iter()

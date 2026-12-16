@@ -766,6 +766,11 @@ impl DependencyGraph {
         self.value_cache_enabled
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_set_value_cache_enabled(&mut self, enabled: bool) {
+        self.value_cache_enabled = enabled;
+    }
+
     /// Debug-only: how many times `get_value`/`get_cell_value` were called while caching is disabled.
     ///
     /// In Arrow-canonical mode this should remain 0 for engine/interpreter reads.

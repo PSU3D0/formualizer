@@ -23016,6 +23016,13 @@ where
         // Error flow `1 + settle_passes == passes`, preserving Stage-2
         // behavior exactly).
         let mut settle_passes = 0usize;
+        #[cfg(test)]
+        let post_hb_cache_before = topo_handed_back.then(|| {
+            (
+                self.lookup_index_cache.report().hits,
+                self.criteria_mask_cache.hits(),
+            )
+        });
         if !topo_settled {
             loop {
                 task.classify_if_needed();
@@ -23219,6 +23226,20 @@ where
                     task.pos[i] = p as i64;
                 }
             }
+        }
+        #[cfg(test)]
+        if let Some((lookup_before, criteria_before)) = post_hb_cache_before
+            && let Some(rec) = self.topo_scc_records.last_mut()
+        {
+            rec.post_handback_lookup_cache_hits = self
+                .lookup_index_cache
+                .report()
+                .hits
+                .saturating_sub(lookup_before);
+            rec.post_handback_criteria_cache_hits = self
+                .criteria_mask_cache
+                .hits()
+                .saturating_sub(criteria_before);
         }
 
         // Post-work boundary: members are committed write-through, so a
