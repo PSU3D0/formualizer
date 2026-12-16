@@ -226,6 +226,8 @@ impl SccTask {
             // §7.14 invariant (G2): a formula member must never be
             // shadowed by a user/delta overlay entry, or iteration
             // reads would silently diverge from committed values.
+            // Debug-only acyclicity invariant check (compiled out in release builds;
+            // excluded from production visit budgets).
             #[cfg(debug_assertions)]
             if let Some(cell) = m.cell {
                 let sheet_name = engine.graph.sheet_name(cell.sheet_id).to_string();
@@ -397,6 +399,7 @@ pub(crate) struct TopoSccRecord {
     pub(crate) sweep_succeeded: bool,
     pub(crate) fallback_reason: Option<TopoFallbackReason>,
     pub(crate) pass1_evals: usize,
+    pub(crate) pass1_edges: usize,
     pub(crate) sweeps: usize,
     pub(crate) sweep_evals: usize,
     pub(crate) sweep_visits: usize,
@@ -942,19 +945,11 @@ impl<R: EvaluationContext> Engine<R> {
         #[cfg(not(test))]
         let force_handback_after = self.topo_sweep_debug.force_handback_after;
 
-        // Seed staleness timestamps directly from pass 1's exact frontier rule:
-        // `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
-        let mut ran_at: Vec<u64> = task
-            .pos
-            .iter()
-            .map(|&p| if p >= 0 { (p as u64) + 1 } else { 0 })
-            .collect();
-        let mut changed_at: Vec<u64> = task
-            .pos
-            .iter()
-            .zip(&task.changed)
-            .map(|(&p, &ch)| if ch && p >= 0 { (p as u64) + 1 } else { 0 })
-            .collect();
+        // Fixed setup vectors are allocated and seeded once on entry to `'sweep_loop`
+        // after pre-charging the initial edge-count (`n`) and timestamp-seeding (`n`) passes.
+        let mut ran_at: Vec<u64> = Vec::new();
+        let mut changed_at: Vec<u64> = Vec::new();
+        let mut setup_seeded = false;
         let mut step: u64 = (n as u64) + 1;
 
         let mut current_eff_formats = plan.post_pass1_formats;
@@ -979,6 +974,25 @@ impl<R: EvaluationContext> Engine<R> {
         let mut last_folds_during_sweep = 0u64;
 
         let _reason: TopoFallbackReason = 'sweep_loop: loop {
+            if !setup_seeded {
+                // Pre-charge fixed production setup scans: initial edge count (`n`)
+                // plus single-pass staleness-timestamp seeding (`n`) from pass 1's
+                // exact frontier rule `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
+                let setup_cost = n.saturating_mul(2);
+                if sweep_visits.saturating_add(setup_cost) > visit_budget {
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                }
+                sweep_visits += setup_cost;
+                ran_at.reserve_exact(n);
+                changed_at.reserve_exact(n);
+                for (&p, &ch) in task.pos.iter().zip(&task.changed) {
+                    let r = if p >= 0 { (p as u64) + 1 } else { 0 };
+                    ran_at.push(r);
+                    changed_at.push(if ch { r } else { 0 });
+                }
+                setup_seeded = true;
+            }
+
             if sweeps >= sweep_cap {
                 break 'sweep_loop TopoFallbackReason::SweepCap;
             }
@@ -1286,8 +1300,11 @@ impl<R: EvaluationContext> Engine<R> {
                 changed_at[target as usize] = step + 1;
             }
 
-            // Pre-charge final staleness scan (`n + E`) before running it.
-            let end_scan_cost = n.saturating_add(current_edges);
+            // Pre-charge final release end checks: staleness scan (`n + E`) plus
+            // touched-chunk fold-counter scan (`plan.touched_chunks.len()`).
+            let end_scan_cost = n
+                .saturating_add(current_edges)
+                .saturating_add(plan.touched_chunks.len());
             if sweep_visits.saturating_add(end_scan_cost) > visit_budget {
                 break 'sweep_loop TopoFallbackReason::VisitBudget;
             }
@@ -1322,6 +1339,8 @@ impl<R: EvaluationContext> Engine<R> {
                 break 'sweep_loop TopoFallbackReason::EndCheckFailed;
             }
 
+            // Debug-only acyclicity invariant check (compiled out in release builds;
+            // excluded from production visit budgets).
             #[cfg(debug_assertions)]
             {
                 task.edges_buf.clear();
@@ -1356,6 +1375,7 @@ impl<R: EvaluationContext> Engine<R> {
                 sweep_succeeded: true,
                 fallback_reason: None,
                 pass1_evals,
+                pass1_edges,
                 sweeps,
                 sweep_evals,
                 sweep_visits,
@@ -1523,6 +1543,7 @@ impl<R: EvaluationContext> Engine<R> {
                 sweep_succeeded: false,
                 fallback_reason: Some(_reason),
                 pass1_evals,
+                pass1_edges,
                 sweeps,
                 sweep_evals,
                 sweep_visits,

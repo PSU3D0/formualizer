@@ -2814,10 +2814,11 @@ fn build_acyclic_flip_scc(family: bool) -> Engine<TestWorkbook> {
 
 #[test]
 fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
-    // Measure uncapped sweep visits for 6-cell chain:
+    // Measure uncapped sweep visits for 6-cell chain (n=6, E=5, touched_chunks=1):
+    //   setup (edge count + timestamp seeding) = 2*n = 12
     //   rank_build = 6
     //   for each of 6 members: 1 (visit) + out_edges.len() (staleness) + if stale: out_edges.len() (rank)
-    //   final_end_staleness_scan = n + E = 6 + 5 = 11
+    //   final_end_check (staleness + touched chunks) = n + E + touched_chunks = 6 + 5 + 1 = 12
     let chain_uncapped = {
         let mut e = build_chain_scc(CyclePolicy::Error, false, 6);
         e.evaluate_all().unwrap();
@@ -2865,10 +2866,10 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
         sweep_cap: Option<usize>,
     }
 
-    // For 6-cell chain: final end-check staleness scan charges n + E = 6 + 5 = 11 visits.
-    // Just before final end-check scan: chain_uncapped.sweep_visits - 11.
-    // Just before last member's rank scan (1 edge): chain_uncapped.sweep_visits - 12.
-    let before_end_scan = chain_uncapped.sweep_visits - 11;
+    // For 6-cell chain: final end-check scan charges n + E + touched_chunks = 6 + 5 + 1 = 12 visits.
+    // Just before final end-check scan: chain_uncapped.sweep_visits - 12.
+    // Just before last member's rank scan (1 edge): chain_uncapped.sweep_visits - 13.
+    let before_end_scan = chain_uncapped.sweep_visits - 12;
     // For acyclic flip (n=5, E_after_flip=4 -> Tarjan charges 5+4=9 visits):
     // flip_cap1_visits includes that Tarjan charge of 9, so cap = flip_cap1_visits - 1
     // reaches the back-edge AND fails right at the pre-Tarjan charge!
@@ -2906,12 +2907,22 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             sweep_cap: Some(1),
         },
         BudgetCase {
+            name: "visit_budget_setup",
+            acyclic_flip: false,
+            expected_reason: TopoFallbackReason::VisitBudget,
+            expect_committed: false,
+            eval_cap: None,
+            visit_cap: Some(11), // < 2*n=12: stops before timestamp seeding!
+            undo_cap: None,
+            sweep_cap: None,
+        },
+        BudgetCase {
             name: "visit_budget_rank_build",
             acyclic_flip: false,
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: false,
             eval_cap: None,
-            visit_cap: Some(5), // < n=6: stops before rank building finishes!
+            visit_cap: Some(17), // >= setup(12), < setup(12)+rank_build(6)=18: stops before rank build!
             undo_cap: None,
             sweep_cap: None,
         },
@@ -2921,7 +2932,7 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: true,
             eval_cap: None,
-            visit_cap: Some(10), // > rank_build(6), stops mid-staleness scan after >=1 eval
+            visit_cap: Some(22), // > setup(12)+rank_build(6)=18, stops mid-staleness scan after >=1 eval
             undo_cap: None,
             sweep_cap: None,
         },
@@ -3007,11 +3018,17 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
                 "eval_budget" => assert_eq!(rec.sweep_evals, 2, "{lbl}"),
                 "undo_budget" => assert!(rec.peak_undo_bytes <= 200, "{lbl}: {rec:?}"),
                 "sweep_cap" => assert_eq!(rec.sweeps, 1, "{lbl}"),
+                "visit_budget_setup" => {
+                    assert_eq!(rec.sweep_evals, 0, "{lbl}: must stop before any eval");
+                    assert_eq!(rec.sweeps, 0, "{lbl}: must stop before any sweep");
+                    assert_eq!(rec.sweep_visits, 0, "{lbl}: pre-charged setup rejected");
+                }
                 "visit_budget_rank_build" => {
                     assert_eq!(rec.sweep_evals, 0, "{lbl}: must stop before any eval");
+                    assert_eq!(rec.sweeps, 0, "{lbl}: must stop before any sweep");
                     assert_eq!(
-                        rec.sweep_visits, 0,
-                        "{lbl}: pre-charged rank build rejected"
+                        rec.sweep_visits, 12,
+                        "{lbl}: setup(2*n=12) charged, pre-charged rank build rejected"
                     );
                 }
                 "visit_budget_final_rank_scan" => {
@@ -3548,6 +3565,41 @@ fn sweep_wide_synthetic_chain_cold_and_proven_warm() {
                     "{lbl}: sweep_evals {} > 4*n {}",
                     rec.sweep_evals,
                     4 * members
+                );
+                let expected_reclasses = if phase == "cold" {
+                    (periods / 7) as usize
+                } else {
+                    0
+                };
+                assert_eq!(
+                    rec.reclassifications, expected_reclasses,
+                    "{lbl}: pinned reclassification count ({rec:?})"
+                );
+                assert_eq!(
+                    rec.sweeps,
+                    1 + expected_reclasses,
+                    "{lbl}: pinned sweep count ({rec:?})"
+                );
+                assert!(rec.pass1_edges > 0, "{lbl}: pass1_edges must be recorded");
+                let expected_visit_cap =
+                    32usize.saturating_mul(members.saturating_add(rec.pass1_edges));
+                assert!(
+                    rec.sweep_visits <= expected_visit_cap,
+                    "{lbl}: charged multi-sweep visits {} > cap {} (sweeps={}, reclass={})",
+                    rec.sweep_visits,
+                    expected_visit_cap,
+                    rec.sweeps,
+                    rec.reclassifications
+                );
+                let min_expected_visits =
+                    (3 + rec.sweeps + rec.reclassifications).saturating_mul(members);
+                assert!(
+                    rec.sweep_visits >= min_expected_visits,
+                    "{lbl}: charged visits {} unexpectedly below multi-sweep floor {} (sweeps={}, reclass={})",
+                    rec.sweep_visits,
+                    min_expected_visits,
+                    rec.sweeps,
+                    rec.reclassifications
                 );
                 assert_eq!(rec.folds_during_sweep, 0);
                 assert_eq!(rec.stale_remaining, 0);
