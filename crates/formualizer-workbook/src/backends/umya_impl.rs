@@ -1,3 +1,4 @@
+use super::defined_names::{Bounds, range_address};
 use crate::load_limits::{enforce_sheet_load_limits, use_sparse_initial_ingest};
 use crate::traits::{
     AccessGranularity, AdapterLoadStats, BackendCaps, CellData, NamedRange, NamedRangeScope,
@@ -6,7 +7,6 @@ use crate::traits::{
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::{FormulaIngestBatch, FormulaIngestRecord};
 use formualizer_eval::instant::FzInstant as Instant;
-use super::defined_names::{Bounds, range_address};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -1098,8 +1098,7 @@ where
                 for (&coord, cell) in &mut sheet_data.cells {
                     if (nonlegacy_cells.is_empty() || !nonlegacy_cells.contains(&coord))
                         && let Some(formula) = &mut cell.formula
-                        && let std::borrow::Cow::Owned(rewritten) =
-                            lowerer.evaluation_text(formula)
+                        && let std::borrow::Cow::Owned(rewritten) = lowerer.evaluation_text(formula)
                     {
                         *formula = rewritten;
                     }
