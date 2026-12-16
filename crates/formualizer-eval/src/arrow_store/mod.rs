@@ -3926,6 +3926,10 @@ impl Overlay {
         self.drop_points(&[off])
     }
 
+    pub(crate) fn debug_set_fold_count(&mut self, count: u64) {
+        self.fold_count = count;
+    }
+
     pub(crate) fn raw_snapshot(&self) -> OverlayRawSnapshot {
         let mut points: Vec<(usize, RawOverlayVal)> = self
             .points

@@ -2635,6 +2635,172 @@ fn handback_fault_injection_refused_undo_write_poisons_engine() {
     assert_eq!(err.extra(), &ExcelErrorExtra::EnginePoisoned);
 }
 
+#[test]
+fn handback_fault_injection_fold_with_replaceable_points_poisons_and_never_resumes_frontier() {
+    // Helper: 6-cell phantom SCC at A1:A6 (rows 0..6), with a dense non-member computed
+    // fragment covering rows 20..84 (outside the members!) and 31 non-member shadowed points
+    // at rows 20..51 (`shadowed == 31 == threshold(32) - 1`). Pass 1 writes A1:A6 outside the
+    // fragment, so `fold_due()` remains false and the gate admits the group. Injecting ONE
+    // more shadowed non-member point at row 51 during the sweep forces a REAL fold
+    // (`fold_count: 0 -> 1`) that rewrites the fragment while leaving ALL logged member
+    // points (rows 0..6) present and replaceable by `replace_point`.
+    let build_with_non_member_fragment = || {
+        let mut e = build_chain_scc(CyclePolicy::Error, false, 6);
+        e.debug_install_computed_dense_fragment(
+            "Sheet1",
+            0,
+            20,
+            (0..64)
+                .map(|i| OverlayValue::Number((i + 1000) as f64))
+                .collect(),
+        );
+        for row0 in 20..51 {
+            e.debug_set_computed_overlay_scalar("Sheet1", row0, 0, OverlayValue::Number(77.0));
+        }
+        assert_eq!(e.debug_chunk_fold_count("Sheet1", 0, 0), Some(0));
+        e
+    };
+
+    // 1. Real fold with replaceable member points reaching the release end check:
+    //    MUST poison the engine and NEVER hand back or resume the frontier.
+    {
+        let mut e = build_with_non_member_fragment();
+        e.topo_test_hooks.inject_fold_non_member_after_write = Some((1, 51));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = e.evaluate_all();
+        }));
+        assert!(
+            unwind.is_err(),
+            "detected fold at release end check must panic/poison rather than hand back"
+        );
+        assert!(e.is_poisoned(), "engine must be poisoned on detected fold");
+        assert_eq!(
+            e.debug_chunk_fold_count("Sheet1", 0, 0),
+            Some(1),
+            "injected non-member write must have triggered a real fold"
+        );
+        for row0 in 0..6 {
+            assert_eq!(
+                e.debug_chunk_has_point("Sheet1", row0, 0),
+                Some(true),
+                "logged member point at row0={row0} remained replaceable despite fold"
+            );
+        }
+        assert_eq!(
+            e.last_cycle_telemetry().settle_fallbacks,
+            0,
+            "frontier must never resume after fold mismatch"
+        );
+        let err = e.evaluate_all().unwrap_err();
+        assert_eq!(err.extra(), &ExcelErrorExtra::EnginePoisoned);
+    }
+
+    // 2. Real fold with replaceable member points on an EARLY hand-back exit (ForcedHandback):
+    //    MUST poison at the pre-undo hand-back guard and NEVER resume the frontier.
+    {
+        let mut e = build_with_non_member_fragment();
+        e.topo_test_hooks.force_handback_after = Some(2);
+        e.topo_test_hooks.inject_fold_non_member_after_write = Some((0, 51));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = e.evaluate_all();
+        }));
+        assert!(
+            unwind.is_err(),
+            "detected fold on early hand-back exit must panic/poison"
+        );
+        assert!(
+            e.is_poisoned(),
+            "engine must be poisoned on early hand-back fold"
+        );
+        assert_eq!(e.debug_chunk_fold_count("Sheet1", 0, 0), Some(1));
+        for row0 in 0..6 {
+            assert_eq!(
+                e.debug_chunk_has_point("Sheet1", row0, 0),
+                Some(true),
+                "logged member point at row0={row0} remained replaceable despite early fold"
+            );
+        }
+        // Frontier must NOT have resumed and published settled A1 == 15.0
+        assert_ne!(
+            e.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Number(15.0)),
+            "frontier loop must not resume after fold mismatch"
+        );
+        assert_eq!(e.last_cycle_telemetry().settle_fallbacks, 0);
+        let err = e.evaluate_all().unwrap_err();
+        assert_eq!(err.extra(), &ExcelErrorExtra::EnginePoisoned);
+    }
+
+    // 3. Decreased fold counter (`fold_count_before == 1` -> `0`) on an early hand-back exit:
+    //    exact equality fails and poisons rather than reading as "no increase".
+    {
+        let mut e = build_with_non_member_fragment();
+        // Trigger one fold BEFORE pass 1 so `fold_count_before == 1` at the gate.
+        e.debug_set_computed_overlay_scalar("Sheet1", 51, 0, OverlayValue::Number(88.0));
+        assert_eq!(e.debug_chunk_fold_count("Sheet1", 0, 0), Some(1));
+        e.topo_test_hooks.force_handback_after = Some(2);
+        e.topo_test_hooks.inject_decrease_fold_count_before_handback = true;
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = e.evaluate_all();
+        }));
+        assert!(
+            unwind.is_err(),
+            "decreased fold counter on hand-back exit must poison"
+        );
+        assert!(e.is_poisoned());
+        assert_ne!(
+            e.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Number(15.0))
+        );
+        let err = e.evaluate_all().unwrap_err();
+        assert_eq!(err.extra(), &ExcelErrorExtra::EnginePoisoned);
+    }
+
+    // 4. Missing touched chunk on an early hand-back exit:
+    //    missing chunk is a mismatch (not 0 folds) and poisons rather than resuming.
+    {
+        let mut e = build_with_non_member_fragment();
+        e.topo_test_hooks.force_handback_after = Some(2);
+        e.topo_test_hooks
+            .inject_remove_touched_chunk_before_handback = true;
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = e.evaluate_all();
+        }));
+        assert!(
+            unwind.is_err(),
+            "missing touched chunk on hand-back exit must poison"
+        );
+        assert!(e.is_poisoned());
+        assert_eq!(e.last_cycle_telemetry().settle_fallbacks, 0);
+        let err = e.evaluate_all().unwrap_err();
+        assert_eq!(err.extra(), &ExcelErrorExtra::EnginePoisoned);
+    }
+
+    // 5. Contrast: plain remaining staleness with intact chunks and unchanged fold_count
+    //    continues to roll back cleanly, match the raw oracle, and resume the frontier.
+    {
+        let mut e = build_with_non_member_fragment();
+        e.topo_test_hooks.verify_rollback_oracle = true;
+        e.topo_test_hooks.inject_real_staleness_before_end_check = true;
+        e.evaluate_all().unwrap();
+        assert!(
+            !e.is_poisoned(),
+            "plain remaining staleness must not poison"
+        );
+        let rec = e.last_topo_scc_record().expect("rec");
+        assert_handback_record(
+            rec,
+            TopoFallbackReason::EndCheckFailed,
+            true,
+            "plain_staleness_contrast",
+        );
+        assert!(rec.stale_remaining > 0);
+        assert_eq!(rec.folds_during_sweep, 0);
+        assert_eq!(e.last_cycle_telemetry().settle_fallbacks, 1);
+        assert_eq!(num(&e, "Sheet1", 1, 1), 15.0);
+    }
+}
+
 fn build_acyclic_flip_scc(family: bool) -> Engine<TestWorkbook> {
     let mut e = mk_engine(CyclePolicy::Error, family);
     set_v(&mut e, "Sheet1", 1, 3, 10.0);

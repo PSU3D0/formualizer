@@ -424,6 +424,14 @@ pub(crate) struct TopoTestHooks {
     pub(crate) inject_missing_point_before_write_idx: Option<usize>,
     pub(crate) inject_refuse_undo_write_idx: Option<usize>,
     pub(crate) inject_real_staleness_before_end_check: bool,
+    /// `(commit_write_idx, non_member_offset)`: after commit write `commit_write_idx`,
+    /// insert a shadowed non-member scalar via `Overlay::set_scalar` on that write's
+    /// chunk to force a real fold while leaving all logged member points replaceable.
+    pub(crate) inject_fold_non_member_after_write: Option<(usize, usize)>,
+    /// Decrement the first touched chunk's `fold_count` right before the hand-back guard.
+    pub(crate) inject_decrease_fold_count_before_handback: bool,
+    /// Remove the first touched chunk right before the hand-back guard.
+    pub(crate) inject_remove_touched_chunk_before_handback: bool,
     pub(crate) on_gate_boundary: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
     pub(crate) on_after_member_commit: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
 }
@@ -1178,6 +1186,22 @@ impl<R: EvaluationContext> Engine<R> {
 
                 commit_write_count += 1;
                 #[cfg(test)]
+                if let Some((target_idx, non_member_off)) =
+                    self.topo_test_hooks.inject_fold_non_member_after_write
+                    && commit_idx_this == target_idx
+                    && let Some(loc) = plan.member_locs[i]
+                    && let Some(delta) = self
+                        .arrow_sheet_by_id_mut(loc.sheet_id)
+                        .and_then(|s| s.columns.get_mut(loc.col0))
+                        .and_then(|c| c.chunk_mut(loc.chunk_idx))
+                        .map(|ch| {
+                            ch.computed_overlay
+                                .set_scalar(non_member_off, OverlayValue::Number(99.0))
+                        })
+                {
+                    self.adjust_computed_overlay_bytes(delta);
+                }
+                #[cfg(test)]
                 if let Some(cb) = &self.topo_test_hooks.on_after_member_commit {
                     cb(commit_write_count);
                 }
@@ -1270,6 +1294,14 @@ impl<R: EvaluationContext> Engine<R> {
             sweep_visits += end_scan_cost;
             let _ = sweep_visits;
 
+            // Release end check: verify every original touched chunk still exists with
+            // exact post-pass-1 `fold_count` BEFORE considering either Settled or HandedBack.
+            // A fold, missing chunk, or decreased counter leaves an unrestorable physical
+            // representation and MUST poison the engine rather than handing back.
+            if let Some(mismatch) = self.verify_touched_chunks_unfolded(&plan.touched_chunks) {
+                self.poison_on_chunk_fold_mismatch("end check", mismatch);
+            }
+
             let mut stale_remaining = 0usize;
             for i in 0..n {
                 if task.out_edges[i]
@@ -1280,24 +1312,13 @@ impl<R: EvaluationContext> Engine<R> {
                 }
             }
 
-            let mut folds_during_sweep = 0u64;
-            for tc in &plan.touched_chunks {
-                let fold_now = self
-                    .arrow_sheet_by_id(tc.sheet_id)
-                    .and_then(|s| s.columns.get(tc.col0))
-                    .and_then(|c| c.chunk(tc.chunk_idx))
-                    .map_or(0, |ch| ch.computed_overlay.fold_count());
-                folds_during_sweep = folds_during_sweep
-                    .saturating_add(fold_now.saturating_sub(tc.fold_count_before));
-            }
-
             #[cfg(test)]
             {
                 last_stale_remaining = stale_remaining;
-                last_folds_during_sweep = folds_during_sweep;
+                last_folds_during_sweep = 0;
             }
 
-            if stale_remaining > 0 || folds_during_sweep > 0 {
+            if stale_remaining > 0 {
                 break 'sweep_loop TopoFallbackReason::EndCheckFailed;
             }
 
@@ -1342,7 +1363,7 @@ impl<R: EvaluationContext> Engine<R> {
                 reclassifications,
                 committed_writes_undone: 0,
                 evaluated_entries_undone: 0,
-                folds_during_sweep,
+                folds_during_sweep: 0,
                 folds_during_undo: 0,
                 stale_remaining,
                 rollback_oracle_checked: false,
@@ -1350,6 +1371,42 @@ impl<R: EvaluationContext> Engine<R> {
             });
             return TopoSweepOutcome::Settled;
         };
+
+        // ── Hand-back guard: on EVERY hand-back exit (not only the release end check),
+        // require the original set of touched chunks and exact per-overlay fold-counter
+        // equality with post-pass-1 values before attempting rollback or resuming the
+        // frontier. A fold, missing chunk, or decreased counter poisons the engine.
+        #[cfg(test)]
+        if self
+            .topo_test_hooks
+            .inject_decrease_fold_count_before_handback
+            && let Some(tc) = plan.touched_chunks.first()
+            && let Some(ch) = self
+                .arrow_sheet_by_id_mut(tc.sheet_id)
+                .and_then(|s| s.columns.get_mut(tc.col0))
+                .and_then(|c| c.chunk_mut(tc.chunk_idx))
+        {
+            let dec = tc.fold_count_before.saturating_sub(1);
+            ch.computed_overlay.debug_set_fold_count(dec);
+        }
+        #[cfg(test)]
+        if self
+            .topo_test_hooks
+            .inject_remove_touched_chunk_before_handback
+            && let Some(tc) = plan.touched_chunks.first()
+            && let Some(col) = self
+                .arrow_sheet_by_id_mut(tc.sheet_id)
+                .and_then(|s| s.columns.get_mut(tc.col0))
+        {
+            if tc.chunk_idx < col.chunks.len() {
+                col.chunks.truncate(tc.chunk_idx);
+            } else {
+                col.sparse_chunks.remove(&tc.chunk_idx);
+            }
+        }
+        if let Some(mismatch) = self.verify_touched_chunks_unfolded(&plan.touched_chunks) {
+            self.poison_on_chunk_fold_mismatch("pre-undo hand-back guard", mismatch);
+        }
 
         // ── Hand-back: restore committed writes through `replace_point`, then
         // drop newly-allocated empty format maps, then restore evaluated state.
@@ -1430,6 +1487,12 @@ impl<R: EvaluationContext> Engine<R> {
         task.passes = 1;
         task.collector.clear_current();
 
+        // Post-undo guard: confirm no touched chunk vanished or changed fold count
+        // during rollback before handing control back to the frontier.
+        if let Some(mismatch) = self.verify_touched_chunks_unfolded(&plan.touched_chunks) {
+            self.poison_on_chunk_fold_mismatch("post-undo hand-back guard", mismatch);
+        }
+
         #[cfg(test)]
         {
             let mut folds_during_undo = 0u64;
@@ -1476,6 +1539,46 @@ impl<R: EvaluationContext> Engine<R> {
         }
 
         TopoSweepOutcome::HandedBack
+    }
+
+    /// Require every original touched chunk to remain present with exact
+    /// post-pass-1 `fold_count` equality (missing chunk, increased counter, or
+    /// decreased counter is a mismatch).
+    fn verify_touched_chunks_unfolded(
+        &self,
+        touched_chunks: &[TouchedChunkInfo],
+    ) -> Option<(SheetId, usize, usize, u64, Option<u64>)> {
+        for tc in touched_chunks {
+            let observed = self
+                .arrow_sheet_by_id(tc.sheet_id)
+                .and_then(|s| s.columns.get(tc.col0))
+                .and_then(|c| c.chunk(tc.chunk_idx))
+                .map(|ch| ch.computed_overlay.fold_count());
+            if observed != Some(tc.fold_count_before) {
+                return Some((
+                    tc.sheet_id,
+                    tc.col0,
+                    tc.chunk_idx,
+                    tc.fold_count_before,
+                    observed,
+                ));
+            }
+        }
+        None
+    }
+
+    #[cold]
+    fn poison_on_chunk_fold_mismatch(
+        &self,
+        stage: &str,
+        mismatch: (SheetId, usize, usize, u64, Option<u64>),
+    ) -> ! {
+        let (sheet_id, col0, chunk_idx, expected, observed) = mismatch;
+        self.poisoned.store(true, Ordering::Release);
+        panic!(
+            "internal invariant failure: touched overlay chunk (sheet={sheet_id}, col={col0}, chunk={chunk_idx}) \
+             changed fold state during SCC topological sweep {stage} (expected fold_count=Some({expected}), observed={observed:?})"
+        );
     }
 }
 
