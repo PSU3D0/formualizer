@@ -228,6 +228,120 @@ pub(crate) fn classify(reference: &ReferenceType) -> SemanticReference<'_> {
     }
 }
 
+/// SUMIF and AVERAGEIF read a rectangle the size of the criteria range
+/// starting at the top left of the target, including cells outside the
+/// written target. The extra dependency must follow all three visitors.
+pub(crate) fn projects_criteria(name: &str, arity: usize) -> bool {
+    arity == 3 && (name.eq_ignore_ascii_case("SUMIF") || name.eq_ignore_ascii_case("AVERAGEIF"))
+}
+
+/// A name or computed reference can change the size or origin of the
+/// projected range. Let the recorder observe it after argument resolution.
+pub(crate) fn dynamic_projection(name: &str, args: &[ASTNode]) -> bool {
+    projects_criteria(name, args.len())
+        && [0, 2].into_iter().any(|i| {
+            !matches!(
+                &args[i].node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::Cell { .. } | ReferenceType::Range { .. },
+                    ..
+                }
+            )
+        })
+}
+
+fn extended_target(criteria: &ReferenceType, target: &ReferenceType) -> Option<ReferenceType> {
+    use formualizer_common::PackedSheetCell;
+    let crit = match classify(criteria) {
+        SemanticReference::FiniteRange(r) | SemanticReference::OpenRange(r) => r,
+        _ => return None,
+    };
+    let max_row = PackedSheetCell::MAX_ROW0 + 1;
+    let max_col = PackedSheetCell::MAX_COL0 + 1;
+    let (row, col, last_row, last_col, sheet, row_abs, col_abs) = match classify(target) {
+        SemanticReference::Cell(c) => (c.row, c.col, c.row, c.col, c.sheet, c.row_abs, c.col_abs),
+        SemanticReference::FiniteRange(r) | SemanticReference::OpenRange(r) if !r.is_reversed() => {
+            (
+                r.start_row.unwrap_or(1),
+                r.start_col.unwrap_or(1),
+                r.end_row.unwrap_or(max_row),
+                r.end_col.unwrap_or(max_col),
+                r.sheet,
+                r.start_row.is_none() || r.start_row_abs,
+                r.start_col.is_none() || r.start_col_abs,
+            )
+        }
+        _ => return None,
+    };
+    // Used bounds on an open axis can grow after the plan is built.
+    // Keep its dependency open from the target's own origin. Evaluation
+    // still reads only the current extent of the criteria view.
+    let project = |origin: u32, first: Option<u32>, last: Option<u32>, max| {
+        let Some(last) = last else { return Some(None) };
+        let end = origin.checked_add(last.checked_sub(first.unwrap_or(1))?)?;
+        // Even when a projected rectangle reaches past the worksheet,
+        // edits in its in-bounds prefix must still reach the reader.
+        (origin <= max).then_some(Some(end.min(max)))
+    };
+    let er = project(row, crit.start_row, crit.end_row, max_row)?;
+    let ec = project(col, crit.start_col, crit.end_col, max_col)?;
+    if er.unwrap_or(max_row) <= last_row && ec.unwrap_or(max_col) <= last_col {
+        return None;
+    }
+    Some(ReferenceType::Range {
+        sheet: sheet.name().map(str::to_owned),
+        start_row: Some(row),
+        start_col: Some(col),
+        end_row: er,
+        end_col: ec,
+        start_row_abs: row_abs,
+        start_col_abs: col_abs,
+        end_row_abs: row_abs,
+        end_col_abs: col_abs,
+    })
+}
+
+pub(crate) fn projected_target(name: &str, args: &[ASTNode]) -> Option<ReferenceType> {
+    if !projects_criteria(name, args.len()) {
+        return None;
+    }
+    let ASTNodeType::Reference {
+        reference: criteria,
+        ..
+    } = &args[0].node_type
+    else {
+        return None;
+    };
+    let ASTNodeType::Reference {
+        reference: target, ..
+    } = &args[2].node_type
+    else {
+        return None;
+    };
+    extended_target(criteria, target)
+}
+
+fn arena_projection(
+    store: &DataStore,
+    sheets: &SheetRegistry,
+    id: AstNodeId,
+) -> Option<ReferenceType> {
+    let AstNodeData::Function { name_id, .. } = store.get_node(id)? else {
+        return None;
+    };
+    let args = store.get_args(id)?;
+    if args.len() != 3 || !projects_criteria(store.resolve_ast_string(*name_id), args.len()) {
+        return None;
+    }
+    let read = |arg| {
+        let AstNodeData::Reference { ref_type, .. } = store.get_node(arg)? else {
+            return None;
+        };
+        Some(store.reconstruct_reference_type_for_eval(store.compact_ref(*ref_type), sheets))
+    };
+    extended_target(&read(args[0])?, &read(args[2])?)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LocalBindingStyle {
     #[default]
@@ -430,6 +544,9 @@ pub(crate) fn visit_tree_dependencies<C>(
             }
             ASTNodeType::UnaryOp { expr, .. } => stack.push(Frame::Node(expr)),
             ASTNodeType::Function { name, args } => {
+                if let Some(extra) = projected_target(name, args) {
+                    visitor(context, classify(&extra))?;
+                }
                 if is_named_call(context, name)
                     && !local_scopes
                         .iter()
@@ -528,6 +645,12 @@ pub(crate) fn visit_arena_references<C>(
         }
         AstNodeData::Function { .. } => {
             let arg_count = data_store(context).get_args(ast_id).map_or(0, <[_]>::len);
+            if arg_count == 3
+                && let Some(extra) =
+                    arena_projection(data_store(context), sheet_registry(context), ast_id)
+            {
+                visitor(context, classify(&extra))?;
+            }
             for index in 0..arg_count {
                 let child = data_store(context)
                     .get_args(ast_id)
@@ -661,6 +784,12 @@ pub(crate) fn visit_arena_references_keyed<C>(
             AstNodeData::Function { name_id, .. } => {
                 let name_id = *name_id;
                 let fn_name = store.resolve_ast_string(name_id);
+                if projects_criteria(fn_name, store.get_args(id).map_or(0, <[_]>::len))
+                    && let Some(extra) = arena_projection(store, sheet_registry(context), id)
+                {
+                    visitor(context, classify(&extra), None)?;
+                }
+                let fn_name = data_store(context).resolve_ast_string(name_id);
                 if is_named_call(context, fn_name)
                     && !local_scopes
                         .iter()

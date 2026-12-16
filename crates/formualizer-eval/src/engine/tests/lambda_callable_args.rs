@@ -250,6 +250,48 @@ fn failed_range_combination_still_binds_an_error_value() {
 }
 
 #[test]
+fn projected_target_tracks_interior_without_replaying_an_argument() {
+    for defer_graph_building in [false, true] {
+        for formula in [
+            "=LET(keys,A1:A3,SUMIF(keys,TICK(1),B1))",
+            "=SUMIF(A1:INDEX(A:A,TICK(3)),1,B1)",
+            "=AVERAGEIF(A1:A3,1,B1:INDEX(B:B,TICK(3)))",
+        ] {
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let mut engine = Engine::new(
+                workbook(&ticks),
+                EvalConfig {
+                    defer_graph_building,
+                    ..Default::default()
+                },
+            );
+            engine
+                .set_cell_value("Sheet1", 3, 1, LiteralValue::Int(1))
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", 1, 3, parse(formula).unwrap())
+                .unwrap();
+            for (calls, value) in [(1, 2), (2, 9)] {
+                engine
+                    .set_cell_value("Sheet1", 3, 2, LiteralValue::Int(value))
+                    .unwrap();
+                engine.evaluate_all().unwrap();
+                assert_eq!(
+                    ticks.load(Ordering::SeqCst),
+                    calls,
+                    "{formula} deferred={defer_graph_building}"
+                );
+                assert_eq!(
+                    normalize(engine.get_cell_value("Sheet1", 1, 3).unwrap()),
+                    LiteralValue::Number(value as f64),
+                    "{formula}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn computed_range_records_interior_without_replaying_endpoint() {
     for defer_graph_building in [false, true] {
         let ticks = Arc::new(AtomicUsize::new(0));

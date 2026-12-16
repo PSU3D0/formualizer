@@ -1755,6 +1755,10 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         result
     }
 
+    pub(crate) fn record_projection(&self, view: &RangeView<'_>) {
+        self.interp.context.record_projected_view(view);
+    }
+
     /// Attaches the context's cancellation token and materialisation budget.
     pub(crate) fn with_context_cancel_token(&self, view: RangeView<'b>) -> RangeView<'b> {
         let view = view.with_cell_budget(self.interp.context.materialized_array_cells());
@@ -2814,6 +2818,11 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
     fn materialized_array_text_bytes(&self) -> u64 {
         crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES
     }
+
+    /// Record additional worksheet reads when a function expands a view
+    /// beyond the argument that was resolved.
+    #[doc(hidden)]
+    fn record_projected_view(&self, _view: &RangeView<'_>) {}
 
     /// Resolve a reference into a `RangeView` with clear bounds.
     /// Implementations should resolve un/partially bounded references using used-region.

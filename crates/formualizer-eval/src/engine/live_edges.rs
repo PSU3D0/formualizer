@@ -722,8 +722,8 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
                 sid,
                 view.start_row() as u32,
                 view.start_col() as u32,
-                view.end_row() as u32,
-                view.end_col() as u32,
+                (view.end_row() as u32).min(formualizer_common::PackedSheetCell::MAX_ROW0),
+                (view.end_col() as u32).min(formualizer_common::PackedSheetCell::MAX_COL0),
             );
         }
     }
@@ -953,6 +953,10 @@ macro_rules! impl_read_context {
             }
 
             /* ── intercept-and-record ── */
+
+            fn record_projected_view(&self, view: &RangeView<'_>) {
+                self.record_view(view);
+            }
 
             fn resolve_range_view<'c>(
                 &'c self,

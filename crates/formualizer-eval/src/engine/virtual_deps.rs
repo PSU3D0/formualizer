@@ -604,7 +604,7 @@ impl<'a, R: EvaluationContext> VirtualDepBuilder<'a, R> {
             && (range_members
                 || (graph.authority_host().observed(v).is_none()
                     && !graph.formula_view(v).is_some_and(|view| {
-                        graph.data_store().ast_has_range_operator(view.template)
+                        graph.data_store().ast_records_geometry(view.template)
                     })))
     }
 

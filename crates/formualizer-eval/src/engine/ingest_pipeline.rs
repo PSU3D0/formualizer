@@ -861,7 +861,9 @@ impl<'a> IngestPipeline<'a> {
             ASTNodeType::Function { name, args } => {
                 let dynamic = self.function_semantics_enabled
                     && self.planning_function(name, args.len()).dynamic;
-                dynamic || args.iter().any(|arg| self.ast_is_dynamic(arg))
+                dynamic
+                    || crate::engine::refs::dynamic_projection(name, args)
+                    || args.iter().any(|arg| self.ast_is_dynamic(arg))
             }
             ASTNodeType::UnaryOp { expr, .. } => self.ast_is_dynamic(expr),
             // Static edges cover only the operands. Record the rectangle

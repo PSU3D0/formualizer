@@ -11347,7 +11347,7 @@
     "variadic": true
   },
   "math/averageif": {
-    "argSchema": "range{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; criteria{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; average_range{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "argSchema": "range{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; criteria{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; average_range{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -11361,7 +11361,7 @@
         "name": "range",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
@@ -11389,7 +11389,7 @@
         "name": "average_range",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
@@ -14131,7 +14131,7 @@
     "variadic": true
   },
   "math/sumif": {
-    "argSchema": "range{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; criteria{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; sum_range{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "argSchema": "range{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; criteria{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; sum_range{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
@@ -14145,7 +14145,7 @@
         "name": "range",
         "repeating": null,
         "required": true,
-        "shape": "scalar"
+        "shape": "range"
       },
       {
         "by_ref": false,
@@ -14173,7 +14173,7 @@
         "name": "sum_range",
         "repeating": null,
         "required": false,
-        "shape": "scalar"
+        "shape": "range"
       }
     ],
     "caps": [
