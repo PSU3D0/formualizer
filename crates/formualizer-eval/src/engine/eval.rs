@@ -3783,7 +3783,9 @@ where
     }
 
     #[cfg(test)]
-    pub(crate) fn debug_spill_registrations(&self) -> Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> {
+    pub(crate) fn debug_spill_registrations(
+        &self,
+    ) -> Vec<crate::engine::graph::SpillRegistrationSnapshot> {
         self.graph.spill_registrations_snapshot()
     }
 

@@ -1256,10 +1256,10 @@ impl<R: EvaluationContext> Engine<R> {
 
             // Full sweep completed without a back-edge: run release end checks.
             #[cfg(test)]
-            if self.topo_test_hooks.inject_real_staleness_before_end_check {
-                if let Some(&target) = task.out_edges.iter().find_map(|outs| outs.first()) {
-                    changed_at[target as usize] = step + 1;
-                }
+            if self.topo_test_hooks.inject_real_staleness_before_end_check
+                && let Some(&target) = task.out_edges.iter().find_map(|outs| outs.first())
+            {
+                changed_at[target as usize] = step + 1;
             }
 
             // Pre-charge final staleness scan (`n + E`) before running it.
@@ -1574,7 +1574,7 @@ pub(crate) struct PostPass1OracleSnapshot {
     pub(crate) overlay_compactions: u64,
     pub(crate) members: Vec<PostPass1MemberDump>,
     pub(crate) observed_value_revision: u64,
-    pub(crate) spill_registrations: Vec<(SheetId, u32, u32, Vec<(u32, u32)>)>,
+    pub(crate) spill_registrations: Vec<crate::engine::graph::SpillRegistrationSnapshot>,
     pub(crate) task: PostPass1TaskDump,
 }
 
@@ -1598,22 +1598,21 @@ impl PostPass1OracleSnapshot {
             .overlay_chunks
             .iter_mut()
             .find(|(s, c, ch, _)| *s == sheet_id && *c == col_idx && *ch == chunk_idx)
+            && let Ok(pos) = snap.points.binary_search_by_key(&off, |(o, _)| *o)
         {
-            if let Ok(pos) = snap.points.binary_search_by_key(&off, |(o, _)| *o) {
-                snap.points.remove(pos);
-                snap.estimated_bytes = snap.estimated_bytes.saturating_sub(removed_bytes);
-                let covered_by_frag = snap.fragments.iter().any(|f| match &f.encoding {
-                    crate::arrow_store::RawFragmentEncoding::SparseOffsets { offsets, .. } => {
-                        u32::try_from(off).is_ok_and(|o| offsets.binary_search(&o).is_ok())
-                    }
-                    crate::arrow_store::RawFragmentEncoding::DenseRange { start, len, .. }
-                    | crate::arrow_store::RawFragmentEncoding::RunRange { start, len, .. } => {
-                        off >= *start as usize && off < (*start as usize + *len as usize)
-                    }
-                });
-                if covered_by_frag {
-                    snap.shadowed = snap.shadowed.saturating_sub(1);
+            snap.points.remove(pos);
+            snap.estimated_bytes = snap.estimated_bytes.saturating_sub(removed_bytes);
+            let covered_by_frag = snap.fragments.iter().any(|f| match &f.encoding {
+                crate::arrow_store::RawFragmentEncoding::SparseOffsets { offsets, .. } => {
+                    u32::try_from(off).is_ok_and(|o| offsets.binary_search(&o).is_ok())
                 }
+                crate::arrow_store::RawFragmentEncoding::DenseRange { start, len, .. }
+                | crate::arrow_store::RawFragmentEncoding::RunRange { start, len, .. } => {
+                    off >= *start as usize && off < (*start as usize + *len as usize)
+                }
+            });
+            if covered_by_frag {
+                snap.shadowed = snap.shadowed.saturating_sub(1);
             }
         }
     }

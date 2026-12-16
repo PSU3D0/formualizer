@@ -13,7 +13,7 @@ use crate::traits::{
     NamedRangeResolver, Range, RangeResolver, ReferenceResolver, Resolver, SourceResolver, Table,
     TableResolver,
 };
-use crate::{CellRef, Coord, RangeRef, SheetId};
+use crate::{CellRef, Coord, RangeRef};
 use formualizer_common::{
     ExcelError, ExcelErrorExtra, ExcelErrorKind, LiteralValue, PackedSheetCell,
     col_letters_from_1based,
@@ -117,7 +117,7 @@ struct PublicationSnapshot {
     derived_formats: Vec<(String, u32, u32, Option<FormatId>)>,
     vertex_kinds: Vec<(String, u32, u32, Option<VertexKind>)>,
     attestations: Vec<(String, u32, u32, bool)>,
-    spill_registrations: Vec<(SheetId, u32, u32, Vec<(u32, u32)>)>,
+    spill_registrations: Vec<crate::engine::graph::SpillRegistrationSnapshot>,
     dirty_vertices: Vec<VertexId>,
     deltas: Vec<PackedSheetCell>,
     telemetry: SemanticTelemetry,
@@ -2853,7 +2853,7 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
                         rec.sweep_evals, 5,
                         "{lbl}: all 5 evals ran before final rank scan"
                     );
-                    assert!(rec.sweep_visits <= before_end_scan - 1, "{lbl}");
+                    assert!(rec.sweep_visits < before_end_scan, "{lbl}");
                 }
                 "visit_budget_final_release_staleness_scan" => {
                     assert_eq!(

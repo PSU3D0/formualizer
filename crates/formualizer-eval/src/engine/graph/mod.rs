@@ -18,6 +18,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
+pub(crate) type SpillRegistrationSnapshot = (SheetId, u32, u32, Vec<(u32, u32)>);
+
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub struct GraphInstrumentation {
     pub edges_added: u64,
@@ -5193,8 +5196,8 @@ impl DependencyGraph {
     }
 
     #[cfg(test)]
-    pub(crate) fn spill_registrations_snapshot(&self) -> Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> {
-        let mut out: Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> =
+    pub(crate) fn spill_registrations_snapshot(&self) -> Vec<SpillRegistrationSnapshot> {
+        let mut out: Vec<SpillRegistrationSnapshot> =
             Vec::with_capacity(self.spill_anchor_to_cells.len());
         for (&anchor, cells) in &self.spill_anchor_to_cells {
             if let Some(ac) = self.get_cell_ref(anchor) {
