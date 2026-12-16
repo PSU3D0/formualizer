@@ -22,17 +22,25 @@
 //!     `edges_changed`, `passes`.
 
 use super::{Engine, unwrap_single_cell_array};
+use crate::SheetId;
+use crate::engine::arena::ast::{
+    AstNodeData, CALL_NODE_NAME, CompactRefType, SheetKey, XLSX_DATA_TABLE_DISPLAY_NAME,
+    XLSX_DATA_TABLE_NODE_NAME,
+};
+use crate::engine::arena::{AstNodeId, DataStore};
 use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
 use crate::engine::live_graph::{LiveGraphAnalysis, analyze_live_graph};
+use crate::engine::named_range::NamedDefinition;
 use crate::engine::{VertexId, VertexKind};
 use crate::format::FormatId;
+use crate::function::FnCaps;
 use crate::reference::CellRef;
 use crate::traits::EvaluationContext;
 use formualizer_common::{ExcelError, LiteralValue};
+use formualizer_parse::UnaryOperator;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::AtomicBool;
 
-#[cfg(test)]
-use crate::SheetId;
 #[cfg(test)]
 use crate::arrow_store::OverlayRawSnapshot;
 #[cfg(test)]
@@ -233,7 +241,32 @@ impl SccTask {
     }
 }
 
-pub(super) struct TopoGatePlan;
+#[allow(dead_code)]
+pub(super) struct TouchedChunkInfo {
+    pub(super) sheet_id: SheetId,
+    pub(super) col0: usize,
+    pub(super) chunk_idx: usize,
+    pub(super) had_format_map: bool,
+    pub(super) fold_count_before: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(super) struct MemberOverlayLoc {
+    pub(super) sheet_id: SheetId,
+    pub(super) col0: usize,
+    pub(super) chunk_idx: usize,
+    pub(super) in_off: usize,
+}
+
+#[allow(dead_code)]
+pub(super) struct TopoGatePlan {
+    pub(super) mirroring_active: bool,
+    pub(super) member_locs: Vec<Option<MemberOverlayLoc>>,
+    pub(super) touched_chunks: Vec<TouchedChunkInfo>,
+    pub(super) post_pass1_formats: Vec<Option<FormatId>>,
+    pub(super) any_stale_after_pass1: bool,
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -398,8 +431,46 @@ impl<R: EvaluationContext> Engine<R> {
     /// work or pre-pass-1 format snapshot so bypassed requests do today's work
     /// only.
     #[inline(never)]
-    pub(super) fn scc_topo_request_eligible(&self, _cancel_flag: Option<&AtomicBool>) -> bool {
-        false
+    pub(super) fn scc_topo_request_eligible(
+        &self,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(), TopoBypassReason> {
+        #[cfg(test)]
+        if self.topo_test_hooks.force_frontier {
+            return Err(TopoBypassReason::ForcedFrontier);
+        }
+        if cancel_flag.is_some() || self.active_cancel_flag.is_some() {
+            return Err(TopoBypassReason::CancelToken);
+        }
+        if self.active_evaluation_deadline.is_some()
+            || self.config.max_eval_time.is_some()
+            || self
+                .active_resource_ledger
+                .as_ref()
+                .is_some_and(|ledger| ledger.limits_time_or_work())
+            || self
+                .evaluation_resource_budgets
+                .deadline
+                .max_elapsed
+                .is_some()
+            || self
+                .evaluation_resource_budgets
+                .work
+                .max_work_units
+                .is_some()
+        {
+            return Err(TopoBypassReason::DeadlineOrWorkLimit);
+        }
+        if self.resumable_call || self.resumable.is_some() {
+            return Err(TopoBypassReason::Resumable);
+        }
+        if self.operation_diagnostic_collector.is_some() {
+            return Err(TopoBypassReason::DiagnosticsCollector);
+        }
+        if self.config.max_overlay_memory_bytes.is_some() {
+            return Err(TopoBypassReason::OverlayMemoryCap);
+        }
+        Ok(())
     }
 
     /// Snapshot effective formats for every cell member before pass 1. Called
@@ -419,18 +490,333 @@ impl<R: EvaluationContext> Engine<R> {
             .collect()
     }
 
-    /// Group-level eligibility gate (part 2). Out-of-line stub in step 1.
+    /// D4 graph-local scoped name check. Uses graph lookups only (never calls
+    /// `named_binding_presence` or the host resolver).
+    fn scc_topo_admit_name(
+        &self,
+        text: &str,
+        member_sheet: SheetId,
+    ) -> Result<(), TopoBypassReason> {
+        if self.graph.resolve_source_scalar_entry(text).is_some()
+            || self.graph.resolve_source_table_entry(text).is_some()
+        {
+            return Err(TopoBypassReason::AstRefNamedSourceBacked);
+        }
+        let entry = self
+            .graph
+            .resolve_name_entry(text, member_sheet)
+            .ok_or(TopoBypassReason::AstRefNamedUnresolved)?;
+        if self.graph.is_caller_relative_name(entry.vertex) {
+            return Err(TopoBypassReason::AstRefNamedCallerRelative);
+        }
+        match &entry.definition {
+            NamedDefinition::Literal(LiteralValue::Array(_)) => {
+                Err(TopoBypassReason::AstRefNamedArrayLiteral)
+            }
+            NamedDefinition::Literal(_) => Ok(()),
+            NamedDefinition::Cell(c) => {
+                if self.arrow_sheet_by_id(c.sheet_id).is_some() {
+                    Ok(())
+                } else {
+                    Err(TopoBypassReason::AstRefNamedNoGridSheet)
+                }
+            }
+            NamedDefinition::Range(r) => {
+                if r.start.sheet_id != r.end.sheet_id {
+                    Err(TopoBypassReason::AstRefNamedCrossSheet)
+                } else if self.arrow_sheet_by_id(r.start.sheet_id).is_some() {
+                    Ok(())
+                } else {
+                    Err(TopoBypassReason::AstRefNamedNoGridSheet)
+                }
+            }
+            NamedDefinition::Formula { .. } => Err(TopoBypassReason::AstRefNamedFormula),
+        }
+    }
+
+    /// Fail-closed arena AST replay walk (part 2), memoized per `(AstNodeId, SheetId)`.
+    fn scc_topo_walk_ast(
+        &self,
+        node: AstNodeId,
+        member_sheet: SheetId,
+        store: &DataStore,
+        memo: &mut FxHashMap<(AstNodeId, SheetId), Result<(), TopoBypassReason>>,
+    ) -> Result<(), TopoBypassReason> {
+        let key = (node, member_sheet);
+        if let Some(&res) = memo.get(&key) {
+            return res;
+        }
+        let res = match store.get_node(node) {
+            Some(AstNodeData::Literal(_) | AstNodeData::Omitted) => Ok(()),
+            Some(AstNodeData::Array { .. }) => {
+                let Some((_, _, elems)) = store.get_array_elems(node) else {
+                    return Err(TopoBypassReason::AstNonLiteralArray);
+                };
+                if elems
+                    .iter()
+                    .all(|&id| matches!(store.get_node(id), Some(AstNodeData::Literal(_))))
+                {
+                    Ok(())
+                } else {
+                    Err(TopoBypassReason::AstNonLiteralArray)
+                }
+            }
+            Some(AstNodeData::Reference { ref_type, .. }) => match store.compact_ref(*ref_type) {
+                CompactRefType::Cell { sheet, .. } => match sheet {
+                    None | Some(SheetKey::Id(_)) => Ok(()),
+                    Some(SheetKey::Name(_)) => Err(TopoBypassReason::AstRefUnresolvedSheet),
+                },
+                CompactRefType::Range {
+                    sheet,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    ..
+                } => {
+                    if matches!(sheet, Some(SheetKey::Name(_))) {
+                        Err(TopoBypassReason::AstRefUnresolvedSheet)
+                    } else if *start_row == 0
+                        || *start_col == 0
+                        || *end_row == u32::MAX
+                        || *end_col == u32::MAX
+                    {
+                        Err(TopoBypassReason::AstRefOpenRange)
+                    } else {
+                        Ok(())
+                    }
+                }
+                CompactRefType::NamedRange(name_id) => {
+                    let text = store.resolve_ast_string(*name_id);
+                    self.scc_topo_admit_name(text, member_sheet)
+                }
+                CompactRefType::External { .. } => Err(TopoBypassReason::AstRefExternal),
+                CompactRefType::Table { .. } => Err(TopoBypassReason::AstRefTable),
+                CompactRefType::Cell3D { .. } | CompactRefType::Range3D { .. } => {
+                    Err(TopoBypassReason::AstRef3D)
+                }
+            },
+            Some(AstNodeData::UnaryOp { operator, expr_id }) => {
+                if *operator == UnaryOperator::Spill {
+                    Err(TopoBypassReason::AstSpillOp)
+                } else {
+                    self.scc_topo_walk_ast(*expr_id, member_sheet, store, memo)
+                }
+            }
+            Some(AstNodeData::BinaryOp {
+                left_id, right_id, ..
+            }) => {
+                self.scc_topo_walk_ast(*left_id, member_sheet, store, memo)?;
+                self.scc_topo_walk_ast(*right_id, member_sheet, store, memo)
+            }
+            Some(AstNodeData::Function { name_id, .. }) => {
+                let raw_name = store.resolve_ast_string(*name_id);
+                if raw_name == CALL_NODE_NAME
+                    || raw_name == XLSX_DATA_TABLE_NODE_NAME
+                    || raw_name.eq_ignore_ascii_case(XLSX_DATA_TABLE_DISPLAY_NAME)
+                {
+                    Err(TopoBypassReason::AstFunctionDisallowed)
+                } else {
+                    let allowed_fn = self
+                        .resolved_functions
+                        .pure_builtin_capabilities(*name_id)
+                        .is_some_and(|caps| {
+                            !caps.intersects(
+                                FnCaps::VOLATILE
+                                    | FnCaps::DYNAMIC_DEPENDENCY
+                                    | FnCaps::LOCAL_ENVIRONMENT,
+                            )
+                        });
+                    if !allowed_fn {
+                        Err(TopoBypassReason::AstFunctionDisallowed)
+                    } else if let Some(args) = store.get_args(node) {
+                        let mut arg_res = Ok(());
+                        for &arg_id in args {
+                            if let Err(err) =
+                                self.scc_topo_walk_ast(arg_id, member_sheet, store, memo)
+                            {
+                                arg_res = Err(err);
+                                break;
+                            }
+                        }
+                        arg_res
+                    } else {
+                        Err(TopoBypassReason::AstDisallowedNode)
+                    }
+                }
+            }
+            None => Err(TopoBypassReason::AstMissing),
+        };
+        memo.insert(key, res);
+        res
+    }
+
+    /// Group-level eligibility gate (part 2): checks post-pass-1 group
+    /// conditions, the replay walk with D4 name admission, in-place overlay
+    /// readiness, and post-pass-1 format-only staleness.
     #[inline(never)]
     pub(super) fn scc_topo_group_eligible(
         &self,
-        _task: &SccTask,
-        _pre_pass1_formats: Option<&[Option<FormatId>]>,
-    ) -> Option<TopoGatePlan> {
-        None
+        task: &SccTask,
+        pre_pass1_formats: Option<&[Option<FormatId>]>,
+    ) -> Result<TopoGatePlan, TopoBypassReason> {
+        #[cfg(test)]
+        struct GateBoundaryGuard(Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>);
+        #[cfg(test)]
+        impl Drop for GateBoundaryGuard {
+            fn drop(&mut self) {
+                if let Some(cb) = &self.0 {
+                    cb(false);
+                }
+            }
+        }
+        #[cfg(test)]
+        let _boundary_guard = {
+            let cb = self.topo_test_hooks.on_gate_boundary.clone();
+            if let Some(cb_ref) = &cb {
+                cb_ref(true);
+            }
+            GateBoundaryGuard(cb)
+        };
+
+        // 1. Nothing stamped or excluded by pre-scan or pass 1.
+        if task.stamped > 0 || task.excluded.iter().any(|&ex| ex) {
+            return Err(TopoBypassReason::StampedOrExcluded);
+        }
+
+        // 2. Range views must not be force-materialized (otherwise named
+        //    cell/range reads materialize as non-sheet-backed owned rows).
+        if self.force_materialize_range_views {
+            return Err(TopoBypassReason::RangeViewsMaterialized);
+        }
+
+        // 3. Every member must be a non-volatile, non-dynamic scalar cell formula
+        //    with no registered spill.
+        for m in &task.members {
+            if m.cell.is_none() {
+                return Err(TopoBypassReason::NonCellMembers);
+            }
+        }
+        for m in &task.members {
+            if self.graph.get_vertex_kind(m.vertex) != VertexKind::FormulaScalar
+                || self
+                    .graph
+                    .spill_cells_for_anchor(m.vertex)
+                    .is_some_and(|cells| !cells.is_empty())
+                || self.graph.is_volatile(m.vertex)
+                || self.graph.is_dynamic(m.vertex)
+            {
+                return Err(TopoBypassReason::MemberProps);
+            }
+        }
+
+        // 4. Replay walk + D4 name rule over every member's arena AST, memoized
+        //    per `(AstNodeId, SheetId)`.
+        let store = self.graph.data_store();
+        let mut ast_memo: FxHashMap<(AstNodeId, SheetId), Result<(), TopoBypassReason>> =
+            FxHashMap::default();
+        for m in &task.members {
+            let cell = m.cell.expect("cell checked above");
+            let Some(view) = m.formula else {
+                return Err(TopoBypassReason::AstMissing);
+            };
+            self.scc_topo_walk_ast(view.template, cell.sheet_id, store, &mut ast_memo)?;
+        }
+
+        // 5. In-place overlay writes: when mirroring is active, every member
+        //    must hold a computed-overlay point after pass 1 and no touched
+        //    chunk may be at its fold threshold.
+        let mirroring_active = self.config.arrow_storage_enabled
+            && self.config.delta_overlay_enabled
+            && self.config.write_formula_overlay_enabled
+            && !self.computed_overlay_mirroring_disabled;
+        let n = task.members.len();
+        let mut member_locs = Vec::with_capacity(if mirroring_active { n } else { 0 });
+        let mut touched_chunks = Vec::new();
+        if mirroring_active {
+            let mut seen_chunks: FxHashSet<(SheetId, usize, usize)> = FxHashSet::default();
+            for m in &task.members {
+                let cell = m.cell.expect("cell checked above");
+                let row0 = cell.coord.row() as usize;
+                let col0 = cell.coord.col() as usize;
+                let Some(asheet) = self.arrow_sheet_by_id(cell.sheet_id) else {
+                    return Err(TopoBypassReason::OverlayNotInPlace);
+                };
+                let Some((chunk_idx, in_off)) = asheet.chunk_of_row(row0) else {
+                    return Err(TopoBypassReason::OverlayNotInPlace);
+                };
+                let Some(chunk) = asheet.columns.get(col0).and_then(|c| c.chunk(chunk_idx)) else {
+                    return Err(TopoBypassReason::OverlayNotInPlace);
+                };
+                if !chunk.computed_overlay.has_point(in_off) || chunk.computed_overlay.fold_due() {
+                    return Err(TopoBypassReason::OverlayNotInPlace);
+                }
+                member_locs.push(Some(MemberOverlayLoc {
+                    sheet_id: cell.sheet_id,
+                    col0,
+                    chunk_idx,
+                    in_off,
+                }));
+                let key = (cell.sheet_id, col0, chunk_idx);
+                if seen_chunks.insert(key) {
+                    touched_chunks.push(TouchedChunkInfo {
+                        sheet_id: cell.sheet_id,
+                        col0,
+                        chunk_idx,
+                        had_format_map: chunk.computed_overlay.has_format_map(),
+                        fold_count_before: chunk.computed_overlay.fold_count(),
+                    });
+                }
+            }
+            touched_chunks.sort_unstable_by_key(|c| (c.sheet_id, c.col0, c.chunk_idx));
+        }
+
+        // 6. Post-pass-1 effective formats and format-only staleness check (part 3).
+        let post_pass1_formats = self.scc_topo_snapshot_effective_formats(&task.members);
+        if let Some(pre_fmts) = pre_pass1_formats {
+            debug_assert_eq!(pre_fmts.len(), n);
+            let mut fmt_only_changed = vec![false; n];
+            let mut any_fmt_only = false;
+            for i in 0..n {
+                if !task.changed[i] && post_pass1_formats[i] != pre_fmts[i] {
+                    fmt_only_changed[i] = true;
+                    any_fmt_only = true;
+                }
+            }
+            if any_fmt_only {
+                for i in 0..n {
+                    if task.out_edges[i].iter().any(|&t| {
+                        let t = t as usize;
+                        fmt_only_changed[t]
+                            && (task.pos[i] < 0 || (task.pos[t] >= 0 && task.pos[i] < task.pos[t]))
+                    }) {
+                        return Err(TopoBypassReason::FormatOnlyStale);
+                    }
+                }
+            }
+        }
+
+        // 7. Determine whether any member is value-stale after pass 1 under
+        //    today's exact seeding rule.
+        let any_stale_after_pass1 = (0..n).any(|i| {
+            task.out_edges[i].iter().any(|&t| {
+                let t = t as usize;
+                task.changed[t]
+                    && (task.pos[i] < 0 || (task.pos[t] >= 0 && task.pos[i] < task.pos[t]))
+            })
+        });
+
+        Ok(TopoGatePlan {
+            mirroring_active,
+            member_locs,
+            touched_chunks,
+            post_pass1_formats,
+            any_stale_after_pass1,
+        })
     }
 
     /// Topological sweep and checked-write hand-back (parts 3–4). Out-of-line
-    /// stub in step 1.
+    /// stub in step 4 (implemented in step 5).
     #[inline(never)]
     pub(super) fn scc_topo_try_sweep(
         &mut self,

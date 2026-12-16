@@ -1147,20 +1147,12 @@ fn bypass_names_pointing_into_group_join_as_non_cell_members() {
                     NameScope::Workbook,
                 )
                 .unwrap();
+                // A2 reads MemberRow ($A$3:$F$3), while each cell in A3:F3 has a dead
+                // branch back to A2 so {A2, A3..F3, MemberRow} form one acyclic-live static SCC
+                // regardless of `range_expansion_limit`.
+                set_f(e, "Sheet1", 2, 1, "=SUM(MemberRow)");
                 for c in 1..=6u32 {
-                    let col_ch = col_letters(c);
-                    if c == 6 {
-                        set_f(e, "Sheet1", 2, c, "=IF(TRUE,$J$1,INDEX(MemberRow,1,1))");
-                    } else {
-                        set_f(
-                            e,
-                            "Sheet1",
-                            2,
-                            c,
-                            &format!("=INDEX(MemberRow,1,{})+1", c + 1),
-                        );
-                    }
-                    set_f(e, "Sheet1", 3, c, &format!("={col_ch}2+1"));
+                    set_f(e, "Sheet1", 3, c, &format!("=IF(TRUE,$J$1+{c},A2)"));
                 }
             }
             let (_, dp) = ep.evaluate_all_with_delta().unwrap();
@@ -1170,11 +1162,9 @@ fn bypass_names_pointing_into_group_join_as_non_cell_members() {
                 !rec.eligible && rec.bypass_reason == Some(TopoBypassReason::NonCellMembers),
                 "in_scc_range(limit={limit}): {rec:?}"
             );
-            let mut check = Vec::new();
-            for r in 2..=3 {
-                for c in 1..=6 {
-                    check.push(("Sheet1", r, c));
-                }
+            let mut check = vec![("Sheet1", 2, 1)];
+            for c in 1..=6 {
+                check.push(("Sheet1", 3, c));
             }
             assert_publication_parity(
                 &format!("in_scc_range_limit_{limit}"),
@@ -1695,7 +1685,7 @@ fn bypass_d4_rejected_names_zero_host_calls_in_gate() {
             NameScope::Workbook,
         )
         .unwrap();
-        set_f(&mut e, "Sheet1", 1, 1, "=A2+MissingGridCell");
+        set_f(&mut e, "Sheet1", 1, 1, "=A2+IF(FALSE,MissingGridCell,0)");
         set_f(&mut e, "Sheet1", 2, 1, "=IF(TRUE,C1,A1)");
         e.debug_drop_arrow_sheet("NoGrid");
         e.evaluate_all().unwrap();

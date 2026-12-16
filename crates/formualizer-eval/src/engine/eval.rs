@@ -22602,7 +22602,20 @@ where
 
         // Request-level gate (D2) runs before any gate work or pre-pass-1
         // format snapshot so bypassed requests do today's work only.
-        let topo_request_eligible = self.scc_topo_request_eligible(cancel_flag);
+        let topo_request_result = self.scc_topo_request_eligible(cancel_flag);
+        let topo_request_eligible = topo_request_result.is_ok();
+        #[cfg(test)]
+        if let Err(reason) = topo_request_result {
+            self.topo_scc_records.push(scc_topo::TopoSccRecord {
+                members: cycle.len(),
+                request_bypassed: true,
+                format_snapshot_taken: false,
+                gate_ran: false,
+                eligible: false,
+                bypass_reason: Some(reason),
+                ..Default::default()
+            });
+        }
 
         // ── 0. Member order (spec §7.13): cells ascending (sheet, row, col);
         // name vertices after, lexicographic by folded canonical name; any
@@ -22796,8 +22809,8 @@ where
             }
         }
 
-        let pre_pass1_formats =
-            topo_request_eligible.then(|| self.scc_topo_snapshot_effective_formats(&members));
+        let pre_pass1_formats = (topo_request_eligible && stamped == 0)
+            .then(|| self.scc_topo_snapshot_effective_formats(&members));
 
         let mut task = scc_topo::SccTask {
             members,
@@ -22858,19 +22871,65 @@ where
         task.classify_if_needed();
 
         let mut topo_settled = false;
-        if topo_request_eligible
-            && task
+        #[cfg(test)]
+        let mut topo_handed_back = false;
+        if topo_request_eligible {
+            let is_acyclic = task
                 .cached_analysis
                 .as_ref()
-                .is_some_and(|analysis| analysis.cycle_count == 0)
-            && let Some(gate_plan) =
-                self.scc_topo_group_eligible(&task, pre_pass1_formats.as_deref())
-        {
-            match self.scc_topo_try_sweep(&mut task, gate_plan) {
-                scc_topo::TopoSweepOutcome::Settled => {
-                    topo_settled = true;
+                .is_some_and(|analysis| analysis.cycle_count == 0);
+            if !is_acyclic {
+                #[cfg(test)]
+                self.topo_scc_records.push(scc_topo::TopoSccRecord {
+                    members: n,
+                    request_bypassed: false,
+                    format_snapshot_taken: pre_pass1_formats.is_some(),
+                    gate_ran: false,
+                    eligible: false,
+                    bypass_reason: Some(scc_topo::TopoBypassReason::Pass1Cyclic),
+                    pass1_evals: members_evaluated,
+                    ..Default::default()
+                });
+            } else {
+                match self.scc_topo_group_eligible(&task, pre_pass1_formats.as_deref()) {
+                    Err(reason) => {
+                        #[cfg(test)]
+                        self.topo_scc_records.push(scc_topo::TopoSccRecord {
+                            members: n,
+                            request_bypassed: false,
+                            format_snapshot_taken: pre_pass1_formats.is_some(),
+                            gate_ran: true,
+                            eligible: false,
+                            bypass_reason: Some(reason),
+                            pass1_evals: members_evaluated,
+                            ..Default::default()
+                        });
+                    }
+                    Ok(gate_plan) if !gate_plan.any_stale_after_pass1 => {
+                        #[cfg(test)]
+                        self.topo_scc_records.push(scc_topo::TopoSccRecord {
+                            members: n,
+                            request_bypassed: false,
+                            format_snapshot_taken: pre_pass1_formats.is_some(),
+                            gate_ran: true,
+                            eligible: true,
+                            already_settled: true,
+                            pass1_evals: members_evaluated,
+                            ..Default::default()
+                        });
+                    }
+                    Ok(gate_plan) => match self.scc_topo_try_sweep(&mut task, gate_plan) {
+                        scc_topo::TopoSweepOutcome::Settled => {
+                            topo_settled = true;
+                        }
+                        scc_topo::TopoSweepOutcome::HandedBack => {
+                            #[cfg(test)]
+                            {
+                                topo_handed_back = true;
+                            }
+                        }
+                    },
                 }
-                scc_topo::TopoSweepOutcome::HandedBack => {}
             }
         }
 
@@ -23239,6 +23298,15 @@ where
             }
             if capped {
                 t.capped_sccs += 1;
+            }
+            #[cfg(test)]
+            {
+                if topo_settled {
+                    t.topo_settled_sccs += 1;
+                }
+                if topo_handed_back {
+                    t.settle_fallbacks += 1;
+                }
             }
             t.elapsed_ms += task_start.elapsed().as_millis();
         }
