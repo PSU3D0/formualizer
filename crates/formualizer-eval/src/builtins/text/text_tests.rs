@@ -682,6 +682,28 @@ mod tests {
     }
 
     #[test]
+    fn test_text_underscore_is_a_space() {
+        use crate::engine::DateSystem;
+
+        // `_x` reserves the width of `x`, which TEXT renders as one space.
+        let cases = [
+            ("=TEXT(5,\"0_)\")", "5 "),
+            ("=TEXT(0.5,\"0.0_)\")", "0.5 "),
+            ("=TEXT(1234,\"#,##0_);(#,##0)\")", "1,234 "),
+            ("=TEXT(-1234,\"#,##0_);(#,##0)\")", "(1,234)"),
+            ("=TEXT(-0.5,\"0.0_);(0.0)\")", "(0.5)"),
+            ("=TEXT(5,\"_(0_)\")", " 5 "),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(
+                eval_text_formula(DateSystem::Excel1900, formula),
+                LiteralValue::Text(expected.into()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
     fn test_replace_bounds() {
         let wb = TestWorkbook::new().with_function(Arc::new(ReplaceFn));
         let ctx = wb.interpreter();

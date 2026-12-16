@@ -345,7 +345,16 @@ fn tokenize_section(code: &str) -> Result<SectionTokens, Fallback> {
             '%' => units.push(Unit::Percent),
             '@' => units.push(Unit::Text),
             '/' => units.push(Unit::Slash),
-            '*' | '_' => return Err(Fallback::Unsupported),
+            // `_x` leaves room for the width of `x`; TEXT has no widths, so it
+            // is one space. Accounting formats rely on it to line positives up
+            // with parenthesised negatives (`#,##0_);(#,##0)`), and giving up
+            // here rendered the whole format as General, losing the negative
+            // section: TEXT(-5,"#,##0_);(#,##0)") came out `-5`.
+            '_' => {
+                chars.next().ok_or(Fallback::Invalid)?;
+                units.push(Unit::Literal(' '));
+            }
+            '*' => return Err(Fallback::Unsupported),
             'e' | 'E' if matches!(chars.peek(), Some('+' | '-')) => {
                 units.push(Unit::Exponent(ch, chars.next() == Some('+')));
             }
