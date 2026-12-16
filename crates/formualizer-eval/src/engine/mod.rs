@@ -88,6 +88,8 @@ mod tests;
 
 pub use arena::AstNodeId;
 pub use cancel::CancelToken;
+#[doc(hidden)]
+pub use eval::TopoSweepDebugSettings;
 pub use eval::{
     BulkCellTag, BulkColumn, CellBatch, CycleTelemetry, Engine, EngineAction, EngineBaselineStats,
     EvalResult, PackedColumnBlock, RecalcPlan, SourceFormulaIngress, TableMetadata,

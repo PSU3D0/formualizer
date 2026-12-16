@@ -8,6 +8,14 @@ All notable changes to Formualizer will be documented in this file.
 
 - Fixed live-edge recording to check range-view sheet provenance (`source_sheet`) instead of matching sheet names, preventing temporary views for literal or array values from recording spurious edges to a workbook sheet named `__tmp`.
 
+### Performance
+
+- **Topological settling for eligible phantom cycle groups.** Static strongly connected components that are live-acyclic after pass 1 — such as multi-period `INDEX`/`HLOOKUP` chains over bounded worksheet ranges and graph-bound `Cell`/`Range`/`Literal` names — now settle in topological order with bounded speculation, early cutoff, and exact rollback to the frontier loop on mid-sweep cycles, arrays, format-only changes, or budget limits. **Behaviour change:** hop-skew ("glitch") cycle shapes whose consistent state is acyclic (for example a branch guard comparing an early-hop and late-hop copy of the same upstream value) now settle glitch-free to Excel's consistent values rather than reporting a mid-wave `#CIRC!`.
+
+### API
+
+- Added `CycleTelemetry::topo_settled_sccs` and `CycleTelemetry::settle_fallbacks` (additive fields on `#[non_exhaustive]` `CycleTelemetry`).
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.

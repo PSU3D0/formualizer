@@ -47,6 +47,17 @@ use crate::arrow_store::OverlayRawSnapshot;
 #[cfg(test)]
 use crate::engine::authority::host::ObservedRect;
 
+/// Hidden debug switch for controlling the SCC topological sweep in tests and
+/// differential verification runs (off by default).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TopoSweepDebugSettings {
+    /// Bypass the topological sweep and force the legacy frontier settle loop.
+    pub force_frontier: bool,
+    /// When `Some(k)`, force a hand-back to the frontier once `sweep_evals >= k`.
+    pub force_handback_after: Option<usize>,
+}
+
 pub(super) struct SccMember {
     pub(super) vertex: VertexId,
     pub(super) cell: Option<CellRef>,
@@ -464,6 +475,9 @@ impl<R: EvaluationContext> Engine<R> {
         &self,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<(), TopoBypassReason> {
+        if self.topo_sweep_debug.force_frontier {
+            return Err(TopoBypassReason::ForcedFrontier);
+        }
         #[cfg(test)]
         if self.topo_test_hooks.force_frontier {
             return Err(TopoBypassReason::ForcedFrontier);
@@ -913,9 +927,12 @@ impl<R: EvaluationContext> Engine<R> {
         let sweep_cap = n.saturating_add(2);
 
         #[cfg(test)]
-        let force_handback_after = self.topo_test_hooks.force_handback_after;
+        let force_handback_after = self
+            .topo_test_hooks
+            .force_handback_after
+            .or(self.topo_sweep_debug.force_handback_after);
         #[cfg(not(test))]
-        let force_handback_after: Option<usize> = None;
+        let force_handback_after = self.topo_sweep_debug.force_handback_after;
 
         // Seed staleness timestamps directly from pass 1's exact frontier rule:
         // `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.

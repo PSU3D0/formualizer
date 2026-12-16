@@ -41,6 +41,8 @@ use crate::engine::used_extent::{
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
 use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
+#[doc(hidden)]
+pub use scc_topo::TopoSweepDebugSettings;
 #[cfg(test)]
 pub(crate) use scc_topo::{RawLiteralValue, TopoBypassReason, TopoFallbackReason, TopoSccRecord};
 
@@ -1352,6 +1354,9 @@ pub struct Engine<R> {
 
     // Runtime-cycle SCC evaluation telemetry (RFC #112, Stage 2)
     last_cycle_telemetry: CycleTelemetry,
+    topo_sweep_debug: scc_topo::TopoSweepDebugSettings,
+    #[cfg(any(test, feature = "test-support"))]
+    last_topo_bypass_reason: Option<&'static str>,
     #[cfg(test)]
     pub(crate) topo_test_hooks: scc_topo::TopoTestHooks,
     #[cfg(test)]
@@ -2571,13 +2576,11 @@ pub struct CycleTelemetry {
     pub reused_sccs: usize,
     /// Members of the SCCs counted in `reused_sccs`.
     pub reused_scc_members: usize,
-    /// Phantom SCC tasks settled by the single-pass topological sweep.
-    #[cfg(test)]
-    pub(crate) topo_settled_sccs: usize,
+    /// Phantom SCC tasks settled by the topological sweep.
+    pub topo_settled_sccs: usize,
     /// Eligible SCC tasks that entered the topological sweep and handed back
     /// to the frontier scheduler.
-    #[cfg(test)]
-    pub(crate) settle_fallbacks: usize,
+    pub settle_fallbacks: usize,
     /// Total wall-clock time spent inside Runtime SCC tasks.
     pub elapsed_ms: u128,
 }
@@ -3661,6 +3664,9 @@ where
             last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
             virtual_dep_fallback_activations: 0,
             last_cycle_telemetry: CycleTelemetry::default(),
+            topo_sweep_debug: scc_topo::TopoSweepDebugSettings::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            last_topo_bypass_reason: None,
             #[cfg(test)]
             topo_test_hooks: scc_topo::TopoTestHooks::default(),
             #[cfg(test)]
@@ -7131,6 +7137,28 @@ where
     #[doc(hidden)]
     pub fn lookup_index_cache_report_for_test(&self) -> LookupIndexCacheReport {
         self.lookup_index_cache.report()
+    }
+
+    /// Hidden debug switch for controlling the SCC topological sweep.
+    #[doc(hidden)]
+    pub fn topo_sweep_debug_settings(&self) -> scc_topo::TopoSweepDebugSettings {
+        self.topo_sweep_debug
+    }
+
+    /// Set the hidden debug switch for controlling the SCC topological sweep.
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    #[doc(hidden)]
+    pub fn set_topo_sweep_debug_settings(&mut self, settings: scc_topo::TopoSweepDebugSettings) {
+        self.assert_not_poisoned();
+        self.topo_sweep_debug = settings;
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn last_topo_bypass_reason_for_test(&self) -> Option<&'static str> {
+        self.last_topo_bypass_reason
     }
 
     #[cfg(any(test, feature = "benchmark_internal"))]
@@ -22602,8 +22630,16 @@ where
 
         // Request-level gate (D2) runs before any gate work or pre-pass-1
         // format snapshot so bypassed requests do today's work only.
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.last_topo_bypass_reason = None;
+        }
         let topo_request_result = self.scc_topo_request_eligible(cancel_flag);
         let topo_request_eligible = topo_request_result.is_ok();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Err(reason) = topo_request_result {
+            self.last_topo_bypass_reason = Some(reason.as_str());
+        }
         #[cfg(test)]
         if let Err(reason) = topo_request_result {
             self.topo_scc_records.push(scc_topo::TopoSccRecord {
@@ -22871,7 +22907,6 @@ where
         task.classify_if_needed();
 
         let mut topo_settled = false;
-        #[cfg(test)]
         let mut topo_handed_back = false;
         if topo_request_eligible {
             let is_acyclic = task
@@ -22879,6 +22914,11 @@ where
                 .as_ref()
                 .is_some_and(|analysis| analysis.cycle_count == 0);
             if !is_acyclic {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.last_topo_bypass_reason =
+                        Some(scc_topo::TopoBypassReason::Pass1Cyclic.as_str());
+                }
                 #[cfg(test)]
                 self.topo_scc_records.push(scc_topo::TopoSccRecord {
                     members: n,
@@ -22893,6 +22933,10 @@ where
             } else {
                 match self.scc_topo_group_eligible(&task, pre_pass1_formats.as_deref()) {
                     Err(reason) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            self.last_topo_bypass_reason = Some(reason.as_str());
+                        }
                         #[cfg(test)]
                         self.topo_scc_records.push(scc_topo::TopoSccRecord {
                             members: n,
@@ -22923,10 +22967,7 @@ where
                             topo_settled = true;
                         }
                         scc_topo::TopoSweepOutcome::HandedBack => {
-                            #[cfg(test)]
-                            {
-                                topo_handed_back = true;
-                            }
+                            topo_handed_back = true;
                         }
                     },
                 }
@@ -23299,14 +23340,11 @@ where
             if capped {
                 t.capped_sccs += 1;
             }
-            #[cfg(test)]
-            {
-                if topo_settled {
-                    t.topo_settled_sccs += 1;
-                }
-                if topo_handed_back {
-                    t.settle_fallbacks += 1;
-                }
+            if topo_settled {
+                t.topo_settled_sccs += 1;
+            }
+            if topo_handed_back {
+                t.settle_fallbacks += 1;
             }
             t.elapsed_ms += task_start.elapsed().as_millis();
         }
