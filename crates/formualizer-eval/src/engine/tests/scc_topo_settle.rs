@@ -334,9 +334,13 @@ fn warm_caches_now<R: EvaluationContext>(
     set_v(ef, "WarmAux", 1, 4, bump);
     let targets: Vec<(&str, u32, u32)> = (1..=6u32).map(|r| ("WarmAux", r, 3)).collect();
     for (tag, engine) in [("candidate", ep), ("frontier", ef)] {
+        let lookup_before = engine.last_lookup_index_cache_report().hits;
         let crit_before = engine.debug_criteria_mask_cache_hits();
         engine.evaluate_cells(&targets).unwrap();
-        let lookup_delta = engine.last_lookup_index_cache_report().hits;
+        let lookup_delta = engine
+            .last_lookup_index_cache_report()
+            .hits
+            .saturating_sub(lookup_before);
         let crit_delta = engine
             .debug_criteria_mask_cache_hits()
             .saturating_sub(crit_before);
@@ -3440,7 +3444,9 @@ fn handback_undo_completeness_derived_format_growing_value_error_meta_and_attest
             let mut ef = build(true);
 
             // Run an initial frontier pass so the authority host is `HostState::Ready`, then
-            // re-dirty the SCC and seed a REAL pre-pass attestation on A3 as a positive control.
+            // re-dirty the SCC and seed a REAL pre-pass attestation on A2 (disjoint from A3's
+            // rich-error injection so the injection hook cannot itself satisfy attestation
+            // withdrawal; A2 is evaluated in Pass 1 and rewritten by the sweep before rollback).
             ep.topo_test_hooks.force_frontier = true;
             ep.evaluate_all().unwrap();
             ef.evaluate_all().unwrap();
@@ -3465,31 +3471,36 @@ fn handback_undo_completeness_derived_format_growing_value_error_meta_and_attest
                 .graph
                 .get_vertex_id_for_address(&CellRef::new_absolute(sid, 1, 0))
                 .unwrap();
-            let v_a3 = ep
+            let v_a2_f = ef
                 .graph
-                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 2, 0))
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, 1, 0))
                 .unwrap();
-            let v_a3_f = ef
+            let v_a3 = ep
                 .graph
                 .get_vertex_id_for_address(&CellRef::new_absolute(sid, 2, 0))
                 .unwrap();
             let seeded_rect = (sid, 0u32, 3u32, 0u32, 3u32); // Sheet1!D1 (0-based)
             ep.graph
                 .authority_host_mut()
-                .set_observed(v_a3, vec![seeded_rect]);
+                .set_observed(v_a2, vec![seeded_rect]);
             ef.graph
                 .authority_host_mut()
-                .set_observed(v_a3_f, vec![seeded_rect]);
+                .set_observed(v_a2_f, vec![seeded_rect]);
 
-            // Positive control BEFORE the SCC runs: A3 holds a committed attestation.
+            // Positive control BEFORE the SCC runs: A2 holds a committed attestation, while
+            // A3 (the error-injection target) holds none.
             assert_eq!(
-                ep.graph.authority_host().committed_observed(v_a3),
+                ep.graph.authority_host().committed_observed(v_a2),
                 Some(std::slice::from_ref(&seeded_rect)),
-                "positive control: A3 must hold a committed pre-pass attestation before SCC eval"
+                "positive control: A2 must hold a committed pre-pass attestation before SCC eval"
             );
             assert_eq!(
-                ep.graph.authority_host().observed(v_a3),
+                ep.graph.authority_host().observed(v_a2),
                 Some(std::slice::from_ref(&seeded_rect)),
+            );
+            assert!(
+                ep.graph.authority_host().committed_observed(v_a3).is_none(),
+                "A3 must hold no committed attestation so A3 error injection cannot mask A2 withdrawal"
             );
             let rev_before_scc = ep.graph.authority_host().observed_value_revision();
 
@@ -3505,9 +3516,10 @@ fn handback_undo_completeness_derived_format_growing_value_error_meta_and_attest
                 .rollback_oracle_before
                 .as_ref()
                 .expect("oracle snapshot captured");
-            assert!(
-                before.observed_value_revision > rev_before_scc,
-                "{lbl}: Pass 1 write must have incremented observed_value_revision (before={rev_before_scc}, post_pass1={})",
+            assert_eq!(
+                before.observed_value_revision,
+                rev_before_scc + 1,
+                "{lbl}: Pass 1 write on A2 must increment observed_value_revision by exactly 1 (before={rev_before_scc}, post_pass1={})",
                 before.observed_value_revision
             );
             let idx_a1 = before
@@ -3551,13 +3563,13 @@ fn handback_undo_completeness_derived_format_growing_value_error_meta_and_attest
                 );
             }
             assert!(
-                before.members[idx_a3].committed_observed.is_none(),
-                "{lbl}: Pass 1 write must have withdrawn A3's pre-pass committed attestation"
+                before.members[idx_a2].committed_observed.is_none(),
+                "{lbl}: Pass 1 write must have withdrawn A2's pre-pass committed attestation (independent of A3 error injection)"
             );
             assert_eq!(
-                before.members[idx_a3].observed.as_deref(),
+                before.members[idx_a2].observed.as_deref(),
                 Some(std::slice::from_ref(&seeded_rect)),
-                "{lbl}: last-known observed routing must survive Pass 1, sweep, and rollback"
+                "{lbl}: A2's last-known observed routing must survive Pass 1, sweep rewrite, and rollback"
             );
 
             // Attestation of every eligible member remains withdrawn after completion.
