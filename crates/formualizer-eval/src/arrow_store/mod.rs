@@ -7350,6 +7350,52 @@ mod tests {
     }
 
     #[test]
+    fn compaction_preserves_mixed_lanes_and_only_clears_the_selected_layer() {
+        let mut builder = IngestBuilder::new("S", 1, 128, crate::engine::DateSystem::Excel1900);
+        for row in 0..128 {
+            builder
+                .append_row(&[mixed_overlay_value(row).to_literal()])
+                .unwrap();
+        }
+        let seed = builder.finish();
+        for computed in [false, true] {
+            let mut sheet = seed.clone();
+            let chunk = &mut sheet.columns[0].chunks[0];
+            let (selected, other) = if computed {
+                (&mut chunk.computed_overlay, &mut chunk.overlay)
+            } else {
+                (&mut chunk.overlay, &mut chunk.computed_overlay)
+            };
+            selected.apply_fragment(
+                OverlayFragment::dense_range(5, (6..70).map(mixed_overlay_value).collect())
+                    .unwrap(),
+            );
+            selected.set(125, OverlayValue::Duration(2.5));
+            let bytes = selected.estimated_bytes();
+            other.set(124, OverlayValue::Boolean(false));
+            if computed {
+                // A user edit still masks the newly compacted computed result.
+                other.set(5, OverlayValue::Text("override".into()));
+            }
+            let values =
+                |s: &ArrowSheet| (0..128).map(|i| s.get_cell_value(i, 0)).collect::<Vec<_>>();
+            let before = values(&sheet);
+            let freed = if computed {
+                sheet.compact_computed_overlay_chunk(0, 0)
+            } else {
+                // The absolute threshold is strict, even with a zero denominator.
+                assert_eq!(sheet.maybe_compact_chunk(0, 0, 65, 0), 0);
+                sheet.maybe_compact_chunk(0, 0, 64, 0)
+            };
+            assert_eq!(freed, bytes);
+            assert_eq!(values(&sheet), before);
+            let chunk = &sheet.columns[0].chunks[0];
+            assert_eq!(chunk.computed_overlay.is_empty(), computed);
+            assert_eq!(chunk.overlay.is_empty(), !computed);
+        }
+    }
+
+    #[test]
     fn overlay_precedence_user_over_computed() {
         let mut b = IngestBuilder::new("S", 1, 8, crate::engine::DateSystem::Excel1900);
         b.append_row(&[LiteralValue::Number(1.0)]).unwrap();
