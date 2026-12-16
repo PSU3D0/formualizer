@@ -408,52 +408,62 @@ def check_version_regression(
     return True
 
 
-def bump_product(version: str, dry_run: bool, verify: bool, force: bool) -> bool:
-    """Bump product track versions."""
-    # Check for version regression
-    if not check_version_regression(PRODUCT_PACKAGE_VERSION_FILES, version, force):
+def _bump_packages(
+    track: str,
+    packages: list[tuple[str, str, list[str]]],
+    version: str,
+    dry_run: bool,
+    force: bool,
+) -> bool:
+    if not check_version_regression(packages, version, force):
         return False
 
-    print(f"{'[DRY RUN] ' if dry_run else ''}Bumping PRODUCT track to {version}")
+    print(f"{'[DRY RUN] ' if dry_run else ''}Bumping {track} track to {version}")
     print("=" * 60)
-
-    # 1. Update package versions
     print("\nPackage versions:")
-    for rel_path, fmt, keys in PRODUCT_PACKAGE_VERSION_FILES:
+    for rel_path, fmt, keys in packages:
         old, new = update_package_version(rel_path, fmt, keys, version, dry_run)
         status = "OK" if old != new else "unchanged"
         print(f"  {rel_path}: {old} -> {new} ({status})")
+    return True
 
-    # 2. Update workspace dependencies
+
+def _report_updates(updated: list[str], version: str) -> None:
+    for item in updated:
+        print(f"  {item} -> {version}")
+    if not updated:
+        print("  (none)")
+
+
+def _cargo_check(*args: str) -> bool:
+    result = subprocess.run(
+        ["cargo", "check", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print("ERROR: cargo check failed:")
+        print(result.stderr)
+        return False
+    print("  cargo check passed")
+    return True
+
+
+def bump_product(version: str, dry_run: bool, verify: bool, force: bool) -> bool:
+    """Bump product track versions."""
+    if not _bump_packages("PRODUCT", PRODUCT_PACKAGE_VERSION_FILES, version, dry_run, force):
+        return False
+
     print("\nWorkspace dependencies:")
-    updated_ws = update_workspace_deps(PRODUCT_WORKSPACE_DEPS, version, dry_run)
-    for item in updated_ws:
-        print(f"  {item} -> {version}")
-    if not updated_ws:
-        print("  (none)")
-
-    # 3. Update internal dependencies
+    _report_updates(update_workspace_deps(PRODUCT_WORKSPACE_DEPS, version, dry_run), version)
     print("\nInternal dependencies:")
-    updated_int = update_internal_deps(PRODUCT_INTERNAL_DEPS, version, dry_run)
-    for item in updated_int:
-        print(f"  {item} -> {version}")
-    if not updated_int:
-        print("  (none)")
+    _report_updates(update_internal_deps(PRODUCT_INTERNAL_DEPS, version, dry_run), version)
 
-    # 4. Verify with cargo check
     if verify and not dry_run:
         print("\nRunning cargo check...")
-        result = subprocess.run(
-            ["cargo", "check", "--workspace"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            print("ERROR: cargo check failed:")
-            print(result.stderr)
+        if not _cargo_check("--workspace"):
             return False
-        print("  cargo check passed")
 
     print(f"\n{'[DRY RUN] ' if dry_run else ''}Product track bump complete.")
     print(f"Next: git commit and tag with 'v{version}'")
@@ -462,50 +472,18 @@ def bump_product(version: str, dry_run: bool, verify: bool, force: bool) -> bool
 
 def bump_parse(version: str, dry_run: bool, verify: bool, force: bool) -> bool:
     """Bump parser/SDK track versions."""
-    # Check for version regression
-    if not check_version_regression(PARSE_PACKAGE_VERSION_FILES, version, force):
+    if not _bump_packages("PARSE", PARSE_PACKAGE_VERSION_FILES, version, dry_run, force):
         return False
 
-    print(f"{'[DRY RUN] ' if dry_run else ''}Bumping PARSE track to {version}")
-    print("=" * 60)
-
-    # 1. Update package versions
-    print("\nPackage versions:")
-    for rel_path, fmt, keys in PARSE_PACKAGE_VERSION_FILES:
-        old, new = update_package_version(rel_path, fmt, keys, version, dry_run)
-        status = "OK" if old != new else "unchanged"
-        print(f"  {rel_path}: {old} -> {new} ({status})")
-
-    # 2. Update workspace dependencies
     print("\nWorkspace dependencies:")
-    updated_ws = update_workspace_deps(PARSE_WORKSPACE_DEPS, version, dry_run)
-    for item in updated_ws:
-        print(f"  {item} -> {version}")
-    if not updated_ws:
-        print("  (none)")
-
-    # 3. Update internal dependencies in downstream crates
+    _report_updates(update_workspace_deps(PARSE_WORKSPACE_DEPS, version, dry_run), version)
     print("\nInternal dependencies (downstream crates):")
-    updated_int = update_internal_deps(PARSE_INTERNAL_DEPS, version, dry_run)
-    for item in updated_int:
-        print(f"  {item} -> {version}")
-    if not updated_int:
-        print("  (none)")
+    _report_updates(update_internal_deps(PARSE_INTERNAL_DEPS, version, dry_run), version)
 
-    # 4. Verify with cargo check
     if verify and not dry_run:
         print("\nRunning cargo check...")
-        result = subprocess.run(
-            ["cargo", "check", "--workspace"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            print("ERROR: cargo check failed:")
-            print(result.stderr)
+        if not _cargo_check("--workspace"):
             return False
-        print("  cargo check passed")
 
     print(f"\n{'[DRY RUN] ' if dry_run else ''}Parse track bump complete.")
     print(f"Next: git commit and tag with 'parse-v{version}'")
@@ -514,53 +492,21 @@ def bump_parse(version: str, dry_run: bool, verify: bool, force: bool) -> bool:
 
 def bump_spec(version: str, dry_run: bool, verify: bool, force: bool) -> bool:
     """Bump spec track version."""
-    # Check for version regression
-    if not check_version_regression(SPEC_PACKAGE_VERSION_FILES, version, force):
+    if not _bump_packages("SPEC", SPEC_PACKAGE_VERSION_FILES, version, dry_run, force):
         return False
-
-    print(f"{'[DRY RUN] ' if dry_run else ''}Bumping SPEC track to {version}")
-    print("=" * 60)
-
-    # 1. Update package version
-    print("\nPackage versions:")
-    for rel_path, fmt, keys in SPEC_PACKAGE_VERSION_FILES:
-        old, new = update_package_version(rel_path, fmt, keys, version, dry_run)
-        status = "OK" if old != new else "unchanged"
-        print(f"  {rel_path}: {old} -> {new} ({status})")
 
     # The spec package is independently versioned, but local product crates must
     # declare the same minimum version as the path source they compile and test.
     # Otherwise cargo package can silently resolve older registry behavior.
     print("\nInternal dependencies (downstream adoption floor):")
-    updated_int = update_internal_deps(SPEC_INTERNAL_DEPS, version, dry_run)
-    for item in updated_int:
-        print(f"  {item} -> {version}")
-    if not updated_int:
-        print("  (none)")
+    _report_updates(update_internal_deps(SPEC_INTERNAL_DEPS, version, dry_run), version)
 
-    # 2. Verify with cargo check
     if verify and not dry_run:
         print("\nRunning cargo check on the spec and downstream adopters...")
-        result = subprocess.run(
-            [
-                "cargo",
-                "check",
-                "-p",
-                "sheetport-spec",
-                "-p",
-                "formualizer-sheetport",
-                "-p",
-                "formualizer",
-            ],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            print("ERROR: cargo check failed:")
-            print(result.stderr)
+        if not _cargo_check(
+            "-p", "sheetport-spec", "-p", "formualizer-sheetport", "-p", "formualizer"
+        ):
             return False
-        print("  cargo check passed")
 
     print(f"\n{'[DRY RUN] ' if dry_run else ''}Spec track bump complete.")
     print(f"Next: git commit and tag with 'sheetport-spec-v{version}'")
