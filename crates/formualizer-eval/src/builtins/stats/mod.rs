@@ -9633,11 +9633,15 @@ impl Function for GammaFn {
             )));
         }
         let result = if x < 0.0 {
-            // Reflection, Γ(x) = π / (sin(πx) Γ(1 − x)), keeps the sign:
-            // Γ is negative on (−1, 0), (−3, −2), … and exp(ln_gamma) is not.
-            // `x % 2.0` is exact and keeps sin(πx) accurate for large |x|.
+            // Reflect about the nearest integer so sin(πx) stays accurate
+            // near poles. Γ(1 − x) can overflow even for a normal result.
             let pi = std::f64::consts::PI;
-            pi / ((pi * (x % 2.0)).sin() * ln_gamma(1.0 - x).exp())
+            let nearest = x.round();
+            let sine = (pi * (x - nearest)).sin();
+            let signed_sine = if nearest % 2.0 == 0.0 { sine } else { -sine };
+            (pi.ln() - sine.abs().ln() - ln_gamma(1.0 - x))
+                .exp()
+                .copysign(signed_sine)
         } else {
             ln_gamma(x).exp()
         };

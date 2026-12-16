@@ -248,7 +248,9 @@ pub(super) fn split_sections_with_routing(code: &str) -> Result<ParsedSections<'
             continue;
         }
         match ch {
-            '\\' => escaped = true,
+            // Both escapes and width placeholders consume the next
+            // character, even if it would otherwise start a new section.
+            '\\' | '_' => escaped = true,
             '"' => quoted = true,
             '[' => {
                 bracketed = true;

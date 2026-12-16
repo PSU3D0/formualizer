@@ -10,6 +10,11 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Correctness
 
+- Fixed `GAMMA` for negative non-integers, including arguments near poles. (#857)
+- Fixed `TEXT` to render underscore spacing in numeric formats and preserve accounting sections. (#858)
+- Fixed direct engine writes and clears being overwritten by a staged formula at the same address.
+- Fixed stale `SUMIF` and `AVERAGEIF` results after edits beyond the written sum or average range, including names and computed endpoints.
+
 - Fixed false cycles in bounded `VLOOKUP` and `HLOOKUP` tables and shape-only `ROWS` and `COLUMNS` references. (#852)
 
 - Fixed `ERROR.TYPE` to return 9 for `#SPILL!`, 14 for `#CALC!` and `#N/A` for engine-specific `#CIRC!` and `#N/IMPL!` errors. (#849)

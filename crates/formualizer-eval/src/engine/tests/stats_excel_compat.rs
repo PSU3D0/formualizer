@@ -178,6 +178,10 @@ fn gamma_of_negative_non_integers() {
     check("=GAMMA(-2.5)", -0.9453087204829419, 1e-12);
     check("=GAMMA(-0.1)", -10.686287021193193, 1e-11);
     check("=GAMMA(-10.5)", -2.640121820547716e-7, 1e-19);
+    // The reflected denominator overflows even though the quotient is normal.
+    check("=GAMMA(-171.001)", 8.016565459387044e-307, 8.1e-319);
+    check("=GAMMA(-1.000000000001)", 999911107319.8474, 0.01);
+    check("=GAMMA(-0.999999999999)", -1000022122209.926, 0.01);
 }
 
 #[test]
