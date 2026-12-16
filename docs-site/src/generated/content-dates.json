@@ -1100,8 +1100,8 @@
     "sha256": "8dea6d0d7202adf747b186387e97674a67241cd5b324af3dcd1f3f41816567ed"
   },
   "docs-site/content/docs/reference/functions/math/averageif.mdx": {
-    "date": "2026-12-10",
-    "sha256": "3358f06a8167547cf6bd3f5d72b27d612757375e4d351845b92da605040be7e5"
+    "date": "2026-12-15",
+    "sha256": "9f2f943e4d7328de265e77d33ee7ce51b00a68afabc78cc4f291c57fd529b64e"
   },
   "docs-site/content/docs/reference/functions/math/averageifs.mdx": {
     "date": "2026-12-10",
@@ -1348,8 +1348,8 @@
     "sha256": "68f70b36f5bdbf81e874596d5193c365ba18a957f6d707649768a9bcb51d1869"
   },
   "docs-site/content/docs/reference/functions/math/sumif.mdx": {
-    "date": "2026-12-10",
-    "sha256": "d7cc9661f02f10234d702c85aba77d1b59f2534e3fe8ba432216a4db4d7ff41d"
+    "date": "2026-12-15",
+    "sha256": "f179021f86e0f4107f7570900c9c896fff255b7cd0ec66080520f8288ddb02c0"
   },
   "docs-site/content/docs/reference/functions/math/sumifs.mdx": {
     "date": "2026-12-10",

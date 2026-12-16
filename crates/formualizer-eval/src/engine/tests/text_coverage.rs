@@ -205,13 +205,14 @@ fn text_coverage_final_heuristics() {
         (r#"=TEXT(5,"[Red]")"#, "5"),
         (r#"=TEXT(5,"?")"#, "5"),
         (r#"=TEXT(5,"*x0")"#, "5"),
-        (r#"=TEXT(5,"_x0")"#, "5"),
         (r#"=TEXT(5,"e")"#, "5"),
         (r#"=TEXT(5,"[$-F800]")"#, "5"),
         (r#"=TEXT(5,"General")"#, "5"),
     ] {
         check(formula, text(expected), Some("final_format_heuristic"));
     }
+    // `_x` is a space now, rendered exactly rather than through the heuristic.
+    check(r#"=TEXT(5,"_x0")"#, text(" 5"), None);
 }
 
 #[test]

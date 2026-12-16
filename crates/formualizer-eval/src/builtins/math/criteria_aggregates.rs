@@ -11,6 +11,23 @@ use arrow_array::{Array as _, BooleanArray, Float64Array};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
+// Prepare each range through resolve_once, just as the reduction does.
+// Scalar preparation of A1:INDEX(...) would evaluate its endpoint twice.
+static PROJECTED_ARGS: std::sync::LazyLock<[ArgSchema; 3]> = std::sync::LazyLock::new(|| {
+    let range = ArgSchema {
+        shape: crate::args::ShapeKind::Range,
+        ..ArgSchema::any()
+    };
+    [
+        range.clone(),
+        ArgSchema::any(),
+        ArgSchema {
+            required: false,
+            ..range
+        },
+    ]
+});
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::cell::Cell;
@@ -569,7 +586,12 @@ fn eval_if_core<'a, 'b>(
                 let (view, scalar) = resolve_range_or_scalar!(&args[2]);
                 if let Some(view) = view {
                     let crit_dims = crit_specs[0].0.as_ref().map(|v| v.dims()).unwrap_or((1, 1));
-                    sum_view = Some(view.expand_to(crit_dims.0, crit_dims.1));
+                    let projected = view.expand_to(crit_dims.0, crit_dims.1);
+                    let (rows, cols) = view.dims();
+                    if (crit_dims.0 > rows || crit_dims.1 > cols) && projected.is_sheet_backed() {
+                        args[2].record_projection(&projected);
+                    }
+                    sum_view = Some(projected);
                 } else {
                     sum_scalar = scalar;
                 }
@@ -1111,8 +1133,8 @@ pub struct AverageIfFn;
 /// Min args: 2
 /// Max args: variadic
 /// Variadic: true
-/// Signature: AVERAGEIF(arg1...: any@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Signature: AVERAGEIF(arg1: any@range, arg2: any@scalar, arg3?...: any@range)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE, REDUCTION, WINDOWED, STREAM_OK, PARALLEL_ARGS, PARALLEL_CHUNKS
 /// [formualizer-docgen:schema:end]
 impl Function for AverageIfFn {
@@ -1148,7 +1170,7 @@ impl Function for AverageIfFn {
         )
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_ANY_ONE[..]
+        &PROJECTED_ARGS[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
@@ -1223,8 +1245,8 @@ pub struct SumIfFn;
 /// Min args: 2
 /// Max args: variadic
 /// Variadic: true
-/// Signature: SUMIF(arg1...: any@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Signature: SUMIF(arg1: any@range, arg2: any@scalar, arg3?...: any@range)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE, REDUCTION, WINDOWED, STREAM_OK, PARALLEL_ARGS, PARALLEL_CHUNKS
 /// [formualizer-docgen:schema:end]
 impl Function for SumIfFn {
@@ -1260,7 +1282,7 @@ impl Function for SumIfFn {
         )
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_ANY_ONE[..]
+        &PROJECTED_ARGS[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,

@@ -603,6 +603,49 @@ fn fallback_package(sheet: &str, formulas: &[(u32, u32, &str)]) -> DeferredFormu
     )
 }
 
+#[test]
+fn direct_value_edit_replaces_only_the_target_staged_formula() {
+    for mode in [
+        FormulaPlaneMode::Off,
+        FormulaPlaneMode::Shadow,
+        FormulaPlaneMode::AuthoritativeExperimental,
+    ] {
+        for deferred in [false, true] {
+            for (edit, expected) in [(LiteralValue::Number(17.), 18.), (LiteralValue::Empty, 1.)] {
+                let mut e = engine(mode);
+                e.set_cell_value("Inputs", 1, 1, LiteralValue::Number(2.))
+                    .unwrap();
+                let formulas = [(1, 2, "=A1*2"), (1, 3, "=B1+1"), (1, 4, "=9")];
+                if deferred {
+                    e.source_formula_ingress()
+                        .stage_deferred(fallback_package("Inputs", &formulas));
+                } else {
+                    for (r, c, f) in formulas {
+                        e.stage_formula_text("Inputs", r, c, f.into());
+                    }
+                }
+                e.set_cell_value("Inputs", 1, 2, edit.clone()).unwrap();
+                assert_eq!(e.get_staged_formula_text("Inputs", 1, 2), None);
+                assert_eq!(
+                    e.evaluate_cell("Inputs", 1, 3).unwrap(),
+                    Some(LiteralValue::Number(expected)),
+                    "{mode:?} deferred={deferred}"
+                );
+                assert_eq!(
+                    e.get_cell_value("Inputs", 1, 2)
+                        .unwrap_or(LiteralValue::Empty),
+                    edit
+                );
+                assert_eq!(
+                    e.evaluate_cell("Inputs", 1, 4).unwrap(),
+                    Some(LiteralValue::Number(9.))
+                );
+                assert!(e.staged_formula_index_is_consistent_for_test());
+            }
+        }
+    }
+}
+
 struct IndexedOrdinaryReplay(std::collections::BTreeMap<(u32, u32), DeferredReplayFormula>);
 
 impl DeferredFormulaReplay for IndexedOrdinaryReplay {

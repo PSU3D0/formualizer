@@ -15514,7 +15514,7 @@ where
         })
     }
 
-    /// Set a cell value
+    /// Set a cell value, replacing any staged formula at that address.
     pub fn set_cell_value(
         &mut self,
         sheet: &str,
@@ -15547,6 +15547,21 @@ where
             self.clear_spill_projection_and_mirror(anchor, None);
         }
         self.graph.set_cell_value(sheet, row, col, value.clone())?;
+        // A staged producer has no graph vertex yet. Retire its source
+        // only after the graph accepts the edit, or target preparation can
+        // overwrite the value later. Skip unrelated package coordinates.
+        if !self.staged_formulas.is_empty() {
+            let name = self.graph.sheet_name(sheet_id);
+            if self.staged_formulas.get(name).is_some_and(|staged| {
+                staged.index.contains_key(&(row, col))
+                    || staged.deferred_package.as_ref().is_some_and(|package| {
+                        !package.is_suppressed(row, col) && package.may_have_formula(row, col)
+                    })
+            }) {
+                let name = name.to_owned();
+                self.clear_staged_formula_text(&name, row, col);
+            }
+        }
         self.source_iteration_seeds.remove(&cell_ref);
         if value != LiteralValue::Empty {
             for table in self.graph.empty_tables_at(cell_ref) {

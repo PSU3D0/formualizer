@@ -9632,7 +9632,19 @@ impl Function for GammaFn {
                 ExcelError::new_num(),
             )));
         }
-        let result = ln_gamma(x).exp();
+        let result = if x < 0.0 {
+            // Reflect about the nearest integer so sin(πx) stays accurate
+            // near poles. Γ(1 − x) can overflow even for a normal result.
+            let pi = std::f64::consts::PI;
+            let nearest = x.round();
+            let sine = (pi * (x - nearest)).sin();
+            let signed_sine = if nearest % 2.0 == 0.0 { sine } else { -sine };
+            (pi.ln() - sine.abs().ln() - ln_gamma(1.0 - x))
+                .exp()
+                .copysign(signed_sine)
+        } else {
+            ln_gamma(x).exp()
+        };
         if result.is_infinite() || result.is_nan() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),

@@ -400,36 +400,50 @@ impl DataStore {
     }
 
     pub fn ast_needs_structural_rewrite(&self, id: AstNodeId) -> bool {
-        self.ast_any(id, |node| {
+        self.ast_any(id, |_, node| {
             matches!(node, super::ast::AstNodeData::Reference { ref_type, .. }
                 if matches!(self.compact_ref(*ref_type), CompactRefType::Table { name_id, .. }
                     if self.resolve_ast_string(*name_id).is_empty()))
         })
     }
 
-    pub(crate) fn ast_has_range_operator(&self, id: AstNodeId) -> bool {
-        self.ast_any(id, |node| {
+    /// Dynamic readers of constructed rectangles record their actual
+    /// geometry during evaluation. Probing would replay argument calls.
+    pub(crate) fn ast_records_geometry(&self, id: AstNodeId) -> bool {
+        use super::ast::AstNodeData;
+        let direct = |arg| {
+            let Some(AstNodeData::Reference { ref_type, .. }) = self.get_node(arg) else {
+                return false;
+            };
             matches!(
-                node,
-                super::ast::AstNodeData::BinaryOp {
-                    operator: formualizer_parse::BinaryOperator::Range,
-                    ..
-                }
+                self.compact_ref(*ref_type),
+                CompactRefType::Cell { .. } | CompactRefType::Range { .. }
             )
+        };
+        self.ast_any(id, |id, node| match node {
+            AstNodeData::BinaryOp {
+                operator: formualizer_parse::BinaryOperator::Range,
+                ..
+            } => true,
+            AstNodeData::Function { name_id, args_count: 3, .. }
+                if crate::engine::refs::projects_criteria(self.resolve_ast_string(*name_id), 3) => {
+                matches!(self.get_args(id),Some([criteria, _, target]) if !direct(*criteria) || !direct(*target))
+            }
+            _ => false,
         })
     }
 
     fn ast_any(
         &self,
         id: AstNodeId,
-        predicate: impl Fn(&super::ast::AstNodeData<super::ast::RefId>) -> bool,
+        predicate: impl Fn(AstNodeId, &super::ast::AstNodeData<super::ast::RefId>) -> bool,
     ) -> bool {
         let mut stack = vec![id];
         while let Some(node_id) = stack.pop() {
             let Some(node) = self.get_node(node_id) else {
                 continue;
             };
-            if predicate(node) {
+            if predicate(node_id, node) {
                 return true;
             }
             match node {

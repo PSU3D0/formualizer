@@ -664,6 +664,26 @@ fn walk(
             let Some(args) = data_store.get_args(id) else {
                 return false;
             };
+            // A copied mixed-anchor reference can grow or shrink. The
+            // first member might need no extra target dependency while a
+            // later one does. A projected visit itself is never memoized.
+            if args.len() == 3
+                && crate::engine::refs::projects_criteria(
+                    data_store.resolve_ast_string(name_id),
+                    args.len(),
+                )
+                && [args[0], args[2]].into_iter().any(|arg| {
+                    let Some(AstNodeData::Reference { ref_type, .. }) = data_store.get_node(arg)
+                    else {
+                        return false;
+                    };
+                    matches!(data_store.compact_ref(*ref_type), CompactRefType::Range {
+                        start_row_abs,start_col_abs,end_row_abs,end_col_abs,..
+                    } if start_row_abs!=end_row_abs || start_col_abs!=end_col_abs)
+                })
+            {
+                return false;
+            }
             if !emit(
                 tokens,
                 [T_FUNCTION, u64::from(name_id.as_u32()), args.len() as u64],
