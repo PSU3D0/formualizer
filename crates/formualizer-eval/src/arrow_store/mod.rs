@@ -3170,11 +3170,16 @@ pub struct Overlay {
     shadowed: u32,
     /// Sum of fragment coverage lengths (offsets are u32 within a chunk).
     fragment_coverage: u32,
+    /// Per-overlay counter incremented each time `fold_shadowed_points` runs.
+    fold_count: u64,
     // Deterministic (and intentionally approximate) accounting of overlay memory.
     // This is used for budget enforcement/observability; it does not attempt to reflect
     // the allocator's exact overhead.
     estimated_bytes: usize,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotReplaceable;
 
 impl Overlay {
     // Deterministic estimate per entry to keep budget enforcement stable across platforms.
@@ -3189,6 +3194,7 @@ impl Overlay {
             fragments: Vec::new(),
             shadowed: 0,
             fragment_coverage: 0,
+            fold_count: 0,
             estimated_bytes: 0,
         }
     }
@@ -3228,6 +3234,43 @@ impl Overlay {
     #[inline]
     pub(crate) fn has_formats(&self) -> bool {
         self.format_points.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn has_format_map(&self) -> bool {
+        self.format_points.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn drop_format_map_if_empty(&mut self) {
+        if self.format_points.as_ref().is_some_and(|m| m.is_empty()) {
+            self.format_points = None;
+        }
+    }
+
+    /// Replace the value and format of an existing point. Never inserts,
+    /// never touches fragments or `shadowed`, so it cannot fold. Returns the
+    /// previous value, previous format, and estimated-bytes delta, or refuses
+    /// without mutating anything.
+    #[inline]
+    pub(crate) fn replace_point(
+        &mut self,
+        off: usize,
+        value: OverlayValue,
+        format: Option<FormatId>,
+    ) -> Result<(OverlayValue, Option<FormatId>, isize), NotReplaceable> {
+        let Some(slot) = self.points.get_mut(&off) else {
+            return Err(NotReplaceable);
+        };
+        let old_est = Self::point_estimate(slot);
+        let new_est = Self::point_estimate(&value);
+        let old_value = core::mem::replace(slot, value);
+        self.epoch = next_overlay_epoch();
+        let delta = new_est as isize - old_est as isize;
+        self.adjust_estimated_bytes(delta);
+        let old_format = self.get_format(off);
+        self.set_format(off, format);
+        Ok((old_value, old_format, delta))
     }
 
     #[inline]
@@ -3304,6 +3347,36 @@ impl Overlay {
     const SHADOW_FOLD_DEN: usize = 8;
 
     #[inline]
+    pub(crate) fn fold_count(&self) -> u64 {
+        self.fold_count
+    }
+
+    #[inline]
+    pub(crate) fn shadow_fold_threshold(&self) -> usize {
+        Self::SHADOW_FOLD_MIN.max(self.fragment_coverage as usize / Self::SHADOW_FOLD_DEN)
+    }
+
+    #[inline]
+    pub(crate) fn fold_due(&self) -> bool {
+        self.shadowed as usize >= self.shadow_fold_threshold()
+    }
+
+    #[inline]
+    pub(crate) fn has_point(&self, off: usize) -> bool {
+        self.points.contains_key(&off)
+    }
+
+    #[inline]
+    pub(crate) fn raw_point(&self, off: usize) -> Option<&OverlayValue> {
+        self.points.get(&off)
+    }
+
+    #[inline]
+    pub(crate) fn point_estimate_bytes(v: &OverlayValue) -> usize {
+        Self::point_estimate(v)
+    }
+
+    #[inline]
     fn fragment_covers(&self, off: usize) -> bool {
         self.fragments.iter().any(|f| f.covers_offset_fast(off))
     }
@@ -3314,6 +3387,7 @@ impl Overlay {
         if self.shadowed == 0 {
             return 0;
         }
+        self.fold_count = self.fold_count.wrapping_add(1);
         let mut delta = 0isize;
         let mut fragments = core::mem::take(&mut self.fragments);
         for fragment in fragments.iter_mut() {
@@ -3700,6 +3774,143 @@ impl Overlay {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RawOverlayVal {
+    Empty,
+    Number(u64),
+    DateTime(u64),
+    Duration(u64),
+    Boolean(bool),
+    Text(String),
+    Error(u8),
+    FunctionPanicked(ExcelError),
+    Pending,
+}
+
+#[cfg(test)]
+impl RawOverlayVal {
+    fn from_overlay(v: &OverlayValue) -> Self {
+        match v {
+            OverlayValue::Empty => Self::Empty,
+            OverlayValue::Number(n) => Self::Number(n.to_bits()),
+            OverlayValue::DateTime(n) => Self::DateTime(n.to_bits()),
+            OverlayValue::Duration(n) => Self::Duration(n.to_bits()),
+            OverlayValue::Boolean(b) => Self::Boolean(*b),
+            OverlayValue::Text(s) => Self::Text(s.to_string()),
+            OverlayValue::Error(e) => Self::Error(*e),
+            OverlayValue::FunctionPanicked(e) => Self::FunctionPanicked((**e).clone()),
+            OverlayValue::Pending => Self::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawFragmentPayloadSnapshot {
+    pub(crate) type_tags: Vec<Option<u8>>,
+    pub(crate) panic_errors: Option<Vec<(usize, ExcelError)>>,
+    pub(crate) numbers: Option<Vec<Option<u64>>>,
+    pub(crate) booleans: Option<Vec<Option<bool>>>,
+    pub(crate) text: Option<Vec<Option<String>>>,
+    pub(crate) errors: Option<Vec<Option<u8>>>,
+    pub(crate) estimated_bytes: usize,
+    pub(crate) root_len: usize,
+}
+
+#[cfg(test)]
+impl OverlayFragmentPayload {
+    fn raw_snapshot(&self) -> RawFragmentPayloadSnapshot {
+        let type_tags = (0..self.type_tags.len())
+            .map(|i| (!self.type_tags.is_null(i)).then(|| self.type_tags.value(i)))
+            .collect();
+        let panic_errors = self.panic_errors.as_ref().map(|map| {
+            let mut entries: Vec<(usize, ExcelError)> = map
+                .iter()
+                .map(|(&idx, err)| (idx, (**err).clone()))
+                .collect();
+            entries.sort_unstable_by_key(|(idx, _)| *idx);
+            entries
+        });
+        let numbers = self.numbers.as_ref().map(|arr| {
+            (0..arr.len())
+                .map(|i| (!arr.is_null(i)).then(|| arr.value(i).to_bits()))
+                .collect()
+        });
+        let booleans = self.booleans.as_ref().map(|arr| {
+            (0..arr.len())
+                .map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+                .collect()
+        });
+        let text = self.text.as_ref().map(|arr| {
+            let sa = arr
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("UTF-8 overlay fragment payload");
+            (0..sa.len())
+                .map(|i| (!sa.is_null(i)).then(|| sa.value(i).to_string()))
+                .collect()
+        });
+        let errors = self.errors.as_ref().map(|arr| {
+            (0..arr.len())
+                .map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+                .collect()
+        });
+        RawFragmentPayloadSnapshot {
+            type_tags,
+            panic_errors,
+            numbers,
+            booleans,
+            text,
+            errors,
+            estimated_bytes: self.estimated_bytes,
+            root_len: self.root_len,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RawFragmentEncoding {
+    SparseOffsets {
+        offsets: Vec<u32>,
+        payload: RawFragmentPayloadSnapshot,
+    },
+    DenseRange {
+        start: u32,
+        len: u32,
+        payload: RawFragmentPayloadSnapshot,
+    },
+    RunRange {
+        start: u32,
+        len: u32,
+        run_ends: Vec<u32>,
+        run_ends_base: u32,
+        run_ends_len: u32,
+        payload: RawFragmentPayloadSnapshot,
+    },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawFragmentSnapshot {
+    pub(crate) encoding: RawFragmentEncoding,
+    pub(crate) estimated_bytes: usize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverlayRawSnapshot {
+    pub(crate) points: Vec<(usize, RawOverlayVal)>,
+    pub(crate) format_map_allocated: bool,
+    pub(crate) format_points: Vec<(usize, FormatId)>,
+    pub(crate) fragments: Vec<RawFragmentSnapshot>,
+    pub(crate) shadowed: u32,
+    pub(crate) fragment_coverage: u32,
+    pub(crate) estimated_bytes: usize,
+    pub(crate) fold_count: u64,
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) struct OverlayDebugStats {
     pub(crate) points: usize,
@@ -3711,6 +3922,79 @@ pub(crate) struct OverlayDebugStats {
 
 #[cfg(test)]
 impl Overlay {
+    pub(crate) fn debug_remove_point(&mut self, off: usize) -> usize {
+        self.drop_points(&[off])
+    }
+
+    pub(crate) fn raw_snapshot(&self) -> OverlayRawSnapshot {
+        let mut points: Vec<(usize, RawOverlayVal)> = self
+            .points
+            .iter()
+            .map(|(&off, v)| (off, RawOverlayVal::from_overlay(v)))
+            .collect();
+        points.sort_unstable_by_key(|(off, _)| *off);
+
+        let format_map_allocated = self.format_points.is_some();
+        let mut format_points: Vec<(usize, FormatId)> = self
+            .format_points
+            .as_ref()
+            .map(|m| m.iter().map(|(&off, &fid)| (off, fid)).collect())
+            .unwrap_or_default();
+        format_points.sort_unstable_by_key(|(off, _)| *off);
+
+        let fragments: Vec<RawFragmentSnapshot> = self
+            .fragments
+            .iter()
+            .map(|frag| {
+                let encoding = match frag {
+                    OverlayFragment::SparseOffsets { offsets, payload } => {
+                        RawFragmentEncoding::SparseOffsets {
+                            offsets: offsets.iter().copied().collect(),
+                            payload: payload.raw_snapshot(),
+                        }
+                    }
+                    OverlayFragment::DenseRange {
+                        start,
+                        len,
+                        payload,
+                    } => RawFragmentEncoding::DenseRange {
+                        start: *start,
+                        len: *len,
+                        payload: payload.raw_snapshot(),
+                    },
+                    OverlayFragment::RunRange {
+                        start,
+                        len,
+                        run_ends,
+                        payload,
+                    } => RawFragmentEncoding::RunRange {
+                        start: *start,
+                        len: *len,
+                        run_ends: run_ends.ends.iter().copied().collect(),
+                        run_ends_base: run_ends.base,
+                        run_ends_len: run_ends.len,
+                        payload: payload.raw_snapshot(),
+                    },
+                };
+                RawFragmentSnapshot {
+                    encoding,
+                    estimated_bytes: frag.estimated_bytes(),
+                }
+            })
+            .collect();
+
+        OverlayRawSnapshot {
+            points,
+            format_map_allocated,
+            format_points,
+            fragments,
+            shadowed: self.shadowed,
+            fragment_coverage: self.fragment_coverage,
+            estimated_bytes: self.estimated_bytes,
+            fold_count: self.fold_count,
+        }
+    }
+
     pub(crate) fn debug_stats(&self) -> OverlayDebugStats {
         let mut stats = OverlayDebugStats {
             points: self.points.len(),
@@ -9826,5 +10110,98 @@ mod tests {
         for col in &sheet.columns[1..] {
             assert_eq!(col.total_chunk_count(), 0);
         }
+    }
+
+    #[test]
+    fn overlay_replace_point_is_in_place_and_never_inserts_or_folds() {
+        let mut ov = Overlay::new();
+        // Create a dense fragment covering 0..64, then shadow 31 points (one below threshold 32).
+        let frag = OverlayFragment::dense_range(
+            0,
+            (0..64).map(|i| OverlayValue::Number(i as f64)).collect(),
+        )
+        .unwrap();
+        let _ = ov.apply_fragment(frag);
+        for off in 0..31 {
+            let _ = ov.set_scalar(off, OverlayValue::Number((off + 100) as f64));
+        }
+        assert!(!ov.fold_due());
+        assert_eq!(ov.fold_count(), 0);
+        let before = ov.raw_snapshot();
+
+        // Missing offset must refuse without mutating anything (not even epoch, format, or bytes).
+        let epoch_before = ov.epoch;
+        assert_eq!(
+            ov.replace_point(40, OverlayValue::Number(999.0), Some(FormatId(7))),
+            Err(NotReplaceable)
+        );
+        assert_eq!(ov.epoch, epoch_before);
+        assert!(!ov.has_point(40));
+        assert!(!ov.has_format_map());
+        assert_eq!(ov.raw_snapshot(), before);
+
+        // Replacing an existing shadowed point never increments shadowed, never folds, and round-trips cleanly.
+        let (old_val, old_fmt, delta) = ov
+            .replace_point(
+                5,
+                OverlayValue::Text(Arc::from("longer-text")),
+                Some(FormatId(3)),
+            )
+            .expect("point exists");
+        assert!(matches!(old_val, OverlayValue::Number(n) if n == 105.0));
+        assert_eq!(old_fmt, None);
+        assert!(delta > 0);
+        assert!(ov.has_format_map());
+        assert_eq!(ov.fold_count(), 0);
+        assert!(!ov.fold_due());
+
+        let (mid_val, mid_fmt, undo_delta) = ov
+            .replace_point(5, old_val, old_fmt)
+            .expect("point still exists");
+        assert!(matches!(mid_val, OverlayValue::Text(_)));
+        assert_eq!(mid_fmt, Some(FormatId(3)));
+        assert_eq!(delta + undo_delta, 0);
+        ov.drop_format_map_if_empty();
+        assert!(!ov.has_format_map());
+        assert_eq!(ov.raw_snapshot(), before);
+    }
+
+    #[test]
+    fn overlay_fold_counter_is_per_overlay_and_raw_snapshot_captures_fragment_encodings() {
+        let mut a = Overlay::new();
+        let mut b = Overlay::new();
+        let _ = a.apply_fragment(
+            OverlayFragment::run_range(0, vec![OverlayValue::Number(1.0); 40]).unwrap(),
+        );
+        let _ = b.apply_fragment(
+            OverlayFragment::sparse_offsets(vec![
+                (0, OverlayValue::Number(1.0)),
+                (10, OverlayValue::Boolean(true)),
+            ])
+            .unwrap(),
+        );
+        // Trigger a fold on `a` (32 shadowed points).
+        for off in 0..32 {
+            let _ = a.set_scalar(off, OverlayValue::Number((off + 10) as f64));
+        }
+        assert_eq!(a.fold_count(), 1);
+        assert_eq!(b.fold_count(), 0);
+
+        let snap_a = a.raw_snapshot();
+        let snap_b = b.raw_snapshot();
+        assert_eq!(snap_a.fold_count, 1);
+        assert_eq!(snap_b.fold_count, 0);
+        assert!(matches!(
+            snap_a.fragments[0].encoding,
+            RawFragmentEncoding::RunRange {
+                start: 0,
+                len: 40,
+                ..
+            }
+        ));
+        assert!(matches!(
+            snap_b.fragments[0].encoding,
+            RawFragmentEncoding::SparseOffsets { ref offsets, .. } if offsets == &[0, 10]
+        ));
     }
 }

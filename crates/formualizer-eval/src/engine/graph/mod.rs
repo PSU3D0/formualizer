@@ -5156,6 +5156,55 @@ impl DependencyGraph {
         self.update_vertex_value(vertex_id, value.clone());
     }
 
+    #[inline]
+    pub(crate) fn raw_vertex_value_ref(
+        &self,
+        vertex_id: VertexId,
+    ) -> Option<crate::engine::arena::ValueRef> {
+        self.vertex_values.get(&vertex_id).copied()
+    }
+
+    pub(crate) fn restore_vertex_value_ref(
+        &mut self,
+        vertex_id: VertexId,
+        old: Option<crate::engine::arena::ValueRef>,
+    ) {
+        self.invalidate_observed_value_for_write(vertex_id);
+        match old {
+            Some(vref) => {
+                self.vertex_values.insert(vertex_id, vref);
+            }
+            None => {
+                self.vertex_values.remove(&vertex_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_vertex_value_for_oracle(&self, vertex_id: VertexId) -> Option<LiteralValue> {
+        self.vertex_values
+            .get(&vertex_id)
+            .map(|&value_ref| self.data_store.retrieve_value(value_ref))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_registrations_snapshot(&self) -> Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> {
+        let mut out: Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> =
+            Vec::with_capacity(self.spill_anchor_to_cells.len());
+        for (&anchor, cells) in &self.spill_anchor_to_cells {
+            if let Some(ac) = self.get_cell_ref(anchor) {
+                let mut coords: Vec<(u32, u32)> = cells
+                    .iter()
+                    .map(|c| (c.coord.row(), c.coord.col()))
+                    .collect();
+                coords.sort_unstable();
+                out.push((ac.sheet_id, ac.coord.row(), ac.coord.col(), coords));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     pub(crate) fn update_vertex_value(&mut self, vertex_id: VertexId, value: LiteralValue) {
         self.invalidate_observed_value_for_write(vertex_id);
         if !self.value_cache_enabled && self.is_grid_backed(vertex_id) {

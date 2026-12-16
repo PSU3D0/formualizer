@@ -12,6 +12,7 @@ pub(super) mod guarded;
 mod kernels;
 mod lift;
 mod memo;
+mod scc_topo;
 use crate::arrow_store::{OverlayFragment, OverlayValue, SheetStore};
 #[cfg(test)]
 use crate::engine::Scheduler;
@@ -23,7 +24,6 @@ use crate::engine::graph::editor::change_log::MutationCapture;
 use crate::engine::graph::prepared_legacy_graph::PreparedLegacyGraphPlan;
 use crate::engine::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
 use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
-use crate::engine::live_graph::analyze_live_graph;
 use crate::engine::lookup_index_cache::{
     BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexCacheReport,
     LookupIndexKey, estimate_bytes,
@@ -22415,13 +22415,11 @@ where
         mut delta: Option<&mut DeltaCollector>,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<usize, ExcelError> {
-        struct SccMember {
-            vertex: VertexId,
-            cell: Option<CellRef>,
-            formula: Option<crate::engine::graph::FormulaView>,
-        }
-
         let task_start = crate::instant::FzInstant::now();
+
+        // Request-level gate (D2) runs before any gate work or pre-pass-1
+        // format snapshot so bypassed requests do today's work only.
+        let topo_request_eligible = self.scc_topo_request_eligible(cancel_flag);
 
         // ── 0. Member order (spec §7.13): cells ascending (sheet, row, col);
         // name vertices after, lexicographic by folded canonical name; any
@@ -22453,23 +22451,23 @@ where
 
         let cell_refs: Vec<CellRef> = cell_members.iter().map(|(_, c)| *c).collect();
         let name_keys: Vec<String> = name_members.iter().map(|(_, k)| k.clone()).collect();
-        let mut members: Vec<SccMember> = Vec::with_capacity(cycle.len());
+        let mut members: Vec<scc_topo::SccMember> = Vec::with_capacity(cycle.len());
         for (v, c) in &cell_members {
-            members.push(SccMember {
+            members.push(scc_topo::SccMember {
                 vertex: *v,
                 cell: Some(*c),
                 formula: self.graph.formula_view(*v),
             });
         }
         for (v, _) in &name_members {
-            members.push(SccMember {
+            members.push(scc_topo::SccMember {
                 vertex: *v,
                 cell: None,
                 formula: None,
             });
         }
         for v in &other_members {
-            members.push(SccMember {
+            members.push(scc_topo::SccMember {
                 vertex: *v,
                 cell: None,
                 formula: None,
@@ -22615,153 +22613,36 @@ where
             }
         }
 
-        let collector = LiveEdgeCollector::new_with_names(&cell_refs, &name_keys);
+        let pre_pass1_formats =
+            topo_request_eligible.then(|| self.scc_topo_snapshot_effective_formats(&members));
 
-        // Per-member sorted, deduplicated live out-edges, refreshed whenever a
-        // member re-runs. Excluded members have empty out-edges.
-        let mut out_edges: Vec<Vec<u32>> = vec![Vec::new(); n];
-        // Reusable flat edge buffer for `analyze_live_graph` (already strictly
-        // sorted and deduplicated by construction).
-        let mut edges_buf: Vec<(u32, u32)> = Vec::new();
-        // Cached live-graph classification; recomputed on Pass 1 and whenever
-        // any member's live out-edge set changes (or a member becomes excluded).
-        let mut cached_analysis: Option<crate::engine::live_graph::LiveGraphAnalysis> = None;
-        let mut edges_changed = true;
-        // Position of each member in the most recent pass (-1 = did not run).
-        let mut pos: Vec<i64> = vec![-1; n];
-        // Whether each member's committed value changed in the most recent pass.
-        let mut changed = vec![false; n];
-
-        #[cfg(any(test, feature = "benchmark_internal"))]
-        let mut member_evaluations = 0;
-
-        // Evaluate-and-commit one member; records its live out-edges and
-        // returns whether its edge set and spill identity changed, respectively.
-        macro_rules! run_member {
-            ($i:expr) => {{
-                let i: usize = $i;
-                let m = &members[i];
-                if i < recordable {
-                    collector.begin_member(i as u32);
-                } else {
-                    collector.clear_current();
-                }
-                #[cfg(any(test, feature = "benchmark_internal"))]
-                {
-                    member_evaluations += 1;
-                }
-                let value = {
-                    let ctx = SccRecordingContext::new(&*self, &collector);
-                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
-                    {
-                        Ok(v) => v,
-                        Err(e) => LiteralValue::Error(e),
-                    }
-                };
-                let is_cell_formula = m.cell.is_some();
-                // A 1×1 array result occupies only its own cell (does not spill
-                // into neighbours), so it must not take the would-spill `#CIRC!`
-                // verdict here. Preserve its 1-cell spill identity below so
-                // cold and warm evaluation agree for downstream `#` references.
-                let (value, is_single_cell_array) = match (m.cell, &value) {
-                    (Some(anchor), LiteralValue::Array(rows))
-                        if rows.len() == 1 && rows[0].len() == 1 =>
-                    {
-                        // Apply the same size and table checks as plan_array_effects.
-                        // A blocked anchor is a local error, not a failed recalc.
-                        if self.config.spill.max_spill_cells == 0 {
-                            (Self::spill_error_value("SpillTooLarge", 1, 1), false)
-                        } else if self.graph.table_intersects_spill(
-                            anchor,
-                            anchor.coord.row(),
-                            anchor.coord.col(),
-                        ) {
-                            (Self::spill_error_value("Spill blocked by table", 1, 1), false)
-                        } else {
-                            (unwrap_single_cell_array(value), true)
-                        }
-                    }
-                    _ => (value, false),
-                };
-                let mut member_edges_changed = false;
-                let mut spill_identity_changed = false;
-                if is_cell_formula && matches!(value, LiteralValue::Array(_)) {
-                    // A member that *would* spill inside an SCC gets the
-                    // conservative §7.9 verdict. A prior multi-cell spill
-                    // was pre-stamped above; any other prior projection
-                    // (at most the anchor itself) is torn down by the stamp.
-                    if i < recordable {
-                        collector.discard_current_edges();
-                    }
-                    if !out_edges[i].is_empty() {
-                        out_edges[i].clear();
-                        member_edges_changed = true;
-                    }
-                    self.stamp_cycle_error(m.vertex, &circ_error, None);
-                    excluded[i] = true;
-                    stamped += 1;
-                    changed[i] = last_value[i] != circ_error;
-                    last_value[i] = circ_error.clone();
-                } else {
-                    if i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
-                        member_edges_changed = true;
-                    }
-                    // Members commit write-through, so a value computed by a
-                    // function the deadline or the work budget stopped must be
-                    // refused here, before it becomes visible. (An explicit
-                    // cancellation keeps its pinned contract: it is honoured
-                    // at the pass boundaries and completed passes stand.)
-                    if let Some(error) = self.function_limit_error() {
-                        return Err(error);
-                    }
-                    let had_spill = is_cell_formula
-                        && self
-                            .graph
-                            .spill_cells_for_anchor(m.vertex)
-                            .is_some_and(|c| !c.is_empty());
-                    if is_single_cell_array
-                        && let Some(anchor) = m.cell
-                    {
-                        self.graph.set_kind(m.vertex, VertexKind::FormulaArray);
-                        self.commit_spill_and_mirror(
-                            m.vertex,
-                            &[anchor],
-                            vec![vec![value.clone()]],
-                            None,
-                        )?;
-                    } else if had_spill {
-                        // Transitioning from a prior 1×1 array result to a
-                        // scalar clears the stale spill registration, matching
-                        // `plan_scalar_effects`.
-                        self.apply_spill_clear(m.vertex, None, None, None)?;
-                    }
-                    self.graph.update_vertex_value_ref(m.vertex, &value);
-                    self.mirror_vertex_value_to_overlay(m.vertex, &value);
-                    // §7.14 invariant (G2): a formula member must never be
-                    // shadowed by a user/delta overlay entry, or iteration
-                    // reads would silently diverge from committed values.
-                    #[cfg(debug_assertions)]
-                    if let Some(cell) = m.cell {
-                        let sheet_name = self.graph.sheet_name(cell.sheet_id).to_string();
-                        debug_assert!(
-                            self.read_delta_overlay_cell(
-                                &sheet_name,
-                                cell.coord.row() + 1,
-                                cell.coord.col() + 1
-                            )
-                            .is_none(),
-                            "user overlay must never shadow a formula SCC member ({sheet_name}!r{}c{})",
-                            cell.coord.row() + 1,
-                            cell.coord.col() + 1
-                        );
-                    }
-                    spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
-                    changed[i] = last_value[i] != value || spill_identity_changed;
-                    last_value[i] = value;
-                }
-                (member_edges_changed, spill_identity_changed)
-            }};
-        }
+        let mut task = scc_topo::SccTask {
+            members,
+            recordable,
+            circ_error,
+            snapshot,
+            excluded,
+            last_value,
+            stamped,
+            collector: LiveEdgeCollector::new_with_names(&cell_refs, &name_keys),
+            // Per-member sorted, deduplicated live out-edges, refreshed whenever a
+            // member re-runs. Excluded members have empty out-edges.
+            out_edges: vec![Vec::new(); n],
+            // Reusable flat edge buffer for `analyze_live_graph` (already strictly
+            // sorted and deduplicated by construction).
+            edges_buf: Vec::new(),
+            // Cached live-graph classification; recomputed on Pass 1 and whenever
+            // any member's live out-edge set changes (or a member becomes excluded).
+            cached_analysis: None,
+            edges_changed: true,
+            // Position of each member in the most recent pass (-1 = did not run).
+            pos: vec![-1; n],
+            // Whether each member's committed value changed in the most recent pass.
+            changed: vec![false; n],
+            passes: 1,
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            member_evaluations: 0,
+        };
 
         let check_cancel = |flag: Option<&AtomicBool>| -> Result<(), ExcelError> {
             if let Some(flag) = flag
@@ -22775,20 +22656,40 @@ where
 
         // ── 3. Pass 1: all evaluable members in member order.
         check_cancel(cancel_flag)?;
-        let mut passes = 1usize;
         {
             let mut p = 0i64;
             for i in 0..n {
-                if excluded[i] {
+                if task.excluded[i] {
                     continue;
                 }
-                edges_changed |= run_member!(i).0;
-                pos[i] = p;
+                task.edges_changed |= task.run_member(self, i)?.edges_changed;
+                task.pos[i] = p;
                 p += 1;
             }
         }
         #[cfg(any(test, feature = "benchmark_internal"))]
-        let members_evaluated = member_evaluations;
+        let members_evaluated = task.member_evaluations;
+
+        // First classification runs before the sweep point and before the
+        // settle loop's iteration state is declared.
+        task.classify_if_needed();
+
+        let mut topo_settled = false;
+        if topo_request_eligible
+            && task
+                .cached_analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis.cycle_count == 0)
+            && let Some(gate_plan) =
+                self.scc_topo_group_eligible(&task, pre_pass1_formats.as_deref())
+        {
+            match self.scc_topo_try_sweep(&mut task, gate_plan) {
+                scc_topo::TopoSweepOutcome::Settled => {
+                    topo_settled = true;
+                }
+                scc_topo::TopoSweepOutcome::HandedBack => {}
+            }
+        }
 
         // ── 4. Settle loop (design doc §3 step 4; RFC #113 policy arm).
         //
@@ -22830,219 +22731,208 @@ where
         // Error flow `1 + settle_passes == passes`, preserving Stage-2
         // behavior exactly).
         let mut settle_passes = 0usize;
-        loop {
-            // Re-run Tarjan only on Pass 1 or when at least one member's live
-            // out-edge set changed (or a member was excluded). Stable-edge
-            // iteration passes reuse the previous classification in O(1).
-            if edges_changed || cached_analysis.is_none() {
-                edges_buf.clear();
-                for (i, outs) in out_edges.iter().enumerate() {
-                    if excluded[i] {
-                        continue;
-                    }
-                    for &t in outs {
-                        edges_buf.push((i as u32, t));
-                    }
-                }
-                debug_assert!(
-                    edges_buf.windows(2).all(|w| w[0] < w[1]),
-                    "live edges must be strictly sorted and deduplicated"
-                );
-                cached_analysis = Some(analyze_live_graph(n, &edges_buf));
-                edges_changed = false;
-            }
-            let analysis = cached_analysis
-                .as_ref()
-                .expect("live graph analysis initialized");
+        if !topo_settled {
+            loop {
+                task.classify_if_needed();
+                let analysis = task
+                    .cached_analysis
+                    .as_ref()
+                    .expect("live graph analysis initialized");
 
-            if analysis.cycle_count > 0 {
-                // Classification repeats whenever edges change under
-                // `Iterate`; record the widest single witness instead of
-                // accumulating so the count stays "distinct live cycles".
-                witnessed_cycles = witnessed_cycles.max(analysis.cycle_count);
-                match policy {
-                    CyclePolicy::Error => {
-                        // POLICY (Error): stamp every member of a live cycle,
-                        // then one settling pass over the remaining members in
-                        // live-topological order so error propagation
-                        // downstream is consistent (spec §3.4). Blast radius =
-                        // live cycles only.
-                        for i in 0..n {
-                            if analysis.in_cycle[i] && !excluded[i] {
-                                self.stamp_cycle_error(members[i].vertex, &circ_error, None);
-                                excluded[i] = true;
-                                last_value[i] = circ_error.clone();
-                                stamped += 1;
-                            }
-                        }
-                        check_cancel(cancel_flag)?;
-                        let order: Vec<usize> = analysis
-                            .topo
-                            .iter()
-                            .map(|&i| i as usize)
-                            .filter(|&i| !excluded[i])
-                            .collect();
-                        if !order.is_empty() {
-                            passes += 1;
-                            for i in order {
-                                let _ = run_member!(i);
-                            }
-                        }
-                        break;
-                    }
-                    CyclePolicy::Iterate {
-                        max_iterations,
-                        max_change,
-                    } => {
-                        // POLICY (Iterate), spec §3.5/§6.
-                        iterating = true;
-
-                        // Convergence test: the full pass that just completed
-                        // vs the previous full pass, per the spec-§6 rules.
-                        // `has_prev_pass` is `false` until an iteration pass
-                        // has run — pass 1 has no predecessor, so no
-                        // convergence test occurs before the second pass.
-                        if has_prev_pass {
-                            let mut round_max_delta = 0f64;
-                            let mut round_nan = 0usize;
-                            // A reader may have seen the old spill identity even when
-                            // the scalar payload is unchanged or within tolerance.
-                            let mut all_converged = !pass_spill_changed;
-                            let mut round_exact = !pass_spill_changed;
+                if analysis.cycle_count > 0 {
+                    // Classification repeats whenever edges change under
+                    // `Iterate`; record the widest single witness instead of
+                    // accumulating so the count stays "distinct live cycles".
+                    witnessed_cycles = witnessed_cycles.max(analysis.cycle_count);
+                    match policy {
+                        CyclePolicy::Error => {
+                            // POLICY (Error): stamp every member of a live cycle,
+                            // then one settling pass over the remaining members in
+                            // live-topological order so error propagation
+                            // downstream is consistent (spec §3.4). Blast radius =
+                            // live cycles only.
                             for i in 0..n {
-                                if excluded[i] {
-                                    // Stamped mid-iteration (array result,
-                                    // §7.9): the value is pinned and cannot
-                                    // change again — trivially settled.
-                                    continue;
-                                }
-                                let out = crate::engine::convergence::values_converged(
-                                    &prev_pass[i],
-                                    &last_value[i],
-                                    max_change,
-                                    self.config.date_system,
-                                );
-                                if out.nan_converged {
-                                    round_nan += 1;
-                                }
-                                if let Some(d) = out.abs_delta {
-                                    round_max_delta = round_max_delta.max(d);
-                                    if d != 0.0 {
-                                        round_exact = false;
-                                    }
-                                }
-                                if !out.converged {
-                                    all_converged = false;
+                                if analysis.in_cycle[i] && !task.excluded[i] {
+                                    self.stamp_cycle_error(
+                                        task.members[i].vertex,
+                                        &task.circ_error,
+                                        None,
+                                    );
+                                    task.excluded[i] = true;
+                                    task.last_value[i] = task.circ_error.clone();
+                                    task.stamped += 1;
                                 }
                             }
-                            // Overwrite (not max): telemetry reports the
-                            // round observed at stop.
-                            iter_max_delta = round_max_delta;
-                            iter_nan_converged = round_nan;
-                            if all_converged {
-                                exact_fixed_point = round_exact;
-                                converged = true;
-                                break;
+                            check_cancel(cancel_flag)?;
+                            let order: Vec<usize> = analysis
+                                .topo
+                                .iter()
+                                .map(|&i| i as usize)
+                                .filter(|&i| !task.excluded[i])
+                                .collect();
+                            if !order.is_empty() {
+                                task.passes += 1;
+                                for i in order {
+                                    let _ = task.run_member(self, i)?;
+                                }
                             }
-                        }
-
-                        // ── Pass-counting reconciliation (spec §6/§7.6):
-                        // `max_iterations` counts TOTAL passes, pass 1
-                        // included, and pass 1 has already run by the time a
-                        // live cycle is first witnessed here. The budget is
-                        // therefore checked BEFORE evaluating anything more:
-                        // with `max_iterations: 1` we stop right here — each
-                        // member was evaluated exactly once this recalc (the
-                        // Excel accumulator contract) and no convergence test
-                        // ran (`has_prev_pass` is still `false`). Capping keeps
-                        // the last committed values and is NOT an error
-                        // (Excel parity); telemetry records it.
-                        if passes >= max_iterations as usize {
-                            capped = true;
                             break;
                         }
+                        CyclePolicy::Iterate {
+                            max_iterations,
+                            max_change,
+                        } => {
+                            // POLICY (Iterate), spec §3.5/§6.
+                            iterating = true;
 
-                        check_cancel(cancel_flag)?;
-                        // One more full pass over every evaluable member in
-                        // member order (Gauss–Seidel: each commit is visible
-                        // to later members within the pass). Live edges
-                        // re-record — guards can flip near convergence
-                        // (§7.3) — so any edge-set change triggers
-                        // re-classification next time around, and a cycle that
-                        // dissolves drops back to the exact acyclic settle
-                        // below.
-                        prev_pass.clone_from(&last_value);
-                        has_prev_pass = true;
-                        pass_spill_changed = false;
-                        pos.fill(-1);
-                        changed.fill(false);
-                        passes += 1;
-                        let mut p = 0i64;
-                        for i in 0..n {
-                            if excluded[i] {
-                                continue;
+                            // Convergence test: the full pass that just completed
+                            // vs the previous full pass, per the spec-§6 rules.
+                            // `has_prev_pass` is `false` until an iteration pass
+                            // has run — pass 1 has no predecessor, so no
+                            // convergence test occurs before the second pass.
+                            if has_prev_pass {
+                                let mut round_max_delta = 0f64;
+                                let mut round_nan = 0usize;
+                                // A reader may have seen the old spill identity even when
+                                // the scalar payload is unchanged or within tolerance.
+                                let mut all_converged = !pass_spill_changed;
+                                let mut round_exact = !pass_spill_changed;
+                                for i in 0..n {
+                                    if task.excluded[i] {
+                                        // Stamped mid-iteration (array result,
+                                        // §7.9): the value is pinned and cannot
+                                        // change again — trivially settled.
+                                        continue;
+                                    }
+                                    let out = crate::engine::convergence::values_converged(
+                                        &prev_pass[i],
+                                        &task.last_value[i],
+                                        max_change,
+                                        self.config.date_system,
+                                    );
+                                    if out.nan_converged {
+                                        round_nan += 1;
+                                    }
+                                    if let Some(d) = out.abs_delta {
+                                        round_max_delta = round_max_delta.max(d);
+                                        if d != 0.0 {
+                                            round_exact = false;
+                                        }
+                                    }
+                                    if !out.converged {
+                                        all_converged = false;
+                                    }
+                                }
+                                // Overwrite (not max): telemetry reports the
+                                // round observed at stop.
+                                iter_max_delta = round_max_delta;
+                                iter_nan_converged = round_nan;
+                                if all_converged {
+                                    exact_fixed_point = round_exact;
+                                    converged = true;
+                                    break;
+                                }
                             }
-                            let (new_edges, spill_changed) = run_member!(i);
-                            edges_changed |= new_edges;
-                            pass_spill_changed |= spill_changed;
-                            pos[i] = p;
-                            p += 1;
+
+                            // ── Pass-counting reconciliation (spec §6/§7.6):
+                            // `max_iterations` counts TOTAL passes, pass 1
+                            // included, and pass 1 has already run by the time a
+                            // live cycle is first witnessed here. The budget is
+                            // therefore checked BEFORE evaluating anything more:
+                            // with `max_iterations: 1` we stop right here — each
+                            // member was evaluated exactly once this recalc (the
+                            // Excel accumulator contract) and no convergence test
+                            // ran (`has_prev_pass` is still `false`). Capping keeps
+                            // the last committed values and is NOT an error
+                            // (Excel parity); telemetry records it.
+                            if task.passes >= max_iterations as usize {
+                                capped = true;
+                                break;
+                            }
+
+                            check_cancel(cancel_flag)?;
+                            // One more full pass over every evaluable member in
+                            // member order (Gauss–Seidel: each commit is visible
+                            // to later members within the pass). Live edges
+                            // re-record — guards can flip near convergence
+                            // (§7.3) — so any edge-set change triggers
+                            // re-classification next time around, and a cycle that
+                            // dissolves drops back to the exact acyclic settle
+                            // below.
+                            prev_pass.clone_from(&task.last_value);
+                            has_prev_pass = true;
+                            pass_spill_changed = false;
+                            task.pos.fill(-1);
+                            task.changed.fill(false);
+                            task.passes += 1;
+                            let mut p = 0i64;
+                            for i in 0..n {
+                                if task.excluded[i] {
+                                    continue;
+                                }
+                                let outcome = task.run_member(self, i)?;
+                                task.edges_changed |= outcome.edges_changed;
+                                pass_spill_changed |= outcome.spill_identity_changed;
+                                task.pos[i] = p;
+                                p += 1;
+                            }
+                            continue;
                         }
+                    }
+                }
+
+                // Acyclic: find stale readers — members whose live read of `to`
+                // happened before `to`'s value changed in the pass that just ran.
+                stale.clear();
+                // Collect directly in dependency order. For a sparse settle
+                // frontier this avoids building an inverse order for every member
+                // and sorting the selected readers on each pass.
+                for &member in &analysis.topo {
+                    let i = member as usize;
+                    if task.excluded[i] {
                         continue;
                     }
-                }
-            }
-
-            // Acyclic: find stale readers — members whose live read of `to`
-            // happened before `to`'s value changed in the pass that just ran.
-            stale.clear();
-            // Collect directly in dependency order. For a sparse settle
-            // frontier this avoids building an inverse order for every member
-            // and sorting the selected readers on each pass.
-            for &member in &analysis.topo {
-                let i = member as usize;
-                if excluded[i] {
-                    continue;
-                }
-                if out_edges[i].iter().any(|&t| {
-                    let t = t as usize;
-                    changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
-                }) {
-                    stale.push(i);
-                }
-            }
-            if stale.is_empty() {
-                break; // values exact — phantom SCC (or dissolved live cycle)
-            }
-            if 1 + settle_passes >= cap {
-                // Defensive only; hitting this is a bug (loud telemetry).
-                capped = true;
-                for (i, m) in members.iter().enumerate() {
-                    if !excluded[i] {
-                        self.stamp_cycle_error(m.vertex, &circ_error, None);
-                        excluded[i] = true;
-                        last_value[i] = circ_error.clone();
-                        stamped += 1;
+                    if task.out_edges[i].iter().any(|&t| {
+                        let t = t as usize;
+                        task.changed[t]
+                            && (task.pos[i] < 0 || (task.pos[t] >= 0 && task.pos[i] < task.pos[t]))
+                    }) {
+                        stale.push(i);
                     }
                 }
-                break;
-            }
+                if stale.is_empty() {
+                    break; // values exact — phantom SCC (or dissolved live cycle)
+                }
+                if 1 + settle_passes >= cap {
+                    // Defensive only; hitting this is a bug (loud telemetry).
+                    capped = true;
+                    for (i, m) in task.members.iter().enumerate() {
+                        if !task.excluded[i] {
+                            self.stamp_cycle_error(m.vertex, &task.circ_error, None);
+                            task.excluded[i] = true;
+                            task.last_value[i] = task.circ_error.clone();
+                            task.stamped += 1;
+                        }
+                    }
+                    break;
+                }
 
-            check_cancel(cancel_flag)?;
-            // Re-evaluate stale readers in live-topo order, recording fresh
-            // edges (branches may flip on re-eval — spec §7.3 — which triggers
-            // re-classification if any edge changes).
-            // A settle pass is a partial sweep: drop the full-pass baseline
-            // so a live cycle (re)appearing afterwards never compares values
-            // across mixed pass kinds.
-            has_prev_pass = false;
-            pos.fill(-1);
-            changed.fill(false);
-            passes += 1;
-            settle_passes += 1;
-            for (p, &i) in stale.iter().enumerate() {
-                edges_changed |= run_member!(i).0;
-                pos[i] = p as i64;
+                check_cancel(cancel_flag)?;
+                // Re-evaluate stale readers in live-topo order, recording fresh
+                // edges (branches may flip on re-eval — spec §7.3 — which triggers
+                // re-classification if any edge changes).
+                // A settle pass is a partial sweep: drop the full-pass baseline
+                // so a live cycle (re)appearing afterwards never compares values
+                // across mixed pass kinds.
+                has_prev_pass = false;
+                task.pos.fill(-1);
+                task.changed.fill(false);
+                task.passes += 1;
+                settle_passes += 1;
+                for (p, &i) in stale.iter().enumerate() {
+                    task.edges_changed |= task.run_member(self, i)?.edges_changed;
+                    task.pos[i] = p as i64;
+                }
             }
         }
 
@@ -23063,13 +22953,13 @@ where
 
         // ── 5. End of task: one delta per member whose final value differs
         // from the pre-task snapshot (spec §3 side-effect rule, G11).
-        collector.clear_current();
+        task.collector.clear_current();
         if let Some(d) = delta
             && d.mode != DeltaMode::Off
         {
-            for (i, m) in members.iter().enumerate() {
+            for (i, m) in task.members.iter().enumerate() {
                 if let Some(cell) = m.cell
-                    && last_value[i] != snapshot[i]
+                    && task.last_value[i] != task.snapshot[i]
                 {
                     d.record_cell(cell.sheet_id, cell.coord.row(), cell.coord.col());
                 }
@@ -23094,7 +22984,7 @@ where
         // Whatever the outcome, this task supersedes any earlier retention
         // of its members.
         if !self.retained_scc_members.is_empty() {
-            for m in members.iter() {
+            for m in task.members.iter() {
                 self.retained_scc_members.remove(&m.vertex);
             }
         }
@@ -23103,7 +22993,8 @@ where
                 && !capped
                 && exact_fixed_point
                 && iter_nan_converged == 0
-                && members
+                && task
+                    .members
                     .iter()
                     .all(|m| !self.graph.is_volatile(m.vertex) && !self.graph.is_dynamic(m.vertex));
             if retain {
@@ -23116,26 +23007,26 @@ where
                 }
                 let scc_id = self.next_retained_scc_id;
                 self.next_retained_scc_id = self.next_retained_scc_id.wrapping_add(1);
-                for (i, m) in members.iter().enumerate() {
+                for (i, m) in task.members.iter().enumerate() {
                     self.retained_scc_members.insert(m.vertex, scc_id);
                     // §4 persistence snapshot, written once: retained
                     // members do not pass through `redirty_for_next_recalc`.
-                    if matches!(last_value[i], LiteralValue::Empty) {
+                    if matches!(task.last_value[i], LiteralValue::Empty) {
                         self.iterative_state_values.remove(&m.vertex);
                     } else {
                         self.iterative_state_values
-                            .insert(m.vertex, last_value[i].clone());
+                            .insert(m.vertex, task.last_value[i].clone());
                     }
                 }
             } else {
                 self.pending_iterative_redirty
-                    .extend(members.iter().map(|m| m.vertex));
+                    .extend(task.members.iter().map(|m| m.vertex));
             }
         } else if !self.iterative_state_values.is_empty() {
             // The cycle dissolved (phantom settle or `#CIRC!` stamping):
             // these members are ordinary formulas again and must not carry
             // stale iteration state into a future cycle.
-            for m in members.iter() {
+            for m in task.members.iter() {
                 self.iterative_state_values.remove(&m.vertex);
             }
         }
@@ -23143,18 +23034,18 @@ where
         {
             let t = &mut self.last_cycle_telemetry;
             t.static_sccs += 1;
-            if witnessed_cycles == 0 && stamped == 0 && !capped {
+            if witnessed_cycles == 0 && task.stamped == 0 && !capped {
                 t.phantom_sccs += 1;
             }
             t.live_cycles_witnessed += witnessed_cycles;
-            t.circ_cells_stamped += stamped;
+            t.circ_cells_stamped += task.stamped;
             #[cfg(any(test, feature = "benchmark_internal"))]
             {
                 t.members_evaluated += members_evaluated;
-                t.member_evaluations += member_evaluations;
+                t.member_evaluations += task.member_evaluations;
             }
-            t.settle_passes_total += passes;
-            t.max_passes_single_scc = t.max_passes_single_scc.max(passes);
+            t.settle_passes_total += task.passes;
+            t.max_passes_single_scc = t.max_passes_single_scc.max(task.passes);
             if iterating {
                 t.iterated_sccs += 1;
                 if converged {
@@ -23169,7 +23060,7 @@ where
             t.elapsed_ms += task_start.elapsed().as_millis();
         }
 
-        Ok(stamped)
+        Ok(task.stamped)
     }
 
     /// Recorded sibling of [`Self::evaluate_vertex_immutable`]: evaluates one
