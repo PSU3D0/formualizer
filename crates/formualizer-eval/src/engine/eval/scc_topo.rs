@@ -400,6 +400,7 @@ pub(crate) struct TopoSccRecord {
     pub(crate) fallback_reason: Option<TopoFallbackReason>,
     pub(crate) pass1_evals: usize,
     pub(crate) pass1_edges: usize,
+    pub(crate) setup_scan_ran: bool,
     pub(crate) sweeps: usize,
     pub(crate) sweep_evals: usize,
     pub(crate) sweep_visits: usize,
@@ -920,7 +921,9 @@ impl<R: EvaluationContext> Engine<R> {
             .cached_analysis
             .take()
             .expect("pass-1 live graph analysis initialized");
-        let pass1_edges: usize = task.out_edges.iter().map(Vec::len).sum();
+        // Pass 1 already populated `task.edges_buf` in `classify_if_needed()` with
+        // zero excluded members; take `E_1` in O(1) with no pre-budget scan.
+        let pass1_edges: usize = task.edges_buf.len();
         let mut current_edges = pass1_edges;
 
         #[cfg(test)]
@@ -968,19 +971,19 @@ impl<R: EvaluationContext> Engine<R> {
         #[cfg(not(test))]
         let force_handback_after = self.topo_sweep_debug.force_handback_after;
 
-        // Fixed setup vectors are allocated and seeded once on entry to `'sweep_loop`
-        // after pre-charging the initial edge-count (`n`) and timestamp-seeding (`n`) passes.
+        // Per-member sweep buffers stay empty until the setup pre-charge passes on
+        // entry to `'sweep_loop`, so no O(n) scan or zero-fill runs before charging.
         let mut ran_at: Vec<u64> = Vec::new();
         let mut changed_at: Vec<u64> = Vec::new();
         let mut setup_seeded = false;
         let mut step: u64 = (n as u64) + 1;
 
         let mut current_eff_formats = plan.post_pass1_formats;
-        let mut rank = vec![0usize; n];
+        let mut rank: Vec<usize> = Vec::new();
         let mut current_analysis: Option<LiveGraphAnalysis> = None;
 
-        let mut evaluated_saved = vec![false; n];
-        let mut committed_saved = vec![false; n];
+        let mut evaluated_saved: Vec<bool> = Vec::new();
+        let mut committed_saved: Vec<bool> = Vec::new();
         let mut evaluated_undo: Vec<EvaluatedUndoEntry> = Vec::new();
         let mut committed_undo: Vec<CommittedUndoEntry> = Vec::new();
 
@@ -998,14 +1001,14 @@ impl<R: EvaluationContext> Engine<R> {
 
         let _reason: TopoFallbackReason = 'sweep_loop: loop {
             if !setup_seeded {
-                // Pre-charge fixed production setup scans: initial edge count (`n`)
-                // plus single-pass staleness-timestamp seeding (`n`) from pass 1's
-                // exact frontier rule `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
-                let setup_cost = n.saturating_mul(2);
-                if sweep_visits.saturating_add(setup_cost) > visit_budget {
+                // Pre-charge the single-pass setup scan (`n` visits) before allocating
+                // per-member buffers or seeding staleness timestamps from pass 1's exact
+                // frontier rule `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
+                // (`E_1` was read in O(1) from pass 1's `task.edges_buf.len()`.)
+                if sweep_visits.saturating_add(n) > visit_budget {
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 }
-                sweep_visits += setup_cost;
+                sweep_visits += n;
                 ran_at.reserve_exact(n);
                 changed_at.reserve_exact(n);
                 for (&p, &ch) in task.pos.iter().zip(&task.changed) {
@@ -1013,6 +1016,9 @@ impl<R: EvaluationContext> Engine<R> {
                     ran_at.push(r);
                     changed_at.push(if ch { r } else { 0 });
                 }
+                rank.resize(n, 0);
+                evaluated_saved.resize(n, false);
+                committed_saved.resize(n, false);
                 setup_seeded = true;
             }
 
@@ -1399,6 +1405,7 @@ impl<R: EvaluationContext> Engine<R> {
                 fallback_reason: None,
                 pass1_evals,
                 pass1_edges,
+                setup_scan_ran: setup_seeded,
                 sweeps,
                 sweep_evals,
                 sweep_visits,
@@ -1427,7 +1434,8 @@ impl<R: EvaluationContext> Engine<R> {
             return TopoSweepOutcome::Settled;
         };
 
-        // ── Hand-back guard: on EVERY hand-back exit (not only the release end check),
+        // ── Hand-back guard (mandatory safety cleanup, outside the speculative visit cap):
+        // on EVERY hand-back exit — regardless of whether speculation stopped on a budget —
         // require the original set of touched chunks and exact per-overlay fold-counter
         // equality with post-pass-1 values before attempting rollback or resuming the
         // frontier. A fold, missing chunk, or decreased counter poisons the engine.
@@ -1542,8 +1550,9 @@ impl<R: EvaluationContext> Engine<R> {
         task.passes = 1;
         task.collector.clear_current();
 
-        // Post-undo guard: confirm no touched chunk vanished or changed fold count
-        // during rollback before handing control back to the frontier.
+        // Post-undo guard (mandatory safety cleanup, outside the speculative visit cap):
+        // unconditionally confirm no touched chunk vanished or changed fold count during
+        // rollback before handing control back to the frontier.
         if let Some(mismatch) = self.verify_touched_chunks_unfolded(&plan.touched_chunks) {
             self.poison_on_chunk_fold_mismatch("post-undo hand-back guard", mismatch);
         }
@@ -1580,6 +1589,7 @@ impl<R: EvaluationContext> Engine<R> {
                 fallback_reason: Some(_reason),
                 pass1_evals,
                 pass1_edges,
+                setup_scan_ran: setup_seeded,
                 sweeps,
                 sweep_evals,
                 sweep_visits,

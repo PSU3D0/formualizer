@@ -270,6 +270,19 @@ fn assert_handback_record(
         rec.rollback_oracle_diff.as_deref().unwrap_or("")
     );
     assert_eq!(rec.folds_during_undo, 0, "{label}: fold during undo");
+    if rec.setup_scan_ran {
+        assert!(
+            rec.sweep_visits >= rec.members,
+            "{label}: setup scan ran so charged visits must be >= members (got {} < {}): {rec:?}",
+            rec.sweep_visits,
+            rec.members
+        );
+    } else {
+        assert_eq!(
+            rec.sweep_visits, 0,
+            "{label}: setup scan did not run so charged visits must be 0: {rec:?}"
+        );
+    }
     if expect_committed_undone {
         assert!(
             rec.committed_writes_undone > 0,
@@ -2915,8 +2928,8 @@ fn build_acyclic_flip_scc(family: bool) -> Engine<TestWorkbook> {
 
 #[test]
 fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
-    // Measure uncapped sweep visits for 6-cell chain (n=6, E=5, touched_chunks=1):
-    //   setup (edge count + timestamp seeding) = 2*n = 12
+    // Measure uncapped sweep visits for 6-cell chain (n=6, E=5 from pass-1 edges_buf, touched_chunks=1):
+    //   setup (single-pass timestamp seeding; E_1 is O(1) from pass-1 edges_buf) = n = 6
     //   rank_build = 6
     //   for each of 6 members: 1 (visit) + out_edges.len() (staleness) + if stale: out_edges.len() (rank)
     //   final_end_check (staleness + touched chunks) = n + E + touched_chunks = 6 + 5 + 1 = 12
@@ -3013,7 +3026,7 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: false,
             eval_cap: None,
-            visit_cap: Some(11), // < 2*n=12: stops before timestamp seeding!
+            visit_cap: Some(5), // < n=6: stops before any setup scan runs!
             undo_cap: None,
             sweep_cap: None,
         },
@@ -3023,7 +3036,7 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: false,
             eval_cap: None,
-            visit_cap: Some(17), // >= setup(12), < setup(12)+rank_build(6)=18: stops before rank build!
+            visit_cap: Some(11), // >= setup(6), < setup(6)+rank_build(6)=12: stops before rank build!
             undo_cap: None,
             sweep_cap: None,
         },
@@ -3033,7 +3046,7 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: true,
             eval_cap: None,
-            visit_cap: Some(22), // > setup(12)+rank_build(6)=18, stops mid-staleness scan after >=1 eval
+            visit_cap: Some(16), // > setup(6)+rank_build(6)=12, stops mid-staleness scan after 1 eval
             undo_cap: None,
             sweep_cap: None,
         },
@@ -3136,16 +3149,24 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
                 "undo_budget" => assert!(rec.peak_undo_bytes <= 200, "{lbl}: {rec:?}"),
                 "sweep_cap" => assert_eq!(rec.sweeps, 1, "{lbl}"),
                 "visit_budget_setup" => {
+                    assert!(
+                        !rec.setup_scan_ran,
+                        "{lbl}: pre-charged setup rejected so no setup scan may have run"
+                    );
                     assert_eq!(rec.sweep_evals, 0, "{lbl}: must stop before any eval");
                     assert_eq!(rec.sweeps, 0, "{lbl}: must stop before any sweep");
                     assert_eq!(rec.sweep_visits, 0, "{lbl}: pre-charged setup rejected");
                 }
                 "visit_budget_rank_build" => {
+                    assert!(
+                        rec.setup_scan_ran,
+                        "{lbl}: setup scan ran and must be charged before rank build refusal"
+                    );
                     assert_eq!(rec.sweep_evals, 0, "{lbl}: must stop before any eval");
                     assert_eq!(rec.sweeps, 0, "{lbl}: must stop before any sweep");
                     assert_eq!(
-                        rec.sweep_visits, 12,
-                        "{lbl}: setup(2*n=12) charged, pre-charged rank build rejected"
+                        rec.sweep_visits, 6,
+                        "{lbl}: setup(n=6) charged, pre-charged rank build rejected"
                     );
                 }
                 "visit_budget_final_rank_scan" => {
