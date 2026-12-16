@@ -235,6 +235,157 @@ impl SccTask {
 
 pub(super) struct TopoGatePlan;
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TopoBypassReason {
+    ForcedFrontier,
+    CancelToken,
+    DeadlineOrWorkLimit,
+    Resumable,
+    DiagnosticsCollector,
+    OverlayMemoryCap,
+    Pass1Cyclic,
+    StampedOrExcluded,
+    NonCellMembers,
+    MemberProps,
+    RangeViewsMaterialized,
+    OverlayNotInPlace,
+    FormatOnlyStale,
+    AstMissing,
+    AstDisallowedNode,
+    AstNonLiteralArray,
+    AstRefUnresolvedSheet,
+    AstRefOpenRange,
+    AstRefExternal,
+    AstRefTable,
+    AstRef3D,
+    AstSpillOp,
+    AstFunctionDisallowed,
+    AstRefNamedSourceBacked,
+    AstRefNamedUnresolved,
+    AstRefNamedCallerRelative,
+    AstRefNamedArrayLiteral,
+    AstRefNamedCrossSheet,
+    AstRefNamedFormula,
+    AstRefNamedNoGridSheet,
+}
+
+impl TopoBypassReason {
+    #[allow(dead_code)]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ForcedFrontier => "forced_frontier",
+            Self::CancelToken => "cancel_token",
+            Self::DeadlineOrWorkLimit => "deadline_or_work_limit",
+            Self::Resumable => "resumable",
+            Self::DiagnosticsCollector => "diagnostics_collector",
+            Self::OverlayMemoryCap => "overlay_memory_cap",
+            Self::Pass1Cyclic => "pass1_cyclic",
+            Self::StampedOrExcluded => "stamped_or_excluded",
+            Self::NonCellMembers => "non_cell_members",
+            Self::MemberProps => "member_props",
+            Self::RangeViewsMaterialized => "range_views_materialized",
+            Self::OverlayNotInPlace => "overlay_not_in_place",
+            Self::FormatOnlyStale => "format_only_stale",
+            Self::AstMissing => "ast_missing",
+            Self::AstDisallowedNode => "ast_disallowed_node",
+            Self::AstNonLiteralArray => "ast_non_literal_array",
+            Self::AstRefUnresolvedSheet => "ast_ref_unresolved_sheet",
+            Self::AstRefOpenRange => "ast_ref_open_range",
+            Self::AstRefExternal => "ast_ref_external",
+            Self::AstRefTable => "ast_ref_table",
+            Self::AstRef3D => "ast_ref_3d",
+            Self::AstSpillOp => "ast_spill_op",
+            Self::AstFunctionDisallowed => "ast_function_disallowed",
+            Self::AstRefNamedSourceBacked => "ast_ref_named_source_backed",
+            Self::AstRefNamedUnresolved => "ast_ref_named_unresolved",
+            Self::AstRefNamedCallerRelative => "ast_ref_named_caller_relative",
+            Self::AstRefNamedArrayLiteral => "ast_ref_named_array_literal",
+            Self::AstRefNamedCrossSheet => "ast_ref_named_cross_sheet",
+            Self::AstRefNamedFormula => "ast_ref_named_formula",
+            Self::AstRefNamedNoGridSheet => "ast_ref_named_no_grid_sheet",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TopoFallbackReason {
+    LiveCycleMidSweep,
+    ArrayResult,
+    FormatOnlyChange,
+    OverlayPointMissing,
+    EvalBudget,
+    VisitBudget,
+    UndoBudget,
+    SweepCap,
+    EndCheckFailed,
+    ForcedHandback,
+}
+
+impl TopoFallbackReason {
+    #[allow(dead_code)]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveCycleMidSweep => "live_cycle_mid_sweep",
+            Self::ArrayResult => "array_result",
+            Self::FormatOnlyChange => "format_only_change",
+            Self::OverlayPointMissing => "overlay_point_missing",
+            Self::EvalBudget => "eval_budget",
+            Self::VisitBudget => "visit_budget",
+            Self::UndoBudget => "undo_budget",
+            Self::SweepCap => "sweep_cap",
+            Self::EndCheckFailed => "end_check_failed",
+            Self::ForcedHandback => "forced_handback",
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TopoSccRecord {
+    pub(crate) members: usize,
+    pub(crate) request_bypassed: bool,
+    pub(crate) format_snapshot_taken: bool,
+    pub(crate) gate_ran: bool,
+    pub(crate) eligible: bool,
+    pub(crate) bypass_reason: Option<TopoBypassReason>,
+    pub(crate) already_settled: bool,
+    pub(crate) sweep_attempted: bool,
+    pub(crate) sweep_succeeded: bool,
+    pub(crate) fallback_reason: Option<TopoFallbackReason>,
+    pub(crate) pass1_evals: usize,
+    pub(crate) sweeps: usize,
+    pub(crate) sweep_evals: usize,
+    pub(crate) sweep_visits: usize,
+    pub(crate) peak_undo_bytes: usize,
+    pub(crate) reclassifications: usize,
+    pub(crate) committed_writes_undone: usize,
+    pub(crate) evaluated_entries_undone: usize,
+    pub(crate) folds_during_sweep: u64,
+    pub(crate) folds_during_undo: u64,
+    pub(crate) stale_remaining: usize,
+    pub(crate) rollback_oracle_checked: bool,
+    pub(crate) rollback_oracle_diff: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TopoTestHooks {
+    pub(crate) force_frontier: bool,
+    pub(crate) force_handback_after: Option<usize>,
+    pub(crate) verify_rollback_oracle: bool,
+    pub(crate) eval_budget_override: Option<usize>,
+    pub(crate) visit_budget_override: Option<usize>,
+    pub(crate) undo_budget_override: Option<usize>,
+    pub(crate) sweep_cap_override: Option<usize>,
+    pub(crate) inject_missing_point_before_write_idx: Option<usize>,
+    pub(crate) inject_refuse_undo_write_idx: Option<usize>,
+    pub(crate) inject_real_staleness_before_end_check: bool,
+    pub(crate) on_gate_boundary: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
+    pub(crate) on_after_member_commit: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TopoSweepOutcome {
     #[allow(dead_code)]

@@ -41,6 +41,8 @@ use crate::engine::used_extent::{
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
 use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
+#[cfg(test)]
+pub(crate) use scc_topo::{RawLiteralValue, TopoBypassReason, TopoFallbackReason, TopoSccRecord};
 
 #[path = "freshness.rs"]
 mod freshness;
@@ -1350,6 +1352,10 @@ pub struct Engine<R> {
 
     // Runtime-cycle SCC evaluation telemetry (RFC #112, Stage 2)
     last_cycle_telemetry: CycleTelemetry,
+    #[cfg(test)]
+    pub(crate) topo_test_hooks: scc_topo::TopoTestHooks,
+    #[cfg(test)]
+    topo_scc_records: Vec<scc_topo::TopoSccRecord>,
 
     // C0 evaluation-resource observability. IDs are never reset or reused.
     next_evaluation_resource_request_id: u64,
@@ -2565,6 +2571,13 @@ pub struct CycleTelemetry {
     pub reused_sccs: usize,
     /// Members of the SCCs counted in `reused_sccs`.
     pub reused_scc_members: usize,
+    /// Phantom SCC tasks settled by the single-pass topological sweep.
+    #[cfg(test)]
+    pub(crate) topo_settled_sccs: usize,
+    /// Eligible SCC tasks that entered the topological sweep and handed back
+    /// to the frontier scheduler.
+    #[cfg(test)]
+    pub(crate) settle_fallbacks: usize,
     /// Total wall-clock time spent inside Runtime SCC tasks.
     pub elapsed_ms: u128,
 }
@@ -3648,6 +3661,10 @@ where
             last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
             virtual_dep_fallback_activations: 0,
             last_cycle_telemetry: CycleTelemetry::default(),
+            #[cfg(test)]
+            topo_test_hooks: scc_topo::TopoTestHooks::default(),
+            #[cfg(test)]
+            topo_scc_records: Vec::new(),
             next_evaluation_resource_request_id: 1,
             poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -3742,6 +3759,170 @@ where
     /// or when `enable_virtual_dep_telemetry` is off).
     pub fn last_cycle_telemetry(&self) -> &CycleTelemetry {
         &self.last_cycle_telemetry
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_topo_scc_record(&self) -> Option<&scc_topo::TopoSccRecord> {
+        self.topo_scc_records.last()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn topo_scc_records(&self) -> &[scc_topo::TopoSccRecord] {
+        &self.topo_scc_records
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_criteria_mask_cache_hits(&self) -> usize {
+        self.criteria_mask_cache.hits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_spill_registrations(&self) -> Vec<(SheetId, u32, u32, Vec<(u32, u32)>)> {
+        self.graph.spill_registrations_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_source_cache_counts(&self) -> (usize, usize, usize) {
+        let sc = self.source_cache.read().unwrap();
+        (sc.scalars.len(), sc.tables.len(), sc.external_views.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_callback_failed(&self) -> bool {
+        self.resolver.callbacks.failed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_dirty_vertices(&self) -> Vec<VertexId> {
+        let mut v = self.graph.get_evaluation_vertices();
+        v.sort_unstable();
+        v
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_has_pending_iterative_redirty(&self) -> bool {
+        !self.pending_iterative_redirty.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_drop_arrow_sheet(&mut self, sheet_name: &str) {
+        self.arrow_sheets
+            .sheets
+            .retain(|s| s.name.as_ref() != sheet_name);
+        self.arrow_sheet_index = std::sync::OnceLock::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_install_computed_dense_fragment(
+        &mut self,
+        sheet_name: &str,
+        col0: usize,
+        start_row0: usize,
+        values: Vec<OverlayValue>,
+    ) {
+        self.ensure_arrow_sheet(sheet_name);
+        let sheet_id = self.graph.sheet_id(sheet_name).expect("sheet exists");
+        let end_row0 = start_row0 + values.len();
+        let delta = {
+            let asheet = self
+                .arrow_sheet_by_id_mut(sheet_id)
+                .expect("arrow sheet exists");
+            asheet.ensure_column_capacity_lazy(col0 + 1);
+            if end_row0 > asheet.nrows as usize {
+                asheet.ensure_row_capacity(end_row0);
+            }
+            let (ch_idx, in_off) = asheet.chunk_of_row(start_row0).expect("chunk exists");
+            let ch = asheet
+                .ensure_column_chunk_mut(col0, ch_idx)
+                .expect("column chunk exists");
+            let frag = OverlayFragment::dense_range(in_off, values).expect("non-empty fragment");
+            ch.computed_overlay.apply_fragment(frag)
+        };
+        self.adjust_computed_overlay_bytes(delta);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_set_computed_overlay_scalar(
+        &mut self,
+        sheet_name: &str,
+        row0: usize,
+        col0: usize,
+        value: OverlayValue,
+    ) {
+        self.ensure_arrow_sheet(sheet_name);
+        let sheet_id = self.graph.sheet_id(sheet_name).expect("sheet exists");
+        let delta = {
+            let asheet = self
+                .arrow_sheet_by_id_mut(sheet_id)
+                .expect("arrow sheet exists");
+            asheet.ensure_column_capacity_lazy(col0 + 1);
+            if row0 >= asheet.nrows as usize {
+                asheet.ensure_row_capacity(row0 + 1);
+            }
+            let (ch_idx, in_off) = asheet.chunk_of_row(row0).expect("chunk exists");
+            let ch = asheet
+                .ensure_column_chunk_mut(col0, ch_idx)
+                .expect("column chunk exists");
+            ch.computed_overlay.set_scalar(in_off, value)
+        };
+        self.adjust_computed_overlay_bytes(delta);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_chunk_fold_count(
+        &self,
+        sheet_name: &str,
+        row0: usize,
+        col0: usize,
+    ) -> Option<u64> {
+        let asheet = self.arrow_sheets.sheet(sheet_name)?;
+        let (ch_idx, _) = asheet.chunk_of_row(row0)?;
+        Some(
+            asheet
+                .columns
+                .get(col0)?
+                .chunk(ch_idx)?
+                .computed_overlay
+                .fold_count(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_chunk_has_format_map(
+        &self,
+        sheet_name: &str,
+        row0: usize,
+        col0: usize,
+    ) -> Option<bool> {
+        let asheet = self.arrow_sheets.sheet(sheet_name)?;
+        let (ch_idx, _) = asheet.chunk_of_row(row0)?;
+        Some(
+            asheet
+                .columns
+                .get(col0)?
+                .chunk(ch_idx)?
+                .computed_overlay
+                .has_format_map(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_chunk_has_point(
+        &self,
+        sheet_name: &str,
+        row0: usize,
+        col0: usize,
+    ) -> Option<bool> {
+        let asheet = self.arrow_sheets.sheet(sheet_name)?;
+        let (ch_idx, in_off) = asheet.chunk_of_row(row0)?;
+        Some(
+            asheet
+                .columns
+                .get(col0)?
+                .chunk(ch_idx)?
+                .computed_overlay
+                .has_point(in_off),
+        )
     }
 
     /// Resource observations for the most recently completed public evaluation request.
@@ -4588,6 +4769,8 @@ where
                 .saturating_add(1);
         }
         self.last_cycle_telemetry = CycleTelemetry::default();
+        #[cfg(test)]
+        self.topo_scc_records.clear();
         self.graph.authority_sync();
         // Defensive: consumed at the end of the previous request; a request
         // that errored out mid-walk must not leak its members into this one.

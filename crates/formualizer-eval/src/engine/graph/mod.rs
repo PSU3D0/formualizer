@@ -5181,6 +5181,11 @@ impl DependencyGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn debug_mark_dirty(&mut self, vertex_id: VertexId) {
+        let _ = self.mark_dirty(vertex_id);
+    }
+
+    #[cfg(test)]
     pub(crate) fn raw_vertex_value_for_oracle(&self, vertex_id: VertexId) -> Option<LiteralValue> {
         self.vertex_values
             .get(&vertex_id)
