@@ -8,7 +8,7 @@ Returns the two-tailed Student's t probability beyond `x`.
 
 `T.DIST.2T` computes `P(|T| &gt; x)` for the specified degrees of freedom.
 
-The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
 ## Syntax
 
@@ -40,14 +40,14 @@ For nonnegative x, returns P(|T| ≥ x), twice the right-tail probability of a S
   title={"Find the probability outside the interval from −2 to 2 for ten degrees of freedom."}
   formula={"=T.DIST.2T(2,10)"}
   grid={{}}
-  expected={"0.0733880347707403"}
+  expected={"0.0733880347707404"}
 />
 
 <FunctionExample
   title={"Keep the two cutoffs fixed and increase the degrees of freedom."}
   formula={"=T.DIST.2T(2,30)"}
   grid={{}}
-  expected={"0.0546250449629833"}
+  expected={"0.0546250449629832"}
 />
 
 <FunctionExample
