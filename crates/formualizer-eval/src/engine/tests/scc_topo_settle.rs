@@ -594,6 +594,9 @@ fn build_chain_scc(policy: CyclePolicy, family: bool, len: u32) -> Engine<TestWo
 /// aggregating with `SUM`, `MIN`, `MAX`, `SUMIF`, and `IF`/`OR`/`AND` guards that flip
 /// toward earlier and later rows during settling.
 /// External static tables sit in rows 11..=12 (outside the SCC).
+/// `SUMIF` keeps direct ranges in both variants: a `SUMIF` or `AVERAGEIF` whose range
+/// argument is a name is dynamic (its projected rectangle is recorded at run time), so the
+/// gate bypasses it. The named variant reads `ExtCritVals` through `SUM` instead.
 fn populate_wide_chain<R: EvaluationContext>(
     e: &mut Engine<R>,
     periods: u32,
@@ -713,7 +716,7 @@ fn populate_wide_chain<R: EvaluationContext>(
             6,
             p,
             &format!(
-                "={c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,{ext_crit})*0.1+0*SUMIF(WarmAux!$A$1:$A$80,\">50\",WarmAux!$B$1:$B$80)"
+                "={c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,$A$12:${last_col}$12)*0.1+0*SUM({ext_crit})+0*SUMIF(WarmAux!$A$1:$A$80,\">50\",WarmAux!$B$1:$B$80)"
             ),
         );
         // Row 7: IF/AND/OR guard flipping between earlier rows based on settled value
@@ -1095,6 +1098,39 @@ fn bypass_group_conditions_member_props_and_prescan_stamp() {
             );
             assert_publication_parity(
                 "dynamic",
+                &capture_publication(&ep, &col_a_cells("Sheet1", 2), dp.changed_cells),
+                &capture_publication(&ef, &col_a_cells("Sheet1", 2), df.changed_cells),
+            );
+        }
+
+        // 2b. Dynamic member: SUMIF over a name records its projected range at run time
+        {
+            let mut ep = mk_engine(CyclePolicy::Error, family);
+            let mut ef = mk_frontier_engine(CyclePolicy::Error, family);
+            for e in [&mut ep, &mut ef] {
+                set_v(e, "Sheet1", 1, 3, 10.0);
+                let sid = e.graph.sheet_id("Sheet1").unwrap();
+                e.define_name(
+                    "CritCell",
+                    NamedDefinition::Range(RangeRef::new(
+                        CellRef::new(sid, Coord::from_excel(1, 3, true, true)),
+                        CellRef::new(sid, Coord::from_excel(1, 3, true, true)),
+                    )),
+                    NameScope::Workbook,
+                )
+                .unwrap();
+                set_f(e, "Sheet1", 1, 1, "=A2+SUMIF(CritCell,\">0\",CritCell)");
+                set_f(e, "Sheet1", 2, 1, "=IF(TRUE,C1,A1)");
+            }
+            let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+            let (_, df) = ef.evaluate_all_with_delta().unwrap();
+            let rec = ep.last_topo_scc_record().expect("record");
+            assert!(
+                !rec.eligible && rec.bypass_reason == Some(TopoBypassReason::MemberProps),
+                "sumif over name: {rec:?}"
+            );
+            assert_publication_parity(
+                "sumif_over_name",
                 &capture_publication(&ep, &col_a_cells("Sheet1", 2), dp.changed_cells),
                 &capture_publication(&ef, &col_a_cells("Sheet1", 2), df.changed_cells),
             );
