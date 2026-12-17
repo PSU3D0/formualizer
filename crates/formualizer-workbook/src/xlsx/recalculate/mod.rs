@@ -704,30 +704,39 @@ fn declare_anchors(
         .filter(|d| d.policy == FormulaParsePolicy::CoerceToError)
         .map(|d| (d.sheet.clone(), d.row, d.col))
         .collect();
-    for (sheet, plan) in sheets.iter().zip(plans) {
-        for (&(row, col), anchor) in &plan.ownership.anchors {
-            checkpoint(&options.cancel)?;
-            let declaration = if anchor.binding.is_none() {
-                let extent = anchor.footprint;
-                engine.declare_fixed_array_formula(
-                    &sheet.name,
-                    row,
-                    col,
-                    extent.last_row - extent.first_row + 1,
-                    extent.last_col - extent.first_col + 1,
-                )
-            } else {
-                engine.declare_dynamic_array_anchor(&sheet.name, row, col)
-            };
-            if declaration.is_err() && !coerced.contains(&(sheet.name.clone(), row, col)) {
-                return Err(unsupported(
-                    "dynamic array anchor was not ingested as a formula",
-                    &sheet.name,
-                ));
+    let mut out: Result<(), IoError> = Ok(());
+    let _ =
+        engine.with_declaration_window(|engine| -> Result<(), formualizer_common::ExcelError> {
+            for (sheet, plan) in sheets.iter().zip(plans) {
+                for (&(row, col), anchor) in &plan.ownership.anchors {
+                    if let Err(err) = checkpoint(&options.cancel) {
+                        out = Err(err);
+                        return Ok(());
+                    }
+                    let declaration = if anchor.binding.is_none() {
+                        let extent = anchor.footprint;
+                        engine.declare_fixed_array_formula(
+                            &sheet.name,
+                            row,
+                            col,
+                            extent.last_row - extent.first_row + 1,
+                            extent.last_col - extent.first_col + 1,
+                        )
+                    } else {
+                        engine.declare_dynamic_array_anchor(&sheet.name, row, col)
+                    };
+                    if declaration.is_err() && !coerced.contains(&(sheet.name.clone(), row, col)) {
+                        out = Err(unsupported(
+                            "dynamic array anchor was not ingested as a formula",
+                            &sheet.name,
+                        ));
+                        return Ok(());
+                    }
+                }
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        });
+    out
 }
 /// Evaluate once at `now`, the instant the caller sampled for this source
 /// (see [`clock_instant`]). A system clock is pinned to that one UTC sample,
