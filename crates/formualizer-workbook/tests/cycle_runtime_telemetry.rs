@@ -534,7 +534,9 @@ mod xlsx_eager_lookup_and_geometry_cycles {
 
     /// Wide synthetic chain (`P = 24`, 8 rows per period) loaded as synthetic
     /// XLSX through `CalamineAdapter` + `LoadStrategy::EagerAll` with absolute
-    /// `definedName` entries outside the group (`Range` and `Cell`):
+    /// `definedName` entries outside the group (`Range` and `Cell`). `SUMIF` keeps
+    /// direct ranges, because a `SUMIF` whose range argument is a name is dynamic and
+    /// bypasses the sweep; `ExtCritVals` is read through `SUM` instead:
     /// - settles via the topological sweep (`topo_settled_sccs == 1`,
     ///   `settle_fallbacks == 0`);
     /// - matches the forced-frontier control (via `TopoSweepDebugSettings`);
@@ -581,7 +583,9 @@ mod xlsx_eager_lookup_and_geometry_cycles {
                     3 => format!("{c}2+1"),
                     4 => format!("SUM({c}2:{c}3)"),
                     5 => format!("MIN({c}2,{c}3)+MAX({c}3,{c}4)*0.25"),
-                    6 => format!("{c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,ExtCritVals)*0.1"),
+                    6 => format!(
+                        "{c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,$A$12:${last_col}$12)*0.1+0*SUM(ExtCritVals)"
+                    ),
                     7 => format!("IF(AND({c}2>0,OR({c}4>10,{c}5>5)),{c}6+1,{c}3+2)"),
                     8 => format!("IF({c}7>{c}6,{c}7-{c}5,{c}4)"),
                     9 => format!("IF(OR({c}8<0,{c}7<0),0,{c}2+{c}8*0.01+1)"),
