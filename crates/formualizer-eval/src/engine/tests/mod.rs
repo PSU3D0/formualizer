@@ -72,6 +72,7 @@ mod dynamic_freshness;
 mod dynamic_topo;
 mod excel_parity_small;
 mod fixed_arrays;
+mod integer_power;
 mod lambda_call_arena;
 mod legacy_semantics_pins;
 mod named_ranges;
