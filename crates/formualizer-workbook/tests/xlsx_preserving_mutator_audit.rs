@@ -565,6 +565,9 @@ fn methods() -> Vec<Method> {
         m(Wb, "evaluate_all_with_target_delta", Pass, |wb| {
             wb.evaluate_all_with_target_delta().unwrap();
         }),
+        m(Wb, "with_progress", Pass, |wb| {
+            wb.with_progress(None, |wb| wb.evaluate_all()).unwrap();
+        }),
         // ---- partial evaluations
         m(Wb, "evaluate_targets", Partial, |wb| {
             wb.evaluate_targets(&target()).unwrap();
