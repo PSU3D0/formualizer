@@ -954,6 +954,10 @@ macro_rules! impl_read_context {
 
             /* ── intercept-and-record ── */
 
+            fn needs_projection_matches(&self) -> bool {
+                self.scc_members().is_some()
+            }
+
             fn record_projected_view(&self, view: &RangeView<'_>) {
                 self.record_view(view);
             }

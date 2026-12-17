@@ -5,6 +5,47 @@ use formualizer_common::LiteralValue;
 use formualizer_parse::parser::parse;
 
 #[test]
+fn projected_cycles_follow_selected_cells_after_criteria_edits() {
+    use formualizer_common::ExcelErrorKind;
+    crate::builtins::load_builtins();
+    for function in ["SUMIF", "AVERAGEIF"] {
+        for (keys, target, (first_row, first_col), (row, col), (key_row, key_col)) in [
+            ("A1:A4", "B1:B2", (1, 2), (3, 2), (3, 1)),
+            ("A1:D1", "A2:B2", (2, 1), (2, 3), (1, 3)),
+            ("A1:B3", "D1", (1, 4), (3, 5), (3, 2)),
+        ] {
+            let mut e = Engine::new(TestWorkbook::new(), arrow_eval_config());
+            e.set_cell_value("S", 1, 1, LiteralValue::Number(1.))
+                .unwrap();
+            e.set_cell_value("S", first_row, first_col, LiteralValue::Number(7.))
+                .unwrap();
+            let formula = format!("={function}({keys},1,{target})");
+            // Use the load path, which admits self-references for runtime
+            // cycle detection. Direct formula edits reject them up front.
+            use crate::engine::{FormulaIngestBatch, FormulaIngestRecord};
+            let ast = e.intern_formula_ast(&parse(&formula).unwrap());
+            let record = FormulaIngestRecord::new(row, col, ast, Some(formula.clone().into()));
+            e.ingest_formula_batches(vec![FormulaIngestBatch::new("S", vec![record])])
+                .unwrap();
+            for key in [0., 1., 0.] {
+                e.set_cell_value("S", key_row, key_col, LiteralValue::Number(key))
+                    .unwrap();
+                e.evaluate_all().unwrap();
+                let got = e.get_cell_value("S", row, col);
+                if key == 1. {
+                    assert!(
+                        matches!(&got, Some(LiteralValue::Error(err)) if err.kind == ExcelErrorKind::Circ),
+                        "{formula}: {got:?}"
+                    );
+                } else {
+                    assert_eq!(got, Some(LiteralValue::Number(7.)), "{formula}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn criteria_reductions_track_the_extent_read_from_a_short_target() {
     crate::builtins::load_builtins();
     for function in ["SUMIF", "AVERAGEIF"] {
