@@ -517,7 +517,7 @@ pub struct Interpreter<'a> {
     pub context: &'a dyn EvaluationContext,
     pub(crate) diagnostics: Option<&'a crate::operation_diagnostics::OperationDiagnosticCollector>,
     resolved_functions: Option<&'a ResolvedFunctions>,
-    deferred_call: Option<&'a Cell<bool>>,
+    deferred_call: Option<&'a std::sync::atomic::AtomicU8>,
     arena_cells: Option<&'a dyn ArenaCellResolver>,
     current_sheet: &'a str,
     current_cell: Option<crate::CellRef>,
@@ -608,7 +608,7 @@ impl<'a> Interpreter<'a> {
     }
 
     fn unknown_function(&self, name: &str) {
-        if self.deferred_call.is_some_and(Cell::get) {
+        if self.deferral() != crate::engine::live_edges::DEFER_NONE {
             return;
         }
         self.unavailable(
@@ -837,21 +837,29 @@ impl<'a> Interpreter<'a> {
         self
     }
 
-    /// A settling probe may evaluate a lazy guard, but must stop before
-    /// dispatching user code. The flag survives error handlers such as IFERROR.
-    pub(crate) fn with_deferred_call(mut self, flag: Option<&'a Cell<bool>>) -> Self {
+    /// SCC demand evaluation gate (`live_edges::DEFER_*`). Once a read hits
+    /// an unsettled member the result is discarded, so function nodes stop
+    /// early and user code is never dispatched. The gate survives error
+    /// handlers such as IFERROR.
+    pub(crate) fn with_deferred_call(
+        mut self,
+        flag: Option<&'a std::sync::atomic::AtomicU8>,
+    ) -> Self {
         self.deferred_call = flag;
         self
     }
 
+    #[inline]
+    fn deferral(&self) -> u8 {
+        self.deferred_call
+            .map_or(crate::engine::live_edges::DEFER_NONE, |f| {
+                f.load(std::sync::atomic::Ordering::Relaxed)
+            })
+    }
+
     fn defer_callback(&self, reporting: ProviderReporting) -> bool {
-        if let Some(flag) = self.deferred_call
-            && reporting != ProviderReporting::SealedBuiltin
-        {
-            flag.set(true);
-            return true;
-        }
-        false
+        reporting != ProviderReporting::SealedBuiltin
+            && self.deferral() != crate::engine::live_edges::DEFER_NONE
     }
 
     pub(crate) fn ast_function(&self, name: &str) -> Option<ResolvedFunction<'_>> {
@@ -3040,8 +3048,11 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(Self::annotated(value.clone(), *format));
                 }
+                if self.deferral() == crate::engine::live_edges::DEFER_ABORT {
+                    return Err(ExcelError::new_value());
+                }
                 let function = self.arena_function(*name_id, data_store);
-                if function.is_none() && self.deferred_call.is_some_and(Cell::get) {
+                if function.is_none() && self.deferral() != crate::engine::live_edges::DEFER_NONE {
                     return Err(ExcelError::new_value());
                 }
                 let args = data_store.get_args(node_id).ok_or_else(|| {

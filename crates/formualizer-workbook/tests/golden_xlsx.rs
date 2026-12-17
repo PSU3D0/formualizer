@@ -118,6 +118,7 @@ fn same(expected: &Data, got: &LiteralValue) -> bool {
                 CellErrorType::Num => "#NUM!",
                 CellErrorType::Null => "#NULL!",
                 CellErrorType::Name => "#NAME?",
+                CellErrorType::Circ => "#CIRC!",
             };
             g.kind.to_string() == code
         }

@@ -22624,61 +22624,6 @@ where
         Ok(stamped)
     }
 
-    /// Keep opaque references and dynamic resolvers out of settling probes.
-    /// A user function may occur in an inactive branch. The interpreter
-    /// defers the probe if it would actually dispatch such a call.
-    fn scc_can_propagate(&self, root: AstNodeId) -> bool {
-        use crate::engine::arena::{AstNodeData, CompactRefType};
-        let store = self.graph.data_store();
-        let mut stack: smallvec::SmallVec<[AstNodeId; 8]> = smallvec::smallvec![root];
-        while let Some(id) = stack.pop() {
-            match store.get_node(id) {
-                Some(AstNodeData::Literal(_) | AstNodeData::Omitted) => {}
-                Some(AstNodeData::Reference { ref_type, .. })
-                    if matches!(
-                        store.compact_ref(*ref_type),
-                        CompactRefType::Cell { .. } | CompactRefType::Range { .. }
-                    ) => {}
-                Some(AstNodeData::UnaryOp { expr_id, .. }) => stack.push(*expr_id),
-                Some(AstNodeData::BinaryOp {
-                    left_id, right_id, ..
-                }) => stack.extend([*left_id, *right_id]),
-                Some(AstNodeData::Function { name_id, .. }) => {
-                    if self.resolved_functions.is_user_function(*name_id) {
-                        continue;
-                    }
-                    let Some(caps) = self.resolved_functions.pure_builtin_capabilities(*name_id)
-                    else {
-                        return false;
-                    };
-                    let Some(args) = store.get_args(id) else {
-                        return false;
-                    };
-                    if caps.intersects(
-                        FnCaps::VOLATILE | FnCaps::DYNAMIC_DEPENDENCY | FnCaps::LOCAL_ENVIRONMENT,
-                    ) {
-                        // A literal grid address needs no external name resolver.
-                        // Computed addresses, names and tables must wait.
-                        if store
-                            .resolve_ast_string(*name_id)
-                            .eq_ignore_ascii_case("INDIRECT")
-                            && let &[arg] = args
-                            && let Some(AstNodeData::Literal(v)) = store.get_node(arg)
-                            && let LiteralValue::Text(address) = store.retrieve_value(*v)
-                            && ReferenceType::parse_sheet_ref(&address).is_ok()
-                        {
-                            continue;
-                        }
-                        return false;
-                    }
-                    stack.extend_from_slice(args);
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-
     /// Evaluate one statically-cyclic SCC under `CycleDetection::Runtime`
     /// (design doc `formualizer-stage2-scc-evaluation-design.md` §3; contract
     /// spec §3; Iterate policy arm per RFC #113).
@@ -22904,7 +22849,14 @@ where
             }
         }
 
+        // `Error` evaluates on demand (section 3); `Iterate` keeps passes.
+        let demand = self.config.cycle.policy == CyclePolicy::Error;
         let collector = LiveEdgeCollector::new_with_names(&cell_refs, &name_keys);
+        let collector = if demand {
+            collector.with_demand()
+        } else {
+            collector
+        };
 
         // Per-member sorted, deduplicated live out-edges, refreshed whenever a
         // member re-runs. Excluded members have empty out-edges.
@@ -22922,16 +22874,15 @@ where
         let mut evaluated_at = vec![0usize; n];
         let mut changed_at = vec![0usize; n];
         let mut member_evaluations = 0usize;
-        let mut pending_spills = vec![false; n];
         let mut passes = 1usize;
-        let mut can_propagate = Vec::new();
-        let mut probe_targets = Vec::new();
+        // Demand mode: members stamped `#CIRC!` while still open in the DFS.
+        // Their re-evaluations only discover edges and never commit.
+        let mut stamped_open = vec![false; n];
 
         // Evaluate-and-commit one member; records its live out-edges and
         // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
-            ($i:expr) => { run_member!($i, false) };
-            ($i:expr, $probe:expr) => {'member: {
+            ($i:expr) => {'member: {
                 let i: usize = $i;
                 let m = &members[i];
                 if i < recordable {
@@ -22940,30 +22891,28 @@ where
                     collector.clear_current();
                 }
                 member_evaluations += 1;
-                let deferred = std::cell::Cell::new(false);
+                if demand {
+                    collector.begin_demand(stamped_open[i]);
+                }
                 let value = {
                     let ctx = SccRecordingContext::new(&*self, &collector);
                     match self.evaluate_vertex_recorded(
-                        m.vertex, m.cell, m.formula, &ctx, &collector, $probe.then_some(&deferred),
+                        m.vertex, m.cell, m.formula, &ctx, &collector, Some(collector.defer_flag()),
                     ) {
                         Ok(v) => v,
                         Err(e) => LiteralValue::Error(e),
                     }
                 };
-                if $probe {
-                    // A newly selected input may still be provisional. Leave
-                    // the original edges and timestamp intact so the reader
-                    // runs in the next ordinary pass, before any spill commit.
-                    collector.finish_member_targets(&mut probe_targets);
-                    if deferred.get()
-                        || probe_targets != out_edges[i]
-                        || matches!(value, LiteralValue::Array(_))
-                    {
-                        if let Some(error) = self.function_limit_error() {
-                            return Err(error);
-                        }
-                        break 'member (false, false);
+                if demand && (stamped_open[i] || collector.blocked_on().is_some()) {
+                    if let Some(error) = self.function_limit_error() {
+                        return Err(error);
                     }
+                    // A blocked result came from an unsettled input: discard
+                    // it. A stamped member's run only discovers its edges.
+                    if collector.blocked_on().is_none() && i < recordable {
+                        collector.finish_member_targets(&mut out_edges[i]);
+                    }
+                    break 'member (false, false);
                 }
                 evaluated_at[i] = member_evaluations;
                 let is_cell_formula = m.cell.is_some();
@@ -22971,7 +22920,6 @@ where
                 // into neighbours), so it must not take the would-spill `#CIRC!`
                 // verdict here. Preserve its 1-cell spill identity below so
                 // cold and warm evaluation agree for downstream `#` references.
-                pending_spills[i] = false;
                 let (value, is_single_cell_array) = match (m.cell, &value) {
                     (Some(anchor), LiteralValue::Array(rows))
                         if rows.len() == 1 && rows[0].len() == 1 =>
@@ -22989,15 +22937,6 @@ where
                         } else {
                             (unwrap_single_cell_array(value), true)
                         }
-                    }
-                    // Pass 1 can select an array before its inputs have run.
-                    // Keep the reads for classification. Later ordinary passes
-                    // retain the usual would-spill verdict at the pass boundary.
-                    (Some(_), LiteralValue::Array(_))
-                        if passes == 1 && self.config.cycle.policy == CyclePolicy::Error =>
-                    {
-                        pending_spills[i] = true;
-                        (circ_error.clone(), false)
                     }
                     _ => (value, false),
                 };
@@ -23023,7 +22962,7 @@ where
                     }
                     last_value[i] = circ_error.clone();
                 } else {
-                    if !$probe && i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
+                    if i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
                         member_edges_changed = true;
                     }
                     // Members commit write-through, so a value computed by a
@@ -23096,15 +23035,137 @@ where
             engine.live_cancellation_after_work(SCC_CANCELLED)
         };
 
-        // ── 3. Pass 1: all evaluable members in member order.
+        let mut witnessed_cycles = 0usize;
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        let members_evaluated: usize;
         check_cancel(self)?;
-        for i in 0..n {
-            if !excluded[i] {
-                edges_changed |= run_member!(i).0;
+        if demand {
+            // ── 3. Error policy: demand-driven evaluation with Tarjan lowlinks
+            // over the reads that actually happen. A member that reads an
+            // unsettled member is abandoned (no commit, no user call) and
+            // retried once that input settles, so every committed value and
+            // every cycle verdict comes from final inputs only. A read of an
+            // unstamped member still open on the DFS stack is a genuine live
+            // cycle: all stack entries from it up are stamped `#CIRC!` and keep
+            // running only to discover their remaining reads (overlapping
+            // cycles), so the verdict never depends on operand order.
+            //
+            // ponytail: a formula with k unsettled reads after an expensive
+            // prefix re-runs that prefix k+1 times; batch range targets if a
+            // workload shows it.
+            const WHITE: u32 = u32::MAX;
+            let mut index = vec![WHITE; n];
+            let mut low = vec![0u32; n];
+            let mut on_stack = vec![false; n];
+            let mut tarjan: Vec<usize> = Vec::new();
+            let mut call: Vec<usize> = Vec::new();
+            let mut next_index = 0u32;
+            macro_rules! stamp {
+                ($v:expr) => {{
+                    let v: usize = $v;
+                    self.stamp_cycle_error(members[v].vertex, &circ_error, None);
+                    stamped_open[v] = true;
+                    last_value[v] = circ_error.clone();
+                    stamped += 1;
+                    if v < recordable {
+                        collector.set_ready(v);
+                    }
+                }};
+            }
+            for (i, _) in excluded[..recordable]
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| **e)
+            {
+                collector.set_ready(i);
+            }
+            for root in 0..n {
+                if excluded[root] || index[root] != WHITE {
+                    continue;
+                }
+                call.push(root);
+                while let Some(&x) = call.last() {
+                    if index[x] == WHITE {
+                        index[x] = next_index;
+                        low[x] = next_index;
+                        next_index += 1;
+                        on_stack[x] = true;
+                        tarjan.push(x);
+                    }
+                    check_cancel(self)?;
+                    let _ = run_member!(x);
+                    if let Some(t) = collector.blocked_on() {
+                        let t = t as usize;
+                        if index[t] == WHITE {
+                            call.push(t);
+                        } else {
+                            low[x] = low[x].min(index[t]);
+                            let from = tarjan
+                                .iter()
+                                .rposition(|&v| v == t)
+                                .expect("an unready visited member is open");
+                            for k in from..tarjan.len() {
+                                if !stamped_open[tarjan[k]] {
+                                    stamp!(tarjan[k]);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Completed: every read was settled or already stamped.
+                    if excluded[x] {
+                        // Would-spill verdict (§7.9), stamped by `run_member!`.
+                        collector.set_ready(x);
+                    }
+                    for &t in &out_edges[x] {
+                        let t = t as usize;
+                        if on_stack[t] {
+                            low[x] = low[x].min(index[t]);
+                        }
+                    }
+                    if low[x] < index[x] && !stamped_open[x] {
+                        stamp!(x);
+                    }
+                    call.pop();
+                    if let Some(&p) = call.last() {
+                        low[p] = low[p].min(low[x]);
+                    }
+                    if low[x] == index[x] {
+                        let from = tarjan
+                            .iter()
+                            .rposition(|&v| v == x)
+                            .expect("an SCC root is on the stack");
+                        if from + 1 < tarjan.len() && !stamped_open[x] {
+                            stamp!(x); // defensive: cycles stamp on detection
+                        }
+                        if stamped_open[x] {
+                            witnessed_cycles += 1;
+                        }
+                        for v in tarjan.drain(from..) {
+                            on_stack[v] = false;
+                            if v < recordable {
+                                collector.set_ready(v);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            {
+                members_evaluated = next_index as usize;
+            }
+        } else {
+            // ── 3. Pass 1 (Iterate): all evaluable members in member order.
+            for i in 0..n {
+                if !excluded[i] {
+                    edges_changed |= run_member!(i).0;
+                }
+            }
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            {
+                members_evaluated = member_evaluations;
             }
         }
-        #[cfg(any(test, feature = "benchmark_internal"))]
-        let members_evaluated = member_evaluations;
 
         // ── 4. Settle loop (design doc §3 step 4; RFC #113 policy arm).
         //
@@ -23123,7 +23184,6 @@ where
         // iteration passes (legitimately many) don't consume the budget.
         let policy = self.config.cycle.policy;
         let cap = n + 2;
-        let mut witnessed_cycles = 0usize;
         let mut capped = false;
         // ── Iterate-policy state ──
         let mut iterating = false;
@@ -23146,10 +23206,10 @@ where
         // Error flow `1 + settle_passes == passes`, preserving Stage-2
         // behavior exactly).
         let mut settle_passes = 0usize;
-        // Reads made before the latest acyclic pass must not move its
-        // cycle verdict into a later pass. Initially every read is provisional.
-        let mut frontier_start = 0;
         loop {
+            if demand {
+                break; // settled on demand in section 3
+            }
             // Re-run Tarjan only on Pass 1 or when at least one member's live
             // out-edge set changed (or a member was excluded). Stable-edge
             // iteration passes reuse the previous classification in O(1).
@@ -23179,7 +23239,7 @@ where
             // form a cycle, refresh those stale reads before stamping it.
             // Changes inside the cycle itself cannot justify another pass.
             stale.clear();
-            if analysis.cycle_count == 0 || policy == CyclePolicy::Error {
+            if analysis.cycle_count == 0 {
                 for &member in &analysis.topo {
                     let i = member as usize;
                     if !excluded[i]
@@ -23196,42 +23256,13 @@ where
             // Only a reader that ran and then saw an input change in the
             // same sweep can delay a new cycle verdict. Readers queued for
             // the next wave cannot undo a cycle witnessed in this one.
-            if analysis.cycle_count > 0 && stale.iter().all(|&i| evaluated_at[i] <= frontier_start)
-            {
+            if analysis.cycle_count > 0 {
                 // Classification repeats whenever edges change under
                 // `Iterate`; record the widest single witness instead of
                 // accumulating so the count stays "distinct live cycles".
                 witnessed_cycles = witnessed_cycles.max(analysis.cycle_count);
                 match policy {
-                    CyclePolicy::Error => {
-                        // POLICY (Error): stamp every member of a live cycle,
-                        // then one settling pass over the remaining members in
-                        // live-topological order so error propagation
-                        // downstream is consistent (spec §3.4). Blast radius =
-                        // live cycles only.
-                        for i in 0..n {
-                            if analysis.in_cycle[i] && !excluded[i] {
-                                self.stamp_cycle_error(members[i].vertex, &circ_error, None);
-                                excluded[i] = true;
-                                last_value[i] = circ_error.clone();
-                                stamped += 1;
-                            }
-                        }
-                        check_cancel(self)?;
-                        let order: Vec<usize> = analysis
-                            .topo
-                            .iter()
-                            .map(|&i| i as usize)
-                            .filter(|&i| !excluded[i])
-                            .collect();
-                        if !order.is_empty() {
-                            passes += 1;
-                            for i in order {
-                                let _ = run_member!(i);
-                            }
-                        }
-                        break;
-                    }
+                    CyclePolicy::Error => unreachable!("Error policy evaluates on demand"),
                     CyclePolicy::Iterate {
                         max_iterations,
                         max_change,
@@ -23356,59 +23387,11 @@ where
             has_prev_pass = false;
             passes += 1;
             settle_passes += 1;
-            // Only a single chain can advance without changing which
-            // versions of two inputs a downstream reader sees. Branches
-            // that rejoin after different numbers of hops and iteration
-            // limits both require the original pass boundaries.
-            if analysis.cycle_count == 0 {
-                frontier_start = member_evaluations;
-            }
-            let propagate = policy == CyclePolicy::Error
-                && analysis.cycle_count == 0
-                && analysis
-                    .topo
-                    .windows(2)
-                    .all(|pair| out_edges[pair[1] as usize] == [pair[0]]);
-            if propagate && can_propagate.is_empty() {
-                can_propagate.extend(members.iter().map(|m| {
-                    m.formula
-                        .is_some_and(|view| self.scc_can_propagate(view.template))
-                }));
-            }
-            // Advance only scalar results whose reads stay unchanged. A
-            // skipped probe leaves its timestamp and outgoing edges intact.
-            if propagate {
-                for &member in &analysis.topo {
-                    let i = member as usize;
-                    if can_propagate[i]
-                        && !excluded[i]
-                        && out_edges[i]
-                            .iter()
-                            .any(|&v| evaluated_at[i] < changed_at[v as usize])
-                        && !self.graph.spill_registry_has_anchor(members[i].vertex)
-                    {
-                        check_cancel(self)?;
-                        let _ = run_member!(i, true);
-                        check_cancel(self)?;
-                    }
-                }
-            }
-            // Finish deferred members of the original frontier this pass.
-            // Newly stale readers wait for fresh inputs and reclassification.
             for &i in &stale {
-                if !propagate || evaluated_at[i] <= frontier_start {
-                    check_cancel(self)?;
-                    edges_changed |= run_member!(i).0;
-                    check_cancel(self)?;
-                }
+                check_cancel(self)?;
+                edges_changed |= run_member!(i).0;
             }
         }
-
-        // Live cycle members were counted when stamped. Count only the
-        // remaining members whose final result would still spill.
-        stamped += (0..n)
-            .filter(|&i| pending_spills[i] && !excluded[i])
-            .count();
 
         // Post-work boundary: members are committed write-through, so a
         // member that ran across a live cancellation is already visible; the
@@ -23550,7 +23533,7 @@ where
         formula: Option<crate::engine::graph::FormulaView>,
         ctx: &SccRecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
-        deferred: Option<&std::cell::Cell<bool>>,
+        deferred: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<LiteralValue, ExcelError> {
         // A cell's expression and address stay fixed during an SCC task. Its
         // values and recorded reads still come from the current pass.
@@ -23565,6 +23548,12 @@ where
             return interpreter
                 .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
                 .map(|cv| {
+                    // A discarded (blocked or discovery) run has no side effects.
+                    if deferred.is_some_and(|f| {
+                        f.load(Ordering::Relaxed) != crate::engine::live_edges::DEFER_NONE
+                    }) {
+                        return LiteralValue::Empty;
+                    }
                     let format = cv.format_id();
                     self.record_derived_format_at(cell_ref, format);
                     self.materialize_formula_result(vertex_id, cv)
@@ -23605,7 +23594,8 @@ where
                             .get_cell_ref(vertex_id)
                             .unwrap_or_else(|| self.graph.make_cell_ref(sheet_name, 0, 0));
                         let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
-                            .with_resolved_functions(&self.resolved_functions);
+                            .with_resolved_functions(&self.resolved_functions)
+                            .with_deferred_call(deferred);
                         if kind == VertexKind::NamedScalar {
                             interpreter.evaluate_ast(ast).map(|cv| cv.into_literal())
                         } else {
