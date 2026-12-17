@@ -538,6 +538,7 @@ fn eval_if_core<'a, 'b>(
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
     let date_system = ctx.date_system();
     let mut sum_view: Option<crate::engine::range_view::RangeView<'_>> = None;
+    let mut explicit_dims = None;
     let mut sum_scalar: Option<LiteralValue> = None;
     let mut crit_specs = Vec::new();
     let mut logical_count_cells = None;
@@ -589,7 +590,14 @@ fn eval_if_core<'a, 'b>(
                     let projected = view.expand_to(crit_dims.0, crit_dims.1);
                     let (rows, cols) = view.dims();
                     if (crit_dims.0 > rows || crit_dims.1 > cols) && projected.is_sheet_backed() {
-                        args[2].record_projection(&projected);
+                        // Resolution already recorded the written target. A longer
+                        // criteria range can extend over the formula itself. Only
+                        // matching cells in that extension are live cycle edges.
+                        if args[2].needs_projection_matches() {
+                            explicit_dims = Some((rows, cols));
+                        } else {
+                            args[2].record_projection(&projected);
+                        }
                     }
                     sum_view = Some(projected);
                 } else {
@@ -652,18 +660,26 @@ fn eval_if_core<'a, 'b>(
         // Test in argument order, reading additional ranges only for columns
         // still in contention. Date-window bounds often share the first row.
         let matches = |col, value: &LiteralValue| {
-            criteria_match_for(first, value, date_system)
-                && crit_specs[1..].iter().all(|(view, pred, _)| {
-                    let view = view.as_ref().unwrap();
-                    if std::ptr::eq(criteria.sheet(), view.sheet())
-                        && criteria.start_row() == view.start_row()
-                        && criteria.start_col() == view.start_col()
-                    {
-                        criteria_match_for(pred, value, date_system)
-                    } else {
-                        criteria_match_for(pred, &view.get_cell(0, col), date_system)
-                    }
-                })
+            if !criteria_match_for(first, value, date_system) {
+                return false;
+            }
+            if let Some((_, cols)) = explicit_dims
+                && col >= cols
+                && let Some(target) = &sum_view
+            {
+                args[2].record_projection(&target.sub_view(0, col, 1, 1));
+            }
+            crit_specs[1..].iter().all(|(view, pred, _)| {
+                let view = view.as_ref().unwrap();
+                if std::ptr::eq(criteria.sheet(), view.sheet())
+                    && criteria.start_row() == view.start_row()
+                    && criteria.start_col() == view.start_col()
+                {
+                    criteria_match_for(pred, value, date_system)
+                } else {
+                    criteria_match_for(pred, &view.get_cell(0, col), date_system)
+                }
+            })
         };
         return sum_or_count_if_row(criteria, sum_view.as_ref(), matches, date_system)
             .map(crate::traits::CalcValue::Scalar);
@@ -928,6 +944,32 @@ fn eval_if_core<'a, 'b>(
                         .is_none_or(|m| m.is_valid(i) && m.value(i))
                 };
                 if let Some(target) = &sum_view {
+                    if let Some((rows, cols)) = explicit_dims {
+                        // Reuse the reduction's mask, including its null handling.
+                        // Coalesce contiguous selections to avoid one edge query per cell.
+                        let start = if c < cols {
+                            rows.saturating_sub(row_start)
+                        } else {
+                            0
+                        };
+                        let mut run = None;
+                        // The sentinel at row_len closes a trailing run.
+                        for i in start..=row_len {
+                            if i < row_len {
+                                poll.tick()?;
+                            }
+                            if i < row_len && selected(i) {
+                                run.get_or_insert(i);
+                            } else if let Some(first) = run.take() {
+                                args[2].record_projection(&target.sub_view(
+                                    row_start + first,
+                                    c,
+                                    i - first,
+                                    1,
+                                ));
+                            }
+                        }
+                    }
                     if target_col.is_none_or(|lane| lane.null_count() > 0) {
                         let limit = first_error.as_ref().map_or(row_len, |(row, _)| *row);
                         for i in 0..limit {

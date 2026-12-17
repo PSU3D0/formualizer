@@ -1755,6 +1755,10 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         result
     }
 
+    pub(crate) fn needs_projection_matches(&self) -> bool {
+        self.interp.context.needs_projection_matches()
+    }
+
     pub(crate) fn record_projection(&self, view: &RangeView<'_>) {
         self.interp.context.record_projected_view(view);
     }
@@ -2823,6 +2827,13 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
     /// beyond the argument that was resolved.
     #[doc(hidden)]
     fn record_projected_view(&self, _view: &RangeView<'_>) {}
+
+    /// Runtime cycle detection needs only the additional cells actually
+    /// selected. Freshness records the entire potential projection.
+    #[doc(hidden)]
+    fn needs_projection_matches(&self) -> bool {
+        false
+    }
 
     /// Resolve a reference into a `RangeView` with clear bounds.
     /// Implementations should resolve un/partially bounded references using used-region.

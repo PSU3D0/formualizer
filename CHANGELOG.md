@@ -33,6 +33,7 @@ The Rust product crates, Python package, JavaScript library and CLI move to 0.18
 - Fixed `TEXT` to render underscore spacing in numeric formats and preserve accounting sections. (#858)
 - Fixed direct engine writes and clears being overwritten by a staged formula at the same address. (#859)
 - Fixed stale `SUMIF` and `AVERAGEIF` results after edits beyond the written sum or average range, including names and computed endpoints. (#859)
+- Fixed false circular references when a loaded `SUMIF` or `AVERAGEIF` extends beyond its written target and the criterion excludes the formula’s own cell. (#864)
 - Fixed false cycles in bounded `VLOOKUP` and `HLOOKUP` tables and shape-only `ROWS` and `COLUMNS` references. (#852)
 - Fixed `ERROR.TYPE` to return 9 for `#SPILL!`, 14 for `#CALC!` and `#N/A` for engine-specific `#CIRC!` and `#N/IMPL!` errors. (#849)
 - Fixed approximate `XMATCH` and `XLOOKUP` across numbers, text, booleans, errors and blanks. Linear scans support unsorted data. Binary modes use the declared range and require sorted input for reliable results. Omitted lookup values match blanks, including the unused ends of whole rows and columns. (#839, #848)
