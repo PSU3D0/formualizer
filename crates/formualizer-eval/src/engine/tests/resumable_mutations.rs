@@ -250,7 +250,15 @@ fn review_min_dynamic_value_edit() {
             e.set_cell_value("Sheet1", 1, 1, LiteralValue::Number(1.))
                 .unwrap();
             for r in 2..=6 {
-                f(&mut e, r, 1, &format!("=A{}+1", r - 1));
+                // Keep separate scheduling units so the fixture can stop
+                // after the dynamic reader and before the chain completes.
+                let previous = r - 1;
+                let formula = if r % 2 == 0 {
+                    format!("=SUM(A{previous},1)")
+                } else {
+                    format!("=A{previous}+1")
+                };
+                f(&mut e, r, 1, &formula);
             }
             f(&mut e, 1, 2, "=INDIRECT(\"A3\")");
             e

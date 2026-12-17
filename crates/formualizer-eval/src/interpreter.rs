@@ -443,6 +443,11 @@ impl ResolvedFunctions {
         Some((self.functions.get(slot)?.as_deref()?, self.reporting[slot]))
     }
 
+    pub(crate) fn is_user_function(&self, id: crate::engine::arena::StringId) -> bool {
+        self.get_with_reporting(id)
+            .is_some_and(|(_, reporting)| reporting != ProviderReporting::SealedBuiltin)
+    }
+
     pub(crate) fn pure_builtin_capabilities(
         &self,
         id: crate::engine::arena::StringId,
@@ -512,6 +517,7 @@ pub struct Interpreter<'a> {
     pub context: &'a dyn EvaluationContext,
     pub(crate) diagnostics: Option<&'a crate::operation_diagnostics::OperationDiagnosticCollector>,
     resolved_functions: Option<&'a ResolvedFunctions>,
+    deferred_call: Option<&'a std::sync::atomic::AtomicU8>,
     arena_cells: Option<&'a dyn ArenaCellResolver>,
     current_sheet: &'a str,
     current_cell: Option<crate::CellRef>,
@@ -602,6 +608,9 @@ impl<'a> Interpreter<'a> {
     }
 
     fn unknown_function(&self, name: &str) {
+        if self.deferral() != crate::engine::live_edges::DEFER_NONE {
+            return;
+        }
         self.unavailable(
             crate::operation_diagnostics::UnavailableOperation::UnknownFunction {
                 name: name.to_owned(),
@@ -751,6 +760,7 @@ impl<'a> Interpreter<'a> {
             context,
             diagnostics: context.operation_diagnostic_collector(),
             resolved_functions: None,
+            deferred_call: None,
             arena_cells: None,
             current_sheet,
             current_cell: None,
@@ -779,6 +789,7 @@ impl<'a> Interpreter<'a> {
             context,
             diagnostics: context.operation_diagnostic_collector(),
             resolved_functions: None,
+            deferred_call: None,
             arena_cells: None,
             current_sheet,
             current_cell: Some(cell),
@@ -826,14 +837,47 @@ impl<'a> Interpreter<'a> {
         self
     }
 
+    /// SCC demand evaluation gate (`live_edges::DEFER_*`). Once a read hits
+    /// an unsettled member the result is discarded, so function nodes stop
+    /// early and user code is never dispatched. The gate survives error
+    /// handlers such as IFERROR.
+    pub(crate) fn with_deferred_call(
+        mut self,
+        flag: Option<&'a std::sync::atomic::AtomicU8>,
+    ) -> Self {
+        self.deferred_call = flag;
+        self
+    }
+
+    #[inline]
+    fn deferral(&self) -> u8 {
+        self.deferred_call
+            .map_or(crate::engine::live_edges::DEFER_NONE, |f| {
+                f.load(std::sync::atomic::Ordering::Relaxed)
+            })
+    }
+
+    fn defer_callback(&self, reporting: ProviderReporting) -> bool {
+        reporting != ProviderReporting::SealedBuiltin
+            && self.deferral() != crate::engine::live_edges::DEFER_NONE
+    }
+
     pub(crate) fn ast_function(&self, name: &str) -> Option<ResolvedFunction<'_>> {
         if let Some(table) = self.resolved_functions
             && let Some(function) = table.ast_functions.get(name)
         {
+            // Arguments that can return a reference use this name-based
+            // lookup even when the enclosing formula lives in the arena.
+            if self.defer_callback(function.2) {
+                return None;
+            }
             return function
                 .0
                 .as_deref()
                 .map(|f| ResolvedFunction::Borrowed(f, function.2));
+        }
+        if self.defer_callback(ProviderReporting::Unverified) {
+            return None;
         }
         self.context
             .get_function("", name)
@@ -869,9 +913,11 @@ impl<'a> Interpreter<'a> {
         store: &DataStore,
     ) -> Option<ResolvedFunction<'_>> {
         if let Some(table) = self.resolved_functions {
-            table
-                .get_with_reporting(id)
-                .map(|(f, reporting)| ResolvedFunction::Borrowed(f, reporting))
+            let (f, reporting) = table.get_with_reporting(id)?;
+            if self.defer_callback(reporting) {
+                return None;
+            }
+            Some(ResolvedFunction::Borrowed(f, reporting))
         } else {
             let name = store.resolve_ast_string(id);
             if name == CALL_NODE_NAME {
@@ -917,6 +963,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: Some(cell),
@@ -941,6 +988,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -968,6 +1016,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -1867,6 +1916,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -1933,6 +1983,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -1965,6 +2016,7 @@ impl<'a> Interpreter<'a> {
             context: self.context,
             diagnostics: self.diagnostics,
             resolved_functions: self.resolved_functions,
+            deferred_call: self.deferred_call,
             arena_cells: self.arena_cells,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -2996,7 +3048,13 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(Self::annotated(value.clone(), *format));
                 }
+                if self.deferral() == crate::engine::live_edges::DEFER_ABORT {
+                    return Err(ExcelError::new_value());
+                }
                 let function = self.arena_function(*name_id, data_store);
+                if function.is_none() && self.deferral() != crate::engine::live_edges::DEFER_NONE {
+                    return Err(ExcelError::new_value());
+                }
                 let args = data_store.get_args(node_id).ok_or_else(|| {
                     ExcelError::new(ExcelErrorKind::Value).with_message("Missing function args")
                 })?;

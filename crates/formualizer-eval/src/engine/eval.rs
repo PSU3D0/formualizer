@@ -2569,6 +2569,14 @@ pub struct CycleTelemetry {
     pub elapsed_ms: u128,
 }
 
+type PreparedAuthorityInputs = (
+    Result<
+        crate::engine::authority::planner::PlanningInput,
+        crate::engine::authority::arc_topology::TopologyError,
+    >,
+    Vec<crate::engine::authority::planner::PlanHint>,
+);
+
 #[derive(Debug, Clone, Copy)]
 struct ScheduleBuildMeta {
     candidate_vertices: usize,
@@ -2578,6 +2586,7 @@ struct ScheduleBuildMeta {
     used_virtual_schedule: bool,
     schedule_cache_hit: bool,
     schedule_cache_eligible: bool,
+    request_scoped_hints: bool,
 }
 
 #[cfg(any(test, feature = "benchmark_internal"))]
@@ -2750,17 +2759,9 @@ impl std::ops::Deref for EvaluationSchedule {
     }
 }
 
-type ScheduleBuildOutput = (
-    crate::engine::scheduler::Schedule,
-    FxHashMap<VertexId, Vec<VertexId>>,
-    ScheduleBuildMeta,
-);
+type ScheduleBuildOutput = (crate::engine::scheduler::Schedule, ScheduleBuildMeta);
 
-type EvaluationScheduleBuildOutput = (
-    EvaluationSchedule,
-    FxHashMap<VertexId, Vec<VertexId>>,
-    ScheduleBuildMeta,
-);
+type EvaluationScheduleBuildOutput = (EvaluationSchedule, ScheduleBuildMeta);
 
 /// Opaque, revision-bound recalculation recipe.
 #[derive(Debug)]
@@ -7165,6 +7166,16 @@ where
                 + self.recent_schedules.capacity() * std::mem::size_of::<CachedScheduleEntry>();
         }
         probe
+    }
+
+    /// Plan without publishing new spill values, keeping the geometry fixed.
+    #[cfg(test)]
+    pub(crate) fn plan_uses_virtual_edges_for_test(
+        &mut self,
+        vertices: &[VertexId],
+    ) -> Result<bool, ExcelError> {
+        let (_, meta) = self.create_evaluation_schedule(vertices)?;
+        Ok(meta.used_virtual_schedule)
     }
 
     #[cfg(test)]
@@ -17550,6 +17561,7 @@ where
                     ledger.as_mut(),
                 );
                 self.active_resource_ledger = ledger;
+                drop(old_vdeps);
                 result?
             };
             self.freshness_begin_target_pass(&schedule);
@@ -17588,7 +17600,7 @@ where
                 }
             }
             cycle_errors = cycle_errors.saturating_add(self.freshness_take_direct_spill_cycles());
-            let changed = self.changed_virtual_dep_vertices(&precedents_to_eval, &old_vdeps);
+            let changed = self.changed_virtual_dep_vertices(&precedents_to_eval);
             self.resource_checkpoint(0)?;
             if !self.freshness_finish_pass(&precedents_to_eval, &changed, Some(&demand)) {
                 break;
@@ -18184,7 +18196,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -18194,7 +18206,7 @@ where
             cycle_errors += pass_cycles;
 
             // Check if dynamic dependencies changed
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -18306,7 +18318,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -18342,7 +18354,7 @@ where
             }
 
             cycle_errors += self.freshness_take_direct_spill_cycles();
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -18752,6 +18764,7 @@ where
                     used_virtual_schedule: false,
                     schedule_cache_hit: true,
                     schedule_cache_eligible: true,
+                    request_scoped_hints: false,
                 };
                 #[cfg(any(test, feature = "benchmark_internal"))]
                 {
@@ -18761,15 +18774,13 @@ where
                 }
                 return Ok((
                     EvaluationSchedule::Shared(Arc::clone(&cached.schedule)),
-                    FxHashMap::default(),
                     meta,
                 ));
             }
 
-            let (schedule, vdeps, mut meta) = match self.schedule_from_base(to_evaluate)? {
+            let (schedule, mut meta) = match self.schedule_from_base(to_evaluate)? {
                 Some(schedule) => (
                     schedule,
-                    FxHashMap::default(),
                     ScheduleBuildMeta {
                         candidate_vertices: to_evaluate.len(),
                         vdeps_vertices: 0,
@@ -18778,6 +18789,7 @@ where
                         used_virtual_schedule: false,
                         schedule_cache_hit: false,
                         schedule_cache_eligible: true,
+                        request_scoped_hints: false,
                     },
                 ),
                 None => self.create_evaluation_schedule_active(to_evaluate)?,
@@ -18791,7 +18803,9 @@ where
                     .unwrap()
                     .schedule_cache_misses += 1;
             }
-            let schedule = if vdeps.is_empty() {
+            // The revision also covers extent hints. Only a request's
+            // pre-probe or stale-read replan hints prevent retention.
+            let schedule = if !meta.request_scoped_hints {
                 // Clone previously discarded builder spare capacity. Keep that compact
                 // retained payload while sharing it with the current request.
                 let mut schedule = schedule;
@@ -18824,10 +18838,10 @@ where
             } else {
                 EvaluationSchedule::Owned(schedule)
             };
-            return Ok((schedule, vdeps, meta));
+            return Ok((schedule, meta));
         }
 
-        let (schedule, vdeps, mut meta) = self.create_evaluation_schedule_active(to_evaluate)?;
+        let (schedule, mut meta) = self.create_evaluation_schedule_active(to_evaluate)?;
         meta.schedule_cache_hit = false;
         meta.schedule_cache_eligible = false;
         #[cfg(any(test, feature = "benchmark_internal"))]
@@ -18837,7 +18851,7 @@ where
                 .unwrap()
                 .schedule_cache_ineligible += 1;
         }
-        Ok((EvaluationSchedule::Owned(schedule), vdeps, meta))
+        Ok((EvaluationSchedule::Owned(schedule), meta))
     }
 
     /// Plan reuse: the base schedule restricted to `to_evaluate` when it
@@ -19057,33 +19071,73 @@ where
         }
         let builder = VirtualDepBuilder::for_schedule(self, to_evaluate);
         #[allow(unused_mut)]
-        let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges) =
-            if self.config.enable_virtual_dep_telemetry {
-                let build_started = crate::instant::FzInstant::now();
-                let (vdeps, augmented) = builder.build(to_evaluate);
-                let builder_elapsed_ms = build_started.elapsed().as_millis();
-                let vdeps_edges = vdeps.values().map(|deps| deps.len()).sum::<usize>();
-                (vdeps, augmented, builder_elapsed_ms, vdeps_edges)
-            } else {
-                let (vdeps, augmented) = builder.build(to_evaluate);
-                (vdeps, augmented, 0, 0)
-            };
-
-        // Replan hints from stale dynamic reads earlier in this request.
-        {
+        let discover = || {
+            let started = self
+                .config
+                .enable_virtual_dep_telemetry
+                .then(crate::instant::FzInstant::now);
+            let (mut vdeps, augmented) = builder.build(to_evaluate);
+            let (builder_elapsed_ms, vdeps_edges) = started.map_or((0, 0), |start| {
+                (
+                    start.elapsed().as_millis(),
+                    vdeps.values().map(Vec::len).sum(),
+                )
+            });
+            let request_scoped_hints =
+                !vdeps.is_empty() || !augmented.is_empty() || self.freshness_has_hints();
             self.freshness_merge_hints(to_evaluate, &mut vdeps);
             self.freshness_extent_hints(to_evaluate, &mut vdeps);
-        }
-        let mut final_evaluate = to_evaluate.to_vec();
+            (
+                vdeps,
+                augmented,
+                builder_elapsed_ms,
+                vdeps_edges,
+                request_scoped_hints,
+            )
+        };
+        // Build static geometry on a worker while the caller discovers dynamic
+        // reads. Keep requests with limits on the checkpointed path. A changed
+        // candidate set invalidates the static input and is planned as usual.
+        let mut input = None;
+        let mut hints = None;
+        #[allow(unused_mut)]
+        let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges, request_scoped_hints) =
+            if to_evaluate.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES
+                && let Some(pool) = self.thread_pool.as_deref()
+                && pool.current_num_threads() > 1
+                && self.evaluation_resource_budgets == Default::default()
+                && self.cancellation_token().is_none()
+                && self.active_evaluation_deadline.is_none()
+                && let Ok(store) = self.graph.authority_plan_store()
+            {
+                pool.in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let cover = self.authority_schedule_cover(to_evaluate);
+                        input = Some(crate::engine::authority::planner::input(
+                            store, &cover, None,
+                        ));
+                    });
+                    let result = discover();
+                    if result.1.is_empty() {
+                        hints = Some(self.authority_schedule_hints(to_evaluate, &result.0));
+                    }
+                    result
+                })
+            } else {
+                discover()
+            };
+        let mut final_evaluate = std::borrow::Cow::Borrowed(to_evaluate);
         if !augmented.is_empty() {
-            final_evaluate.extend(augmented);
-            final_evaluate.sort_unstable();
-            final_evaluate.dedup();
+            let expanded = final_evaluate.to_mut();
+            expanded.extend_from_slice(&augmented);
+            expanded.sort_unstable();
+            expanded.dedup();
         }
-
+        let prepared = input.zip(hints);
         let use_virtual = !vdeps.is_empty();
 
-        let schedule = self.create_authority_schedule(&final_evaluate, &vdeps, ledger)?;
+        let schedule =
+            self.create_authority_schedule_prepared(&final_evaluate, &vdeps, prepared, ledger)?;
 
         let mut schedule = schedule;
         let source_edges = builder.into_source_edges();
@@ -19139,23 +19193,133 @@ where
             used_virtual_schedule: !vdeps.is_empty(),
             schedule_cache_hit: false,
             schedule_cache_eligible: false,
+            request_scoped_hints,
         };
 
-        Ok((schedule, vdeps, meta))
+        Ok((schedule, meta))
+    }
+
+    fn authority_schedule_cover(
+        &self,
+        candidates: &[VertexId],
+    ) -> crate::engine::authority::geom::Cover {
+        use crate::engine::authority::geom::{Cover, Rect};
+        // Names are symbol-plane nodes (design §4.1): a name vertex plans as
+        // the unit at its node, between its precedents and its readers.
+        // Candidates become cells, sorted by (sheet, column, row) and
+        // coalesced into row intervals: one cover insert per interval.
+        let mut cover = Cover::new();
+        {
+            let cell_of = |&id: &VertexId| {
+                self.graph
+                    .authority_cell_of_vertex(id)
+                    .map(|(sheet, row, col)| (sheet, col, row))
+            };
+            // A full recalc maps and sorts every formula: on the pool when
+            // there is one (first eval's schedule is serial work otherwise).
+            let cells: Vec<(u16, u32, u32)> = match self.thread_pool.as_deref() {
+                Some(pool) if candidates.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        let mut cells: Vec<_> = candidates.par_iter().filter_map(cell_of).collect();
+                        cells.par_sort_unstable();
+                        cells
+                    })
+                }
+                _ => {
+                    let mut cells: Vec<_> = candidates.iter().filter_map(cell_of).collect();
+                    cells.sort_unstable();
+                    cells
+                }
+            };
+            let mut i = 0;
+            while i < cells.len() {
+                let (sheet, col, r0) = cells[i];
+                let mut r1 = r0;
+                let mut j = i + 1;
+                while j < cells.len() && cells[j].0 == sheet && cells[j].1 == col {
+                    if cells[j].2 > r1 + 1 {
+                        break;
+                    }
+                    r1 = r1.max(cells[j].2);
+                    j += 1;
+                }
+                cover.insert_rect(sheet, &Rect::new(r0, col, r1, col));
+                i = j;
+            }
+        }
+        cover
+    }
+
+    fn authority_schedule_hints(
+        &self,
+        candidates: &[VertexId],
+        vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+    ) -> Vec<crate::engine::authority::planner::PlanHint> {
+        use crate::engine::authority::{geom::Rect, planner::PlanHint};
+        let mut hints = Vec::new();
+        for (&reader, deps) in vdeps {
+            let Some(reader) = self.graph.authority_cell_of_vertex(reader) else {
+                continue;
+            };
+            for &dependency in deps {
+                let Some(dep) = self.graph.authority_cell_of_vertex(dependency) else {
+                    continue;
+                };
+                hints.push(PlanHint {
+                    reader: (reader.0, reader.2, reader.1),
+                    sheet: dep.0,
+                    target: Rect::cell(dep.1, dep.2),
+                });
+            }
+        }
+        // rdi_dyn: order each dynamic reader after its observed reads.
+        let host = self.graph.authority_host();
+        for &id in candidates.iter().filter(|_| host.has_observed()) {
+            let Some(reads) = host.observed(id) else {
+                continue;
+            };
+            let Some(reader) = self.graph.authority_cell_of_vertex(id) else {
+                continue;
+            };
+            for &(sheet, r0, c0, r1, c1) in reads {
+                hints.push(PlanHint {
+                    reader: (reader.0, reader.2, reader.1),
+                    sheet,
+                    target: Rect::new(r0, c0, r1, c1),
+                });
+            }
+        }
+        if let Some(pool) = self.thread_pool.as_deref()
+            && hints.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES
+        {
+            use rayon::prelude::*;
+            pool.install(|| hints.par_sort_unstable_by_key(|hint| hint.reader));
+        } else {
+            hints.sort_unstable_by_key(|hint| hint.reader);
+        }
+        hints
     }
 
     fn create_authority_schedule(
         &self,
         candidates: &[VertexId],
         vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+        ledger: Option<&mut ResourceLedger>,
+    ) -> Result<crate::engine::scheduler::Schedule, ExcelError> {
+        self.create_authority_schedule_prepared(candidates, vdeps, None, ledger)
+    }
+
+    fn create_authority_schedule_prepared(
+        &self,
+        candidates: &[VertexId],
+        vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+        prepared: Option<PreparedAuthorityInputs>,
         mut ledger: Option<&mut ResourceLedger>,
     ) -> Result<crate::engine::scheduler::Schedule, ExcelError> {
-        use crate::engine::authority::{
-            geom::{Cover, Rect},
-            plan_schedule, planner,
-            proj::{AxisMap, RefProj},
-            store::{EdgeKey, Tag},
-        };
+        #[cfg(debug_assertions)]
+        use crate::engine::authority::geom::{Cover, Rect};
+        use crate::engine::authority::{plan_schedule, planner};
         let failure = |message: String| {
             ExcelError::new(ExcelErrorKind::Error)
                 .with_message(format!("unified_authority planner: {message}"))
@@ -19277,100 +19441,6 @@ where
                 return Ok(adapted.schedule);
             }
         }
-        // Names are symbol-plane nodes (design §4.1): a name vertex plans as
-        // the unit at its node, between its precedents and its readers.
-        // Candidates become cells, sorted by (sheet, column, row) and
-        // coalesced into row intervals: one cover insert per interval.
-        let mut cover = Cover::new();
-        {
-            let cell_of = |&id: &VertexId| {
-                self.graph
-                    .authority_cell_of_vertex(id)
-                    .map(|(sheet, row, col)| (sheet, col, row))
-            };
-            // A full recalc maps and sorts every formula: on the pool when
-            // there is one (first eval's schedule is serial work otherwise).
-            let cells: Vec<(u16, u32, u32)> = match self.thread_pool.as_deref() {
-                Some(pool) if candidates.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
-                    use rayon::prelude::*;
-                    pool.install(|| {
-                        let mut cells: Vec<_> = candidates.par_iter().filter_map(cell_of).collect();
-                        cells.par_sort_unstable();
-                        cells
-                    })
-                }
-                _ => {
-                    let mut cells: Vec<_> = candidates.iter().filter_map(cell_of).collect();
-                    cells.sort_unstable();
-                    cells
-                }
-            };
-            let mut i = 0;
-            while i < cells.len() {
-                let (sheet, col, r0) = cells[i];
-                let mut r1 = r0;
-                let mut j = i + 1;
-                while j < cells.len() && cells[j].0 == sheet && cells[j].1 == col {
-                    if cells[j].2 > r1 + 1 {
-                        break;
-                    }
-                    r1 = r1.max(cells[j].2);
-                    j += 1;
-                }
-                cover.insert_rect(sheet, &Rect::new(r0, col, r1, col));
-                i = j;
-            }
-        }
-        let mut hints = Vec::new();
-        for (&reader, deps) in vdeps {
-            let Some(reader) = self.graph.authority_cell_of_vertex(reader) else {
-                continue;
-            };
-            for &dependency in deps {
-                let Some(dep) = self.graph.authority_cell_of_vertex(dependency) else {
-                    continue;
-                };
-                hints.push(planner::PlanHint {
-                    reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet: dep.0,
-                            rows: AxisMap::fixed(dep.1, dep.1),
-                            cols: AxisMap::fixed(dep.2, dep.2),
-                        },
-                    },
-                });
-            }
-        }
-        // rdi_dyn: order each dynamic reader after its observed reads.
-        let host = self.graph.authority_host();
-        for &id in candidates.iter().filter(|_| host.has_observed()) {
-            let Some(reads) = host.observed(id) else {
-                continue;
-            };
-            let Some(reader) = self.graph.authority_cell_of_vertex(id) else {
-                continue;
-            };
-            for &(sheet, r0, c0, r1, c1) in reads {
-                hints.push(planner::PlanHint {
-                    reader: (reader.0, reader.2, reader.1),
-                    edge: EdgeKey {
-                        dep_sheet: reader.0,
-                        tag: Tag::X,
-                        lk: u32::MAX,
-                        proj: RefProj {
-                            sheet,
-                            rows: AxisMap::fixed(r0, r1),
-                            cols: AxisMap::fixed(c0, c1),
-                        },
-                    },
-                });
-            }
-        }
-        hints.sort_unstable_by_key(|hint| hint.reader);
         let checkpoint = ledger
             .as_ref()
             .map_or(0, |ledger| ledger.scratch_checkpoint());
@@ -19380,23 +19450,40 @@ where
             .map(|limit| limit.saturating_sub(checkpoint));
         // Refinement and topology of a large request take seconds: they stop
         // at the request's deadline or cancellation, as the adaptation below.
-        let ordered = planner::plan_with_hints_controlled(
-            store,
-            &cover,
-            &hints,
-            scratch_limit,
-            None,
-            None,
-            &mut |_work| {
-                self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
-                if let Some(ledger) = ledger.as_deref_mut() {
-                    ledger
-                        .checkpoint_deadline()
-                        .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
-                }
-                Ok(())
-            },
-        )
+        let mut check = |_work| {
+            self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
+            if let Some(ledger) = ledger.as_deref_mut() {
+                ledger
+                    .checkpoint_deadline()
+                    .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
+            }
+            Ok(())
+        };
+        let ordered = match prepared {
+            Some((input, hints)) => input.and_then(|input| {
+                planner::plan_input_with_hints_controlled(
+                    input,
+                    hints,
+                    scratch_limit,
+                    None,
+                    None,
+                    &mut check,
+                )
+            }),
+            None => {
+                let cover = self.authority_schedule_cover(candidates);
+                let hints = self.authority_schedule_hints(candidates, vdeps);
+                planner::plan_with_hints_controlled(
+                    store,
+                    &cover,
+                    hints,
+                    scratch_limit,
+                    None,
+                    None,
+                    &mut check,
+                )
+            }
+        }
         .map_err(|error| match error.runtime() {
             Some(stop) => stop.clone(),
             None => failure(format!("{error:?}")),
@@ -19404,9 +19491,14 @@ where
         // max_work_units is an execution budget. Planning work must be capped
         // independently: charging it here changes the observable publication
         // boundary (e.g. a spill must commit before the next execution fails).
+        // Translation and sorting only need the ordered cells. Release the
+        // projections, graph and classification before allocating sort buffers.
+        let planner_peak = ordered.peak_heap_bytes;
+        let cells = ordered.cells;
+        drop(ordered.prepared);
         let adapted = plan_schedule::schedule(
-            &ordered.cells,
-            ordered.heap_bytes(),
+            cells,
+            0,
             scratch_limit,
             |cell| {
                 self.graph
@@ -19428,20 +19520,13 @@ where
             other => failure(format!("{other:?}")),
         })?;
         if let Some(ledger) = ledger {
-            let peak = ordered.peak_heap_bytes.max(adapted.peak_heap_bytes);
+            let peak = planner_peak.max(adapted.peak_heap_bytes);
             ledger
                 .reserve_schedule_discovery(peak)
                 .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
             ledger
                 .release_scratch(peak)
                 .map_err(crate::engine::ResourceLedgerError::into_excel_error)?;
-        }
-        // The planner's order is scratch now; a full recalc's is large.
-        match self.thread_pool.as_deref() {
-            Some(pool) if ordered.cells.len() >= PARALLEL_SCHEDULE_MIN_CANDIDATES => {
-                pool.spawn(move || drop(ordered))
-            }
-            _ => drop(ordered),
         }
         Ok(adapted.schedule)
     }
@@ -19535,10 +19620,12 @@ where
         self.freshness_stop_after_unit(schedule, index)
     }
 
+    /// All drivers arm the freshness recorder before execution. It detects
+    /// changed reads as values commit, so the discovery map can be released
+    /// with the planner. Only the replan-limit tests inject extra changes.
     fn changed_virtual_dep_vertices(
         &mut self,
-        to_evaluate: &[VertexId],
-        old_vdeps: &FxHashMap<VertexId, Vec<VertexId>>,
+        #[cfg_attr(not(test), allow(unused_variables))] to_evaluate: &[VertexId],
     ) -> Vec<VertexId> {
         #[cfg(test)]
         if self.force_virtual_dep_changes_remaining_for_test > 0
@@ -19547,33 +19634,8 @@ where
             self.force_virtual_dep_changes_remaining_for_test -= 1;
             return vec![vertex];
         }
-        // An armed pass detects stale dynamic reads directly; the pre-probe
-        // comparison is legacy's substitute for that (design §8.2).
-        if self.freshness_armed() {
-            return Vec::new();
-        }
-        if !to_evaluate
-            .iter()
-            .copied()
-            .any(|v| self.graph.is_dynamic(v))
-        {
-            return Vec::new();
-        }
-
-        let builder = VirtualDepBuilder::new(self);
-        let (new_vdeps, _) = builder.build(to_evaluate);
-
-        let mut candidates = FxHashSet::default();
-        candidates.extend(old_vdeps.keys().copied());
-        candidates.extend(new_vdeps.keys().copied());
-
-        let mut changed = Vec::new();
-        for v in candidates {
-            if old_vdeps.get(&v) != new_vdeps.get(&v) {
-                changed.push(v);
-            }
-        }
-        changed
+        debug_assert!(self.freshness_armed());
+        Vec::new()
     }
 
     /// Build a demand-driven subgraph for the given targets, including ephemeral edges for
@@ -19842,7 +19904,7 @@ where
                 break;
             }
 
-            let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+            let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
             if let Some(t) = telemetry.as_mut() {
                 Self::accumulate_schedule_meta(t, &meta);
             }
@@ -19904,7 +19966,7 @@ where
             }
 
             cycle_errors += self.freshness_take_direct_spill_cycles();
-            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+            let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
             if let Some(t) = telemetry.as_mut() {
                 t.changed_vdeps_total += changed_vertices.len();
             }
@@ -22802,7 +22864,14 @@ where
             }
         }
 
+        // `Error` evaluates on demand (section 3); `Iterate` keeps passes.
+        let demand = self.config.cycle.policy == CyclePolicy::Error;
         let collector = LiveEdgeCollector::new_with_names(&cell_refs, &name_keys);
+        let collector = if demand {
+            collector.with_demand()
+        } else {
+            collector
+        };
 
         // Per-member sorted, deduplicated live out-edges, refreshed whenever a
         // member re-runs. Excluded members have empty out-edges.
@@ -22814,18 +22883,21 @@ where
         // any member's live out-edge set changes (or a member becomes excluded).
         let mut cached_analysis: Option<crate::engine::live_graph::LiveGraphAnalysis> = None;
         let mut edges_changed = true;
-        // Position of each member in the most recent pass (-1 = did not run).
-        let mut pos: Vec<i64> = vec![-1; n];
-        // Whether each member's committed value changed in the most recent pass.
-        let mut changed = vec![false; n];
-
-        #[cfg(any(test, feature = "benchmark_internal"))]
-        let mut member_evaluations = 0;
+        // A provisional cycle can defer a reader across several sweeps.
+        // Remember when it last ran and when each input last changed, even
+        // if a later evaluation of that input produced the same value.
+        let mut evaluated_at = vec![0usize; n];
+        let mut changed_at = vec![0usize; n];
+        let mut member_evaluations = 0usize;
+        let mut passes = 1usize;
+        // Demand mode: members stamped `#CIRC!` while still open in the DFS.
+        // Their re-evaluations only discover edges and never commit.
+        let mut stamped_open = vec![false; n];
 
         // Evaluate-and-commit one member; records its live out-edges and
         // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
-            ($i:expr) => {{
+            ($i:expr) => {'member: {
                 let i: usize = $i;
                 let m = &members[i];
                 if i < recordable {
@@ -22833,18 +22905,31 @@ where
                 } else {
                     collector.clear_current();
                 }
-                #[cfg(any(test, feature = "benchmark_internal"))]
-                {
-                    member_evaluations += 1;
+                member_evaluations += 1;
+                if demand {
+                    collector.begin_demand(stamped_open[i]);
                 }
                 let value = {
                     let ctx = SccRecordingContext::new(&*self, &collector);
-                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
-                    {
+                    match self.evaluate_vertex_recorded(
+                        m.vertex, m.cell, m.formula, &ctx, &collector, Some(collector.defer_flag()),
+                    ) {
                         Ok(v) => v,
                         Err(e) => LiteralValue::Error(e),
                     }
                 };
+                if demand && (stamped_open[i] || collector.blocked_on().is_some()) {
+                    if let Some(error) = self.function_limit_error() {
+                        return Err(error);
+                    }
+                    // A blocked result came from an unsettled input: discard
+                    // it. A stamped member's run only discovers its edges.
+                    if collector.blocked_on().is_none() && i < recordable {
+                        collector.finish_member_targets(&mut out_edges[i]);
+                    }
+                    break 'member (false, false);
+                }
+                evaluated_at[i] = member_evaluations;
                 let is_cell_formula = m.cell.is_some();
                 // A 1×1 array result occupies only its own cell (does not spill
                 // into neighbours), so it must not take the would-spill `#CIRC!`
@@ -22887,7 +22972,9 @@ where
                     self.stamp_cycle_error(m.vertex, &circ_error, None);
                     excluded[i] = true;
                     stamped += 1;
-                    changed[i] = last_value[i] != circ_error;
+                    if last_value[i] != circ_error {
+                        changed_at[i] = member_evaluations;
+                    }
                     last_value[i] = circ_error.clone();
                 } else {
                     if i < recordable && collector.finish_member_targets(&mut out_edges[i]) {
@@ -22896,8 +22983,8 @@ where
                     // Members commit write-through, so a value computed by a
                     // function the deadline or the work budget stopped must be
                     // refused here, before it becomes visible. (An explicit
-                    // cancellation keeps its pinned contract: it is honoured
-                    // at the pass boundaries and completed passes stand.)
+                    // cancellation leaves completed writes in place. The
+                    // sweep checks it between changed readers.)
                     if let Some(error) = self.function_limit_error() {
                         return Err(error);
                     }
@@ -22943,39 +23030,157 @@ where
                         );
                     }
                     spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
-                    changed[i] = last_value[i] != value || spill_identity_changed;
+                    if last_value[i] != value || spill_identity_changed {
+                        changed_at[i] = member_evaluations;
+                    }
                     last_value[i] = value;
                 }
                 (member_edges_changed, spill_identity_changed)
             }};
         }
 
-        let check_cancel = |flag: Option<&AtomicBool>| -> Result<(), ExcelError> {
-            if let Some(flag) = flag
+        let check_cancel = |engine: &Self| -> Result<(), ExcelError> {
+            if let Some(flag) = cancel_flag
                 && flag.load(Ordering::Relaxed)
             {
                 return Err(ExcelError::new(ExcelErrorKind::Cancelled)
                     .with_message("Evaluation cancelled during SCC evaluation".to_string()));
             }
-            Ok(())
+            // Targeted and resumable drivers supply the request token only.
+            engine.live_cancellation_after_work(SCC_CANCELLED)
         };
 
-        // ── 3. Pass 1: all evaluable members in member order.
-        check_cancel(cancel_flag)?;
-        let mut passes = 1usize;
-        {
-            let mut p = 0i64;
-            for i in 0..n {
-                if excluded[i] {
+        let mut witnessed_cycles = 0usize;
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        let members_evaluated: usize;
+        check_cancel(self)?;
+        if demand {
+            // ── 3. Error policy: demand-driven evaluation with Tarjan lowlinks
+            // over the reads that actually happen. A member that reads an
+            // unsettled member is abandoned (no commit, no user call) and
+            // retried once that input settles, so every committed value and
+            // every cycle verdict comes from final inputs only. A read of an
+            // unstamped member still open on the DFS stack is a genuine live
+            // cycle: all stack entries from it up are stamped `#CIRC!` and keep
+            // running only to discover their remaining reads (overlapping
+            // cycles), so the verdict never depends on operand order.
+            //
+            // ponytail: a formula with k unsettled reads after an expensive
+            // prefix re-runs that prefix k+1 times; batch range targets if a
+            // workload shows it.
+            const WHITE: u32 = u32::MAX;
+            let mut index = vec![WHITE; n];
+            let mut low = vec![0u32; n];
+            let mut on_stack = vec![false; n];
+            let mut tarjan: Vec<usize> = Vec::new();
+            let mut call: Vec<usize> = Vec::new();
+            let mut next_index = 0u32;
+            macro_rules! stamp {
+                ($v:expr) => {{
+                    let v: usize = $v;
+                    self.stamp_cycle_error(members[v].vertex, &circ_error, None);
+                    stamped_open[v] = true;
+                    last_value[v] = circ_error.clone();
+                    stamped += 1;
+                    if v < recordable {
+                        collector.set_ready(v);
+                    }
+                }};
+            }
+            for (i, _) in excluded[..recordable]
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| **e)
+            {
+                collector.set_ready(i);
+            }
+            for root in 0..n {
+                if excluded[root] || index[root] != WHITE {
                     continue;
                 }
-                edges_changed |= run_member!(i).0;
-                pos[i] = p;
-                p += 1;
+                call.push(root);
+                while let Some(&x) = call.last() {
+                    if index[x] == WHITE {
+                        index[x] = next_index;
+                        low[x] = next_index;
+                        next_index += 1;
+                        on_stack[x] = true;
+                        tarjan.push(x);
+                    }
+                    check_cancel(self)?;
+                    let _ = run_member!(x);
+                    if let Some(t) = collector.blocked_on() {
+                        let t = t as usize;
+                        if index[t] == WHITE {
+                            call.push(t);
+                        } else {
+                            low[x] = low[x].min(index[t]);
+                            let from = tarjan
+                                .iter()
+                                .rposition(|&v| v == t)
+                                .expect("an unready visited member is open");
+                            for k in from..tarjan.len() {
+                                if !stamped_open[tarjan[k]] {
+                                    stamp!(tarjan[k]);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Completed: every read was settled or already stamped.
+                    if excluded[x] {
+                        // Would-spill verdict (§7.9), stamped by `run_member!`.
+                        collector.set_ready(x);
+                    }
+                    for &t in &out_edges[x] {
+                        let t = t as usize;
+                        if on_stack[t] {
+                            low[x] = low[x].min(index[t]);
+                        }
+                    }
+                    if low[x] < index[x] && !stamped_open[x] {
+                        stamp!(x);
+                    }
+                    call.pop();
+                    if let Some(&p) = call.last() {
+                        low[p] = low[p].min(low[x]);
+                    }
+                    if low[x] == index[x] {
+                        let from = tarjan
+                            .iter()
+                            .rposition(|&v| v == x)
+                            .expect("an SCC root is on the stack");
+                        if from + 1 < tarjan.len() && !stamped_open[x] {
+                            stamp!(x); // defensive: cycles stamp on detection
+                        }
+                        if stamped_open[x] {
+                            witnessed_cycles += 1;
+                        }
+                        for v in tarjan.drain(from..) {
+                            on_stack[v] = false;
+                            if v < recordable {
+                                collector.set_ready(v);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            {
+                members_evaluated = next_index as usize;
+            }
+        } else {
+            // ── 3. Pass 1 (Iterate): all evaluable members in member order.
+            for i in 0..n {
+                if !excluded[i] {
+                    edges_changed |= run_member!(i).0;
+                }
+            }
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            {
+                members_evaluated = member_evaluations;
             }
         }
-        #[cfg(any(test, feature = "benchmark_internal"))]
-        let members_evaluated = member_evaluations;
 
         // ── 4. Settle loop (design doc §3 step 4; RFC #113 policy arm).
         //
@@ -22994,7 +23199,6 @@ where
         // iteration passes (legitimately many) don't consume the budget.
         let policy = self.config.cycle.policy;
         let cap = n + 2;
-        let mut witnessed_cycles = 0usize;
         let mut capped = false;
         // ── Iterate-policy state ──
         let mut iterating = false;
@@ -23018,6 +23222,9 @@ where
         // behavior exactly).
         let mut settle_passes = 0usize;
         loop {
+            if demand {
+                break; // settled on demand in section 3
+            }
             // Re-run Tarjan only on Pass 1 or when at least one member's live
             // out-edge set changed (or a member was excluded). Stable-edge
             // iteration passes reuse the previous classification in O(1).
@@ -23042,41 +23249,35 @@ where
                 .as_ref()
                 .expect("live graph analysis initialized");
 
+            // A lazy branch can read an input for the first time *before*
+            // that input settles later in the sweep. Even if the new edges
+            // form a cycle, refresh those stale reads before stamping it.
+            // Changes inside the cycle itself cannot justify another pass.
+            stale.clear();
+            if analysis.cycle_count == 0 {
+                for &member in &analysis.topo {
+                    let i = member as usize;
+                    if !excluded[i]
+                        && out_edges[i].iter().any(|&t| {
+                            let t = t as usize;
+                            evaluated_at[i] < changed_at[t] && !analysis.in_cycle[t]
+                        })
+                    {
+                        stale.push(i);
+                    }
+                }
+            }
+
+            // Only a reader that ran and then saw an input change in the
+            // same sweep can delay a new cycle verdict. Readers queued for
+            // the next wave cannot undo a cycle witnessed in this one.
             if analysis.cycle_count > 0 {
                 // Classification repeats whenever edges change under
                 // `Iterate`; record the widest single witness instead of
                 // accumulating so the count stays "distinct live cycles".
                 witnessed_cycles = witnessed_cycles.max(analysis.cycle_count);
                 match policy {
-                    CyclePolicy::Error => {
-                        // POLICY (Error): stamp every member of a live cycle,
-                        // then one settling pass over the remaining members in
-                        // live-topological order so error propagation
-                        // downstream is consistent (spec §3.4). Blast radius =
-                        // live cycles only.
-                        for i in 0..n {
-                            if analysis.in_cycle[i] && !excluded[i] {
-                                self.stamp_cycle_error(members[i].vertex, &circ_error, None);
-                                excluded[i] = true;
-                                last_value[i] = circ_error.clone();
-                                stamped += 1;
-                            }
-                        }
-                        check_cancel(cancel_flag)?;
-                        let order: Vec<usize> = analysis
-                            .topo
-                            .iter()
-                            .map(|&i| i as usize)
-                            .filter(|&i| !excluded[i])
-                            .collect();
-                        if !order.is_empty() {
-                            passes += 1;
-                            for i in order {
-                                let _ = run_member!(i);
-                            }
-                        }
-                        break;
-                    }
+                    CyclePolicy::Error => unreachable!("Error policy evaluates on demand"),
                     CyclePolicy::Iterate {
                         max_iterations,
                         max_change,
@@ -23149,7 +23350,7 @@ where
                             break;
                         }
 
-                        check_cancel(cancel_flag)?;
+                        check_cancel(self)?;
                         // One more full pass over every evaluable member in
                         // member order (Gauss–Seidel: each commit is visible
                         // to later members within the pass). Live edges
@@ -23161,10 +23362,7 @@ where
                         prev_pass.clone_from(&last_value);
                         has_prev_pass = true;
                         pass_spill_changed = false;
-                        pos.fill(-1);
-                        changed.fill(false);
                         passes += 1;
-                        let mut p = 0i64;
                         for i in 0..n {
                             if excluded[i] {
                                 continue;
@@ -23172,32 +23370,12 @@ where
                             let (new_edges, spill_changed) = run_member!(i);
                             edges_changed |= new_edges;
                             pass_spill_changed |= spill_changed;
-                            pos[i] = p;
-                            p += 1;
                         }
                         continue;
                     }
                 }
             }
 
-            // Acyclic: find stale readers — members whose live read of `to`
-            // happened before `to`'s value changed in the pass that just ran.
-            stale.clear();
-            // Collect directly in dependency order. For a sparse settle
-            // frontier this avoids building an inverse order for every member
-            // and sorting the selected readers on each pass.
-            for &member in &analysis.topo {
-                let i = member as usize;
-                if excluded[i] {
-                    continue;
-                }
-                if out_edges[i].iter().any(|&t| {
-                    let t = t as usize;
-                    changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
-                }) {
-                    stale.push(i);
-                }
-            }
             if stale.is_empty() {
                 break; // values exact — phantom SCC (or dissolved live cycle)
             }
@@ -23215,7 +23393,6 @@ where
                 break;
             }
 
-            check_cancel(cancel_flag)?;
             // Re-evaluate stale readers in live-topo order, recording fresh
             // edges (branches may flip on re-eval — spec §7.3 — which triggers
             // re-classification if any edge changes).
@@ -23223,13 +23400,11 @@ where
             // so a live cycle (re)appearing afterwards never compares values
             // across mixed pass kinds.
             has_prev_pass = false;
-            pos.fill(-1);
-            changed.fill(false);
             passes += 1;
             settle_passes += 1;
-            for (p, &i) in stale.iter().enumerate() {
+            for &i in &stale {
+                check_cancel(self)?;
                 edges_changed |= run_member!(i).0;
-                pos[i] = p as i64;
             }
         }
 
@@ -23373,6 +23548,7 @@ where
         formula: Option<crate::engine::graph::FormulaView>,
         ctx: &SccRecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
+        deferred: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<LiteralValue, ExcelError> {
         // A cell's expression and address stay fixed during an SCC task. Its
         // values and recorded reads still come from the current pass.
@@ -23382,10 +23558,17 @@ where
             };
             let sheet_name = self.graph.sheet_name(cell_ref.sheet_id);
             let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
-                .with_resolved_functions(&self.resolved_functions);
+                .with_resolved_functions(&self.resolved_functions)
+                .with_deferred_call(deferred);
             return interpreter
                 .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
                 .map(|cv| {
+                    // A discarded (blocked or discovery) run has no side effects.
+                    if deferred.is_some_and(|f| {
+                        f.load(Ordering::Relaxed) != crate::engine::live_edges::DEFER_NONE
+                    }) {
+                        return LiteralValue::Empty;
+                    }
                     let format = cv.format_id();
                     self.record_derived_format_at(cell_ref, format);
                     self.materialize_formula_result(vertex_id, cv)
@@ -23426,7 +23609,8 @@ where
                             .get_cell_ref(vertex_id)
                             .unwrap_or_else(|| self.graph.make_cell_ref(sheet_name, 0, 0));
                         let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
-                            .with_resolved_functions(&self.resolved_functions);
+                            .with_resolved_functions(&self.resolved_functions)
+                            .with_deferred_call(deferred);
                         if kind == VertexKind::NamedScalar {
                             interpreter.evaluate_ast(ast).map(|cv| cv.into_literal())
                         } else {
@@ -25238,7 +25422,7 @@ where
                     break;
                 }
 
-                let (schedule, old_vdeps, meta) = self.create_evaluation_schedule(&to_evaluate)?;
+                let (schedule, meta) = self.create_evaluation_schedule(&to_evaluate)?;
                 if let Some(t) = telemetry.as_mut() {
                     Self::accumulate_schedule_meta(t, &meta);
                 }
@@ -25275,7 +25459,7 @@ where
                 }
 
                 cycle_errors += self.freshness_take_direct_spill_cycles();
-                let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate, &old_vdeps);
+                let changed_vertices = self.changed_virtual_dep_vertices(&to_evaluate);
                 if let Some(t) = telemetry.as_mut() {
                     t.changed_vdeps_total += changed_vertices.len();
                 }

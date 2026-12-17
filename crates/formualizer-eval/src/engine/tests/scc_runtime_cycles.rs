@@ -152,7 +152,7 @@ fn guarded_pair_99_evaluates_to_values_under_runtime() {
 fn guarded_pair_99_opposite_polarity_settles_to_values() {
     // Same pair but the live edge points at the *later*-ordered member:
     // A2 = IF(A1, A3, 999), A3 = IF(A1, 555, A2). With A1=TRUE the live
-    // edge is A2→A3 and A2 runs first, so one settle re-eval is needed.
+    // edge is A2→A3 and A2 runs first: it waits for A3, then retries once.
     let mut engine = runtime_engine();
     set_value(&mut engine, "Sheet1", 1, 1, LiteralValue::Boolean(true));
     set_formula(&mut engine, "Sheet1", 2, 1, "=IF(A1,A3,999)");
@@ -162,7 +162,8 @@ fn guarded_pair_99_opposite_polarity_settles_to_values() {
     assert_eq!(num(&engine, "Sheet1", 3, 1), 555.0);
     let t = engine.last_cycle_telemetry();
     assert_eq!(t.phantom_sccs, 1);
-    assert_eq!(t.settle_passes_total, 2, "polarity flip costs one settle");
+    assert_eq!(t.settle_passes_total, 1);
+    assert_eq!(t.member_evaluations, 3, "polarity flip costs one retry");
 }
 
 #[test]
@@ -730,8 +731,8 @@ fn blast_radius_only_live_cycle_members_are_stamped() {
 
 #[test]
 fn engineered_stale_reader_settles_to_exact_values() {
-    // A1 (ordered first) live-reads A2 (ordered later): pass 1 sees A2's
-    // pre-task value, the settle pass fixes it.
+    // A1 (ordered first) live-reads A2 (ordered later): A1 waits for A2
+    // instead of reading its pre-task value.
     let mut engine = runtime_engine();
     set_formula(&mut engine, "Sheet1", 1, 1, "=IF(TRUE,A2,0)");
     set_formula(&mut engine, "Sheet1", 2, 1, "=IF(TRUE,7,A1)");
@@ -740,8 +741,8 @@ fn engineered_stale_reader_settles_to_exact_values() {
     assert_eq!(num(&engine, "Sheet1", 2, 1), 7.0);
     let t = engine.last_cycle_telemetry();
     assert_eq!(t.phantom_sccs, 1);
-    assert_eq!(t.settle_passes_total, 2);
-    assert_eq!(t.max_passes_single_scc, 2);
+    assert_eq!(t.settle_passes_total, 1);
+    assert_eq!(t.member_evaluations, 3);
 }
 
 #[test]
@@ -1475,5 +1476,560 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn acyclic_sweep_propagates_through_forward_readers_in_one_settle() {
+    // All cells are in one static ring. Only the first reads a cell that
+    // has yet to run, but its correction must reach every subsequent reader.
+    let mut engine = runtime_engine();
+    set_formula(&mut engine, "Sheet1", 1, 1, "=A64+1");
+    for row in 2..64 {
+        set_formula(&mut engine, "Sheet1", row, 1, &format!("=A{}+1", row - 1));
+    }
+    set_formula(&mut engine, "Sheet1", 64, 1, "=IF(TRUE,1,A63)");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 63, 1), 64.0);
+    let t = engine.last_cycle_telemetry();
+    assert_eq!(t.phantom_sccs, 1);
+    // A1 waits for A64 once; every other member runs exactly once.
+    assert_eq!(t.max_passes_single_scc, 1);
+    assert_eq!(t.member_evaluations, 65);
+}
+
+fn check_settle_paths(formulas: &[&str], target: u32, expected: &[Option<f64>]) {
+    let order: Vec<usize> = (0..formulas.len()).collect();
+    check_settle_paths_in_order(formulas, &order, target, expected);
+}
+
+/// Golden check over every install order (the maintainer's permutation run).
+fn check_settle_paths_all_orders(formulas: &[&str], target: u32, expected: &[Option<f64>]) {
+    fn permute(k: usize, order: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if k == order.len() {
+            out.push(order.clone());
+            return;
+        }
+        for i in k..order.len() {
+            order.swap(k, i);
+            permute(k + 1, order, out);
+            order.swap(k, i);
+        }
+    }
+    let mut orders = Vec::new();
+    permute(0, &mut (0..formulas.len()).collect(), &mut orders);
+    for order in orders {
+        check_settle_paths_in_order(formulas, &order, target, expected);
+    }
+}
+
+fn check_settle_paths_in_order(
+    formulas: &[&str],
+    order: &[usize],
+    target: u32,
+    expected: &[Option<f64>],
+) {
+    use crate::engine::{EvaluationProgress, EvaluationStop};
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct UnexpectedCall(Arc<AtomicBool>);
+    impl crate::function::Function for UnexpectedCall {
+        fn name(&self) -> &'static str {
+            "UNEXPECTED_CALL"
+        }
+        fn caps(&self) -> crate::function::FnCaps {
+            use crate::function::FnCaps;
+            FnCaps::PURE | FnCaps::RETURNS_REFERENCE
+        }
+        fn eval_reference<'a, 'b, 'c>(
+            &self,
+            _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+            _ctx: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Option<Result<formualizer_parse::parser::ReferenceType, formualizer_common::ExcelError>>
+        {
+            self.0.store(true, Ordering::Relaxed);
+            None
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [crate::traits::ArgumentHandle<'a, 'b>],
+            _ctx: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, formualizer_common::ExcelError> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(2)))
+        }
+    }
+
+    let called = Arc::new(AtomicBool::new(false));
+    let build = || {
+        let workbook = TestWorkbook::new().with_function(Arc::new(UnexpectedCall(called.clone())));
+        let mut engine = Engine::new(workbook, runtime_cfg());
+        for &row in order {
+            set_formula(&mut engine, "Sheet1", row as u32 + 1, 1, formulas[row]);
+        }
+        engine
+    };
+    let check = |engine: &Engine<TestWorkbook>, mode: &str| {
+        let mode = &format!("{mode} (install order {order:?})");
+        assert_eq!(
+            engine.last_cycle_telemetry().capped_sccs,
+            0,
+            "{mode} in {formulas:?}"
+        );
+        assert!(
+            !called.load(Ordering::Relaxed),
+            "{mode} called user code in {formulas:?}"
+        );
+        for (index, &value) in expected.iter().enumerate() {
+            let row = index as u32 + 1;
+            let actual = if is_circ(engine, "Sheet1", row, 1) {
+                None
+            } else {
+                Some(num(engine, "Sheet1", row, 1))
+            };
+            assert_eq!(actual, value, "{mode} A{row} in {formulas:?}");
+        }
+    };
+    let mut full = build();
+    full.evaluate_all().unwrap();
+    check(&full, "full");
+
+    let mut targeted = build();
+    targeted.evaluate_cell("Sheet1", target, 1).unwrap();
+    check(&targeted, "targeted");
+
+    let mut resumable = build();
+    assert!((0..100).any(|_| matches!(
+        resumable.evaluate_all_until(EvaluationStop::after(Duration::ZERO)).unwrap(),
+        EvaluationProgress::Complete(_)
+    )));
+    check(&resumable, "resumable");
+}
+
+#[test]
+fn unsettled_inputs_do_not_commit_spills_or_call_user_functions() {
+    let one = Some(1.);
+    // A1's correction makes A3 read A2 for the first time. Using A2's
+    // provisional zero would either exclude A3 as a spill or call user code.
+    for branch in ["SEQUENCE(2)", "UNEXPECTED_CALL()", "SUM(UNEXPECTED_CALL())"] {
+        let reader = format!("=IF(A1>0,IF(A2=0,{branch},1),1)");
+        for (guard, fallback) in [
+            ("=IF(A4>0,1,0)", "=IFERROR(A3+0,99)"),
+            (
+                "=IF(A4>0,1,0)",
+                "=IFERROR(IF(TRUE,A3+0,UNEXPECTED_CALL()),99)",
+            ),
+            ("=IF(A4>0,1,0)", "=IFERROR(A3+0,UNEXPECTED_CALL())"),
+            ("=A4+0", "=IFERROR(A3+A3,99)"),
+            ("=A4+0", "=IFERROR(SUM(A3:A3)+0,99)"),
+        ] {
+            check_settle_paths(
+                &[guard, fallback, &reader, "=IF(TRUE,1,A2)"],
+                2,
+                &[one, None, None, one],
+            );
+        }
+        // Both readers can also be stale at the start of the sweep.
+        for first in ["=IFERROR(A2+0,99)", "=IFERROR(A2+0,UNEXPECTED_CALL())"] {
+            check_settle_paths(
+                &[
+                    first,
+                    &format!("=IF(A3>0,IF(A1=0,{branch},1),1)"),
+                    "=IF(TRUE,1,A1)",
+                ],
+                1,
+                &[None, None, one],
+            );
+        }
+    }
+    // A scalar from a new edge can also leak into a callback in A2.
+    check_settle_paths(
+        &[
+            "=IF(A4>0,1,0)",
+            "=IF(A3=2,UNEXPECTED_CALL(),A3+0)",
+            "=IF(A1>0,IF(A2=0,2,1),1)",
+            "=IF(TRUE,1,A2)",
+        ],
+        2,
+        &[one, None, None, one],
+    );
+    // A4 is itself a transitive reader of A1. Refreshing A1 alone
+    // would leave A4 at zero when the branch in A2 opens.
+    check_settle_paths(
+        &[
+            "=IFERROR(A2+0,99)",
+            "=IF(A3>0,IF(A4=0,UNEXPECTED_CALL(),1),1)",
+            "=IF(A5>0,1,0)",
+            r#"=IFERROR(INDIRECT("A1")+0,99)"#,
+            "=IF(TRUE,1,A4)",
+        ],
+        4,
+        &[None, None, one, None, one],
+    );
+}
+
+#[test]
+fn provisional_array_keeps_its_inputs_until_they_settle() {
+    // A1 already opens the branch in pass one, before A2 is current.
+    let one = Some(1.);
+    check_settle_paths(
+        &[
+            "=IF(TRUE,1,A2)",
+            "=IFERROR(A3+0,99)",
+            "=IF(A1>0,IF(A2=0,SEQUENCE(2),1),1)",
+        ],
+        2,
+        &[one, None, None],
+    );
+    // A temporary array need not imply a cycle at all.
+    check_settle_paths(
+        &["=IF(A2=0,SEQUENCE(2),1)", "=IF(TRUE,1,A1)"],
+        1,
+        &[one, one],
+    );
+}
+
+#[test]
+fn stale_callbacks_finish_within_the_settle_budget() {
+    // A formula with a callback in an untaken branch must still
+    // refresh before the next wave. Otherwise this chain hits the cap.
+    check_settle_paths(
+        &[
+            "=SUM(A4)+1",
+            "=SUM(A1)+1",
+            "=SUM(A2)+1",
+            "=IF(TRUE,A5+1,UNEXPECTED_CALL())",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[Some(3.), Some(4.), Some(5.), Some(2.), Some(1.)],
+    );
+}
+
+#[test]
+fn branch_changes_during_settle_reclassify_before_stamping_cycles() {
+    let one = Some(1.);
+    let two = Some(2.);
+    // A2 first reads A4 during the sweep. Only A4's settled value (2)
+    // can justify stamping the A2/A3 cycle.
+    for (condition, result) in [(1, one), (2, None)] {
+        check_settle_paths(
+            &[
+                "=IF(A5>0,1,0)",
+                &format!("=IF(A1>0,IF(A4={condition},A3,1),1)"),
+                "=A2",
+                "=IF(A5>0,2,1)",
+                "=IF(TRUE,1,A3)",
+            ],
+            3,
+            &[one, result, result, two, one],
+        );
+    }
+    // A1 and A4 are both due. A1 first sees A4's old value in this
+    // pass, so the apparent cycle with A3 must wait for that read.
+    check_settle_paths(
+        &[
+            "=IF(A2=1,IF(A4=1,A3,1),1)",
+            "=IF(A5=1,1,0)",
+            "=A1",
+            "=IF(A5=1,2,1)",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[one, one, one, two, one],
+    );
+    // A new backward edge can also invalidate the reader's predecessor.
+    check_settle_paths(
+        &[
+            "=IF(A5>0,A4,0)",
+            "=IF(A1=1,A3,1)",
+            "=A2",
+            "=IF(A5>0,2,1)",
+            "=IF(TRUE,1,A3)",
+        ],
+        3,
+        &[two, one, one, two, one],
+    );
+    // A second predecessor can schedule A3 while A1 still depends on A5.
+    check_settle_paths(
+        &[
+            "=IF(A6>0,A5,0)",
+            "=IF(A6>0,1,0)",
+            "=IF(A1+A2=2,A4,1)",
+            "=A3",
+            "=IF(A6>0,2,1)",
+            "=IF(TRUE,1,A4)",
+        ],
+        4,
+        &[two, one, one, one, two, one],
+    );
+    // The guard can also read a provisional value in the first pass.
+    check_settle_paths(
+        &["=IF(A3>0,1,A2)", "=A1", "=IF(TRUE,1,A2)"],
+        2,
+        &[one, one, one],
+    );
+    // A1 read A2 before it became 1. Once A3 breaks the apparent
+    // cycle, A2 still returns 1, so a last-pass change flag loses A1.
+    check_settle_paths(
+        &["=A2", "=IF(A3=1,1,IF(A1=2,2,1))", "=IF(TRUE,1,A2)"],
+        1,
+        &[one, one, one],
+    );
+}
+
+#[test]
+fn cancellation_stops_transitive_settle_at_the_signalling_reader() {
+    use crate::engine::{CancelToken, EvaluationProgress, EvaluationStop, StopReason};
+    use crate::function::{FnCaps, Function};
+    use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct CancelChangedReader {
+        changed_calls: Arc<AtomicUsize>,
+        cancel: CancelToken,
+        stop_at: usize,
+    }
+    impl Function for CancelChangedReader {
+        fn name(&self) -> &'static str {
+            "CANCEL_CHANGED_READER"
+        }
+        fn caps(&self) -> FnCaps {
+            FnCaps::empty()
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, formualizer_common::ExcelError> {
+            let value = args[0].value()?.into_literal();
+            if crate::coercion::to_number_strict(&value)? > 0.
+                && self.changed_calls.fetch_add(1, Ordering::Relaxed) + 1 == self.stop_at
+            {
+                self.cancel.cancel();
+            }
+            Ok(CalcValue::Scalar(value))
+        }
+    }
+
+    let build = |stop_at| {
+        let changed_calls = Arc::new(AtomicUsize::new(0));
+        let cancel = CancelToken::new();
+        let workbook = TestWorkbook::new().with_function(Arc::new(CancelChangedReader {
+            changed_calls: changed_calls.clone(),
+            cancel: cancel.clone(),
+            stop_at,
+        }));
+        let mut engine = Engine::new(workbook, runtime_cfg());
+        // All 127 readers see zero on pass one. A128 then changes to one.
+        for row in 1..128 {
+            let input = if row == 1 { 128 } else { row - 1 };
+            set_formula(
+                &mut engine,
+                "Sheet1",
+                row,
+                1,
+                &format!("=CANCEL_CHANGED_READER(A{input}+0)"),
+            );
+        }
+        set_formula(&mut engine, "Sheet1", 128, 1, "=IF(TRUE,1,A127)");
+        (engine, cancel, changed_calls)
+    };
+    let check = |engine: &Engine<TestWorkbook>| {
+        for row in 1..=128 {
+            assert_eq!(num(engine, "Sheet1", row, 1), 1.);
+        }
+    };
+
+    for stop_at in [1, 64, 127] {
+        let (mut full, cancel, calls) = build(stop_at);
+        let err = full.evaluate_all_cancellable(cancel).unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        full.evaluate_all().unwrap();
+        check(&full);
+
+        let (mut targeted, cancel, calls) = build(stop_at);
+        let err = targeted
+            .evaluate_until_cancellable(&["A127"], cancel)
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        targeted.evaluate_cell("Sheet1", 127, 1).unwrap();
+        check(&targeted);
+
+        let (mut resumable, cancel, calls) = build(stop_at);
+        let progress = resumable
+            .evaluate_all_until(EvaluationStop::cancel(cancel))
+            .unwrap();
+        assert!(
+            matches!(progress, EvaluationProgress::Incomplete(p) if p.reason == StopReason::Cancelled)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+        assert!(matches!(
+            resumable
+                .evaluate_all_until(EvaluationStop::none())
+                .unwrap(),
+            EvaluationProgress::Complete(_)
+        ));
+        check(&resumable);
+    }
+}
+
+#[test]
+fn golden_guards_wait_for_settled_upstream_inputs() {
+    // Maintainer case (B1 replaced by a constant): the active chain is
+    // A3 -> A1 -> A5 -> A2 -> A4. A5's guard must see the settled A1.
+    check_settle_paths_all_orders(
+        &[
+            "=IF(A3>0,A3+1,A2)",
+            "=IF(A3>0,IF(A5>2,A5+1,A4),0)",
+            "=IF(TRUE,1,A4)",
+            "=A2+1",
+            "=IF(A1>1,A1+1,A4)",
+        ],
+        4,
+        &[Some(2.), Some(4.), Some(1.), Some(5.), Some(3.)],
+    );
+    // Genuine-cycle control: A5 now reads A4, closing A2 -> A5 -> A4 -> A2.
+    check_settle_paths_all_orders(
+        &[
+            "=IF(A3>0,A3+1,A2)",
+            "=IF(A3>0,IF(A5>2,A5+1,A4),0)",
+            "=IF(TRUE,1,A4)",
+            "=A2+1",
+            "=IF(A1>5,A1+1,A4)",
+        ],
+        4,
+        &[Some(2.), None, Some(1.), None, None],
+    );
+}
+
+#[test]
+fn golden_overlapping_cycles_stamp_every_participant() {
+    // A1 reads both A2 and A3; A2 and A3 both read A1. The verdict must not
+    // depend on which operand A1 reads first.
+    for first in ["=A2+A3", "=A3+A2"] {
+        check_settle_paths_all_orders(&[first, "=A1", "=IFERROR(A1,5)"], 3, &[None, None, None]);
+    }
+}
+
+#[test]
+fn golden_range_reads_over_unsettled_members() {
+    // SUM reads two members that settle only after A4.
+    check_settle_paths_all_orders(
+        &[
+            "=SUM(A2:A3)",
+            "=IF(A4>0,1,A1)",
+            "=IF(A4>0,2,A1)",
+            "=IF(TRUE,1,A1)",
+        ],
+        1,
+        &[Some(3.), Some(1.), Some(2.), Some(1.)],
+    );
+    // Control: A2 really reads A1, so A1 and A2 form a live cycle.
+    check_settle_paths_all_orders(
+        &[
+            "=SUM(A2:A3)",
+            "=IF(A4>5,1,A1)",
+            "=IF(A4>0,2,A1)",
+            "=IF(TRUE,1,A1)",
+        ],
+        1,
+        &[None, None, Some(2.), Some(1.)],
+    );
+}
+
+#[test]
+fn golden_reader_of_a_live_cycle_propagates_circ() {
+    // A3 is in the static SCC only through an untaken branch of A1; it
+    // reads the live A1/A2 cycle and must receive #CIRC! without joining it.
+    check_settle_paths_all_orders(
+        &["=IF(FALSE,A3,A2)", "=A1", "=A1+1"],
+        3,
+        &[None, None, None],
+    );
+}
+
+#[test]
+fn golden_lazy_input_discovered_mid_chain() {
+    // #820 five-cell case: A2 first reads A4 only once A1 is settled.
+    for (condition, result) in [(1, Some(1.)), (2, None)] {
+        check_settle_paths_all_orders(
+            &[
+                "=IF(A5>0,1,0)",
+                &format!("=IF(A1>0,IF(A4={condition},A3,1),1)"),
+                "=A2",
+                "=IF(A5>0,2,1)",
+                "=IF(TRUE,1,A3)",
+            ],
+            3,
+            &[Some(1.), result, result, Some(2.), Some(1.)],
+        );
+    }
+}
+
+/// Timing probe for large runtime SCCs. Run in release:
+/// `cargo test --release -p formualizer-eval --lib -- --ignored scc_ring_timing --nocapture`
+#[test]
+#[ignore]
+fn scc_ring_timing() {
+    use std::time::Instant;
+    const N: u32 = 20_000;
+    // (name, formula for row r; row N closes the ring through a guard on B1)
+    type Shape = (&'static str, fn(u32) -> String);
+    let shapes: [Shape; 4] = [
+        ("forward_phantom", |r| match r {
+            1 => format!("=A{N}+1"),
+            N => format!("=IF(B1>0,B1,A{})", N - 1),
+            _ => format!("=A{}+1", r - 1),
+        }),
+        ("reverse_phantom", |r| match r {
+            N => "=IF(B1>0,B1,A1)".to_string(),
+            _ => format!("=A{}+1", r + 1),
+        }),
+        ("forward_live", |r| match r {
+            1 => format!("=A{N}+1"),
+            N => format!("=IF(B1>5,B1,A{})", N - 1),
+            _ => format!("=A{}+1", r - 1),
+        }),
+        ("guarded_fanin", |r| match r {
+            // Each member reads a range over its successors once B1 opens it.
+            N => "=IF(B1>0,B1,A1)".to_string(),
+            _ => format!("=IF(B1>0,A{}+B1,SUM(A1:A{N}))", r + 1),
+        }),
+    ];
+    for (name, formula) in shapes {
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        for _ in 0..5 {
+            let mut engine = runtime_engine();
+            set_value(&mut engine, "Sheet1", 1, 2, LiteralValue::Number(1.0));
+            for r in 1..=N {
+                set_formula(&mut engine, "Sheet1", r, 1, &formula(r));
+            }
+            let t = Instant::now();
+            engine.evaluate_all().unwrap();
+            cold.push(t.elapsed().as_secs_f64() * 1e3);
+            set_value(&mut engine, "Sheet1", 1, 2, LiteralValue::Number(2.0));
+            let t = Instant::now();
+            engine.evaluate_all().unwrap();
+            warm.push(t.elapsed().as_secs_f64() * 1e3);
+            let tel = engine.last_cycle_telemetry();
+            if warm.len() == 1 {
+                println!(
+                    "{name}: passes={} member_evals={} circ={}",
+                    tel.max_passes_single_scc, tel.member_evaluations, tel.circ_cells_stamped
+                );
+            }
+        }
+        cold.sort_by(f64::total_cmp);
+        warm.sort_by(f64::total_cmp);
+        println!(
+            "{name}: cold median {:.1} ms ({:.1}-{:.1}), warm median {:.1} ms ({:.1}-{:.1})",
+            cold[2], cold[0], cold[4], warm[2], warm[0], warm[4]
+        );
     }
 }

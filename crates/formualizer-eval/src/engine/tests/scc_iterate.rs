@@ -1301,3 +1301,19 @@ fn resumable_step_evaluation_across_scc_passes_matches_evaluate_all() {
         "post-flip consumer parity"
     );
 }
+
+#[test]
+fn newly_live_cycle_keeps_the_capped_iteration_frontier() {
+    // Only A1 was stale. Recalculating A3 and A4 before classifying the
+    // new edge from A1 to A4 would advance both past the iteration cap.
+    let mut engine = iterate_engine(2, 0.001);
+    set_formula(&mut engine, "Sheet1", 1, 1, "=IF(A2=999,A4+1,7)");
+    set_formula(&mut engine, "Sheet1", 2, 1, "=IF(TRUE,999,A1)");
+    set_formula(&mut engine, "Sheet1", 3, 1, "=A1");
+    set_formula(&mut engine, "Sheet1", 4, 1, "=A3");
+    engine.evaluate_all().unwrap();
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 8.0);
+    assert_eq!(num(&engine, "Sheet1", 3, 1), 7.0);
+    assert_eq!(num(&engine, "Sheet1", 4, 1), 7.0);
+    assert_eq!(engine.last_cycle_telemetry().capped_sccs, 1);
+}

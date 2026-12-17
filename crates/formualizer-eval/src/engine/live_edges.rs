@@ -43,6 +43,7 @@
 //! recording.
 
 use super::eval::data_table::DataTableTrial;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use formualizer_common::{ExcelError, LiteralValue};
@@ -309,7 +310,21 @@ pub struct LiveEdgeCollector {
     /// See module docs: uncontended Mutex forced by `Send + Sync` bounds on
     /// the resolver traits; SCC passes are single-threaded.
     state: Mutex<CollectorState>,
+    /// Demand-driven SCC evaluation: per-member "value is final" flags.
+    /// Empty unless enabled by [`Self::with_demand`].
+    ready: Vec<AtomicBool>,
+    /// First member read while not ready (`u32::MAX` = none).
+    blocked: AtomicU32,
+    /// Interpreter gate: [`DEFER_NONE`], [`DEFER_CALLS`] or [`DEFER_ABORT`].
+    defer: AtomicU8,
 }
+
+/// Normal evaluation.
+pub(crate) const DEFER_NONE: u8 = 0;
+/// Refuse user callbacks (an edge-discovery run of a `#CIRC!` member).
+pub(crate) const DEFER_CALLS: u8 = 1;
+/// A read hit an unsettled member: the result is discarded, stop early.
+pub(crate) const DEFER_ABORT: u8 = 2;
 
 impl LiveEdgeCollector {
     /// Build a collector for the given SCC membership. Member order defines
@@ -353,6 +368,55 @@ impl LiveEdgeCollector {
             name_index,
             total_members,
             state: Mutex::new(CollectorState::default()),
+            ready: Vec::new(),
+            blocked: AtomicU32::new(u32::MAX),
+            defer: AtomicU8::new(DEFER_NONE),
+        }
+    }
+
+    /// Track per-member readiness: a read of an unready member blocks the
+    /// current evaluation (see `Engine::evaluate_scc_unit`).
+    pub(crate) fn with_demand(mut self) -> Self {
+        self.ready = (0..self.total_members)
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        self
+    }
+
+    pub(crate) fn set_ready(&self, member: usize) {
+        self.ready[member].store(true, Ordering::Relaxed);
+    }
+
+    /// The interpreter's defer gate for this collector.
+    pub(crate) fn defer_flag(&self) -> &AtomicU8 {
+        &self.defer
+    }
+
+    /// Start a demand evaluation; `discovery` refuses user callbacks.
+    pub(crate) fn begin_demand(&self, discovery: bool) {
+        self.blocked.store(u32::MAX, Ordering::Relaxed);
+        self.defer.store(
+            if discovery { DEFER_CALLS } else { DEFER_NONE },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The first unready member the last evaluation read, if any.
+    pub(crate) fn blocked_on(&self) -> Option<u32> {
+        let b = self.blocked.load(Ordering::Relaxed);
+        (b != u32::MAX).then_some(b)
+    }
+
+    #[inline]
+    fn check_ready(&self, to: u32) {
+        if !self.ready.is_empty()
+            && !self.ready[to as usize].load(Ordering::Relaxed)
+            && self
+                .blocked
+                .compare_exchange(u32::MAX, to, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.defer.store(DEFER_ABORT, Ordering::Relaxed);
         }
     }
 
@@ -494,6 +558,7 @@ impl LiveEdgeCollector {
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
             st.edges.push((from, to));
+            self.check_ready(to);
         }
     }
 
@@ -518,6 +583,7 @@ impl LiveEdgeCollector {
                     && m.col <= ec
                 {
                     st.edges.push((from, i as u32));
+                    self.check_ready(i as u32);
                 }
             }
             return;
@@ -531,6 +597,7 @@ impl LiveEdgeCollector {
         };
         sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| {
             st.edges.push((from, idx));
+            self.check_ready(idx);
         });
     }
 
@@ -579,6 +646,7 @@ impl LiveEdgeCollector {
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
             st.edges.push((from, to));
+            self.check_ready(to);
         }
     }
 
