@@ -1,6 +1,7 @@
 //! Calculation-name import from immutable workbook XML.
 //! Scoped and unscoped scans deliberately preserve distinct reader compatibility.
 //! Import policy is fixed before dependency or grounding caches are populated.
+use crate::backends::defined_names::{EXCEL_MAX_COLS, EXCEL_MAX_ROWS};
 use crate::traits::{DefinedName, DefinedNameDefinition, DefinedNameScope};
 use crate::xlsx::ingest::name_references;
 use crate::xlsx::metadata::names::NameParsing;
@@ -10,13 +11,9 @@ use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
 use formualizer_eval::engine::{CancelToken, Engine};
 use formualizer_eval::reference::{CellRef, Coord};
 use formualizer_parse::parser::{ASTNode, ReferenceType};
-use quick_xml::{
-    Reader as XmlReader,
-    events::{BytesRef, BytesStart, Event},
-};
+use quick_xml::{Reader as XmlReader, events::Event};
 use std::{
     collections::{HashMap, HashSet},
-    io::BufRead,
     sync::{Arc, OnceLock},
 };
 
@@ -108,8 +105,6 @@ pub(in crate::xlsx) struct CalculationNames {
     cancel: Option<CancelToken>,
 }
 impl CalculationNames {
-    const EXCEL_MAX_ROWS: u32 = 1_048_576;
-    const EXCEL_MAX_COLS: u32 = 16_384;
     pub(in crate::xlsx) fn new(
         bytes: &[u8],
         sheets: &[package::Sheet],
@@ -188,10 +183,10 @@ impl CalculationNames {
             let parsed: Vec<_> = self
                 .raw
                 .iter()
-                .filter_map(|(n, f, s)| Self::convert_defined_name(n, f, *s, sheets))
+                .filter_map(|(n, f, s)| NameParsing::convert_defined_name(n, f, *s, sheets))
                 .collect();
             if parsed.is_empty() {
-                Self::fallback_defined_names(&self.calamine_defined_names, sheets)
+                NameParsing::fallback_defined_names(&self.calamine_defined_names, sheets)
             } else {
                 parsed
             }
@@ -224,10 +219,10 @@ impl CalculationNames {
                 Ok(Event::Start(ref e))
                     if (!scoped || inside) && e.local_name().as_ref() == b"definedName" =>
                 {
-                    let name = Self::decode_attr(&xml, e, b"name");
+                    let name = NameParsing::decode_attr(&xml, e, b"name");
                     let local = scoped
                         .then(|| {
-                            Self::decode_attr(&xml, e, b"localSheetId")
+                            NameParsing::decode_attr(&xml, e, b"localSheetId")
                                 .and_then(|v| v.parse::<usize>().ok())
                         })
                         .flatten();
@@ -240,7 +235,7 @@ impl CalculationNames {
                                 Err(_) => return Vec::new(),
                             },
                             Ok(Event::GeneralRef(e)) => {
-                                if Self::append_xml_entity(&e, &mut value).is_err() {
+                                if NameParsing::append_xml_entity(&e, &mut value).is_err() {
                                     return Vec::new();
                                 }
                             }
@@ -446,9 +441,9 @@ impl CalculationNames {
                             }
                             (self.allow_relative || (*row_abs && *col_abs))
                                 && *row > 0
-                                && *row <= CalculationNames::EXCEL_MAX_ROWS
+                                && *row <= EXCEL_MAX_ROWS
                                 && *col > 0
-                                && *col <= CalculationNames::EXCEL_MAX_COLS
+                                && *col <= EXCEL_MAX_COLS
                                 && sheet
                                     .as_ref()
                                     .map_or(self.allow_relative && (!*row_abs || !*col_abs), |s| {
@@ -475,13 +470,13 @@ impl CalculationNames {
                                 (self.allow_relative || (*start_row_abs && *end_row_abs))
                                     && s > 0
                                     && s <= e
-                                    && e <= CalculationNames::EXCEL_MAX_ROWS
+                                    && e <= EXCEL_MAX_ROWS
                             }) || (start_row.is_none() && end_row.is_none());
                             let cols_ok = cols.is_some_and(|(s, e)| {
                                 (self.allow_relative || (*start_col_abs && *end_col_abs))
                                     && s > 0
                                     && s <= e
-                                    && e <= CalculationNames::EXCEL_MAX_COLS
+                                    && e <= EXCEL_MAX_COLS
                             }) || (start_col.is_none() && end_col.is_none());
                             rows_ok
                                 && cols_ok
@@ -1025,37 +1020,6 @@ impl CalculationNames {
         Ok(order)
     }
 
-    fn convert_defined_name(
-        name: &str,
-        raw_formula: &str,
-        local_sheet_id: Option<usize>,
-        sheet_names: &[String],
-    ) -> Option<DefinedName> {
-        NameParsing::convert_defined_name(name, raw_formula, local_sheet_id, sheet_names)
-    }
-
-    fn decode_attr<R: BufRead>(
-        reader: &XmlReader<R>,
-        start: &BytesStart<'_>,
-        key: &[u8],
-    ) -> Option<String> {
-        NameParsing::decode_attr(reader, start, key)
-    }
-
-    fn append_xml_entity(
-        entity: &BytesRef<'_>,
-        buffer: &mut String,
-    ) -> Result<(), quick_xml::Error> {
-        NameParsing::append_xml_entity(entity, buffer)
-    }
-
-    fn fallback_defined_names(
-        calamine_defined_names: &[(String, String)],
-        sheet_names: &[String],
-    ) -> Vec<DefinedName> {
-        NameParsing::fallback_defined_names(calamine_defined_names, sheet_names)
-    }
-
     fn cancellation_checkpoint(
         cancel: Option<&CancelToken>,
     ) -> Result<(), crate::xlsx::types::XlsxReadError> {
@@ -1134,7 +1098,7 @@ impl CalculationNames {
                     .filter(|i| !relative.contains(i))
                     .filter_map(|i| {
                         let (name, text, scope) = &self.raw_calculation_names()[i];
-                        Self::convert_defined_name(name, text, *scope, &scope_names)
+                        NameParsing::convert_defined_name(name, text, *scope, &scope_names)
                     })
                     .collect()
             };
@@ -1243,7 +1207,7 @@ impl CalculationNames {
             let (name, text, local) = &self.raw_calculation_names()[index];
             Self::cancellation_checkpoint(cancel.as_ref())?;
             if !relative.contains(&index)
-                && Self::convert_defined_name(name, text, *local, &scope_names).is_some()
+                && NameParsing::convert_defined_name(name, text, *local, &scope_names).is_some()
             {
                 continue;
             }

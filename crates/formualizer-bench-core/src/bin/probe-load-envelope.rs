@@ -252,29 +252,30 @@ fn run(cli: Cli) -> Result<ProbeReport> {
         output.display()
     );
 
+    let report = |status| ProbeReport {
+        backend: cli.backend.label(),
+        scenario: cli.scenario.label(),
+        formula_plane_mode: cli.formula_plane_mode.label(),
+        workbook_path: output.display().to_string(),
+        logical_rows,
+        logical_cols,
+        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
+        populated_cells_estimate,
+        advisory_timeout_seconds: cli.timeout_seconds,
+        status,
+        generation_ms,
+        load_ms: None,
+        evaluate_ms: None,
+        output_read_ms: None,
+        current_rss_bytes: None,
+        peak_rss_bytes: None,
+        engine: None,
+        load_within_budget: None,
+        evaluate_within_budget: None,
+        error: None,
+    };
     if cli.generate_only {
-        return Ok(ProbeReport {
-            backend: cli.backend.label(),
-            scenario: cli.scenario.label(),
-            formula_plane_mode: cli.formula_plane_mode.label(),
-            workbook_path: output.display().to_string(),
-            logical_rows,
-            logical_cols,
-            logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-            populated_cells_estimate,
-            advisory_timeout_seconds: cli.timeout_seconds,
-            status: "generated",
-            generation_ms,
-            load_ms: None,
-            evaluate_ms: None,
-            output_read_ms: None,
-            current_rss_bytes: None,
-            peak_rss_bytes: None,
-            engine: None,
-            load_within_budget: None,
-            evaluate_within_budget: None,
-            error: None,
-        });
+        return Ok(report("generated"));
     }
 
     let limits = WorkbookLoadLimits {
@@ -289,134 +290,34 @@ fn run(cli: Cli) -> Result<ProbeReport> {
     let load_start = Instant::now();
     eprintln!("[probe] opening workbook backend={}", cli.backend.label());
 
-    let mut workbook = match cli.backend {
-        BackendKind::Umya => {
-            let backend = match UmyaAdapter::open_path(&output) {
-                Ok(backend) => backend,
-                Err(err) => {
-                    return Ok(ProbeReport {
-                        backend: cli.backend.label(),
-                        scenario: cli.scenario.label(),
-                        formula_plane_mode: cli.formula_plane_mode.label(),
-                        workbook_path: output.display().to_string(),
-                        logical_rows,
-                        logical_cols,
-                        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-                        populated_cells_estimate,
-                        advisory_timeout_seconds: cli.timeout_seconds,
-                        status: "open_error",
-                        generation_ms,
-                        load_ms: None,
-                        evaluate_ms: None,
-                        output_read_ms: None,
-                        current_rss_bytes: None,
-                        peak_rss_bytes: None,
-                        engine: None,
-                        load_within_budget: None,
-                        evaluate_within_budget: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            };
-
-            eprintln!("[probe] loading workbook into engine");
-            match Workbook::from_reader(
-                backend,
-                LoadStrategy::EagerAll,
-                formualizer_workbook::WorkbookConfig::ephemeral()
-                    .with_ingest_limits(limits.clone())
-                    .with_formula_plane_mode(cli.formula_plane_mode.engine_mode()),
-            ) {
-                Ok(wb) => wb,
-                Err(err) => {
-                    return Ok(ProbeReport {
-                        backend: cli.backend.label(),
-                        scenario: cli.scenario.label(),
-                        formula_plane_mode: cli.formula_plane_mode.label(),
-                        workbook_path: output.display().to_string(),
-                        logical_rows,
-                        logical_cols,
-                        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-                        populated_cells_estimate,
-                        advisory_timeout_seconds: cli.timeout_seconds,
-                        status: "load_error",
-                        generation_ms,
-                        load_ms: Some(load_start.elapsed().as_secs_f64() * 1000.0),
-                        evaluate_ms: None,
-                        output_read_ms: None,
-                        current_rss_bytes: None,
-                        peak_rss_bytes: None,
-                        engine: None,
-                        load_within_budget: None,
-                        evaluate_within_budget: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
-        }
-        BackendKind::Calamine => {
-            let backend = match CalamineAdapter::open_path(&output) {
-                Ok(backend) => backend,
-                Err(err) => {
-                    return Ok(ProbeReport {
-                        backend: cli.backend.label(),
-                        scenario: cli.scenario.label(),
-                        formula_plane_mode: cli.formula_plane_mode.label(),
-                        workbook_path: output.display().to_string(),
-                        logical_rows,
-                        logical_cols,
-                        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-                        populated_cells_estimate,
-                        advisory_timeout_seconds: cli.timeout_seconds,
-                        status: "open_error",
-                        generation_ms,
-                        load_ms: None,
-                        evaluate_ms: None,
-                        output_read_ms: None,
-                        current_rss_bytes: None,
-                        peak_rss_bytes: None,
-                        engine: None,
-                        load_within_budget: None,
-                        evaluate_within_budget: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            };
-
-            eprintln!("[probe] loading workbook into engine");
-            match Workbook::from_reader(
-                backend,
-                LoadStrategy::EagerAll,
-                formualizer_workbook::WorkbookConfig::ephemeral()
-                    .with_ingest_limits(limits.clone())
-                    .with_formula_plane_mode(cli.formula_plane_mode.engine_mode()),
-            ) {
-                Ok(wb) => wb,
-                Err(err) => {
-                    return Ok(ProbeReport {
-                        backend: cli.backend.label(),
-                        scenario: cli.scenario.label(),
-                        formula_plane_mode: cli.formula_plane_mode.label(),
-                        workbook_path: output.display().to_string(),
-                        logical_rows,
-                        logical_cols,
-                        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-                        populated_cells_estimate,
-                        advisory_timeout_seconds: cli.timeout_seconds,
-                        status: "load_error",
-                        generation_ms,
-                        load_ms: Some(load_start.elapsed().as_secs_f64() * 1000.0),
-                        evaluate_ms: None,
-                        output_read_ms: None,
-                        current_rss_bytes: None,
-                        peak_rss_bytes: None,
-                        engine: None,
-                        load_within_budget: None,
-                        evaluate_within_budget: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
+    let config = || {
+        eprintln!("[probe] loading workbook into engine");
+        formualizer_workbook::WorkbookConfig::ephemeral()
+            .with_ingest_limits(limits)
+            .with_formula_plane_mode(cli.formula_plane_mode.engine_mode())
+    };
+    let open_error = |message| ProbeReport {
+        error: Some(message),
+        ..report("open_error")
+    };
+    let loaded = match cli.backend {
+        BackendKind::Umya => match UmyaAdapter::open_path(&output) {
+            Ok(reader) => Workbook::from_reader(reader, LoadStrategy::EagerAll, config()),
+            Err(err) => return Ok(open_error(err.to_string())),
+        },
+        BackendKind::Calamine => match CalamineAdapter::open_path(&output) {
+            Ok(reader) => Workbook::from_reader(reader, LoadStrategy::EagerAll, config()),
+            Err(err) => return Ok(open_error(err.to_string())),
+        },
+    };
+    let mut workbook = match loaded {
+        Ok(wb) => wb,
+        Err(err) => {
+            return Ok(ProbeReport {
+                load_ms: Some(load_start.elapsed().as_secs_f64() * 1000.0),
+                error: Some(err.to_string()),
+                ..report("load_error")
+            });
         }
     };
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
@@ -426,29 +327,18 @@ fn run(cli: Cli) -> Result<ProbeReport> {
     eprintln!("[probe] evaluating workbook");
     let evaluation = workbook.evaluate_all();
     let evaluate_ms = eval_start.elapsed().as_secs_f64() * 1000.0;
+    let budget_ms = cli.timeout_seconds as f64 * 1000.0;
     if let Err(err) = evaluation {
         let (current_rss_bytes, peak_rss_bytes) = process_memory_bytes();
         return Ok(ProbeReport {
-            backend: cli.backend.label(),
-            scenario: cli.scenario.label(),
-            formula_plane_mode: cli.formula_plane_mode.label(),
-            workbook_path: output.display().to_string(),
-            logical_rows,
-            logical_cols,
-            logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-            populated_cells_estimate,
-            advisory_timeout_seconds: cli.timeout_seconds,
-            status: "evaluate_error",
-            generation_ms,
             load_ms: Some(load_ms),
             evaluate_ms: Some(evaluate_ms),
-            output_read_ms: None,
             current_rss_bytes,
             peak_rss_bytes,
             engine: collect_engine_telemetry(&workbook),
-            load_within_budget: Some(load_ms <= cli.timeout_seconds as f64 * 1000.0),
-            evaluate_within_budget: None,
+            load_within_budget: Some(load_ms <= budget_ms),
             error: Some(err.to_string()),
+            ..report("evaluate_error")
         });
     }
     eprintln!("[probe] evaluation complete in {:.1} ms", evaluate_ms);
@@ -462,33 +352,21 @@ fn run(cli: Cli) -> Result<ProbeReport> {
         let _ = std::fs::remove_file(&output);
     }
 
+    let status = if load_ms > budget_ms || evaluate_ms > budget_ms {
+        "threshold_exceeded"
+    } else {
+        "ok"
+    };
     Ok(ProbeReport {
-        backend: cli.backend.label(),
-        scenario: cli.scenario.label(),
-        formula_plane_mode: cli.formula_plane_mode.label(),
-        workbook_path: output.display().to_string(),
-        logical_rows,
-        logical_cols,
-        logical_cells: u64::from(logical_rows) * u64::from(logical_cols),
-        populated_cells_estimate,
-        advisory_timeout_seconds: cli.timeout_seconds,
-        status: if load_ms > cli.timeout_seconds as f64 * 1000.0
-            || evaluate_ms > cli.timeout_seconds as f64 * 1000.0
-        {
-            "threshold_exceeded"
-        } else {
-            "ok"
-        },
-        generation_ms,
         load_ms: Some(load_ms),
         evaluate_ms: Some(evaluate_ms),
         output_read_ms: Some(output_read_ms),
         current_rss_bytes,
         peak_rss_bytes,
         engine,
-        load_within_budget: Some(load_ms <= cli.timeout_seconds as f64 * 1000.0),
-        evaluate_within_budget: Some(evaluate_ms <= cli.timeout_seconds as f64 * 1000.0),
-        error: None,
+        load_within_budget: Some(load_ms <= budget_ms),
+        evaluate_within_budget: Some(evaluate_ms <= budget_ms),
+        ..report(status)
     })
 }
 

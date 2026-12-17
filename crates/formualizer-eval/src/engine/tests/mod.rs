@@ -83,6 +83,7 @@ mod range_operations;
 mod row_operations;
 mod sheet_duplication_named_range_dependents;
 mod sheet_management;
+mod source_context;
 mod sources;
 mod staged_formula_scaling;
 mod stripe_streaming_integration;

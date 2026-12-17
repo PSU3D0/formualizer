@@ -3475,7 +3475,6 @@ where
     /// rejects these at build; this re-validates configs assembled via
     /// struct literals.
     pub fn new(resolver: R, config: EvalConfig) -> Self {
-        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
         // Under the unified authority the FormulaPlane mode is accepted and
         // ignored (design §10). Normalizing the stored mode keeps external
         // readers of `config` (loaders choosing a span-preparation route) on
@@ -3488,6 +3487,28 @@ where
         } else {
             config
         };
+        Self::build(resolver, config, None)
+    }
+
+    /// Create an Engine with a custom thread pool (for shared thread pool scenarios)
+    ///
+    /// # Panics
+    /// Panics when `config.cycle` is invalid, exactly like [`Engine::new`].
+    pub fn with_thread_pool(
+        resolver: R,
+        config: EvalConfig,
+        thread_pool: Arc<rayon::ThreadPool>,
+    ) -> Self {
+        // Preserve the caller's stored mode on this entry point.
+        Self::build(resolver, config, Some(thread_pool))
+    }
+
+    fn build(
+        resolver: R,
+        config: EvalConfig,
+        supplied_pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> Self {
+        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
         if let Err(msg) = config.cycle.validate() {
             panic!("invalid CycleConfig: {msg}");
         }
@@ -3515,23 +3536,17 @@ where
             }
         });
 
-        // Initialize thread pool based on config
-        let thread_pool = if config.enable_parallel {
+        let thread_pool = supplied_pool.or_else(|| {
+            if !config.enable_parallel {
+                return None;
+            }
             let mut builder = ThreadPoolBuilder::new();
             if let Some(max_threads) = config.max_threads {
                 builder = builder.num_threads(max_threads);
             }
-
-            match builder.build() {
-                Ok(pool) => Some(Arc::new(pool)),
-                Err(_) => {
-                    // Fall back to sequential evaluation if thread pool creation fails
-                    None
-                }
-            }
-        } else {
-            None
-        };
+            // Fall back to sequential evaluation if pool creation fails.
+            builder.build().ok().map(Arc::new)
+        });
 
         // C1a retained/cache budgets are observational; cache defaults stay explicit.
         let lookup_cache_max_bytes = config.lookup_index_cache_max_bytes;
@@ -3552,208 +3567,6 @@ where
             workbook_load_limits: crate::engine::WorkbookLoadLimits::default(),
             clock: crate::timezone::SnapshotClock::new(clock),
             thread_pool,
-            recalc_epoch: 0,
-            resumable: None,
-            resumable_call: false,
-            recalc_options: None,
-            #[cfg(test)]
-            resumable_stop_after_units_for_test: None,
-            snapshot_id: std::sync::atomic::AtomicU64::new(1),
-            source_mutation_generation: 0,
-            topology_epoch: 0,
-            cached_static_schedule: None,
-            recent_schedules: Vec::new(),
-            base_schedule: None,
-            #[cfg(any(test, feature = "benchmark_internal"))]
-            recalc_reuse_probe: std::sync::Mutex::new(RecalcReuseProbe::default()),
-            spill_mgr: ShimSpillManager::default(),
-            arrow_sheets: SheetStore::default(),
-            format_registry: crate::format::FormatRegistry::default(),
-            derived_formats: Default::default(),
-            #[cfg(test)]
-            derived_format_operations_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            family_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            invariant_bound_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            broadcast_roots_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            lifted_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            chained_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            lane_clean_reads_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
-            compressed_at_build: None,
-            #[cfg(test)]
-            computed_overlay_set_explicit_entry_operations_for_test: 0,
-            #[cfg(test)]
-            computed_overlay_stale_clear_range_effects_for_test: 0,
-            #[cfg(test)]
-            computed_overlay_stale_clear_offset_attempts_for_test: 0,
-            #[cfg(test)]
-            computed_format_vector_allocations_for_test: std::sync::atomic::AtomicU64::new(0),
-            has_edited: false,
-            overlay_compactions: 0,
-            computed_overlay_bytes_estimate: 0,
-            computed_overlay_mirroring_disabled: false,
-            force_materialize_range_views: false,
-            what_if_tables: false,
-            row_bounds_cache: std::sync::RwLock::new(None),
-            used_axis_bounds_cache: std::sync::RwLock::new(None),
-            lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
-            source_cache: Arc::new(std::sync::RwLock::new(SourceCache::default())),
-            source_formula_token: Arc::new(()),
-            source_family_mode: crate::engine::SourceFamilyMode::from_env(),
-            source_family_counters: crate::engine::SourceFamilyCounters::default(),
-            recalc_plan_token: Arc::new(()),
-            staged_formulas: StagedFormulaMap::default(),
-            staged_formula_index: StagedFormulaIndex::default(),
-            blocked_pending_spills: Vec::new(),
-            spill_blocker_waiters: SpillBlockerWaiters::default(),
-            row_visibility: FxHashMap::default(),
-            row_visibility_mask_cache: std::sync::RwLock::new(FxHashMap::default()),
-            formula_parse_diagnostics: Vec::new(),
-            last_formula_ingest_report: None,
-            formula_ingest_report_total: FormulaIngestReport::default(),
-            active_cancel_flag: None,
-            active_evaluation_deadline: None,
-            request_limits: None,
-            action_depth: 0,
-            last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
-            virtual_dep_fallback_activations: 0,
-            last_cycle_telemetry: CycleTelemetry::default(),
-            next_evaluation_resource_request_id: 1,
-            poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
-            panic_internal_once: false,
-            #[cfg(test)]
-            panic_kernel_after_member: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            evaluation_resource_request_depth: 0,
-            active_evaluation_resource_request: None,
-            last_evaluation_resource_request: None,
-            evaluation_resource_baseline: EvaluationResourceBaselineStats::default(),
-            evaluation_resource_request_started_at: None,
-            evaluation_resource_budgets: resolved_resources.budgets,
-            evaluation_resource_config_diagnostic: resolved_resources.diagnostic,
-            active_resource_ledger: None,
-            source_cache_footprints: Vec::new(),
-            source_cache_accounted: 0,
-            pending_iterative_redirty: Vec::new(),
-            snapshot_evaluation_active: false,
-            snapshot_volatile_redirty_pending: false,
-            snapshot_iterative_redirty_pending: Vec::new(),
-            retained_scc_members: FxHashMap::default(),
-            next_retained_scc_id: 0,
-            retained_scc_config_fingerprint: 0,
-            retained_scc_function_epoch_seen: 0,
-            retained_scc_provider_revision_seen: None,
-            retained_scc_dirty_at_begin: Vec::new(),
-            iterative_state_values: FxHashMap::default(),
-            source_iteration_seeds: FxHashMap::default(),
-            source_iteration_zero_seed: false,
-            source_probe_hints: FxHashMap::default(),
-            function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
-            function_provider_revision_seen,
-            #[cfg(feature = "tracing")]
-            trace_evaluation_counters: TraceEvaluationCounters::default(),
-            #[cfg(test)]
-            evaluation_request_begin_count_for_test: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            before_prepared_span_commit_hook: None,
-            #[cfg(test)]
-            before_target_preparation_commit_hook: None,
-            #[cfg(test)]
-            before_target_planning_snapshot_hook: None,
-            #[cfg(test)]
-            inject_target_semantic_stale_once_for_test: false,
-            #[cfg(test)]
-            force_virtual_dep_changes_remaining_for_test: 0,
-            freshness: Default::default(),
-            #[cfg(test)]
-            fail_evaluation_commit_preflight_once_for_test: false,
-            #[cfg(test)]
-            target_preparation_fault_for_test: None,
-            #[cfg(test)]
-            force_non_cycle_schedule_fallback_for_test: false,
-            #[cfg(test)]
-            before_legacy_fallback_final_provider_sample_hook: None,
-            #[cfg(test)]
-            after_eager_proposal_commit_hook: None,
-        };
-        // Phase 1 (ticket 610): Arrow-truth is the only supported mode.
-        engine.config.arrow_storage_enabled = true;
-        engine.config.delta_overlay_enabled = true;
-        engine.config.write_formula_overlay_enabled = true;
-        let default_sheet = engine.graph.default_sheet_name().to_string();
-        engine.ensure_arrow_sheet(&default_sheet);
-        engine
-    }
-
-    /// Create an Engine with a custom thread pool (for shared thread pool scenarios)
-    ///
-    /// # Panics
-    /// Panics when `config.cycle` is invalid, exactly like [`Engine::new`].
-    pub fn with_thread_pool(
-        resolver: R,
-        config: EvalConfig,
-        thread_pool: Arc<rayon::ThreadPool>,
-    ) -> Self {
-        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
-        if let Err(msg) = config.cycle.validate() {
-            panic!("invalid CycleConfig: {msg}");
-        }
-        crate::builtins::load_builtins();
-        let resolved_resources = crate::engine::resource_ledger::resolve_evaluation_budgets(
-            &config.evaluation_budgets,
-            config.max_vertices,
-            config.max_memory_mb,
-            config.max_eval_time,
-        );
-        let clock = config.deterministic_mode.build_clock().unwrap_or_else(|_| {
-            #[cfg(feature = "system-clock")]
-            {
-                Arc::new(crate::timezone::SystemClock::new(
-                    crate::timezone::TimeZoneSpec::default(),
-                ))
-            }
-            #[cfg(not(feature = "system-clock"))]
-            {
-                Arc::new(crate::timezone::FixedClock::new(
-                    chrono::DateTime::UNIX_EPOCH,
-                    crate::timezone::TimeZoneSpec::Utc,
-                ))
-            }
-        });
-        // C1a retained/cache budgets are observational; cache defaults stay explicit.
-        let lookup_cache_max_bytes = config.lookup_index_cache_max_bytes;
-        let function_provider_revision_seen = resolver.planning_semantic_revision();
-        let mut engine = Self {
-            workbook_path: None,
-            criteria_mask_cache: Default::default(),
-            graph: DependencyGraph::new_with_config(config.clone()),
-            resolver,
-            resolved_functions: Default::default(),
-            operation_diagnostic_collector: None,
-            resolved_sheet_names: FxHashMap::default(),
-            resolution_sheet_revision: None,
-            resolution_arrow_sheet_names: Vec::new(),
-            resolved_arrow_sheets: Vec::new(),
-            arrow_sheet_index: std::sync::OnceLock::new(),
-            config,
-            workbook_load_limits: crate::engine::WorkbookLoadLimits::default(),
-            clock: crate::timezone::SnapshotClock::new(clock),
-            thread_pool: Some(thread_pool),
             recalc_epoch: 0,
             resumable: None,
             resumable_call: false,

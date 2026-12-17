@@ -12,6 +12,7 @@ use formualizer_eval::engine::EvalConfig;
 use formualizer_workbook::Workbook;
 
 pub mod common;
+mod lookup_family;
 mod s001_no_formulas_static_grid;
 mod s002_single_column_trivial_family;
 mod s003_finance_anchored_arithmetic_family;
@@ -725,7 +726,7 @@ mod runner_tests {
     }
 
     #[test]
-    fn five_legacy_scenarios_run_through_lifecycle() {
+    fn legacy_scenarios_run_through_lifecycle() {
         use formualizer_eval::engine::FormulaPlaneMode;
         use formualizer_testkit::{
             WorkbookRoute,
@@ -737,6 +738,9 @@ mod runner_tests {
             "s002-single-column-trivial-family",
             "s005-long-chain-family",
             "s007-fixed-anchor-family",
+            "s011-vlookup-family-against-1k-table",
+            "s012-vlookup-family-against-10k-table",
+            "s015-index-match-chain",
             "s032-family-with-row-insert-cycles",
             "s039-undo-redo-of-bulk-edit",
         ] {
