@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- Fixed exact `XLOOKUP` and `XMATCH` with search mode `2` or `-2` scanning linearly. They now run Excel's binary search, as match modes `-1` and `1` do: over 3, 8, 1, 9, 5, 2, 7, `=XLOOKUP(5,A1:A7,B1:B7,,0,2)` is `#N/A`, as in Excel. Wildcard mode with search mode `2` or `-2` returns `#VALUE!`, as in Excel. **Behaviour change:** an exact search with `2` or `-2` over unsorted data, or data with blanks or errors, can now return `#N/A` or another position; on data sorted in the search direction (descending), `-2` finds the last of a run of equal values; wildcard mode with `2` or `-2` returns `#VALUE!`, also for a blank lookup value.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
