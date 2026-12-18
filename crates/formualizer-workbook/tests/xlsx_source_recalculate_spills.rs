@@ -1023,7 +1023,10 @@ fn facade_spill_fixture(grow: bool) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 6).unwrap());
+        .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 6).unwrap())
+        // zip otherwise records the host OS (DOS on Windows, Unix elsewhere)
+        // in "version made by", which would change the digests per platform.
+        .system(zip::System::Unix);
     for (name, body) in parts {
         zip.start_file(name, options).unwrap();
         std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
