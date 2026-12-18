@@ -1,3 +1,6 @@
+use super::eval::data_table::TrialRecycle;
+#[cfg(any(test, feature = "test-support"))]
+use super::eval::trial_range_work::TrialRangeCounter;
 use crate::arrow_store;
 use crate::arrow_store::IngestBuilder;
 use crate::engine::CancelToken;
@@ -6,7 +9,10 @@ use crate::stripes::NumericChunk;
 use arrow_array::Array;
 use arrow_schema::DataType;
 use formualizer_common::{CoercionPolicy, DateSystem, ExcelError, LiteralValue};
-use std::sync::Arc;
+use rustc_hash::FxHashMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 pub(crate) mod range_work {
@@ -277,6 +283,39 @@ fn tail_type_tags_array(vals: TailValues<'_>, len: usize) -> Arc<arrow_array::UI
     }
 }
 
+pub(super) struct TrialPatch {
+    pub(super) row: usize,
+    pub(super) col: usize,
+    pub(super) value: arrow_store::OverlayValue,
+}
+
+/// A projection's trial values, one point layer per touched `(column, chunk)`.
+pub(super) type TrialPoints = FxHashMap<(usize, usize), arrow_store::Overlay>;
+
+/// Trial values shared by every derivation of the same view.
+struct TrialOverlay {
+    points: TrialPoints,
+    /// Built on the first public `sheet()` call, through the trial's recycle
+    /// slots, so sequential projections reuse one backing as the owned path does.
+    materialized: OnceLock<Arc<arrow_store::ArrowSheet>>,
+    recycle: TrialRecycle,
+    #[cfg(any(test, feature = "test-support"))]
+    work: Option<Arc<TrialRangeCounter>>,
+}
+
+/// What a view carries beyond its backing rectangle. The two cases exclude
+/// each other: only fresh, untailed live views get a trial overlay, and no
+/// derivation of such a view adds a tail. Sharing one slot keeps plain views
+/// to a single optional pointer to clone and drop.
+enum ViewExt {
+    /// Non-empty uniform tail of a computed array view extending beyond the
+    /// stored core in `backing`.
+    Tail(RangeTail),
+    /// Data-table trial values over a borrowed live sheet. Derivations share
+    /// this `Arc`, which is the projection's identity.
+    Trial(TrialOverlay),
+}
+
 /// Unified view over a 2D range with efficient traversal utilities.
 /// Phase 4: Arrow-only backing.
 #[derive(Clone)]
@@ -294,10 +333,9 @@ pub struct RangeView<'a> {
     /// (`ScratchResourceBudget::materialized_array_cells`). Views resolved
     /// through an evaluation context carry the configured value.
     cell_budget: u64,
-    /// Optional non-empty uniform tail for computed array views extending beyond
-    /// the stored core in `backing`. When `None`, cells outside `backing` are
-    /// implicitly `LiteralValue::Empty`.
-    tail: Option<Arc<RangeTail>>,
+    /// A uniform tail or a trial overlay (see [`ViewExt`]). Without a tail,
+    /// cells outside `backing` are implicitly `LiteralValue::Empty`.
+    ext: Option<Arc<ViewExt>>,
 }
 
 impl<'a> core::fmt::Debug for RangeView<'a> {
@@ -366,8 +404,8 @@ impl RowSegmentIterator<'_> {
 
     /// The last view row (absolute) backed by the sheet's chunks, if any.
     fn backing_end(&self) -> Option<usize> {
-        let sheet_rows = self.view.sheet().nrows as usize;
-        match &self.view.tail {
+        let sheet_rows = self.view.sheet_nrows() as usize;
+        match self.view.tail() {
             Some(tail) if tail.active_rows == 0 => None,
             Some(tail) => {
                 let active_er = self.view.sr + tail.active_rows - 1;
@@ -385,7 +423,7 @@ impl RowSegmentIterator<'_> {
     fn chunk_range(&mut self, backing_end: Option<usize>) -> &mut core::ops::Range<usize> {
         let view = self.view;
         self.chunks.get_or_insert_with(|| {
-            let sheet = view.sheet();
+            let sheet = view.base_sheet();
             let starts = &sheet.chunk_starts;
             // Match row coverage independently of logical column/zero-sized subview dimensions.
             let Some(row_end) = backing_end else {
@@ -414,7 +452,7 @@ impl RowSegmentIterator<'_> {
     fn backing_segment(&self, ci: usize, row_end: usize) -> Option<RowSegment> {
         #[cfg(test)]
         range_work::record(|w| w.candidates += 1);
-        let sheet = self.view.sheet();
+        let sheet = self.view.base_sheet();
         let starts = &sheet.chunk_starts;
         let start = *starts.get(ci)?;
         let end = starts.get(ci + 1).copied().unwrap_or(sheet.nrows as usize);
@@ -461,7 +499,7 @@ impl RowSegmentIterator<'_> {
 
     /// The not-yet-visited rows of the view's uniform bottom tail.
     fn bottom_rows(&self) -> Option<core::ops::Range<usize>> {
-        let tail = self.view.tail.as_ref()?;
+        let tail = self.view.tail()?;
         let start = self.next_bottom_row.max(tail.active_rows);
         (start < self.bottom_end).then_some(start..self.bottom_end)
     }
@@ -504,7 +542,7 @@ impl DoubleEndedIterator for RowSegmentIterator<'_> {
                 formualizer_common::ExcelErrorKind::Cancelled,
             )));
         }
-        if let (Some(rows), Some(tail)) = (self.bottom_rows(), self.view.tail.as_ref()) {
+        if let (Some(rows), Some(tail)) = (self.bottom_rows(), self.view.tail()) {
             // Bottom-tail segments start every SYNTHETIC_TAIL_CHUNK_ROWS rows
             // from the tail's first row, as the forward walk cuts them.
             let last = rows.end - 1;
@@ -534,12 +572,12 @@ impl RangeView<'_> {
     /// Build the per-column lanes of one row segment.
     fn chunk_slice(&self, segment: RowSegment) -> ChunkSlice {
         let view = self;
-        let sheet = view.sheet();
+        let sheet = view.base_sheet();
         let seg_len = segment.row_len;
         let mut cols = Vec::with_capacity(view.cols);
         match segment.kind {
             SegmentKind::BottomTail => {
-                let tail = view.tail.as_deref().expect("BottomTail requires tail");
+                let tail = view.tail().expect("BottomTail requires tail");
                 for local_c in 0..view.cols {
                     let val = if local_c < tail.active_cols {
                         tail.bottom_tail
@@ -563,7 +601,7 @@ impl RangeView<'_> {
                 chunk_offset: rel_off,
             } => {
                 for (local_c, col_idx) in (view.sc..=view.ec).enumerate() {
-                    if let Some(tail) = &view.tail
+                    if let Some(tail) = view.tail()
                         && local_c >= tail.active_cols
                     {
                         let slice = tail.right_tail_slice(segment.row_start, seg_len);
@@ -686,7 +724,7 @@ impl<'a> RangeView<'a> {
             cols,
             cancel_token: None,
             cell_budget: DEFAULT_MATERIALIZED_ARRAY_CELLS,
-            tail: None,
+            ext: None,
         }
     }
 
@@ -717,7 +755,7 @@ impl<'a> RangeView<'a> {
                 cols: 0,
                 cancel_token,
                 cell_budget,
-                tail: None,
+                ext: None,
             };
         }
         let has_tail = active_rows < rows || active_cols < cols;
@@ -730,14 +768,14 @@ impl<'a> RangeView<'a> {
         let tail = if tail_all_empty {
             None
         } else {
-            Some(Arc::new(RangeTail {
+            Some(Arc::new(ViewExt::Tail(RangeTail {
                 active_rows,
                 active_cols,
                 right_tail,
                 bottom_tail,
                 corner_tail,
                 text_budget: NO_TAIL_TEXT_BUDGET,
-            }))
+            })))
         };
         RangeView {
             backing: RangeBacking::Owned(core_sheet),
@@ -750,26 +788,47 @@ impl<'a> RangeView<'a> {
             cols,
             cancel_token,
             cell_budget,
-            tail,
+            ext: tail,
         }
     }
 
     #[inline]
     pub(crate) fn tail(&self) -> Option<&RangeTail> {
-        self.tail.as_deref()
+        match self.ext.as_deref() {
+            Some(ViewExt::Tail(tail)) => Some(tail),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn trial(&self) -> Option<&TrialOverlay> {
+        match self.ext.as_deref() {
+            Some(ViewExt::Trial(trial)) => Some(trial),
+            _ => None,
+        }
+    }
+
+    /// The slot a derivation without a tail of its own keeps: the shared
+    /// trial overlay, if any. A tail is never carried over implicitly.
+    #[inline]
+    fn trial_ext(&self) -> Option<Arc<ViewExt>> {
+        self.ext
+            .as_ref()
+            .filter(|ext| matches!(***ext, ViewExt::Trial(_)))
+            .cloned()
     }
 
     /// Dimensions `(active_rows, active_cols)` of the non-uniform prefix stored in `backing`.
     /// Every cell outside `(0..active_rows, 0..active_cols)` is uniform along each trailing axis
     /// (either implicitly `Empty` when `tail` is `None`, or given by `RangeTail`).
     pub(crate) fn active_dims(&self) -> (usize, usize) {
-        if let Some(tail) = &self.tail {
+        if let Some(tail) = self.tail() {
             return (tail.active_rows, tail.active_cols);
         }
         if self.rows == 0 || self.cols == 0 {
             return (0, 0);
         }
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let sheet_rows = sheet.nrows as usize;
         let max_cols = self.cols.min(sheet.columns.len().saturating_sub(self.sc));
         let max_rows = self.rows.min(sheet_rows.saturating_sub(self.sr));
@@ -812,7 +871,7 @@ impl<'a> RangeView<'a> {
 
     #[inline]
     pub(crate) fn right_tail_cell(&self, r: usize) -> LiteralValue {
-        match &self.tail {
+        match self.tail() {
             Some(tail) => tail
                 .right_tail
                 .get(r)
@@ -824,7 +883,7 @@ impl<'a> RangeView<'a> {
 
     #[inline]
     pub(crate) fn bottom_tail_cell(&self, c: usize) -> LiteralValue {
-        match &self.tail {
+        match self.tail() {
             Some(tail) => tail
                 .bottom_tail
                 .get(c)
@@ -836,7 +895,7 @@ impl<'a> RangeView<'a> {
 
     #[inline]
     pub(crate) fn corner_tail_cell(&self) -> LiteralValue {
-        match &self.tail {
+        match self.tail() {
             Some(tail) => tail.corner_tail.clone(),
             None => LiteralValue::Empty,
         }
@@ -860,7 +919,7 @@ impl<'a> RangeView<'a> {
                 cols: 0,
                 cancel_token: self.cancel_token.clone(),
                 cell_budget: self.cell_budget,
-                tail: None,
+                ext: self.trial_ext(),
             };
         }
         RangeView {
@@ -877,7 +936,7 @@ impl<'a> RangeView<'a> {
             cols: ac,
             cancel_token: self.cancel_token.clone(),
             cell_budget: self.cell_budget,
-            tail: None,
+            ext: self.trial_ext(),
         }
     }
 
@@ -893,7 +952,7 @@ impl<'a> RangeView<'a> {
         if tail_rows == 0 && tail_cols == 0 {
             return Ok(());
         }
-        if let Some(tail) = &self.tail {
+        if let Some(tail) = self.tail() {
             if tail_cols > 0 {
                 for r in 0..ar {
                     self.poll_axis_cancelled(r)?;
@@ -963,8 +1022,15 @@ impl<'a> RangeView<'a> {
     /// (see [`RangeTail::text_budget`]). No effect on a view without a tail.
     #[must_use]
     pub(crate) fn with_tail_text_budget(mut self, bytes: u64) -> Self {
-        if let Some(tail) = self.tail.as_mut() {
-            Arc::make_mut(tail).text_budget = bytes;
+        let Some(ext) = self.ext.as_mut() else {
+            return self;
+        };
+        if let Some(ViewExt::Tail(tail)) = Arc::get_mut(ext) {
+            tail.text_budget = bytes;
+        } else if let ViewExt::Tail(tail) = &**ext {
+            let mut tail = tail.clone();
+            tail.text_budget = bytes;
+            *ext = Arc::new(ViewExt::Tail(tail));
         }
         self
     }
@@ -975,8 +1041,7 @@ impl<'a> RangeView<'a> {
     /// only cells that already exist.
     #[inline]
     pub(crate) fn tail_text_budget(&self) -> u64 {
-        self.tail
-            .as_ref()
+        self.tail()
             .map_or(NO_TAIL_TEXT_BUDGET, |tail| tail.text_budget)
     }
 
@@ -1010,7 +1075,7 @@ impl<'a> RangeView<'a> {
         cols: usize,
     ) -> Option<ExcelError> {
         materialized_cells_exceed(rows, cols, self.cell_budget).or_else(|| {
-            self.tail
+            self.tail()
                 .is_some()
                 .then(|| self.sub_view(rs, cs, rows, cols).tail_text_error())
                 .flatten()
@@ -1036,13 +1101,126 @@ impl<'a> RangeView<'a> {
 
     pub(crate) fn with_owned_sheet(mut self, sheet: Arc<arrow_store::ArrowSheet>) -> Self {
         self.backing = RangeBacking::Owned(sheet);
+        if self.trial().is_some() {
+            self.ext = None;
+        }
         self
     }
 
-    pub fn sheet(&self) -> &arrow_store::ArrowSheet {
+    pub(super) fn with_trial_overlay(
+        mut self,
+        writes: Vec<TrialPatch>,
+        recycle: TrialRecycle,
+        #[cfg(any(test, feature = "test-support"))] work: Option<Arc<TrialRangeCounter>>,
+    ) -> Self {
+        debug_assert!(self.ext.is_none());
+        debug_assert!(!writes.is_empty());
+        // A later write to the same cell replaces the earlier one, as in the
+        // owned snapshot; admission rules out folds, so nothing else depends
+        // on the order.
+        let mut points = TrialPoints::default();
+        for patch in writes {
+            let (chunk, off) = self
+                .base_sheet()
+                .chunk_of_row(patch.row)
+                .expect("preflighted trial patch");
+            points
+                .entry((patch.col, chunk))
+                .or_default()
+                .set(off, patch.value);
+        }
+        debug_assert!(points.keys().all(|&(col, chunk)| {
+            self.base_sheet().columns[col]
+                .chunk(chunk)
+                .is_some_and(|chunk| !chunk.overlay.has_fragments())
+        }));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(work) = &work {
+            work.sparse_chunks.fetch_add(points.len() as u64, Relaxed);
+            work.sparse_cells.fetch_add(
+                points.values().map(|layer| layer.len() as u64).sum(),
+                Relaxed,
+            );
+        }
+        self.ext = Some(Arc::new(ViewExt::Trial(TrialOverlay {
+            points,
+            materialized: OnceLock::new(),
+            recycle,
+            #[cfg(any(test, feature = "test-support"))]
+            work,
+        })));
+        self
+    }
+
+    pub(super) fn has_trial_overlay(&self) -> bool {
+        self.trial().is_some()
+    }
+
+    fn base_sheet(&self) -> &arrow_store::ArrowSheet {
         match &self.backing {
             RangeBacking::Borrowed(s) => s,
             RangeBacking::Owned(s) => s,
+        }
+    }
+
+    pub fn sheet(&self) -> &arrow_store::ArrowSheet {
+        let base = self.base_sheet();
+        let Some(trial) = self.trial() else {
+            return base;
+        };
+        trial.materialized.get_or_init(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            let work = trial.work.as_deref();
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(work) = work {
+                work.lazy_sheet_materializations.fetch_add(1, Relaxed);
+            }
+            trial.recycle.materialize(
+                base,
+                &trial.points,
+                #[cfg(any(test, feature = "test-support"))]
+                work,
+            )
+        })
+    }
+
+    #[inline]
+    fn chunk_layers<'b>(
+        &'b self,
+        col: usize,
+        chunk: usize,
+        backing: &'b arrow_store::ColumnChunk,
+    ) -> arrow_store::ChunkLayers<'b> {
+        let trial = self
+            .trial()
+            .and_then(|trial| trial.points.get(&(col, chunk)));
+        arrow_store::ChunkLayers::new(backing, trial)
+    }
+
+    pub(crate) fn date_system(&self) -> DateSystem {
+        self.base_sheet().date_system
+    }
+
+    pub(crate) fn sheet_nrows(&self) -> u32 {
+        self.base_sheet().nrows
+    }
+
+    pub(crate) fn sheet_ncols(&self) -> usize {
+        self.base_sheet().columns.len()
+    }
+
+    pub(crate) fn same_backing(&self, other: &Self) -> bool {
+        match (self.trial(), other.trial()) {
+            (None, None) => std::ptr::eq(self.base_sheet(), other.base_sheet()),
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (Some(a), None) => a
+                .materialized
+                .get()
+                .is_some_and(|sheet| std::ptr::eq(sheet.as_ref(), other.base_sheet())),
+            (None, Some(b)) => b
+                .materialized
+                .get()
+                .is_some_and(|sheet| std::ptr::eq(self.base_sheet(), sheet.as_ref())),
         }
     }
 
@@ -1163,7 +1341,7 @@ impl<'a> RangeView<'a> {
                 cols: 0,
                 cancel_token,
                 cell_budget: DEFAULT_MATERIALIZED_ARRAY_CELLS,
-                tail: None,
+                ext: None,
             });
         }
 
@@ -1178,7 +1356,7 @@ impl<'a> RangeView<'a> {
             cols: ncols,
             cancel_token,
             cell_budget: DEFAULT_MATERIALIZED_ARRAY_CELLS,
-            tail: None,
+            ext: None,
         })
     }
 
@@ -1187,7 +1365,7 @@ impl<'a> RangeView<'a> {
     }
 
     pub fn expand_to(&self, rows: usize, cols: usize) -> RangeView<'a> {
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             if rows == 0 || cols == 0 {
                 return self.sub_view(0, 0, 0, 0);
             }
@@ -1231,19 +1409,19 @@ impl<'a> RangeView<'a> {
                     || (right_tail.iter().all(|v| matches!(v, LiteralValue::Empty))
                         && bottom_tail.iter().all(|v| matches!(v, LiteralValue::Empty)));
                 let backing_clean_outside_active = (ar == rows
-                    || ov.sr + ar >= ov.sheet().nrows as usize)
-                    && (ac == cols || ov.sc + ac >= ov.sheet().columns.len());
+                    || ov.sr + ar >= ov.sheet_nrows() as usize)
+                    && (ac == cols || ov.sc + ac >= ov.sheet_ncols());
                 let tail = if tail_all_empty && backing_clean_outside_active {
                     None
                 } else {
-                    Some(Arc::new(RangeTail {
+                    Some(Arc::new(ViewExt::Tail(RangeTail {
                         active_rows: ar,
                         active_cols: ac,
                         right_tail,
                         bottom_tail,
                         corner_tail,
                         text_budget: self.tail_text_budget(),
-                    }))
+                    })))
                 };
                 return RangeView {
                     source_sheet: ov.source_sheet,
@@ -1259,7 +1437,8 @@ impl<'a> RangeView<'a> {
                     cols,
                     cancel_token: self.cancel_token.clone(),
                     cell_budget: self.cell_budget,
-                    tail,
+                    // `ov` derives from a tailed view, which never holds a trial.
+                    ext: tail,
                 };
             }
 
@@ -1268,7 +1447,7 @@ impl<'a> RangeView<'a> {
             // beyond `(r_ov, c_ov)` remain `Empty` instead of extrapolating the tail.
             let new_ar = if row_tail_non_empty { r_ov } else { ar };
             let new_ac = if col_tail_non_empty { c_ov } else { ac };
-            let date_system = self.sheet().date_system;
+            let date_system = self.date_system();
             let mut ib =
                 IngestBuilder::new("__tmp", new_ac, new_ar.clamp(1, 32 * 1024), date_system);
             if new_ar > 0 && new_ac > 0 {
@@ -1334,7 +1513,9 @@ impl<'a> RangeView<'a> {
             cols,
             cancel_token: self.cancel_token.clone(),
             cell_budget: self.cell_budget,
-            tail: None,
+            // The tailed case returned above, so the slot is empty or holds
+            // the shared trial overlay: keep it as is.
+            ext: self.ext.clone(),
         }
     }
 
@@ -1354,49 +1535,54 @@ impl<'a> RangeView<'a> {
                 cols: 0,
                 cancel_token: self.cancel_token.clone(),
                 cell_budget: self.cell_budget,
-                tail: None,
+                ext: self.trial_ext(),
             };
         }
         let abs_sr = self.sr + rs;
         let abs_sc = self.sc + cs;
         let er = abs_sr + rows.saturating_sub(1);
         let ec = abs_sc + cols.saturating_sub(1);
-        let tail = self.tail.as_ref().and_then(|t| {
-            let new_ar = t.active_rows.saturating_sub(rs).min(rows);
-            let new_ac = t.active_cols.saturating_sub(cs).min(cols);
-            if new_ar == rows && new_ac == cols {
-                return None;
+        // Without a tail the slot is empty or holds the shared trial overlay,
+        // which every subview keeps; a tail is cut to the subview.
+        let ext = match self.ext.as_deref() {
+            Some(ViewExt::Tail(t)) => 'tail: {
+                let new_ar = t.active_rows.saturating_sub(rs).min(rows);
+                let new_ac = t.active_cols.saturating_sub(cs).min(cols);
+                if new_ar == rows && new_ac == cols {
+                    break 'tail None;
+                }
+                let right_tail = if new_ac < cols && new_ar > 0 {
+                    t.right_tail
+                        .get(rs..rs + new_ar)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_else(|| vec![LiteralValue::Empty; new_ar])
+                } else {
+                    Vec::new()
+                };
+                let bottom_tail = if new_ar < rows && new_ac > 0 {
+                    t.bottom_tail
+                        .get(cs..cs + new_ac)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_else(|| vec![LiteralValue::Empty; new_ac])
+                } else {
+                    Vec::new()
+                };
+                let corner_tail = if new_ar < rows && new_ac < cols {
+                    t.corner_tail.clone()
+                } else {
+                    LiteralValue::Empty
+                };
+                Some(Arc::new(ViewExt::Tail(RangeTail {
+                    active_rows: new_ar,
+                    active_cols: new_ac,
+                    right_tail,
+                    bottom_tail,
+                    corner_tail,
+                    text_budget: t.text_budget,
+                })))
             }
-            let right_tail = if new_ac < cols && new_ar > 0 {
-                t.right_tail
-                    .get(rs..rs + new_ar)
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![LiteralValue::Empty; new_ar])
-            } else {
-                Vec::new()
-            };
-            let bottom_tail = if new_ar < rows && new_ac > 0 {
-                t.bottom_tail
-                    .get(cs..cs + new_ac)
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![LiteralValue::Empty; new_ac])
-            } else {
-                Vec::new()
-            };
-            let corner_tail = if new_ar < rows && new_ac < cols {
-                t.corner_tail.clone()
-            } else {
-                LiteralValue::Empty
-            };
-            Some(Arc::new(RangeTail {
-                active_rows: new_ar,
-                active_cols: new_ac,
-                right_tail,
-                bottom_tail,
-                corner_tail,
-                text_budget: t.text_budget,
-            }))
-        });
+            _ => self.ext.clone(),
+        };
         RangeView {
             source_sheet: self.source_sheet,
             backing: match &self.backing {
@@ -1411,7 +1597,7 @@ impl<'a> RangeView<'a> {
             cols,
             cancel_token: self.cancel_token.clone(),
             cell_budget: self.cell_budget,
-            tail,
+            ext,
         }
     }
 
@@ -1445,7 +1631,7 @@ impl<'a> RangeView<'a> {
 
     /// Owning sheet name.
     pub fn sheet_name(&self) -> &str {
-        &self.sheet().name
+        &self.base_sheet().name
     }
 
     pub fn kind_probe(&self) -> RangeKind {
@@ -1506,7 +1692,7 @@ impl<'a> RangeView<'a> {
         if row >= self.rows || col >= self.cols {
             return LiteralValue::Empty;
         }
-        if let Some(tail) = &self.tail {
+        if let Some(tail) = self.tail() {
             match (row < tail.active_rows, col < tail.active_cols) {
                 (true, true) => {}
                 (true, false) => {
@@ -1528,7 +1714,7 @@ impl<'a> RangeView<'a> {
         }
         let abs_row = self.sr + row;
         let abs_col = self.sc + col;
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let sheet_rows = sheet.nrows as usize;
         if abs_row >= sheet_rows {
             return LiteralValue::Empty;
@@ -1550,7 +1736,7 @@ impl<'a> RangeView<'a> {
         let row_start = chunk_starts[ch_idx];
         let in_off = abs_row - row_start;
         // Overlay takes precedence: user edits over computed over base.
-        let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+        let cascade = self.chunk_layers(abs_col, ch_idx, ch);
         if let Some(ov) = cascade.get_scalar(in_off) {
             return ov.to_literal_for(sheet.date_system);
         }
@@ -1654,7 +1840,7 @@ impl<'a> RangeView<'a> {
 
     #[inline]
     fn read_chunk_cell(
-        ch: &arrow_store::ColumnChunk,
+        cascade: &arrow_store::ChunkLayers<'_>,
         tags: &[u8],
         numbers: Option<&arrow_array::Float64Array>,
         booleans: Option<&arrow_array::BooleanArray>,
@@ -1664,11 +1850,8 @@ impl<'a> RangeView<'a> {
         has_overlay: bool,
         date_system: DateSystem,
     ) -> LiteralValue {
-        if has_overlay {
-            let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
-            if let Some(ov) = cascade.get_scalar(in_off) {
-                return ov.to_literal_for(date_system);
-            }
+        if has_overlay && let Some(ov) = cascade.get_scalar(in_off) {
+            return ov.to_literal_for(date_system);
         }
         match arrow_store::TypeTag::from_u8(tags[in_off]) {
             arrow_store::TypeTag::Empty => LiteralValue::Empty,
@@ -1702,7 +1885,7 @@ impl<'a> RangeView<'a> {
         &self,
         mut visit: impl FnMut(Option<f64>),
     ) -> Result<Option<ExcelError>, ExcelError> {
-        debug_assert!((self.rows == 1 || self.cols == 1) && self.tail.is_none());
+        debug_assert!((self.rows == 1 || self.cols == 1) && self.tail().is_none());
         for segment in self.iter_row_segments() {
             let segment = segment?;
             let SegmentKind::Backing {
@@ -1715,7 +1898,7 @@ impl<'a> RangeView<'a> {
             for col in 0..self.cols {
                 self.poll_axis_cancelled(col)?;
                 let Some(chunk) = self
-                    .sheet()
+                    .base_sheet()
                     .columns
                     .get(self.sc + col)
                     .and_then(|column| column.chunk(chunk_idx))
@@ -1725,8 +1908,7 @@ impl<'a> RangeView<'a> {
                     }
                     continue;
                 };
-                let cascade =
-                    arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+                let cascade = self.chunk_layers(self.sc + col, chunk_idx, chunk);
                 for offset in chunk_offset..chunk_offset + segment.row_len {
                     let (number, error) = if let Some(value) = cascade.get_scalar(offset) {
                         (value.numeric_lane_value(), value.error_lane_value())
@@ -1763,7 +1945,7 @@ impl<'a> RangeView<'a> {
         use crate::engine::lookup_index_cache::LookupAxis;
         use std::ops::ControlFlow;
 
-        if let Some(tail) = &self.tail {
+        if let Some(tail) = self.tail() {
             let ar = tail.active_rows.min(self.rows);
             let ac = tail.active_cols.min(self.cols);
             match axis {
@@ -1888,7 +2070,7 @@ impl<'a> RangeView<'a> {
         use crate::engine::lookup_index_cache::LookupAxis;
         use std::ops::ControlFlow;
 
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let date_system = sheet.date_system;
         match axis {
             LookupAxis::ColumnInView(col) => {
@@ -1934,8 +2116,7 @@ impl<'a> RangeView<'a> {
                         .as_deref()
                         .and_then(|a| a.as_any().downcast_ref::<arrow_array::StringArray>());
                     let errors = ch.errors.as_deref();
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(abs_col, chunk_idx, ch);
                     let has_overlay =
                         cascade.has_any_in_range(chunk_offset..chunk_offset + seg.row_len);
 
@@ -1943,7 +2124,7 @@ impl<'a> RangeView<'a> {
                         self.poll_axis_cancelled(k)?;
                         let in_off = chunk_offset + k;
                         let val = Self::read_chunk_cell(
-                            ch,
+                            &cascade,
                             tags,
                             numbers,
                             booleans,
@@ -2010,7 +2191,7 @@ impl<'a> RangeView<'a> {
                             });
                             let errors = ch.errors.as_deref();
                             Self::read_chunk_cell(
-                                ch,
+                                &self.chunk_layers(abs_col, ch_idx, ch),
                                 tags,
                                 numbers,
                                 booleans,
@@ -2040,7 +2221,7 @@ impl<'a> RangeView<'a> {
         needle: f64,
     ) -> Result<Option<usize>, ExcelError> {
         debug_assert_eq!(self.rows, 1);
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             for segment in self.numbers_slices() {
                 let (_, _, columns) = segment?;
                 if let Some(position) = columns
@@ -2062,7 +2243,7 @@ impl<'a> RangeView<'a> {
         else {
             return Ok(None);
         };
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         for (index, column) in sheet
             .columns
             .iter()
@@ -2074,8 +2255,7 @@ impl<'a> RangeView<'a> {
             let Some(chunk) = column.chunk(chunk_idx) else {
                 continue;
             };
-            let overlays =
-                arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+            let overlays = self.chunk_layers(self.sc + index, chunk_idx, chunk);
             let value = match overlays.get_scalar(chunk_offset) {
                 Some(overlay) => overlay.numeric_lane_value(),
                 None => chunk.numbers.as_ref().and_then(|base| {
@@ -2101,8 +2281,8 @@ impl<'a> RangeView<'a> {
         use crate::engine::lookup_index_cache::LookupAxis;
         use std::ops::ControlFlow;
 
-        if let Some(tail) = &self.tail {
-            let date_system = self.sheet().date_system;
+        if let Some(tail) = self.tail() {
+            let date_system = self.date_system();
             let ar = tail.active_rows.min(self.rows);
             let ac = tail.active_cols.min(self.cols);
             let extract_lit = |v: &LiteralValue| -> Option<f64> {
@@ -2223,7 +2403,7 @@ impl<'a> RangeView<'a> {
             }
         };
 
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         match axis {
             LookupAxis::ColumnInView(col) => {
                 if col >= self.cols || self.rows == 0 {
@@ -2245,8 +2425,7 @@ impl<'a> RangeView<'a> {
                     let Some(ch) = col_ref.chunk(chunk_idx) else {
                         continue;
                     };
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(abs_col, chunk_idx, ch);
                     let has_overlay =
                         cascade.has_any_in_range(chunk_offset..chunk_offset + seg.row_len);
                     let tags = ch.type_tag.values();
@@ -2365,8 +2544,7 @@ impl<'a> RangeView<'a> {
                     let Some(ch) = sheet.columns[self.sc + c].chunk(ch_idx) else {
                         continue;
                     };
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(self.sc + c, ch_idx, ch);
                     let val = if let Some(ov) = cascade.get_scalar(in_off) {
                         extract_overlay(&ov)
                     } else {
@@ -2415,7 +2593,7 @@ impl<'a> RangeView<'a> {
         use crate::engine::lookup_index_cache::LookupAxis;
         use std::ops::ControlFlow;
 
-        if let Some(tail) = &self.tail {
+        if let Some(tail) = self.tail() {
             let ar = tail.active_rows.min(self.rows);
             let ac = tail.active_cols.min(self.cols);
             let emit_uniform_span =
@@ -2508,7 +2686,7 @@ impl<'a> RangeView<'a> {
         use crate::engine::lookup_index_cache::LookupAxis;
         use std::ops::ControlFlow;
 
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         match axis {
             LookupAxis::ColumnInView(col) => {
                 if col >= self.cols || self.rows == 0 {
@@ -2531,8 +2709,7 @@ impl<'a> RangeView<'a> {
                     let Some(ch) = col_ref.chunk(chunk_idx) else {
                         continue;
                     };
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(abs_col, chunk_idx, ch);
                     let has_overlay =
                         cascade.has_any_in_range(chunk_offset..chunk_offset + seg.row_len);
                     let text = ch
@@ -2618,8 +2795,7 @@ impl<'a> RangeView<'a> {
                     let Some(ch) = sheet.columns[self.sc + c].chunk(ch_idx) else {
                         continue;
                     };
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(self.sc + c, ch_idx, ch);
                     let ov_opt = cascade.get_scalar(in_off);
                     let val = if let Some(ov) = ov_opt.as_ref() {
                         ov.text_lane_value()
@@ -2648,7 +2824,7 @@ impl<'a> RangeView<'a> {
         &self,
         f: &mut dyn FnMut(&LiteralValue) -> Result<(), ExcelError>,
     ) -> Result<(), ExcelError> {
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             let mut since_poll = 4096usize;
             for r in 0..self.rows {
                 for c in 0..self.cols {
@@ -2874,10 +3050,10 @@ impl<'a> RangeView<'a> {
         segment: RowSegment,
     ) -> (usize, usize, Vec<Arc<arrow_array::Float64Array>>) {
         let mut out_cols = Vec::with_capacity(self.cols);
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         match segment.kind {
             SegmentKind::BottomTail => {
-                let tail = self.tail.as_deref().expect("BottomTail requires tail");
+                let tail = self.tail().expect("BottomTail requires tail");
                 for local_c in 0..self.cols {
                     let val = if local_c < tail.active_cols {
                         tail.bottom_tail
@@ -2898,7 +3074,7 @@ impl<'a> RangeView<'a> {
                 chunk_offset,
             } => {
                 for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-                    if let Some(tail) = &self.tail
+                    if let Some(tail) = self.tail()
                         && local_c >= tail.active_cols
                     {
                         let slice = tail.right_tail_slice(segment.row_start, segment.row_len);
@@ -2926,11 +3102,15 @@ impl<'a> RangeView<'a> {
                     };
                     let base = ch.numbers_or_null().slice(chunk_offset, segment.row_len);
                     let range = chunk_offset..chunk_offset + segment.row_len;
-                    let cascade =
-                        arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                    let cascade = self.chunk_layers(col_idx, chunk_idx, ch);
                     out_cols.push(if cascade.has_any_in_range(range.clone()) {
-                        ch.merged_numbers(range.clone())
-                            .unwrap_or_else(|| cascade.select_numbers(range, &base))
+                        if !self.has_trial_overlay()
+                            && let Some(lane) = ch.merged_numbers(range.clone())
+                        {
+                            lane
+                        } else {
+                            cascade.select_numbers(range, &base)
+                        }
                     } else {
                         Arc::new(base)
                     });
@@ -2963,7 +3143,7 @@ impl<'a> RangeView<'a> {
         cs: ChunkSlice,
     ) -> (usize, usize, Vec<Arc<arrow_array::BooleanArray>>) {
         let mut out_cols: Vec<Arc<arrow_array::BooleanArray>> = Vec::with_capacity(cs.cols.len());
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let chunk_starts = &sheet.chunk_starts;
 
         for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
@@ -2979,7 +3159,7 @@ impl<'a> RangeView<'a> {
                 .clone();
             let base_arc = Arc::new(base_ba);
 
-            if let Some(tail) = &self.tail
+            if let Some(tail) = self.tail()
                 && (cs.row_start >= tail.active_rows || local_c >= tail.active_cols)
             {
                 out_cols.push(base_arc);
@@ -3004,7 +3184,7 @@ impl<'a> RangeView<'a> {
             };
             let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
             let seg_range = rel_off..(rel_off + cs.row_len);
-            let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+            let cascade = self.chunk_layers(col_idx, ch_idx, ch);
             if cascade.has_any_in_range(seg_range.clone()) {
                 let base_ba = base
                     .as_any()
@@ -3026,7 +3206,7 @@ impl<'a> RangeView<'a> {
         self.iter_row_chunks().map(move |res| {
             let cs = res?;
             let mut out_cols: Vec<arrow_array::ArrayRef> = Vec::with_capacity(cs.cols.len());
-            let sheet = self.sheet();
+            let sheet = self.base_sheet();
             let chunk_starts = &sheet.chunk_starts;
 
             for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
@@ -3035,7 +3215,7 @@ impl<'a> RangeView<'a> {
                     .as_ref()
                     .expect("text lane exists")
                     .clone();
-                if let Some(tail) = &self.tail
+                if let Some(tail) = self.tail()
                     && (cs.row_start >= tail.active_rows || local_c >= tail.active_cols)
                 {
                     out_cols.push(base);
@@ -3058,7 +3238,7 @@ impl<'a> RangeView<'a> {
                 };
                 let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
                 let seg_range = rel_off..(rel_off + cs.row_len);
-                let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                let cascade = self.chunk_layers(col_idx, ch_idx, ch);
                 if cascade.has_any_in_range(seg_range.clone()) {
                     let base_sa = base
                         .as_any()
@@ -3098,11 +3278,11 @@ impl<'a> RangeView<'a> {
         row_len: usize,
     ) -> (usize, usize, Vec<Arc<arrow_array::StringArray>>) {
         let mut out_cols: Vec<Arc<arrow_array::StringArray>> = Vec::with_capacity(self.cols);
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let chunk_starts = &sheet.chunk_starts;
 
         for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-            if let Some(tail) = &self.tail {
+            if let Some(tail) = self.tail() {
                 if row_start >= tail.active_rows {
                     let val = if local_c < tail.active_cols {
                         tail.bottom_tail
@@ -3146,7 +3326,7 @@ impl<'a> RangeView<'a> {
                 .downcast_ref::<arrow_array::StringArray>()
                 .expect("lowered slice downcast");
 
-            let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+            let cascade = self.chunk_layers(col_idx, ch_idx, ch);
             if cascade.has_any_in_range(seg_range.clone()) {
                 out_cols.push(cascade.select_lowered_text(seg_range, base_sa));
             } else {
@@ -3164,10 +3344,10 @@ impl<'a> RangeView<'a> {
         self.iter_row_segments().map(move |res| {
             let segment = res?;
             let mut out_cols = Vec::with_capacity(self.cols);
-            let sheet = self.sheet();
+            let sheet = self.base_sheet();
             match segment.kind {
                 SegmentKind::BottomTail => {
-                    let tail = self.tail.as_deref().expect("BottomTail requires tail");
+                    let tail = self.tail().expect("BottomTail requires tail");
                     for local_c in 0..self.cols {
                         let val = if local_c < tail.active_cols {
                             tail.bottom_tail
@@ -3187,7 +3367,7 @@ impl<'a> RangeView<'a> {
                     chunk_offset,
                 } => {
                     for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
-                        if let Some(tail) = &self.tail
+                        if let Some(tail) = self.tail()
                             && local_c >= tail.active_cols
                         {
                             let slice = tail.right_tail_slice(segment.row_start, segment.row_len);
@@ -3211,11 +3391,15 @@ impl<'a> RangeView<'a> {
                         };
                         let base = ch.errors_or_null().slice(chunk_offset, segment.row_len);
                         let range = chunk_offset..chunk_offset + segment.row_len;
-                        let cascade =
-                            arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                        let cascade = self.chunk_layers(col_idx, chunk_idx, ch);
                         out_cols.push(if cascade.has_any_in_range(range.clone()) {
-                            ch.merged_errors(range.clone())
-                                .unwrap_or_else(|| cascade.select_errors(range, &base))
+                            if !self.has_trial_overlay()
+                                && let Some(lane) = ch.merged_errors(range.clone())
+                            {
+                                lane
+                            } else {
+                                cascade.select_errors(range, &base)
+                            }
                         } else {
                             Arc::new(base)
                         });
@@ -3249,7 +3433,7 @@ impl<'a> RangeView<'a> {
                 .as_ref()
                 .is_some_and(CancelToken::is_cancelled)
         };
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             if self
                 .core_sub_view()
                 .try_for_each_error_piece(max_rows, visit)?
@@ -3278,7 +3462,7 @@ impl<'a> RangeView<'a> {
             })?;
             return Ok(matched);
         }
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         for segment in self.iter_row_segments() {
             let segment = segment?;
             let SegmentKind::Backing {
@@ -3296,7 +3480,7 @@ impl<'a> RangeView<'a> {
                 else {
                     continue;
                 };
-                let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                let cascade = self.chunk_layers(col_idx, chunk_idx, ch);
                 let mut done = 0usize;
                 while done < segment.row_len {
                     if cancelled() {
@@ -3341,7 +3525,7 @@ impl<'a> RangeView<'a> {
         self.iter_row_chunks().map(move |res| {
             let cs = res?;
             let mut out_cols: Vec<Arc<arrow_array::UInt8Array>> = Vec::with_capacity(cs.cols.len());
-            let sheet = self.sheet();
+            let sheet = self.base_sheet();
             let chunk_starts = &sheet.chunk_starts;
 
             for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
@@ -3353,7 +3537,7 @@ impl<'a> RangeView<'a> {
                     .clone();
                 let base_arc = Arc::new(base_ta);
 
-                if let Some(tail) = &self.tail
+                if let Some(tail) = self.tail()
                     && (cs.row_start >= tail.active_rows || local_c >= tail.active_cols)
                 {
                     out_cols.push(base_arc);
@@ -3377,7 +3561,7 @@ impl<'a> RangeView<'a> {
                 };
                 let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];
                 let seg_range = rel_off..(rel_off + cs.row_len);
-                let cascade = arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                let cascade = self.chunk_layers(col_idx, ch_idx, ch);
                 if cascade.has_any_in_range(seg_range.clone()) {
                     let base_ta = base
                         .as_any()
@@ -3401,7 +3585,7 @@ impl<'a> RangeView<'a> {
         if self.rows == 0 || self.cols == 0 {
             return out;
         }
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             for c in 0..self.cols {
                 let mut b = arrow_array::builder::StringBuilder::with_capacity(
                     self.rows,
@@ -3419,7 +3603,7 @@ impl<'a> RangeView<'a> {
             }
             return out;
         }
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let chunk_starts = &sheet.chunk_starts;
         // Clamp to physically materialized sheet rows; this view may be logically larger (e.g. A:A).
         let sheet_rows = sheet.nrows as usize;
@@ -3458,8 +3642,7 @@ impl<'a> RangeView<'a> {
                     if let Some(ch) = col_ref.chunk(ci) {
                         // Overlay-aware lowered segment
                         let seg_range = rel_off..(rel_off + seg_len);
-                        let cascade =
-                            arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                        let cascade = self.chunk_layers(col_idx, ci, ch);
                         if cascade.has_any_in_range(seg_range.clone()) {
                             let base_lowered = ch.text_lower_or_null();
                             let base_seg = base_lowered.slice(rel_off, seg_len);
@@ -3499,8 +3682,8 @@ impl<'a> RangeView<'a> {
         rel_start: usize,
         len: usize,
     ) -> Vec<Option<Arc<arrow_array::Float64Array>>> {
-        if let Some(tail) = &self.tail {
-            let date_system = self.sheet().date_system;
+        if let Some(tail) = self.tail() {
+            let date_system = self.date_system();
             if len > 0
                 && rel_start >= tail.active_rows
                 && rel_start.saturating_add(len) <= self.rows
@@ -3546,7 +3729,7 @@ impl<'a> RangeView<'a> {
         }
         let abs_start = self.sr + rel_start;
         let abs_end = abs_start + len;
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let chunk_starts = &sheet.chunk_starts;
 
         let mut out_cols = Vec::with_capacity(self.cols);
@@ -3594,8 +3777,7 @@ impl<'a> RangeView<'a> {
                         let base_nums = base_nums_arc.as_ref();
 
                         let seg_range = rel_off_in_chunk..(rel_off_in_chunk + seg_len);
-                        let cascade =
-                            arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                        let cascade = self.chunk_layers(col_idx, ch_idx, ch);
 
                         let final_arr = if cascade.has_any_in_range(seg_range.clone()) {
                             let base_slice = base_nums.slice(rel_off_in_chunk, seg_len);
@@ -3667,7 +3849,7 @@ impl<'a> RangeView<'a> {
         len: usize,
         narrow: bool,
     ) -> Vec<Option<Arc<arrow_array::StringArray>>> {
-        if self.tail.is_some() {
+        if self.tail().is_some() {
             let mut out_cols = Vec::with_capacity(self.cols);
             for c in 0..self.cols {
                 let mut b = arrow_array::builder::StringBuilder::with_capacity(len, len * 4);
@@ -3695,7 +3877,7 @@ impl<'a> RangeView<'a> {
         }
         let abs_start = self.sr + rel_start;
         let abs_end = abs_start + len;
-        let sheet = self.sheet();
+        let sheet = self.base_sheet();
         let chunk_starts = &sheet.chunk_starts;
 
         let mut out_cols = Vec::with_capacity(self.cols);
@@ -3749,8 +3931,7 @@ impl<'a> RangeView<'a> {
                             .downcast_ref::<arrow_array::StringArray>()
                             .unwrap();
                         let seg_range = rel_off_in_chunk..(rel_off_in_chunk + seg_len);
-                        let cascade =
-                            arrow_store::OverlayCascade::new(&ch.overlay, &ch.computed_overlay);
+                        let cascade = self.chunk_layers(col_idx, ch_idx, ch);
 
                         let final_arr = if !cascade.has_any_in_range(seg_range.clone()) {
                             base.clone()
@@ -4220,6 +4401,265 @@ fn pack_numeric(v: &LiteralValue, policy: CoercionPolicy) -> Result<Option<f64>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_points_match_eager_snapshot_across_typed_lanes() {
+        use crate::arrow_store::{OverlayFragment, OverlayValue as V};
+        use crate::engine::lookup_index_cache::LookupAxis;
+        use formualizer_common::ExcelErrorKind;
+        use std::ops::ControlFlow;
+
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<RangeView<'static>>();
+        send_sync::<crate::traits::CalcValue<'static>>();
+
+        let date = DateSystem::Excel1900;
+        let mut builder = IngestBuilder::new("trial", 2, 8, date);
+        for i in 0..5 {
+            builder
+                .append_row(&[LiteralValue::Number(i as f64), LiteralValue::Boolean(false)])
+                .unwrap();
+        }
+        let mut base = builder.finish();
+        let chunk = base.columns[0].chunk_mut(0).unwrap();
+        chunk
+            .computed_overlay
+            .apply_fragment(OverlayFragment::run_range(0, vec![V::Number(80.); 5]).unwrap());
+        // User points, not fragments: admission keeps projections out of
+        // chunks with user fragments, where writes can fold.
+        for (off, n) in [(1, 10.), (2, 20.), (3, 30.), (4, 40.)] {
+            chunk.overlay.set(off, V::Number(n));
+        }
+        let error = V::from_literal_value(
+            &LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref)),
+            date,
+        );
+        let patches: Vec<_> = [
+            (0, V::Empty),
+            (1, V::Boolean(true)),
+            (2, V::Text("MiXeD".into())),
+            (3, V::Number(12.)),
+            (4, error),
+        ]
+        .into_iter()
+        .map(|(row, value)| TrialPatch { row, col: 0, value })
+        .collect();
+        let mut eager = base.clone();
+        for p in &patches {
+            eager.set_sparse_overlay_value(p.row, p.col, p.value.clone());
+        }
+        let oracle = eager.range_view(0, 0, 4, 1);
+        // Warm the live merged lanes that plain readers use, so a projection
+        // reading them instead of its own points would show live values.
+        let merged = |sheet: &arrow_store::ArrowSheet| {
+            (0..2)
+                .map(|col| {
+                    let chunk = sheet.columns[col].chunk(0).unwrap();
+                    let numbers = (0..4).find_map(|_| chunk.merged_numbers(0..5));
+                    let errors = (0..4).find_map(|_| chunk.merged_errors(0..5));
+                    (numbers.map(|a| a.to_data()), errors.map(|a| a.to_data()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let warm = merged(&base);
+        assert!(
+            warm[0].0.is_some() && warm[0].1.is_some(),
+            "live lanes warmed"
+        );
+        let work = Arc::new(TrialRangeCounter::default());
+        let trial = base.range_view(0, 0, 4, 1).with_trial_overlay(
+            patches,
+            TrialRecycle {
+                snapshots: Default::default(),
+                id: 0,
+            },
+            Some(Arc::clone(&work)),
+        );
+
+        for row in 0..5 {
+            for col in 0..2 {
+                assert_eq!(trial.get_cell(row, col), oracle.get_cell(row, col));
+            }
+        }
+
+        // Compare values and null masks in every Arrow lane without relying on
+        // physical buffer identity or on a debug representation of a value.
+        macro_rules! lanes {
+            ($name:ident) => {
+                let read = |view: &RangeView<'_>| {
+                    view.$name()
+                        .map(|segment| {
+                            let (start, len, cols) = segment.unwrap();
+                            (
+                                start,
+                                len,
+                                cols.iter().map(|a| a.to_data()).collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(read(&trial), read(&oracle), stringify!($name));
+            };
+        }
+        lanes!(numbers_slices);
+        lanes!(booleans_slices);
+        lanes!(text_slices);
+        lanes!(lowered_text_slices);
+        lanes!(errors_slices);
+        lanes!(type_tags_slices);
+        assert!(trial.sub_view(0, 0, 1, 1).slice_numbers(0, 1)[0].is_none());
+        assert!(trial.sub_view(0, 0, 1, 1).slice_text(0, 1, false)[0].is_none());
+        assert_eq!(
+            trial
+                .sub_view(3, 0, 1, 2)
+                .find_exact_number_in_row(12.)
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            trial
+                .sub_view(3, 0, 1, 2)
+                .find_exact_number_in_row(30.)
+                .unwrap(),
+            None
+        );
+
+        let read_numeric = |view: &RangeView<'_>| {
+            let mut out = Vec::new();
+            view.visit_axis_approx_numeric(LookupAxis::ColumnInView(0), &mut |i, n| {
+                out.push((i, n));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            out
+        };
+        let read_text = |view: &RangeView<'_>| {
+            let mut out = Vec::new();
+            view.visit_axis_approx_text(LookupAxis::ColumnInView(0), &mut |i, s| {
+                out.push((i, s.to_owned()));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(read_numeric(&trial), read_numeric(&oracle));
+        assert_eq!(read_text(&trial), read_text(&oracle));
+        let sum = |view: &RangeView<'_>| {
+            let mut inputs = Vec::new();
+            let error = view
+                .sub_view(0, 0, 5, 1)
+                .visit_sum_axis(|n| inputs.push(n))
+                .unwrap();
+            (inputs, error.map(|e| e.kind))
+        };
+        assert_eq!(sum(&trial), sum(&oracle));
+        assert_eq!(work.full_sheet_clones.load(Relaxed), 0);
+        assert_eq!(base.get_cell_value(3, 0), LiteralValue::Number(30.));
+        // The projection left the live caches of touched and untouched columns as they were.
+        assert_eq!(merged(&base), warm);
+    }
+
+    /// Trial points in later chunks land on their own rows, through every
+    /// reader and in the public sheet, also for views that start mid-chunk or
+    /// cross a chunk boundary.
+    #[test]
+    fn trial_points_beyond_the_first_chunk_match_eager_snapshot() {
+        use crate::arrow_store::{OverlayFragment, OverlayValue as V};
+
+        let date = DateSystem::Excel1900;
+        let mut builder = IngestBuilder::new("trial", 2, 4, date);
+        for i in 0..12 {
+            builder
+                .append_row(&[
+                    LiteralValue::Number(f64::from(i)),
+                    LiteralValue::Text(format!("t{i}")),
+                ])
+                .unwrap();
+        }
+        let mut base = builder.finish();
+        assert_eq!(base.chunk_starts, vec![0, 4, 8]);
+        // A computed run in chunk 1 and a user point in chunk 2, under the trial.
+        base.columns[0]
+            .chunk_mut(1)
+            .unwrap()
+            .computed_overlay
+            .apply_fragment(OverlayFragment::run_range(0, vec![V::Number(70.); 4]).unwrap());
+        base.columns[0]
+            .chunk_mut(2)
+            .unwrap()
+            .overlay
+            .set(1, V::Number(90.));
+        let patches: Vec<_> = [
+            (1, 0, V::Number(-1.)),
+            (5, 0, V::Empty),
+            (6, 1, V::Number(2.)),
+            (9, 0, V::Text("X".into())),
+            (11, 1, V::Boolean(true)),
+        ]
+        .into_iter()
+        .map(|(row, col, value)| TrialPatch { row, col, value })
+        .collect();
+        let mut eager = base.clone();
+        for p in &patches {
+            eager.set_sparse_overlay_value(p.row, p.col, p.value.clone());
+        }
+        let trial = base.range_view(0, 0, 11, 1).with_trial_overlay(
+            patches,
+            TrialRecycle {
+                snapshots: Default::default(),
+                id: 0,
+            },
+            None,
+        );
+        let oracle = eager.range_view(0, 0, 11, 1);
+
+        for (rs, rows) in [(0, 12), (2, 6), (5, 3), (3, 6), (9, 3)] {
+            let (t, o) = (
+                trial.sub_view(rs, 0, rows, 2),
+                oracle.sub_view(rs, 0, rows, 2),
+            );
+            for row in 0..rows {
+                for col in 0..2 {
+                    assert_eq!(
+                        t.get_cell(row, col),
+                        o.get_cell(row, col),
+                        "{rs}+{row},{col}"
+                    );
+                }
+            }
+            macro_rules! lanes {
+                ($name:ident) => {
+                    let read = |view: &RangeView<'_>| {
+                        view.$name()
+                            .map(|segment| {
+                                let (start, len, cols) = segment.unwrap();
+                                (
+                                    start,
+                                    len,
+                                    cols.iter().map(|a| a.to_data()).collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(read(&t), read(&o), "{} from row {rs}", stringify!($name));
+                };
+            }
+            lanes!(numbers_slices);
+            lanes!(booleans_slices);
+            lanes!(text_slices);
+            lanes!(lowered_text_slices);
+            lanes!(errors_slices);
+            lanes!(type_tags_slices);
+        }
+        for row in 0..12 {
+            for col in 0..2 {
+                assert_eq!(
+                    trial.sheet().get_cell_value(row, col),
+                    eager.get_cell_value(row, col)
+                );
+            }
+        }
+    }
 
     #[test]
     fn owned_rows_numeric_chunking() {

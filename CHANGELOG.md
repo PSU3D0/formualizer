@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Performance
+
+- Sped up What-If data tables whose trials read ranges holding formulas or the substituted input. A trial now reads the live sheet plus its own values instead of copying the sheet for each range; `RangeView::sheet()` still returns the patched sheet, built on first use.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.

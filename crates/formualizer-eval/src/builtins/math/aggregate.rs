@@ -255,7 +255,7 @@ fn eval_sum_impl<'a, 'b, 'c>(
                         add_number_columns(&mut total, &num_cols);
                     }
                 }
-                let date_system = view.sheet().date_system;
+                let date_system = view.date_system();
                 view.for_each_tail_entry(|val, count| {
                     if let Some(n) =
                         crate::engine::range_view::range_numeric_value(val, date_system)
@@ -388,7 +388,7 @@ impl Function for CountFn {
                             count += (col.len() - col.null_count()) as i64;
                         }
                     }
-                    let date_system = view.sheet().date_system;
+                    let date_system = view.date_system();
                     view.for_each_tail_entry(|val, cell_count| {
                         if crate::engine::range_view::range_numeric_value(val, date_system)
                             .is_some()
@@ -550,7 +550,7 @@ impl Function for AverageFn {
                             cnt += (col.len() - col.null_count()) as i64;
                         }
                     }
-                    let date_system = view.sheet().date_system;
+                    let date_system = view.date_system();
                     view.for_each_tail_entry(|val, cell_count| {
                         if let Some(n) =
                             crate::engine::range_view::range_numeric_value(val, date_system)

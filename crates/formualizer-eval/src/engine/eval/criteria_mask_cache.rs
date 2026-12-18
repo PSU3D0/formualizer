@@ -192,6 +192,9 @@ impl CriteriaMaskCache {
         col: usize,
         pred: impl FnOnce() -> Option<PredicateKey>,
     ) -> Option<(Key, Vec<ArrayRef>, usize)> {
+        if view.has_trial_overlay() {
+            return None;
+        }
         let (rows, cols) = view.dims();
         let sheet = view.sheet();
         if view.criteria_cache_cancelled()

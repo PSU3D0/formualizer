@@ -147,8 +147,8 @@ fn resolve_count_argument<'a, 'b>(
             logical_cells = logical_rows * logical_cols;
             // Use already-resolved coordinates (including shared-formula rebasing).
             let (sr, sc) = (view.start_row() as u32 + 1, view.start_col() as u32 + 1);
-            let er = (sr as u64 - 1 + logical_rows).min(view.sheet().nrows as u64) as u32;
-            let ec = (sc as u64 - 1 + logical_cols).min(view.sheet().columns.len() as u64) as u32;
+            let er = (sr as u64 - 1 + logical_rows).min(view.sheet_nrows() as u64) as u32;
+            let ec = (sc as u64 - 1 + logical_cols).min(view.sheet_ncols() as u64) as u32;
             let physical_rows = er.saturating_sub(sr.saturating_sub(1)) as usize;
             let physical_cols = ec.saturating_sub(sc.saturating_sub(1)) as usize;
             if physical_rows > 0
@@ -178,8 +178,8 @@ fn resolve_count_argument<'a, 'b>(
         }
         let (rows, cols) = view.dims();
         let physical_rows =
-            rows.min((view.sheet().nrows as usize).saturating_sub(view.start_row()));
-        let physical_cols = cols.min(view.sheet().columns.len().saturating_sub(view.start_col()));
+            rows.min((view.sheet_nrows() as usize).saturating_sub(view.start_row()));
+        let physical_cols = cols.min(view.sheet_ncols().saturating_sub(view.start_col()));
         return Ok((
             AggregateArgument::Range(view.sub_view(0, 0, physical_rows, physical_cols)),
             Some(logical_cells),
@@ -653,7 +653,7 @@ fn eval_if_core<'a, 'b>(
                     && view.dims() == criteria.dims()
                     && (agg_type == AggregationType::Sum
                         || (view.is_sheet_backed()
-                            && view.start_row() < view.sheet().nrows as usize))
+                            && view.start_row() < view.sheet_nrows() as usize))
             }) && crate::numeric_cmp::NumericCmpOp::from_predicate(predicate).is_some()
         })
     {
@@ -671,7 +671,7 @@ fn eval_if_core<'a, 'b>(
             }
             crit_specs[1..].iter().all(|(view, pred, _)| {
                 let view = view.as_ref().unwrap();
-                if std::ptr::eq(criteria.sheet(), view.sheet())
+                if criteria.same_backing(view)
                     && criteria.start_row() == view.start_row()
                     && criteria.start_col() == view.start_col()
                 {
@@ -711,7 +711,7 @@ fn eval_if_core<'a, 'b>(
         if v.tail().is_some() {
             v.dims().0
         } else {
-            (v.sheet().nrows as usize)
+            (v.sheet_nrows() as usize)
                 .saturating_sub(v.start_row())
                 .min(v.dims().0)
         }
