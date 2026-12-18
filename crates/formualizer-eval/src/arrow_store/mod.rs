@@ -13,7 +13,9 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
 mod overlay_patch;
+mod trial_layers;
 use overlay_patch::{BooleanPatch, LanePatch, PrimitivePatch};
+pub(crate) use trial_layers::ChunkLayers;
 
 /// Compact type tag per row (UInt8 backing)
 #[repr(u8)]
@@ -3696,6 +3698,12 @@ impl Overlay {
 
     pub(crate) fn iter_points(&self) -> impl Iterator<Item = (&usize, &OverlayValue)> {
         self.points.iter()
+    }
+
+    /// Whether any fragment is stored: only then can a point write fold
+    /// (see [`Self::set_scalar`]).
+    pub(crate) fn has_fragments(&self) -> bool {
+        !self.fragments.is_empty()
     }
 }
 

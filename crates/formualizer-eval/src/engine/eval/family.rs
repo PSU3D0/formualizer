@@ -158,6 +158,12 @@ where
         probed_min_chunk: Option<u32>,
     ) -> Result<PhaseOutput, ExcelError> {
         use rayon::prelude::*;
+        // Every scheduler (plain, delta, cancellable) dispatches its groups here.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(work) = self.trial_range_counter.get() {
+            work.parallel_groups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Enough tasks to balance the pool (a run of expensive members, e.g.
         // SUMIFS over a fact table, must not collapse into a few tasks).
         let total: usize = units

@@ -375,3 +375,101 @@ fn wildcard_mask_cancelled_mid_scan_returns_no_partial_result_and_retries() {
         .expect("the wildcard scan must return promptly");
     worker.join().unwrap();
 }
+
+/// A data-table projection neither hits, fills nor keys the mask cache or
+/// the lookup-index cache (keying must not build its public sheet); its
+/// mask is still computed, and plain views keep their cache hits.
+#[test]
+fn trial_projections_bypass_the_mask_and_lookup_caches() {
+    use crate::engine::eval::data_table::TrialRecycle;
+    use crate::engine::eval::trial_range_work::TrialRangeCounter;
+    use crate::engine::lookup_index_cache::LookupAxis;
+    use crate::engine::range_view::TrialPatch;
+    use crate::engine::{Engine, EvalConfig};
+    use crate::interpreter::VectorPredicate;
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_parse::parser::BinaryOperator;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    for row in 1..=100 {
+        engine
+            .set_cell_value("Sheet1", row, 1, LiteralValue::Number(f64::from(row)))
+            .unwrap();
+    }
+    let id = engine.graph.sheet_id_mut("Sheet1");
+    let base = engine.arrow_sheet_by_id(id).unwrap();
+    let work = Arc::new(TrialRangeCounter::default());
+    let trial = base.range_view(0, 0, 99, 0).with_trial_overlay(
+        vec![TrialPatch {
+            row: 5,
+            col: 0,
+            value: OverlayValue::Number(-1.),
+        }],
+        TrialRecycle {
+            snapshots: Default::default(),
+            id,
+        },
+        Some(Arc::clone(&work)),
+    );
+    let plain = base.range_view(0, 0, 99, 0);
+
+    // Masks: every projection request computes; the plain view's first
+    // request then misses too (the projection stored nothing under its key)
+    // and its second one hits.
+    let cache = CriteriaMaskCache::default();
+    let mask = Arc::new(BooleanArray::from(vec![true; 100]));
+    let builds = Cell::new(0);
+    let build = || {
+        builds.set(builds.get() + 1);
+        Some(Arc::clone(&mask))
+    };
+    let pred = CriteriaPredicate::Gt(1.);
+    let rhs = LiteralValue::Number(1.);
+    for _ in 0..2 {
+        assert!(
+            cache
+                .get_or_build(&trial, 0, &pred, (0, 0, 0), build)
+                .is_some()
+        );
+        let mut vector_build = build;
+        let vector = VectorPredicate::Compare(BinaryOperator::Greater, &rhs);
+        assert!(
+            cache
+                .vector(&trial, vector, (0, 0, 0), &mut vector_build)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        builds.get(),
+        4,
+        "every projection request computes its mask"
+    );
+    for _ in 0..2 {
+        assert!(
+            cache
+                .get_or_build(&plain, 0, &pred, (0, 0, 0), build)
+                .is_some()
+        );
+    }
+    assert_eq!(builds.get(), 5, "a plain view hits after one build");
+
+    // Lookup index: a live index for the same rectangle exists; the
+    // projection must not be served it, and must not replace it.
+    let axis = LookupAxis::ColumnInView(0);
+    // The cache admits a key once it is requested again: warm it.
+    let live = (0..4)
+        .find_map(|_| engine.build_lookup_index_with_scc(&plain, axis, None))
+        .expect("a live index over 100 rows");
+    assert!(
+        engine
+            .build_lookup_index_with_scc(&trial, axis, None)
+            .is_none()
+    );
+    let again = engine
+        .build_lookup_index_with_scc(&plain, axis, None)
+        .unwrap();
+    assert!(Arc::ptr_eq(&live, &again), "the live index is still cached");
+
+    assert_eq!(work.lazy_sheet_materializations.load(Relaxed), 0);
+}
