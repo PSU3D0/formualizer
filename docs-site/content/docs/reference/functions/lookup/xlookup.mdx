@@ -36,9 +36,10 @@ Can return a reference when evaluated in a reference context.
  - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1`, `0` and `1`).
  - Match modes `-1` and `1` compare across types in Excel's order: numbers and dates &lt; text &lt; `FALSE` &lt; `TRUE` &lt; errors &lt; blank cells. Text uses Excel's collation and is never read as a number. A blank lookup value ranks above every value.
  - Search modes `1` and `-1` need no sorted data: the first equal cell wins, otherwise the closest value, the first one met among equals.
- - In match modes `-1`, `0` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value (exact mode: the first of equal values ascending, the last descending). They do not reject data because it is unsorted, but on such data the result is the cell the search lands on, and the search can miss a value the data holds (`#N/A`).
+ - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the cell the search lands on, and the search can miss a value the data holds (`#N/A`).
  - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
- - In exact mode, search modes `2` and `-2` steer by Excel's order across types but match as the other exact searches do: text case-insensitively, never a blank cell, never a text against a number.
+ - Exact mode (`0`) with search mode `2` or `-2` runs the same binary search with no next-value fallback: when it meets no equal cell, the result is `#N/A` (or `if_not_found`). It steers by Excel's order across types but matches as the other exact searches do: text case-insensitively, never a text against a number, and a non-blank lookup value never a blank cell. On data sorted in the search direction it finds the value (the first of equal values ascending, the last descending), except for some texts where exact equality and the sort order disagree, such as `straße` and `strasse` or fullwidth letters; on unsorted data it can miss a value the data holds.
+ - A blank or omitted lookup value in exact mode is not binary-searched: it keeps the scan for a blank cell, in search modes `2` and `-2` too.
  - If `return_array` is multi-column or multi-row, the matched row/column is returned as a spill.
 
 ## Error cases

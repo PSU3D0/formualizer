@@ -1041,11 +1041,11 @@
   },
   "docs-site/content/docs/reference/functions/lookup/xlookup.mdx": {
     "date": "2026-12-18",
-    "sha256": "7f86324a1368530c7e2736323ec1dcd2b9213fe803017c75a5e19677243a5ae9"
+    "sha256": "bae71aad66075f3b2c737a4bec58ada6f4f45c957a1f8ce77a4507572490f3fe"
   },
   "docs-site/content/docs/reference/functions/lookup/xmatch.mdx": {
     "date": "2026-12-18",
-    "sha256": "6f245a5577355401d3899c5369cbf3c1ab718cfe5299bc6bef65448d090f80ab"
+    "sha256": "7c10ab3e66694111dcb728964b6498d3d6fc1427099f27a3b894799a1e431d14"
   },
   "docs-site/content/docs/reference/functions/math/abs.mdx": {
     "date": "2026-12-17",

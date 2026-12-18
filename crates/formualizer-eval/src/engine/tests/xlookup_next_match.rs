@@ -394,7 +394,7 @@ fn recorded_excel_datasets_give_their_values() {
 fn recorded_exact_and_wildcard_binary_cases_give_their_values() {
     // The 19 cases of the two datasets in match mode 0 with search mode 2 or
     // -2, and their 4 wildcard cases with 2 or -2, on the same data.
-    recorded_book().check(&[
+    let cases: &[(&str, LiteralValue)] = &[
         // held XMATCH#3: an equal run descending: its last cell
         ("=XMATCH(7,Run!D1:D13,0,-2)", n(5.0)),
         // held XMATCH#5, XLOOKUP#22: values sorted by type, a text key
@@ -465,6 +465,51 @@ fn recorded_exact_and_wildcard_binary_cases_give_their_values() {
         ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,2)", s("none")),
         ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,-2)", s("none")),
         ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,1)", s("none")),
+    ];
+    recorded_book().check(cases);
+    // The length mismatch, not the wildcard rule, gives that #VALUE!. A cell
+    // keeps only the error kind, so the message is read from the interpreter.
+    let formula = "=XLOOKUP(\"Abra\",{\"Abra\";\"Bra\"},{1;2;3},\"none\",2,2)";
+    let got = TestWorkbook::new()
+        .interpreter()
+        .evaluate_ast(&parse(formula).unwrap())
+        .map(|v| v.into_literal());
+    match got {
+        Ok(LiteralValue::Error(e)) | Err(e) => {
+            assert_eq!(e.kind, ExcelErrorKind::Value, "{formula}");
+            assert_eq!(
+                e.message(),
+                Some("XLOOKUP lookup_array and return_array differ in length"),
+                "{formula}"
+            );
+        }
+        got => panic!("{formula}: got {got:?}"),
+    }
+}
+
+#[test]
+fn exact_binary_searches_differ_from_scans_in_every_path() {
+    // Each value is one the binary search gives and a forward or reverse
+    // scan does not. The XMATCH rows are XLOOKUP's recorded cases (#N/A over
+    // 3, 8, 1, 9, 5, 2, 7 and over the whole column 9 to 5), the others are
+    // derived from the recorded cases.
+    recorded_book().check(&[
+        // XMATCH: the binary branch, ascending and descending.
+        ("=XMATCH(5,{3,8,1,9,5,2,7},0,2)", na()),
+        ("=XMATCH(7,Col!D:D,0,-2)", na()),
+        // Lifted: an array of lookup values runs one search per value.
+        ("=INDEX(XMATCH({8;5},Uns!D1:D7,0,2),1)", n(2.0)),
+        ("=INDEX(XMATCH({8;5},Uns!D1:D7,0,2),2)", na()),
+        (
+            "=INDEX(XLOOKUP({8;5},Uns!D1:D7,Uns!E1:E7,\"none\",0,2),2)",
+            s("none"),
+        ),
+        // Reference form: the matched cell of the return range.
+        ("=ROW(XLOOKUP(3,Tie!D1:D7,Tie!E1:E7,,0,-2))", n(6.0)),
+        (
+            "=ROWS(XLOOKUP(5,Uns!D1:D7,Uns!E1:E7,Uns!E1:E2,0,2))",
+            n(2.0),
+        ),
     ]);
 }
 
