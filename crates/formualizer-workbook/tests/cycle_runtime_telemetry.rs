@@ -389,4 +389,341 @@ mod xlsx_eager_lookup_and_geometry_cycles {
         assert_eq!(vt.live_cycles_witnessed, 1, "VLOOKUP true cycle: {vt:?}");
         assert_eq!(vt.circ_cells_stamped, 2, "VLOOKUP true cycle: {vt:?}");
     }
+
+    fn pack_raw_xlsx(parts: &std::collections::BTreeMap<String, String>) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (k, v) in parts {
+                zw.start_file(k, opts).unwrap();
+                zw.write_all(v.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    /// Linked-workbook names through `CalamineAdapter` + `LoadStrategy::EagerAll`:
+    /// - `[1]!ExtSales`, registered as a source table, must bypass with
+    ///   `ast_ref_named_source_backed` and keep exact values;
+    /// - `LinkedRng = [1]Data!$A$1:$A$2`, stored as a Formula name, must bypass
+    ///   with `ast_ref_named_formula` and keep exact values.
+    #[test]
+    fn xlsx_eager_linked_workbook_names_bypass_topological_sweep() {
+        use std::collections::BTreeMap;
+
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const LINK: &str = "xl/externalLinks/externalLink1.xml";
+
+        let mut parts = BTreeMap::from([
+            (
+                "_rels/.rels".to_string(),
+                format!(
+                    "<Relationships xmlns=\"{RELS}\"><Relationship Id=\"r\" Type=\"{OFFICE}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                "[Content_Types].xml".to_string(),
+                format!(
+                    "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                     <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                     <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                     <Override PartName=\"/{LINK}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>\
+                     </Types>"
+                ),
+            ),
+            (
+                LINK.to_string(),
+                format!(
+                    "<externalLink xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\">\
+                     <externalBook r:id=\"r\">\
+                     <sheetNames><sheetName val=\"Data\"/></sheetNames>\
+                     <definedNames><definedName name=\"ExtSales\" refersTo=\"Data!$A$1:$A$2\"/></definedNames>\
+                     <sheetDataSet><sheetData sheetId=\"0\">\
+                     <row r=\"1\"><cell r=\"A1\"><v>7</v></cell></row>\
+                     <row r=\"2\"><cell r=\"A2\"><v>11</v></cell></row>\
+                     </sheetData></sheetDataSet>\
+                     </externalBook></externalLink>"
+                ),
+            ),
+            (
+                "xl/workbook.xml".to_string(),
+                format!(
+                    "<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\">\
+                     <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"s1\"/></sheets>\
+                     <externalReferences><externalReference r:id=\"e\"/></externalReferences>\
+                     <definedNames><definedName name=\"LinkedRng\">[1]Data!$A$1:$A$2</definedName></definedNames>\
+                     </workbook>"
+                ),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels".to_string(),
+                format!(
+                    "<Relationships xmlns=\"{RELS}\">\
+                     <Relationship Id=\"s1\" Type=\"{OFFICE}/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                     <Relationship Id=\"e\" Type=\"{OFFICE}/externalLink\" Target=\"externalLinks/externalLink1.xml\"/>\
+                     </Relationships>"
+                ),
+            ),
+            (
+                "xl/worksheets/sheet1.xml".to_string(),
+                format!(
+                    "<worksheet xmlns=\"{MAIN}\"><sheetData>\
+                     <row r=\"1\"><c r=\"A1\"><f>A2+SUM(LinkedRng)</f></c><c r=\"C1\"><v>10</v></c></row>\
+                     <row r=\"2\"><c r=\"A2\"><f>IF(TRUE,C1,A1)</f></c></row>\
+                     </sheetData></worksheet>"
+                ),
+            ),
+        ]);
+
+        // 1. Workbook Formula name wrapping external reference ([1]Data!$A$1:$A$2)
+        let mut wb_formula = load_xlsx_eager_runtime(pack_raw_xlsx(&parts));
+        let res_formula = wb_formula.evaluate_all().expect("eval linked formula name");
+        assert_eq!(res_formula.cycle_errors, 0);
+        assert_eq!(num(&wb_formula, "Sheet1", 1, 1), 28.0);
+        assert_eq!(num(&wb_formula, "Sheet1", 2, 1), 10.0);
+        let tf = wb_formula.engine().last_cycle_telemetry();
+        assert_eq!(tf.static_sccs, 1, "{tf:?}");
+        assert_eq!(tf.phantom_sccs, 1, "{tf:?}");
+        assert_eq!(tf.topo_settled_sccs, 0, "{tf:?}");
+        assert_eq!(tf.settle_fallbacks, 0, "{tf:?}");
+        assert_eq!(
+            wb_formula.engine().last_topo_bypass_reason_for_test(),
+            Some("ast_ref_named_formula")
+        );
+
+        // 2. Direct external defined name ([1]!ExtSales) registered as a source table
+        parts.insert(
+            "xl/worksheets/sheet1.xml".to_string(),
+            format!(
+                "<worksheet xmlns=\"{MAIN}\"><sheetData>\
+                 <row r=\"1\"><c r=\"A1\"><f>A2+SUM([1]!ExtSales)</f></c><c r=\"C1\"><v>10</v></c></row>\
+                 <row r=\"2\"><c r=\"A2\"><f>IF(TRUE,C1,A1)</f></c></row>\
+                 </sheetData></worksheet>"
+            ),
+        );
+        let mut wb_source = load_xlsx_eager_runtime(pack_raw_xlsx(&parts));
+        let res_source = wb_source.evaluate_all().expect("eval direct [1]!ExtSales");
+        assert_eq!(res_source.cycle_errors, 0);
+        assert_eq!(num(&wb_source, "Sheet1", 1, 1), 28.0);
+        assert_eq!(num(&wb_source, "Sheet1", 2, 1), 10.0);
+        let ts = wb_source.engine().last_cycle_telemetry();
+        assert_eq!(ts.static_sccs, 1, "{ts:?}");
+        assert_eq!(ts.phantom_sccs, 1, "{ts:?}");
+        assert_eq!(ts.topo_settled_sccs, 0, "{ts:?}");
+        assert_eq!(ts.settle_fallbacks, 0, "{ts:?}");
+        assert_eq!(
+            wb_source.engine().last_topo_bypass_reason_for_test(),
+            Some("ast_ref_named_source_backed")
+        );
+    }
+
+    /// Wide synthetic chain (`P = 24`, 8 rows per period) loaded as synthetic
+    /// XLSX through `CalamineAdapter` + `LoadStrategy::EagerAll` with absolute
+    /// `definedName` entries outside the group (`Range` and `Cell`). `SUMIF` keeps
+    /// direct ranges, because a `SUMIF` whose range argument is a name is dynamic and
+    /// bypasses the sweep; `ExtCritVals` is read through `SUM` instead:
+    /// - settles via the topological sweep (`topo_settled_sccs == 1`,
+    ///   `settle_fallbacks == 0`);
+    /// - matches the forced-frontier control (via `TopoSweepDebugSettings`);
+    /// - matches a forced mid-sweep hand-back (`force_handback_after: Some(12)`,
+    ///   `settle_fallbacks == 1`).
+    #[test]
+    fn xlsx_eager_wide_chain_with_admitted_defined_names_sweeps_and_honors_debug_switch() {
+        use formualizer_common::col_letters_from_1based;
+        use formualizer_eval::engine::TopoSweepDebugSettings;
+        use std::collections::BTreeMap;
+
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        let periods = 24u32;
+        let col_str = |c: u32| col_letters_from_1based(c).expect("valid col");
+        let last_col = col_str(periods);
+        let rate_col = periods + 2;
+        let rate_col_str = col_str(rate_col);
+        let scc_hlookup_tbl = format!("$A$1:${last_col}$9");
+
+        let mut rows_xml = String::new();
+        // Row 1: period indices + rate cell
+        rows_xml.push_str("<row r=\"1\">");
+        for p in 1..=periods {
+            let c = col_str(p);
+            rows_xml.push_str(&format!("<c r=\"{c}1\"><v>{p}</v></c>"));
+        }
+        rows_xml.push_str(&format!("<c r=\"{rate_col_str}1\"><v>5</v></c></row>"));
+
+        // Rows 2..=9: 8-row-per-period wide chain using admitted defined names
+        for r in 2..=9u32 {
+            rows_xml.push_str(&format!("<row r=\"{r}\">"));
+            for p in 1..=periods {
+                let c = col_str(p);
+                let formula = match r {
+                    2 if p == periods => {
+                        format!("IF(TRUE,SheetRateCell+2,HLOOKUP(1,{scc_hlookup_tbl},9,FALSE))")
+                    }
+                    2 => format!(
+                        "HLOOKUP({c}1+1,{scc_hlookup_tbl},9,FALSE)+HLOOKUP({c}1,ExtParamTbl,2,FALSE)+2"
+                    ),
+                    3 => format!("{c}2+1"),
+                    4 => format!("SUM({c}2:{c}3)"),
+                    5 => format!("MIN({c}2,{c}3)+MAX({c}3,{c}4)*0.25"),
+                    6 => format!(
+                        "{c}5+SUMIF($A$11:${last_col}$11,\"<=\"&{c}1,$A$12:${last_col}$12)*0.1+0*SUM(ExtCritVals)"
+                    ),
+                    7 => format!("IF(AND({c}2>0,OR({c}4>10,{c}5>5)),{c}6+1,{c}3+2)"),
+                    8 => format!("IF({c}7>{c}6,{c}7-{c}5,{c}4)"),
+                    9 => format!("IF(OR({c}8<0,{c}7<0),0,{c}2+{c}8*0.01+1)"),
+                    _ => unreachable!(),
+                };
+                rows_xml.push_str(&format!(
+                    "<c r=\"{c}{r}\"><f>{}</f></c>",
+                    xml_escape(&formula)
+                ));
+            }
+            rows_xml.push_str("</row>");
+        }
+
+        // Rows 11..=12: external static input table outside the SCC
+        rows_xml.push_str("<row r=\"11\">");
+        for p in 1..=periods {
+            let c = col_str(p);
+            rows_xml.push_str(&format!("<c r=\"{c}11\"><v>{p}</v></c>"));
+        }
+        rows_xml.push_str("</row><row r=\"12\">");
+        for p in 1..=periods {
+            let c = col_str(p);
+            let v = (p % 7) + 1;
+            rows_xml.push_str(&format!("<c r=\"{c}12\"><v>{v}</v></c>"));
+        }
+        rows_xml.push_str("</row>");
+
+        let parts = BTreeMap::from([
+            (
+                "_rels/.rels".to_string(),
+                format!(
+                    "<Relationships xmlns=\"{RELS}\"><Relationship Id=\"r\" Type=\"{OFFICE}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                "[Content_Types].xml".to_string(),
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                 <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                 </Types>"
+                    .to_string(),
+            ),
+            (
+                "xl/workbook.xml".to_string(),
+                format!(
+                    "<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\">\
+                     <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"s1\"/></sheets>\
+                     <definedNames>\
+                       <definedName name=\"ExtParamTbl\">Sheet1!$A$11:${last_col}$12</definedName>\
+                       <definedName name=\"ExtCritVals\">Sheet1!$A$12:${last_col}$12</definedName>\
+                       <definedName name=\"SheetRateCell\" localSheetId=\"0\">Sheet1!${rate_col_str}$1</definedName>\
+                     </definedNames>\
+                     </workbook>"
+                ),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels".to_string(),
+                format!(
+                    "<Relationships xmlns=\"{RELS}\">\
+                     <Relationship Id=\"s1\" Type=\"{OFFICE}/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                     </Relationships>"
+                ),
+            ),
+            (
+                "xl/worksheets/sheet1.xml".to_string(),
+                format!("<worksheet xmlns=\"{MAIN}\"><sheetData>{rows_xml}</sheetData></worksheet>"),
+            ),
+        ]);
+        let bytes = pack_raw_xlsx(&parts);
+
+        // 1. Default (topological sweep enabled)
+        let mut wb_sweep = load_xlsx_eager_runtime(bytes.clone());
+        assert_eq!(
+            wb_sweep.engine().topo_sweep_debug_settings(),
+            TopoSweepDebugSettings::default()
+        );
+        let res_sweep = wb_sweep.evaluate_all().expect("eval sweep xlsx");
+        assert_eq!(res_sweep.cycle_errors, 0);
+        let ts = wb_sweep.engine().last_cycle_telemetry().clone();
+        assert_eq!(ts.static_sccs, 1, "{ts:?}");
+        assert_eq!(ts.phantom_sccs, 1, "{ts:?}");
+        assert_eq!(ts.topo_settled_sccs, 1, "{ts:?}");
+        assert_eq!(ts.settle_fallbacks, 0, "{ts:?}");
+        assert_eq!(ts.settle_passes_total, 2 + (periods / 7) as usize, "{ts:?}");
+        assert_eq!(wb_sweep.engine().last_topo_bypass_reason_for_test(), None);
+
+        // 2. Forced frontier via hidden debug switch
+        let mut wb_frontier = load_xlsx_eager_runtime(bytes.clone());
+        wb_frontier
+            .engine_mut()
+            .set_topo_sweep_debug_settings(TopoSweepDebugSettings {
+                force_frontier: true,
+                force_handback_after: None,
+            });
+        let res_frontier = wb_frontier.evaluate_all().expect("eval frontier xlsx");
+        assert_eq!(res_frontier.cycle_errors, 0);
+        let tf = wb_frontier.engine().last_cycle_telemetry().clone();
+        assert_eq!(tf.static_sccs, 1, "{tf:?}");
+        assert_eq!(tf.phantom_sccs, 1, "{tf:?}");
+        assert_eq!(tf.topo_settled_sccs, 0, "{tf:?}");
+        assert_eq!(tf.settle_fallbacks, 0, "{tf:?}");
+        assert!(
+            ts.settle_passes_total < tf.settle_passes_total,
+            "sweep passes {} must be < frontier passes {}",
+            ts.settle_passes_total,
+            tf.settle_passes_total
+        );
+        assert_eq!(
+            wb_frontier.engine().last_topo_bypass_reason_for_test(),
+            Some("forced_frontier")
+        );
+
+        // 3. Forced mid-sweep hand-back via hidden debug switch
+        let mut wb_handback = load_xlsx_eager_runtime(bytes);
+        wb_handback
+            .engine_mut()
+            .set_topo_sweep_debug_settings(TopoSweepDebugSettings {
+                force_frontier: false,
+                force_handback_after: Some(12),
+            });
+        let res_hb = wb_handback.evaluate_all().expect("eval handback xlsx");
+        assert_eq!(res_hb.cycle_errors, 0);
+        let th = wb_handback.engine().last_cycle_telemetry().clone();
+        assert_eq!(th.static_sccs, 1, "{th:?}");
+        assert_eq!(th.phantom_sccs, 1, "{th:?}");
+        assert_eq!(th.topo_settled_sccs, 0, "{th:?}");
+        assert_eq!(th.settle_fallbacks, 1, "{th:?}");
+        assert_eq!(th.settle_passes_total, tf.settle_passes_total, "{th:?}");
+
+        // Exact value equality across all 24 * 8 SCC cells
+        for r in 2..=9u32 {
+            for p in 1..=periods {
+                let vs = wb_sweep.get_value("Sheet1", r, p);
+                let vf = wb_frontier.get_value("Sheet1", r, p);
+                let vh = wb_handback.get_value("Sheet1", r, p);
+                assert_eq!(vs, vf, "sweep vs frontier mismatch at r{r}c{p}");
+                assert_eq!(vh, vf, "handback vs frontier mismatch at r{r}c{p}");
+            }
+        }
+    }
 }

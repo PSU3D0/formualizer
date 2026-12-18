@@ -123,9 +123,18 @@ struct Inner {
 }
 
 #[derive(Default)]
-pub(super) struct CriteriaMaskCache(Mutex<Inner>);
+pub(super) struct CriteriaMaskCache {
+    inner: Mutex<Inner>,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
+}
 
 impl CriteriaMaskCache {
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn get_or_build(
         &self,
         view: &RangeView<'_>,
@@ -159,15 +168,17 @@ impl CriteriaMaskCache {
             return build();
         };
         key.context = context;
-        if let Ok(inner) = self.0.lock()
+        if let Ok(inner) = self.inner.lock()
             && let Some(entry) = inner.entries.get(&key)
         {
+            #[cfg(test)]
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(entry.mask.clone());
         }
         let mask = build()?;
         let bytes = bytes.saturating_add(mask.get_array_memory_size());
         if bytes <= MAX_BYTES
-            && let Ok(mut inner) = self.0.lock()
+            && let Ok(mut inner) = self.inner.lock()
         {
             if inner.bytes.saturating_add(bytes) > MAX_BYTES || inner.entries.len() >= MAX_ENTRIES {
                 inner.entries.clear();

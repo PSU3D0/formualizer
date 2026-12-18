@@ -284,6 +284,7 @@ mod scc_iterate;
 mod scc_reuse;
 mod scc_runtime_cycles;
 mod scc_runtime_property;
+mod scc_topo_settle;
 mod short_circuit_dispatch;
 mod spill_refs_214;
 

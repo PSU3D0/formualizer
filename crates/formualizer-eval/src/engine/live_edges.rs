@@ -711,10 +711,11 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
     }
 
     /// Record the resolved rect of a `RangeView`. View bounds are absolute,
-    /// 0-based and inclusive. Owned/temporary views (sheet `"__tmp"`) have no
-    /// registered `SheetId` and are skipped.
+    /// 0-based and inclusive. Temporary views not backed by a workbook sheet
+    /// (`!view.is_sheet_backed()`, e.g. array literals and named literals)
+    /// are skipped even when a workbook has a sheet named `"__tmp"`.
     fn record_view(&self, view: &RangeView<'_>) {
-        if view.is_empty() {
+        if view.is_empty() || !view.is_sheet_backed() {
             return;
         }
         if let Some(sid) = self.engine.sheet_id(view.sheet_name()) {
@@ -1421,5 +1422,133 @@ mod unit_tests {
                 .is_some()
         );
         assert_eq!(engine.last_lookup_index_cache_report().hits, 3);
+    }
+
+    #[test]
+    fn record_view_ignores_temporary_views_even_when_sheet_named_tmp_exists() {
+        use crate::engine::named_range::{NameScope, NamedDefinition};
+        use crate::engine::{CycleConfig, CycleDetection, CyclePolicy, EvalConfig};
+        use crate::test_workbook::TestWorkbook;
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                cycle: CycleConfig {
+                    detection: CycleDetection::Runtime,
+                    policy: CyclePolicy::Error,
+                },
+                ..EvalConfig::default()
+            },
+        );
+        engine.add_sheet("__tmp").unwrap();
+        engine
+            .define_name(
+                "ConstScalar",
+                NamedDefinition::Literal(LiteralValue::Number(7.0)),
+                NameScope::Workbook,
+            )
+            .unwrap();
+        engine
+            .set_cell_formula("__tmp", 1, 1, parse("=IF(TRUE,ConstScalar,A2)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("__tmp", 2, 1, parse("=A1").unwrap())
+            .unwrap();
+
+        // Low-level check: resolving the literal name produces an owned temporary view
+        // whose backing sheet happens to be named `"__tmp"`, yet `is_sheet_backed()` is
+        // false, so `record_view` must record no edge to `"__tmp"!A1`.
+        let tmp_sid = engine.sheet_id("__tmp").unwrap();
+        let a1 = CellRef::new(tmp_sid, Coord::from_excel(1, 1, true, true));
+        let a2 = CellRef::new(tmp_sid, Coord::from_excel(2, 1, true, true));
+        let collector = LiveEdgeCollector::new(&[a1, a2]);
+        collector.begin_member(0);
+        let ctx = RecordingContext::new(&engine, &collector);
+        let view = ctx
+            .resolve_range_view(
+                &ReferenceType::NamedRange("ConstScalar".to_string()),
+                "__tmp",
+            )
+            .unwrap();
+        assert_eq!(view.sheet_name(), "__tmp");
+        assert!(
+            !view.is_sheet_backed(),
+            "literal named view must not claim sheet provenance"
+        );
+        let mut recorded = Vec::new();
+        collector.finish_member_targets(&mut recorded);
+        assert!(
+            recorded.is_empty(),
+            "temporary view must not record an edge to real sheet `__tmp`, got {recorded:?}"
+        );
+
+        // End-to-end frontier check: without provenance filtering, `"__tmp"!A1` reading
+        // `ConstScalar` recorded a spurious self-edge and stamped `#CIRC!`.
+        let res = engine.evaluate_all().unwrap();
+        assert_eq!(res.cycle_errors, 0);
+        assert_eq!(
+            engine.get_cell_value("__tmp", 1, 1),
+            Some(LiteralValue::Number(7.0))
+        );
+        assert_eq!(
+            engine.get_cell_value("__tmp", 2, 1),
+            Some(LiteralValue::Number(7.0))
+        );
+        let t = engine.last_cycle_telemetry();
+        assert_eq!(t.phantom_sccs, 1);
+        assert_eq!(t.live_cycles_witnessed, 0);
+        assert_eq!(t.circ_cells_stamped, 0);
+    }
+
+    #[test]
+    fn data_table_trial_view_retains_sheet_provenance_and_records_edges() {
+        use crate::engine::EvalConfig;
+        use crate::test_workbook::TestWorkbook;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(10.0))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(20.0))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+
+        let sid = engine.sheet_id("Sheet1").unwrap();
+        let a1 = CellRef::new(sid, Coord::from_excel(1, 1, true, true));
+        let a2 = CellRef::new(sid, Coord::from_excel(2, 1, true, true));
+        let base_view = engine
+            .resolve_range_view(
+                &ReferenceType::range(None, Some(1), Some(1), Some(2), Some(1)),
+                "Sheet1",
+            )
+            .unwrap();
+        assert!(base_view.is_sheet_backed());
+
+        // Substituting A1 forces `DataTableTrial::range` to return an owned-sheet snapshot
+        // via `RangeView::with_owned_sheet`, which must preserve `source_sheet == true`.
+        let trial = DataTableTrial::new_for_test(vec![(a1, LiteralValue::Number(99.0))]);
+        let trial_view = trial.range(&engine, base_view).unwrap();
+        assert!(
+            trial_view.is_sheet_backed(),
+            "data-table trial view must stay sheet-backed"
+        );
+        assert_eq!(trial_view.get_cell(0, 0), LiteralValue::Number(99.0));
+        assert_eq!(trial_view.get_cell(1, 0), LiteralValue::Number(20.0));
+
+        let sliced = trial_view.sub_view(0, 0, 1, 1);
+        assert!(
+            sliced.is_sheet_backed(),
+            "sliced data-table trial view must stay sheet-backed"
+        );
+
+        let collector = LiveEdgeCollector::new(&[a1, a2]);
+        collector.begin_member(0);
+        let ctx = RecordingContext::new(&engine, &collector);
+        ctx.record_view(&trial_view);
+        let mut recorded = Vec::new();
+        collector.finish_member_targets(&mut recorded);
+        assert_eq!(recorded, vec![0, 1]);
     }
 }

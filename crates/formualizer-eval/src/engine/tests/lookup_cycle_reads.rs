@@ -2690,10 +2690,10 @@ fn lookup_range_diagnostics_preserve_unrelated_args_scopes_and_cancellation() {
 /* ──────────────────────── 6. Scale (Part C) ──────────────────────────── */
 
 /// INDEX-based static-SCC period chain laid out against row-major cell order
-/// across multiple period counts (10, 20, 40). Asserts exact values and one
-/// uncapped phantom SCC under both `family_execution` modes and both
-/// `CyclePolicy::Error` and `Iterate`, and reports baseline frontier-scheduler
-/// telemetry without pinning a speculative pass-count reduction.
+/// across multiple period counts (10, 20, 40). Asserts exact values, one
+/// uncapped phantom SCC, and linear topological-sweep settling (`2` passes,
+/// `6P - 3` member evaluations) under both `family_execution` modes and both
+/// `CyclePolicy::Error` and `Iterate`.
 #[test]
 fn settle_sweep_on_period_chain() {
     for family in FAMILY_MODES {
@@ -2745,7 +2745,14 @@ fn settle_sweep_on_period_chain() {
                     t.max_passes_single_scc, t.settle_passes_total,
                     "{ctx}: {t:?}"
                 );
-                assert!(t.settle_passes_total >= 1, "{ctx}: {t:?}");
+                assert_eq!(t.settle_passes_total, 2, "{ctx}: {t:?}");
+                assert_eq!(
+                    t.member_evaluations,
+                    (6 * periods - 3) as usize,
+                    "{ctx}: {t:?}"
+                );
+                assert_eq!(t.topo_settled_sccs, 1, "{ctx}: {t:?}");
+                assert_eq!(t.settle_fallbacks, 0, "{ctx}: {t:?}");
                 if !use_iterate {
                     eprintln!(
                         "[scale/index] family={family} periods={periods} members={} \
@@ -2808,7 +2815,14 @@ fn settle_sweep_on_hlookup_period_chain() {
                 t.max_passes_single_scc, t.settle_passes_total,
                 "{ctx}: {t:?}"
             );
-            assert!(t.settle_passes_total >= 1, "{ctx}: {t:?}");
+            assert_eq!(t.settle_passes_total, 2, "{ctx}: {t:?}");
+            assert_eq!(
+                t.member_evaluations,
+                (6 * periods - 3) as usize,
+                "{ctx}: {t:?}"
+            );
+            assert_eq!(t.topo_settled_sccs, 1, "{ctx}: {t:?}");
+            assert_eq!(t.settle_fallbacks, 0, "{ctx}: {t:?}");
             eprintln!(
                 "[scale/hlookup] family={family} periods={periods} members={} \
                  settle_passes_total={} max_passes_single_scc={} member_evaluations={}",
@@ -2857,10 +2871,13 @@ fn settle_sweep_value_dependent_branch_flips_preserve_reclassification() {
         assert_phantom_scc_telemetry(&engine, &format!("acyclic branch flip family={family}"));
         assert_eq!(t.capped_sccs, 0, "family={family}: {t:?}");
         assert_eq!(t.members_evaluated, 5, "family={family}: {t:?}");
-        assert!(
-            t.settle_passes_total >= 3,
-            "expected reclassification + extra settle pass, family={family}: {t:?}"
+        assert_eq!(
+            t.settle_passes_total, 3,
+            "expected one reclassification + final sweep, family={family}: {t:?}"
         );
+        assert_eq!(t.member_evaluations, 10, "family={family}: {t:?}");
+        assert_eq!(t.topo_settled_sccs, 1, "family={family}: {t:?}");
+        assert_eq!(t.settle_fallbacks, 0, "family={family}: {t:?}");
 
         // 2. Live-cycle branch flip closing `A2 -> A4 -> A3 -> A2`.
         let live_cycle_formulas = [
@@ -2998,54 +3015,150 @@ fn build_hop_skew_engine(
     engine
 }
 
-/// Hop-skew ("glitch") live-cycle regression (`A6 <-> A7`): Pass 4 observes
-/// `A2=10 != A5=0` in `A6` and classifies `A6 <-> A7` as a live cycle.
+/// Hop-skew ("glitch") D1 regression (`A6 = IF(A2=A5,50,A7)`): the topological
+/// sweep settles glitch-free to Excel's consistent values (`A6 = A7 = 50`,
+/// phantom, 2 passes) while the forced frontier still observes `A2=10 != A5=0`
+/// mid-wave and classifies `A6 <-> A7` as `#CIRC!`.
 #[test]
-fn settle_sweep_preserves_hop_skew_live_cycle_classification() {
+fn settle_sweep_glitch_free_hop_skew_live_cycle() {
     for family in FAMILY_MODES {
         let mut glitch_engine = build_hop_skew_engine(family, "=IF(A2=A5,50,A7)", &[]);
         let gres = glitch_engine.evaluate_all().unwrap();
         let gt = glitch_engine.last_cycle_telemetry();
-        assert_eq!(gres.cycle_errors, 1, "glitch family={family}: {gt:?}");
-        assert!(is_circ(&glitch_engine, "Sheet1", 6, 1), "A6 must be #CIRC!");
-        assert!(is_circ(&glitch_engine, "Sheet1", 7, 1), "A7 must be #CIRC!");
+        assert_eq!(gres.cycle_errors, 0, "glitch_free family={family}: {gt:?}");
+        for r in 1..=5 {
+            assert_eq!(num(&glitch_engine, "Sheet1", r, 1), 10.0);
+        }
+        assert_eq!(num(&glitch_engine, "Sheet1", 6, 1), 50.0);
+        assert_eq!(num(&glitch_engine, "Sheet1", 7, 1), 50.0);
+        assert_eq!(num(&glitch_engine, "Sheet1", 8, 1), 10.0);
+        assert_eq!(gt.phantom_sccs, 1, "glitch_free family={family}: {gt:?}");
         assert_eq!(
-            gt.live_cycles_witnessed, 1,
-            "glitch family={family}: {gt:?}"
+            gt.live_cycles_witnessed, 0,
+            "glitch_free family={family}: {gt:?}"
         );
-        assert_eq!(gt.circ_cells_stamped, 2, "glitch family={family}: {gt:?}");
+        assert_eq!(
+            gt.circ_cells_stamped, 0,
+            "glitch_free family={family}: {gt:?}"
+        );
+        assert_eq!(
+            gt.settle_passes_total, 2,
+            "glitch_free family={family}: {gt:?}"
+        );
+        assert_eq!(
+            gt.topo_settled_sccs, 1,
+            "glitch_free family={family}: {gt:?}"
+        );
+        assert_eq!(
+            gt.settle_fallbacks, 0,
+            "glitch_free family={family}: {gt:?}"
+        );
+
+        // Forced frontier keeps the legacy glitch `#CIRC!` classification.
+        let mut frontier_engine = build_hop_skew_engine(family, "=IF(A2=A5,50,A7)", &[]);
+        frontier_engine.topo_test_hooks.force_frontier = true;
+        let fres = frontier_engine.evaluate_all().unwrap();
+        let ft = frontier_engine.last_cycle_telemetry();
+        assert_eq!(fres.cycle_errors, 1, "frontier family={family}: {ft:?}");
+        assert!(
+            is_circ(&frontier_engine, "Sheet1", 6, 1),
+            "frontier A6 must be #CIRC!"
+        );
+        assert!(
+            is_circ(&frontier_engine, "Sheet1", 7, 1),
+            "frontier A7 must be #CIRC!"
+        );
+        assert_eq!(
+            ft.live_cycles_witnessed, 1,
+            "frontier family={family}: {ft:?}"
+        );
+        assert_eq!(ft.circ_cells_stamped, 2, "frontier family={family}: {ft:?}");
+        assert_eq!(ft.topo_settled_sccs, 0, "frontier family={family}: {ft:?}");
     }
 }
 
-/// Hop-skew conditional `IFERROR` spill regression: Pass 4 observes
-/// `A2=10, A5=0` (`1/(1-(A2-A5)/10) = #DIV/0!`), takes the `2x2`
-/// `INDEX($D$1:$E$2,0,0)` array fallback, and stamps `A6` `#CIRC!` (which
-/// propagates to `A7`).
+/// Hop-skew conditional `IFERROR` spill D1 regression: the topological sweep
+/// evaluates `A6` only after `A2 = A5 = 10` (`1/(1-0) = 1`), settling glitch-free
+/// to Excel's values (`A6 = A7 = 1`, phantom, 0 spills, 2 passes) while the
+/// forced frontier still hits `#DIV/0!` mid-wave, takes the `2x2` array fallback,
+/// and stamps `A6` `#CIRC!`.
 #[test]
-fn settle_sweep_preserves_hop_skew_iferror_spill_classification() {
+fn settle_sweep_glitch_free_hop_skew_iferror_spill() {
+    let seed = [
+        (1, 4, 1.0), // D1
+        (1, 5, 2.0), // E1
+        (2, 4, 3.0), // D2
+        (2, 5, 4.0), // E2
+    ];
     for family in FAMILY_MODES {
         let mut spill_engine = build_hop_skew_engine(
             family,
             "=IFERROR(1/(1-(A2-A5)/10),INDEX($D$1:$E$2,0,0))",
-            &[
-                (1, 4, 1.0), // D1
-                (1, 5, 2.0), // E1
-                (2, 4, 3.0), // D2
-                (2, 5, 4.0), // E2
-            ],
+            &seed,
         );
         let sres = spill_engine.evaluate_all().unwrap();
         let st = spill_engine.last_cycle_telemetry();
         assert_eq!(
-            sres.cycle_errors, 1,
-            "iferror spill family={family}: {st:?}"
+            sres.cycle_errors, 0,
+            "glitch_free iferror spill family={family}: {st:?}"
         );
-        assert!(is_circ(&spill_engine, "Sheet1", 6, 1), "A6 must be #CIRC!");
-        assert!(is_circ(&spill_engine, "Sheet1", 7, 1), "A7 must be #CIRC!");
+        assert_eq!(num(&spill_engine, "Sheet1", 6, 1), 1.0);
+        assert_eq!(num(&spill_engine, "Sheet1", 7, 1), 1.0);
+        assert!(
+            spill_engine.get_cell_value("Sheet1", 6, 2).is_none(),
+            "glitch_free must not spill into B6"
+        );
         assert_eq!(
-            st.circ_cells_stamped, 1,
-            "iferror spill family={family}: {st:?}"
+            st.phantom_sccs, 1,
+            "glitch_free iferror spill family={family}: {st:?}"
         );
+        assert_eq!(
+            st.live_cycles_witnessed, 0,
+            "glitch_free iferror spill family={family}: {st:?}"
+        );
+        assert_eq!(
+            st.circ_cells_stamped, 0,
+            "glitch_free iferror spill family={family}: {st:?}"
+        );
+        assert_eq!(
+            st.settle_passes_total, 2,
+            "glitch_free iferror spill family={family}: {st:?}"
+        );
+        assert_eq!(
+            st.topo_settled_sccs, 1,
+            "glitch_free iferror spill family={family}: {st:?}"
+        );
+        assert_eq!(
+            st.settle_fallbacks, 0,
+            "glitch_free iferror spill family={family}: {st:?}"
+        );
+
+        // Forced frontier keeps the legacy glitch `#CIRC!` classification.
+        let mut frontier_engine = build_hop_skew_engine(
+            family,
+            "=IFERROR(1/(1-(A2-A5)/10),INDEX($D$1:$E$2,0,0))",
+            &seed,
+        );
+        frontier_engine.topo_test_hooks.force_frontier = true;
+        let fres = frontier_engine.evaluate_all().unwrap();
+        let ft = frontier_engine.last_cycle_telemetry();
+        assert_eq!(
+            fres.cycle_errors, 1,
+            "frontier iferror spill family={family}: {ft:?}"
+        );
+        assert!(
+            is_circ(&frontier_engine, "Sheet1", 6, 1),
+            "frontier A6 must be #CIRC!"
+        );
+        assert!(
+            is_circ(&frontier_engine, "Sheet1", 7, 1),
+            "frontier A7 must be #CIRC!"
+        );
+        assert_eq!(
+            ft.circ_cells_stamped, 1,
+            "frontier iferror spill family={family}: {ft:?}"
+        );
+        assert_eq!(ft.topo_settled_sccs, 0, "frontier family={family}: {ft:?}");
     }
 }
 
