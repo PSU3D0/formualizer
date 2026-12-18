@@ -33,17 +33,18 @@ Can return a reference when evaluated in a reference context.
  - Defaults: `match_mode=0` (exact), `search_mode=1` (first-to-last).
  - A blank or omitted lookup value selects a blank candidate; numeric zero and empty text remain distinct.
  - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard.
- - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1` and `1` only).
+ - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1`, `0` and `1`).
  - Match modes `-1` and `1` compare across types in Excel's order: numbers and dates &lt; text &lt; `FALSE` &lt; `TRUE` &lt; errors &lt; blank cells. Text uses Excel's collation and is never read as a number. A blank lookup value ranks above every value.
  - Search modes `1` and `-1` need no sorted data: the first equal cell wins, otherwise the closest value, the first one met among equals.
- - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the cell the search lands on, and the search can still find no match (`#N/A`).
+ - In match modes `-1`, `0` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value (exact mode: the first of equal values ascending, the last descending). They do not reject data because it is unsorted, but on such data the result is the cell the search lands on, and the search can miss a value the data holds (`#N/A`).
  - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
- - Exact/wildcard `2`/`-2` retain forward fallback.
+ - In exact mode, search modes `2` and `-2` steer by Excel's order across types but match as the other exact searches do: text case-insensitively, never a blank cell, never a text against a number.
  - If `return_array` is multi-column or multi-row, the matched row/column is returned as a spill.
 
 ## Error cases
 
  - `if_not_found` is optional; if omitted and no match exists, returns `#N/A`.
+ - Wildcard mode (`2`) with search mode `2` or `-2` returns `#VALUE!`, as in Excel; `if_not_found` does not apply.
  - `lookup_array` must be 1D. Invalid shape returns `#VALUE!`.
 
 ## Examples
@@ -101,7 +102,7 @@ Can return a reference when evaluated in a reference context.
 ## FAQ
 
 ### How do match_mode and search_mode interact?
-match_mode controls exact/approximate/wildcard behavior, while search_mode controls the direction, or, in match modes -1 and 1, a binary search with 2 or -2; reverse search (-1) returns the last matching position.
+match_mode controls exact/approximate/wildcard behavior, while search_mode controls the direction, or, in match modes -1, 0 and 1, a binary search with 2 or -2; reverse search (-1) returns the last matching position. Wildcard mode with 2 or -2 returns #VALUE!.
 
 ### What happens when no match is found?
 If if_not_found is provided, XLOOKUP returns that value; otherwise it returns #N/A.

@@ -1,4 +1,5 @@
-//! The position `XLOOKUP` and `XMATCH` select in match modes -1 and 1.
+//! The position `XLOOKUP` and `XMATCH` select in match modes -1 and 1,
+//! and in match mode 0 with search mode 2 or -2.
 //!
 //! Both functions compare every value in one order, [`Ranked`], and search
 //! in one of two ways:
@@ -7,6 +8,9 @@
 //!   first one met among equal neighbours;
 //! - search modes 2 and -2 run Excel's binary search: lower midpoint, no
 //!   order check, an equal cell met on the way wins, otherwise the boundary.
+//!   Match mode 0 runs the same search ([`find_exact_binary_match`]): it
+//!   steers by [`Ranked`] order, but a cell is a match by exact-lookup
+//!   equality, and when none is met there is no boundary to fall back on.
 //!
 //! Neither checks that the cells are sorted, as in Excel: a linear scan needs
 //! no order, and a binary search over unsorted cells returns whatever cell it
@@ -248,18 +252,54 @@ fn scan(
     best.map(|(i, _)| i)
 }
 
-/// Search modes 2 and -2: Excel's binary search over `0..declared_len`,
-/// with exclusive bounds and the lower midpoint. It checks no order. An
-/// equal cell met on the way wins, the last one met, even if the search then
-/// moves past it; otherwise the boundary, whatever it holds.
-fn binary_search(
+/// The 0-based position match mode 0 selects in search mode 2 (`ascending`)
+/// or -2, or `None` (`#N/A`).
+///
+/// The search steers by [`Ranked`] order, as in match modes -1 and 1, and
+/// the last cell met that `is_equal` accepts wins; there is no fallback.
+/// `cell(i)` reads the `i`-th of the `len` cells of the view. The cells
+/// from `len` to `declared_len` are blank and never read.
+pub(crate) fn find_exact_binary_match(
+    len: usize,
     declared_len: usize,
-    read: impl Fn(usize) -> LiteralValue,
-    needle: Ranked<'_>,
-    neighbour: Neighbour,
+    cell: impl Fn(usize) -> LiteralValue,
+    needle: &LiteralValue,
+    is_equal: impl Fn(&LiteralValue) -> bool,
     ascending: bool,
     date_system: DateSystem,
 ) -> Option<usize> {
+    let declared_len = declared_len.max(len);
+    let read = |i: usize| {
+        if i < len {
+            cell(i)
+        } else {
+            LiteralValue::Empty
+        }
+    };
+    let needle = Ranked::of(needle, date_system);
+    let (hit, _, _) = binary_walk(
+        declared_len,
+        read,
+        needle,
+        ascending,
+        date_system,
+        |v, _| is_equal(v),
+    );
+    hit
+}
+
+/// Excel's binary search over `0..declared_len`, with exclusive bounds and
+/// the lower midpoint, steered by [`Ranked`] order. It checks no order. It
+/// returns the last cell met that `is_hit` accepts, even if the search then
+/// moved past it, and the final exclusive bounds `(lo, hi)`.
+fn binary_walk(
+    declared_len: usize,
+    read: impl Fn(usize) -> LiteralValue,
+    needle: Ranked<'_>,
+    ascending: bool,
+    date_system: DateSystem,
+    is_hit: impl Fn(&LiteralValue, Ordering) -> bool,
+) -> (Option<usize>, isize, isize) {
     // `lo` and `hi` are exclusive: -1 and `declared_len` stand outside.
     let (mut lo, mut hi) = (-1isize, declared_len as isize);
     let mut hit = None;
@@ -267,7 +307,7 @@ fn binary_search(
         let mid = lo + (hi - lo) / 2;
         let value = read(mid as usize);
         let ord = Ranked::of(&value, date_system).cmp(&needle);
-        if ord == Ordering::Equal {
+        if is_hit(&value, ord) {
             hit = Some(mid as usize);
         }
         // Ascending, `hi` moves down onto cells at or above the lookup value;
@@ -278,6 +318,28 @@ fn binary_search(
             lo = mid;
         }
     }
+    (hit, lo, hi)
+}
+
+/// Search modes 2 and -2 in match modes -1 and 1: [`binary_walk`], where an
+/// equal cell met on the way wins, the last one met; otherwise the boundary,
+/// whatever it holds.
+fn binary_search(
+    declared_len: usize,
+    read: impl Fn(usize) -> LiteralValue,
+    needle: Ranked<'_>,
+    neighbour: Neighbour,
+    ascending: bool,
+    date_system: DateSystem,
+) -> Option<usize> {
+    let (hit, lo, hi) = binary_walk(
+        declared_len,
+        read,
+        needle,
+        ascending,
+        date_system,
+        |_, ord| ord == Ordering::Equal,
+    );
     if hit.is_some() {
         return hit;
     }
@@ -294,6 +356,7 @@ fn binary_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtins::lookup::lookup_utils::PreparedLookupMatcher;
     use formualizer_common::ExcelError;
     use proptest::prelude::*;
     use std::cell::Cell;
@@ -661,6 +724,163 @@ mod tests {
         }
     }
 
+    /// The 1-based position match mode 0 selects in search mode 2
+    /// (`ascending`) or -2 among `cells`, followed by blanks up to `declared`
+    /// cells, with exact-lookup equality.
+    fn exact_pos(
+        cells: &[LiteralValue],
+        declared: usize,
+        needle: LiteralValue,
+        ascending: bool,
+    ) -> Option<usize> {
+        let matcher = PreparedLookupMatcher::new(&needle, false, DS);
+        find_exact_binary_match(
+            cells.len(),
+            declared,
+            |i| cells[i].clone(),
+            &needle,
+            |v| matcher.matches(v),
+            ascending,
+            DS,
+        )
+        .map(|i| i + 1)
+    }
+
+    fn exact(cells: &[LiteralValue], needle: LiteralValue, ascending: bool) -> Option<usize> {
+        exact_pos(cells, cells.len(), needle, ascending)
+    }
+
+    #[test]
+    fn exact_binary_keeps_an_equal_cell_met_then_passed_and_misses_on_unsorted_cells() {
+        // 1, 9, 5, 2, 3: the first midpoint is the 5, then the search moves
+        // down past it; the 3 at the end is never read.
+        let cells = [n(1.0), n(9.0), n(5.0), n(2.0), n(3.0)];
+        assert_eq!(exact(&cells, n(5.0), true), Some(3));
+        assert_eq!(exact(&cells, n(3.0), true), None);
+        // XLOOKUP(5,…,0,2) and XLOOKUP(1,…,0,2) are #N/A in Excel.
+        let unsorted = [n(3.0), n(8.0), n(1.0), n(9.0), n(5.0), n(2.0), n(7.0)];
+        assert_eq!(exact(&unsorted, n(5.0), true), None);
+        assert_eq!(exact(&unsorted, n(1.0), true), None);
+        assert_eq!(exact(&unsorted, n(8.0), true), Some(2));
+        // No boundary fallback: a value between two cells is a miss.
+        assert_eq!(exact(&[n(1.0), n(2.0), n(3.0)], n(2.5), true), None);
+        assert_eq!(exact(&[], n(1.0), true), None);
+    }
+
+    #[test]
+    fn exact_binary_equal_runs_give_the_first_ascending_and_the_last_descending() {
+        let up = [n(1.0), n(3.0), n(3.0), n(3.0), n(3.0), n(5.0), n(7.0)];
+        assert_eq!(exact(&up, n(3.0), true), Some(2));
+        let down = [n(7.0), n(5.0), n(3.0), n(3.0), n(3.0), n(3.0), n(1.0)];
+        assert_eq!(exact(&down, n(3.0), false), Some(6));
+        assert_eq!(
+            exact(&[n(3.0), n(2.0), n(2.0), n(1.0)], n(2.0), false),
+            Some(3)
+        );
+        let text = [t("a"), t("b"), t("B"), t("b"), t("c")];
+        assert_eq!(exact(&text, t("b"), true), Some(2));
+    }
+
+    #[test]
+    fn exact_binary_never_matches_blank_or_error_midpoints_and_steers_above_them() {
+        // Excel: XLOOKUP(6,…,0,2) over 1, 2, 3, blank (or #N/A), 5, 6, 7 is #N/A.
+        let blank = [n(1.0), n(2.0), n(3.0), BLANK, n(5.0), n(6.0), n(7.0)];
+        assert_eq!(exact(&blank, n(6.0), true), None);
+        assert_eq!(exact(&blank, n(2.0), true), Some(2));
+        let error = [
+            n(1.0),
+            n(2.0),
+            n(3.0),
+            err(ExcelErrorKind::Na),
+            n(5.0),
+            n(6.0),
+            n(7.0),
+        ];
+        assert_eq!(exact(&error, n(6.0), true), None);
+        assert_eq!(exact(&error, n(1.0), true), Some(1));
+        // Excel: XLOOKUP(8,…,0,-2) over 9, 8, blank, 6, 5 is #N/A.
+        let down = [n(9.0), n(8.0), BLANK, n(6.0), n(5.0)];
+        assert_eq!(exact(&down, n(8.0), false), None);
+        assert_eq!(exact(&down, n(5.0), false), Some(5));
+        // A blank cell is never a match, not even for 0.
+        assert_eq!(exact(&[BLANK], n(0.0), true), None);
+        assert_eq!(exact(&[err(ExcelErrorKind::Na)], n(0.0), true), None);
+    }
+
+    #[test]
+    fn exact_binary_matches_text_case_insensitively_and_never_across_types() {
+        let text = [t("a"), t("b"), t("c")];
+        assert_eq!(exact(&text, t("B"), true), Some(2));
+        assert_eq!(exact(&[t("C"), t("B"), t("A")], t("b"), false), Some(2));
+        // A text never finds a number, nor a number a text, though each cell
+        // is read.
+        assert_eq!(exact(&[n(2.0)], t("2"), true), None);
+        assert_eq!(exact(&[t("2")], n(2.0), true), None);
+        assert_eq!(exact(&[n(1.0)], b(true), true), None);
+        assert_eq!(exact(&[b(false), b(true)], b(true), true), Some(2));
+    }
+
+    #[test]
+    fn exact_binary_misses_where_rank_and_exact_equality_disagree() {
+        // Consequences of the rule, not Excel results: the order steers and
+        // exact-lookup equality decides. "straße" ranks equal to "strasse"
+        // but does not match it.
+        assert_eq!(cmp(&t("straße"), &t("strasse")), Ordering::Equal);
+        let cells = [t("a"), t("strasse"), t("z")];
+        assert_eq!(exact(&cells, t("straße"), true), None);
+        // Fullwidth "Ａ" matches "a" but ranks above "b", so the search moves
+        // off the "a" at its first step.
+        let wide = "\u{FF21}";
+        assert_eq!(cmp(&t(wide), &t("b")), Ordering::Greater);
+        let matcher_needle = t(wide);
+        assert!(PreparedLookupMatcher::new(&matcher_needle, false, DS).matches(&t("a")));
+        assert_eq!(exact(&[t("a"), t("b"), t("c")], t(wide), true), None);
+    }
+
+    #[test]
+    fn exact_binary_runs_over_the_declared_length() {
+        // Excel: XLOOKUP(7,A:A,…,0,-2) over 9, 8, 7, 6, 5 is #N/A; ascending
+        // data in a whole column is found.
+        let down = [n(9.0), n(8.0), n(7.0), n(6.0), n(5.0)];
+        assert_eq!(exact_pos(&down, WHOLE_COLUMN, n(7.0), false), None);
+        assert_eq!(exact(&down, n(7.0), false), Some(3));
+        let up = [n(1.0), n(2.0), n(3.0), n(4.0), n(5.0)];
+        assert_eq!(exact_pos(&up, WHOLE_COLUMN, n(3.0), true), Some(3));
+        assert_eq!(exact_pos(&[], WHOLE_COLUMN, n(3.0), true), None);
+    }
+
+    #[test]
+    fn exact_binary_search_of_a_whole_column_reads_at_most_21_cells() {
+        for needle in [-1.0, 0.0, 1.5, 524_287.0, 1_048_575.0, 2e6] {
+            for ascending in [true, false] {
+                let reads = Cell::new(0usize);
+                let needle = n(needle);
+                let matcher = PreparedLookupMatcher::new(&needle, false, DS);
+                find_exact_binary_match(
+                    WHOLE_COLUMN,
+                    WHOLE_COLUMN,
+                    |i| {
+                        reads.set(reads.get() + 1);
+                        n(if ascending {
+                            i as f64
+                        } else {
+                            (WHOLE_COLUMN - i) as f64
+                        })
+                    },
+                    &needle,
+                    |v| matcher.matches(v),
+                    ascending,
+                    DS,
+                );
+                assert!(
+                    reads.get() <= 21,
+                    "{needle:?} {ascending}: {} reads",
+                    reads.get()
+                );
+            }
+        }
+    }
+
     fn value() -> impl Strategy<Value = LiteralValue> {
         prop_oneof![
             (0i64..6).prop_map(|i| n(i as f64 / 2.0)),
@@ -685,6 +905,28 @@ mod tests {
             match (linear, binary) {
                 (Some(l), Some(b)) => prop_assert_eq!(cmp(&cells[l - 1], &cells[b - 1]), Ordering::Equal),
                 (l, b) => prop_assert_eq!(l, b),
+            }
+        }
+
+        /// On cells sorted in `Ranked` order, the exact binary search finds a
+        /// matching cell exactly when a linear exact scan does. The values
+        /// (numbers, booleans, ASCII text) are ones on which `Ranked`
+        /// equality and exact-lookup equality agree; on texts where they
+        /// disagree the search can miss (see
+        /// `exact_binary_misses_where_rank_and_exact_equality_disagree`).
+        #[test]
+        fn exact_binary_and_linear_scan_agree_on_sorted_cells(
+            mut cells in proptest::collection::vec(value(), 0..40),
+            needle in value(),
+            ascending in any::<bool>(),
+        ) {
+            cells.sort_by(|a, b| if ascending { cmp(a, b) } else { cmp(b, a) });
+            let matcher = PreparedLookupMatcher::new(&needle, false, DS);
+            let linear = cells.iter().position(|c| matcher.matches(c));
+            let binary = exact(&cells, needle.clone(), ascending);
+            prop_assert_eq!(linear.is_some(), binary.is_some());
+            if let Some(b) = binary {
+                prop_assert!(matcher.matches(&cells[b - 1]));
             }
         }
     }
