@@ -523,6 +523,22 @@ const SWEEP_VISIT_BUDGET_FACTOR: usize = 32;
 const SWEEP_UNDO_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const UNDO_ENTRY_FIXED_BYTES: usize = 64;
 
+/// Charges `cost` visits against `budget`: adds it to `*spent` and returns
+/// `true` when the total stays within the budget; returns `false`, leaving
+/// `*spent` unchanged, when it would exceed the budget or overflow `usize`
+/// (a `usize::MAX` budget cannot wrap). Every sweep visit charge uses it.
+#[inline]
+#[must_use]
+fn charge_visits(spent: &mut usize, budget: usize, cost: usize) -> bool {
+    match spent.checked_add(cost) {
+        Some(total) if total <= budget => {
+            *spent = total;
+            true
+        }
+        _ => false,
+    }
+}
+
 #[inline]
 fn estimate_literal_bytes(value: &LiteralValue) -> usize {
     match value {
@@ -1077,10 +1093,9 @@ impl<R: EvaluationContext> Engine<R> {
                 // per-member buffers or seeding staleness timestamps from pass 1's exact
                 // frontier rule `changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))`.
                 // (`E_1` was read in O(1) from pass 1's `task.edges_buf.len()`.)
-                if sweep_visits.saturating_add(n) > visit_budget {
+                if !charge_visits(&mut sweep_visits, visit_budget, n) {
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 }
-                sweep_visits += n;
                 ran_at.reserve_exact(n);
                 changed_at.reserve_exact(n);
                 for (&p, &ch) in task.pos.iter().zip(&task.changed) {
@@ -1099,10 +1114,9 @@ impl<R: EvaluationContext> Engine<R> {
             }
 
             // Pre-charge rank building (n visits) before touching `rank`.
-            if sweep_visits.saturating_add(n) > visit_budget {
+            if !charge_visits(&mut sweep_visits, visit_budget, n) {
                 break 'sweep_loop TopoFallbackReason::VisitBudget;
             }
-            sweep_visits += n;
 
             let topo: &[u32] = current_analysis
                 .as_ref()
@@ -1121,10 +1135,9 @@ impl<R: EvaluationContext> Engine<R> {
 
                 // Pre-charge member visit (1) + staleness scan (out_edges[i].len()).
                 let scan_cost = 1usize.saturating_add(task.out_edges[i].len());
-                if sweep_visits.saturating_add(scan_cost) > visit_budget {
+                if !charge_visits(&mut sweep_visits, visit_budget, scan_cost) {
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 }
-                sweep_visits += scan_cost;
 
                 let is_stale = task.out_edges[i]
                     .iter()
@@ -1230,8 +1243,11 @@ impl<R: EvaluationContext> Engine<R> {
                     task.collector.discard_current_edges();
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 };
-                debug_assert!(sweep_visits.saturating_add(raw_edges) <= visit_budget);
-                sweep_visits += raw_edges;
+                // Within the cap, so this charge fits; checked all the same.
+                if !charge_visits(&mut sweep_visits, visit_budget, raw_edges) {
+                    task.collector.discard_current_edges();
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                }
 
                 // Finish recording live edges and keep `current_edges` exact.
                 let old_edge_len = task.out_edges[i].len();
@@ -1380,10 +1396,9 @@ impl<R: EvaluationContext> Engine<R> {
 
                 // Pre-charge rank check over member `i`'s current targets.
                 let rank_cost = task.out_edges[i].len();
-                if sweep_visits.saturating_add(rank_cost) > visit_budget {
+                if !charge_visits(&mut sweep_visits, visit_budget, rank_cost) {
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 }
-                sweep_visits += rank_cost;
 
                 let my_rank = rank[i];
                 if task.out_edges[i]
@@ -1398,10 +1413,9 @@ impl<R: EvaluationContext> Engine<R> {
             if back_edge_found {
                 // Pre-charge Tarjan reclassification (`n + E`) before running it.
                 let tarjan_cost = n.saturating_add(current_edges);
-                if sweep_visits.saturating_add(tarjan_cost) > visit_budget {
+                if !charge_visits(&mut sweep_visits, visit_budget, tarjan_cost) {
                     break 'sweep_loop TopoFallbackReason::VisitBudget;
                 }
-                sweep_visits += tarjan_cost;
 
                 task.edges_buf.clear();
                 for (i, outs) in task.out_edges.iter().enumerate() {
@@ -1434,10 +1448,9 @@ impl<R: EvaluationContext> Engine<R> {
             let end_scan_cost = n
                 .saturating_add(current_edges)
                 .saturating_add(plan.touched_chunks.len());
-            if sweep_visits.saturating_add(end_scan_cost) > visit_budget {
+            if !charge_visits(&mut sweep_visits, visit_budget, end_scan_cost) {
                 break 'sweep_loop TopoFallbackReason::VisitBudget;
             }
-            sweep_visits += end_scan_cost;
             let _ = sweep_visits;
 
             // Release end check: verify every original touched chunk still exists with
@@ -2170,6 +2183,22 @@ mod tests {
     use crate::engine::EvalConfig;
     use crate::test_workbook::TestWorkbook;
     use formualizer_parse::parser::parse;
+
+    #[test]
+    fn charge_visits_refuses_over_budget_and_overflow() {
+        let mut spent = 5;
+        assert!(!charge_visits(&mut spent, 6, 2));
+        assert_eq!(spent, 5, "a refused charge leaves the total unchanged");
+        assert!(charge_visits(&mut spent, 6, 1));
+        assert_eq!(spent, 6);
+
+        // A `usize::MAX` budget cannot wrap: the sum would overflow.
+        let mut spent = usize::MAX - 1;
+        assert!(!charge_visits(&mut spent, usize::MAX, 2));
+        assert_eq!(spent, usize::MAX - 1);
+        assert!(charge_visits(&mut spent, usize::MAX, 1));
+        assert_eq!(spent, usize::MAX);
+    }
 
     #[test]
     fn post_pass1_oracle_captures_and_diffs_cleanly() {

@@ -43,6 +43,7 @@
 //! recording.
 
 use super::eval::data_table::DataTableTrial;
+use std::ops::ControlFlow;
 use std::sync::{Mutex, OnceLock};
 
 use formualizer_common::{ExcelError, LiteralValue};
@@ -96,7 +97,15 @@ struct SheetRectIndex {
 }
 
 impl SheetRectIndex {
-    fn for_each_in_rect(&self, sr: u32, sc: u32, er: u32, ec: u32, mut f: impl FnMut(u32)) {
+    /// Calls `f` for each member in the rectangle until it returns `Break`.
+    fn for_each_in_rect(
+        &self,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+        mut f: impl FnMut(u32) -> ControlFlow<()>,
+    ) {
         let c_lo = self.col_keys.partition_point(|&c| c < sc);
         let c_hi = self.col_keys.partition_point(|&c| c <= ec);
         let num_cols = c_hi - c_lo;
@@ -120,7 +129,9 @@ impl SheetRectIndex {
                     if r > er {
                         break;
                     }
-                    f(idx);
+                    if f(idx).is_break() {
+                        return;
+                    }
                 }
             }
         } else {
@@ -133,7 +144,9 @@ impl SheetRectIndex {
                     if c > ec {
                         break;
                     }
-                    f(idx);
+                    if f(idx).is_break() {
+                        return;
+                    }
                 }
             }
         }
@@ -282,20 +295,39 @@ struct CollectorState {
     /// Set when a record was refused because `edges` reached `raw_edge_limit`;
     /// the member's edge set is then incomplete and must be discarded.
     raw_edge_overflow: bool,
+    /// Rectangle hits walked by `record_rect`, for tests of its early stop.
+    #[cfg(test)]
+    rect_hits_walked: usize,
 }
 
 impl CollectorState {
     /// Push one raw edge record, refusing it once the cap is reached.
+    /// Returns `false` when the record was refused: the caller stops walking.
     #[inline]
-    fn push_edge(&mut self, from: u32, to: u32) {
+    fn push_edge(&mut self, from: u32, to: u32) -> bool {
         if self
             .raw_edge_limit
             .is_some_and(|limit| self.edges.len() >= limit)
         {
             self.raw_edge_overflow = true;
-            return;
+            return false;
         }
         self.edges.push((from, to));
+        true
+    }
+
+    /// [`Self::push_edge`] for one hit of a rectangle walk.
+    #[inline]
+    fn push_rect_hit(&mut self, from: u32, to: u32) -> ControlFlow<()> {
+        #[cfg(test)]
+        {
+            self.rect_hits_walked += 1;
+        }
+        if self.push_edge(from, to) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     }
 }
 
@@ -542,7 +574,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.push_edge(from, to);
+            let _ = st.push_edge(from, to);
         }
     }
 
@@ -559,6 +591,7 @@ impl LiveEdgeCollector {
             return;
         };
         // The member's edge set is already incomplete and will be discarded.
+        // Within a walk, the first refused record stops it the same way.
         if st.raw_edge_overflow {
             return;
         }
@@ -569,8 +602,9 @@ impl LiveEdgeCollector {
                     && m.row <= er
                     && m.col >= sc
                     && m.col <= ec
+                    && st.push_rect_hit(from, i as u32).is_break()
                 {
-                    st.push_edge(from, i as u32);
+                    return;
                 }
             }
             return;
@@ -582,9 +616,7 @@ impl LiveEdgeCollector {
         let Some(sheet_idx) = rect_index.sheet(sheet_id) else {
             return;
         };
-        sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| {
-            st.push_edge(from, idx);
-        });
+        sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| st.push_rect_hit(from, idx));
     }
 
     /// Returns `true` if any cell member of this SCC falls inside the 0-based
@@ -631,7 +663,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.push_edge(from, to);
+            let _ = st.push_edge(from, to);
         }
     }
 
@@ -1317,6 +1349,36 @@ mod unit_tests {
         collector.record_rect(0, 0, 0, 5, 0);
         assert!(collector.rect_index.get().is_some());
         assert_eq!(collector.take_edges().len(), 6);
+    }
+
+    #[test]
+    fn record_rect_stops_walking_at_the_first_refused_record() {
+        // Indexed path: 5,000 members in column A, one raw record left.
+        let cells: Vec<CellRef> = (0..5_000u32)
+            .map(|r| CellRef::new(0, Coord::new(r, 0, true, true)))
+            .collect();
+        let collector = LiveEdgeCollector::new(&cells);
+        collector.begin_member_with_raw_limit(0, 1);
+        collector.record_rect(0, 0, 0, 4_999, 0);
+        assert_eq!(collector.raw_edge_count(), None, "the cap must overflow");
+        {
+            let st = collector.state.lock().unwrap();
+            assert_eq!(st.edges.len(), 1, "one record fits");
+            assert_eq!(
+                st.rect_hits_walked, 2,
+                "the walk must stop at the first refused hit, not visit all 5,000"
+            );
+        }
+
+        // Linear path (<= RECT_INDEX_THRESHOLD members), no record left.
+        let small: Vec<CellRef> = (0..RECT_INDEX_THRESHOLD as u32)
+            .map(|r| CellRef::new(0, Coord::new(r, 0, true, true)))
+            .collect();
+        let collector = LiveEdgeCollector::new(&small);
+        collector.begin_member_with_raw_limit(0, 0);
+        collector.record_rect(0, 0, 0, 100, 0);
+        assert_eq!(collector.raw_edge_count(), None);
+        assert_eq!(collector.state.lock().unwrap().rect_hits_walked, 1);
     }
 
     #[test]
