@@ -29,6 +29,7 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
  - `rate` is the interest rate per payment period (for example, annual rate / 12 for monthly payments).
  - Cash-flow sign convention: cash paid out is negative and cash received is positive.
  - `type = 0` means end-of-period payments; `type != 0` means beginning-of-period payments.
+ - Matches Excel on 386 of 392 measured cases, including rates near -100%, negative periods and growth factors that overflow. In the other six, Excel returns 0 when `fv` is about 1e11 times the size of `pv` or more, where its own result is quantized and unstable; this function returns the computed payment there.
  - Propagates argument conversion and underlying value errors.
 
 ## Error cases

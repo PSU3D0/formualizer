@@ -26,7 +26,11 @@ Accepts a variable number of arguments. Minimum: 1.
 ## Remarks
  - Non-numeric values in referenced ranges are ignored.
  - Returns `0` when no numeric values are found.
- - Direct scalar arguments still attempt numeric coercion.
+
+## Error cases
+
+ - Direct scalar arguments still attempt numeric coercion; a typed text that is not a number returns `#VALUE!`.
+ - A product that is not finite (an overflow) returns `#NUM!`.
 
 ## Examples
 

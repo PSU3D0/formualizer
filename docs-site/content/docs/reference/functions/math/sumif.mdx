@@ -28,7 +28,7 @@ Excel requires a reference for the optional result range, where Formualizer can 
 
 ## Remarks
  - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-   matches text cells holding that date; `&lt;&gt;` and ordering criteria do not read date text.
+   matches text cells holding that date or number (`=3` counts the text "3"); `&lt;&gt;` counts every text cell and ordering criteria skip it.
  - If `sum_range` is omitted, matching cells from `range` are summed.
  - Criteria support operators like `"&gt;10"` and wildcard text patterns.
  - Cells that do not coerce to numbers in the sum target contribute `0`.

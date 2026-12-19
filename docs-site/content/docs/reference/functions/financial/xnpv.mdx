@@ -18,14 +18,16 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 
 | Argument | Type | Required | Default |
 | --- | --- | --- | --- |
-| `rate` | number | Required | — |
+| `rate` | any | Required | — |
 | `values` | any | Required | — |
 | `dates` | any | Required | — |
 
 ## Remarks
- - `rate` is a positive annual discount rate.
+ - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel.
  - Cash-flow sign convention: outflows are negative and inflows are positive.
- - `values` and `dates` are flattened to numeric entries; non-numeric entries are ignored.
+ - `values` and `dates` are read position by position, as Excel does. An error entry in either is returned as
+   it is; text (also a number typed as text), a blank or a logical value is `#NUM!`. The earlier position
+   decides, and at one position an error wins.
 
 ## Error cases
 
@@ -56,8 +58,8 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 />
 
 <FunctionExample
-  title={"A zero discount rate is outside the function's domain."}
-  formula={"=XNPV(0,A1:A3,B1:B3)"}
+  title={"A discount rate of -100% is outside the function's domain."}
+  formula={"=XNPV(-1,A1:A3,B1:B3)"}
   grid={{"A1":"-100","A2":"60","A3":"55","B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}}
   expected={"#NUM!"}
 />
@@ -73,7 +75,7 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
   title={"Discount four receipts spaced 365 days apart at an annual rate of 10%."}
   formula={"=XNPV(0.10, {-10000,2750,4250,3250,2750}, {0,365,730,1095,1460})"}
   grid={{}}
-  expected={"332.456799398946"}
+  expected={"332.456799398947"}
 />
 
 <FunctionExample
