@@ -4,6 +4,14 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- Fixed live-edge recording to check range-view sheet provenance (`source_sheet`) instead of matching sheet names, preventing temporary views for literal or array values from recording spurious edges to a workbook sheet named `__tmp`.
+
+### Performance
+
+- **Topological settling for eligible phantom cycle groups.** Static strongly connected components that are live-acyclic after pass 1 — such as multi-period `INDEX`/`HLOOKUP` chains over bounded worksheet ranges and graph-bound `Cell`/`Range`/`Literal` names — now settle in topological order with bounded speculation, early cutoff, and exact rollback to the frontier loop on mid-sweep cycles, arrays, format-only changes, or budget limits. **Behaviour change:** hop-skew ("glitch") cycle shapes whose consistent state is acyclic (for example a branch guard comparing an early-hop and late-hop copy of the same upstream value) now settle glitch-free to Excel's consistent values rather than reporting a mid-wave `#CIRC!`. A cancel token that does not trip no longer keeps a request out of the sweep by itself, so Python's `evaluate_all()` and JavaScript's `evaluateAll()`, which always pass one, now settle these shapes like a request without a token. A step refusal that applies only when a token is present, such as `REGEXEXTRACT` refusing an oversized search under a caller token's per-search bound, can still make the sweep hand back, and the request then keeps the frontier's result where a request without a token would not; work the sweep discards on a hand-back cannot fail the request. Requests with deadline or work budgets, diagnostics collectors, overlay memory caps or resumable jobs, and ineligible groups and hand-backs, still use the frontier loop and keep the previous result on these glitch shapes.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.

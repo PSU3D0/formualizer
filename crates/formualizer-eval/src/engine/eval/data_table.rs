@@ -149,6 +149,18 @@ impl<R: EvaluationContext> Engine<R> {
 }
 
 impl DataTableTrial<'_> {
+    #[cfg(test)]
+    pub(in crate::engine) fn new_for_test(inputs: Vec<(CellRef, LiteralValue)>) -> Self {
+        Self {
+            parent: None,
+            inputs: inputs.into_iter().collect(),
+            values: Mutex::default(),
+            snapshots: Mutex::default(),
+            depth: 1,
+            active_reads: AtomicUsize::default(),
+        }
+    }
+
     pub(in crate::engine) fn read_at<R: EvaluationContext>(
         &self,
         engine: &Engine<R>,

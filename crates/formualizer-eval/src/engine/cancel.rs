@@ -291,6 +291,13 @@ pub(crate) struct RequestLimits {
     tripped: AtomicU8,
 }
 
+/// A saved [`RequestLimits`] trip latch (see [`RequestLimits::trip_state`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TripState {
+    tripped: u8,
+    refused_step: u64,
+}
+
 impl Default for RequestLimits {
     fn default() -> Self {
         Self {
@@ -362,6 +369,24 @@ impl RequestLimits {
         self.work_limit
             .store(work_limit.unwrap_or(NO_LIMIT), Ordering::Relaxed);
         pending
+    }
+
+    /// The trip latch and its refused-step detail, saved before speculative
+    /// work whose results may be discarded (the topological SCC sweep).
+    pub(crate) fn trip_state(&self) -> TripState {
+        TripState {
+            tripped: self.tripped.load(Ordering::Relaxed),
+            refused_step: self.refused_step.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Restores a [`Self::trip_state`] when speculative work is discarded, so
+    /// a trip that only the discarded work caused leaves no trace. Work the
+    /// request then really does trips again on its own.
+    pub(crate) fn restore_trip_state(&self, state: TripState) {
+        self.tripped.store(state.tripped, Ordering::Relaxed);
+        self.refused_step
+            .store(state.refused_step, Ordering::Relaxed);
     }
 
     #[cold]

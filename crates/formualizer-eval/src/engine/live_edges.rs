@@ -43,6 +43,7 @@
 //! recording.
 
 use super::eval::data_table::DataTableTrial;
+use std::ops::ControlFlow;
 use std::sync::{Mutex, OnceLock};
 
 use formualizer_common::{ExcelError, LiteralValue};
@@ -96,7 +97,15 @@ struct SheetRectIndex {
 }
 
 impl SheetRectIndex {
-    fn for_each_in_rect(&self, sr: u32, sc: u32, er: u32, ec: u32, mut f: impl FnMut(u32)) {
+    /// Calls `f` for each member in the rectangle until it returns `Break`.
+    fn for_each_in_rect(
+        &self,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+        mut f: impl FnMut(u32) -> ControlFlow<()>,
+    ) {
         let c_lo = self.col_keys.partition_point(|&c| c < sc);
         let c_hi = self.col_keys.partition_point(|&c| c <= ec);
         let num_cols = c_hi - c_lo;
@@ -120,7 +129,9 @@ impl SheetRectIndex {
                     if r > er {
                         break;
                     }
-                    f(idx);
+                    if f(idx).is_break() {
+                        return;
+                    }
                 }
             }
         } else {
@@ -133,7 +144,9 @@ impl SheetRectIndex {
                     if c > ec {
                         break;
                     }
-                    f(idx);
+                    if f(idx).is_break() {
+                        return;
+                    }
                 }
             }
         }
@@ -275,6 +288,47 @@ struct CollectorState {
     /// Reusable scratch buffer for per-member target deduplication in
     /// `finish_member_targets`.
     scratch_targets: Vec<u32>,
+    /// Cap on raw (not yet deduplicated) edge records for the current member,
+    /// set by [`LiveEdgeCollector::begin_member_with_raw_limit`]. `None`
+    /// records without a cap.
+    raw_edge_limit: Option<usize>,
+    /// Set when a record was refused because `edges` reached `raw_edge_limit`;
+    /// the member's edge set is then incomplete and must be discarded.
+    raw_edge_overflow: bool,
+    /// Rectangle hits walked by `record_rect`, for tests of its early stop.
+    #[cfg(test)]
+    rect_hits_walked: usize,
+}
+
+impl CollectorState {
+    /// Push one raw edge record, refusing it once the cap is reached.
+    /// Returns `false` when the record was refused: the caller stops walking.
+    #[inline]
+    fn push_edge(&mut self, from: u32, to: u32) -> bool {
+        if self
+            .raw_edge_limit
+            .is_some_and(|limit| self.edges.len() >= limit)
+        {
+            self.raw_edge_overflow = true;
+            return false;
+        }
+        self.edges.push((from, to));
+        true
+    }
+
+    /// [`Self::push_edge`] for one hit of a rectangle walk.
+    #[inline]
+    fn push_rect_hit(&mut self, from: u32, to: u32) -> ControlFlow<()> {
+        #[cfg(test)]
+        {
+            self.rect_hits_walked += 1;
+        }
+        if self.push_edge(from, to) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
 }
 
 /// Records which reads actually occurred targeting SCC members during a
@@ -370,10 +424,33 @@ impl LiveEdgeCollector {
     /// Begin recording for a single member in `evaluate_scc_unit`, clearing
     /// any previously buffered edges.
     pub(crate) fn begin_member(&self, member_idx: u32) {
+        self.begin_member_capped(member_idx, None);
+    }
+
+    /// [`Self::begin_member`] with a cap of `limit` raw edge records, counted
+    /// before deduplication. A read past the cap is refused and flags an
+    /// overflow ([`Self::raw_edge_count`] returns `None`), so a member that
+    /// reads the same members many times cannot build an unbounded buffer
+    /// before the topological sweep charges it.
+    pub(crate) fn begin_member_with_raw_limit(&self, member_idx: u32, limit: usize) {
+        self.begin_member_capped(member_idx, Some(limit));
+    }
+
+    fn begin_member_capped(&self, member_idx: u32, limit: Option<usize>) {
         debug_assert!((member_idx as usize) < self.total_members);
         let mut st = self.state.lock().unwrap();
         st.current = Some(member_idx);
         st.edges.clear();
+        st.raw_edge_limit = limit;
+        st.raw_edge_overflow = false;
+    }
+
+    /// Raw edge records buffered for the current member, before
+    /// deduplication, or `None` when a record was refused by the cap set in
+    /// [`Self::begin_member_with_raw_limit`].
+    pub(crate) fn raw_edge_count(&self) -> Option<usize> {
+        let st = self.state.lock().unwrap();
+        (!st.raw_edge_overflow).then_some(st.edges.len())
     }
 
     /// Discard edges recorded for the current member (e.g. when the member is
@@ -394,6 +471,7 @@ impl LiveEdgeCollector {
             current,
             edges,
             scratch_targets,
+            ..
         } = &mut *st;
         debug_assert!(
             current.is_some(),
@@ -471,7 +549,10 @@ impl LiveEdgeCollector {
     /// Stop attributing reads to any member (used between passes so that
     /// out-of-band reads — snapshots, deltas — never record edges).
     pub fn clear_current(&self) {
-        self.state.lock().unwrap().current = None;
+        let mut st = self.state.lock().unwrap();
+        st.current = None;
+        st.raw_edge_limit = None;
+        st.raw_edge_overflow = false;
     }
 
     /// Record a scalar read of `(sheet_id, row, col)` (0-based).
@@ -493,7 +574,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.edges.push((from, to));
+            let _ = st.push_edge(from, to);
         }
     }
 
@@ -509,6 +590,11 @@ impl LiveEdgeCollector {
         let Some(from) = st.current else {
             return;
         };
+        // The member's edge set is already incomplete and will be discarded.
+        // Within a walk, the first refused record stops it the same way.
+        if st.raw_edge_overflow {
+            return;
+        }
         if self.members.len() <= RECT_INDEX_THRESHOLD {
             for (i, m) in self.members.iter().enumerate() {
                 if m.sheet_id == sheet_id
@@ -516,8 +602,9 @@ impl LiveEdgeCollector {
                     && m.row <= er
                     && m.col >= sc
                     && m.col <= ec
+                    && st.push_rect_hit(from, i as u32).is_break()
                 {
-                    st.edges.push((from, i as u32));
+                    return;
                 }
             }
             return;
@@ -529,9 +616,7 @@ impl LiveEdgeCollector {
         let Some(sheet_idx) = rect_index.sheet(sheet_id) else {
             return;
         };
-        sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| {
-            st.edges.push((from, idx));
-        });
+        sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| st.push_rect_hit(from, idx));
     }
 
     /// Returns `true` if any cell member of this SCC falls inside the 0-based
@@ -578,7 +663,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.edges.push((from, to));
+            let _ = st.push_edge(from, to);
         }
     }
 
@@ -711,10 +796,11 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
     }
 
     /// Record the resolved rect of a `RangeView`. View bounds are absolute,
-    /// 0-based and inclusive. Owned/temporary views (sheet `"__tmp"`) have no
-    /// registered `SheetId` and are skipped.
+    /// 0-based and inclusive. Temporary views not backed by a workbook sheet
+    /// (`!view.is_sheet_backed()`, e.g. array literals and named literals)
+    /// are skipped even when a workbook has a sheet named `"__tmp"`.
     fn record_view(&self, view: &RangeView<'_>) {
-        if view.is_empty() {
+        if view.is_empty() || !view.is_sheet_backed() {
             return;
         }
         if let Some(sid) = self.engine.sheet_id(view.sheet_name()) {
@@ -1266,6 +1352,36 @@ mod unit_tests {
     }
 
     #[test]
+    fn record_rect_stops_walking_at_the_first_refused_record() {
+        // Indexed path: 5,000 members in column A, one raw record left.
+        let cells: Vec<CellRef> = (0..5_000u32)
+            .map(|r| CellRef::new(0, Coord::new(r, 0, true, true)))
+            .collect();
+        let collector = LiveEdgeCollector::new(&cells);
+        collector.begin_member_with_raw_limit(0, 1);
+        collector.record_rect(0, 0, 0, 4_999, 0);
+        assert_eq!(collector.raw_edge_count(), None, "the cap must overflow");
+        {
+            let st = collector.state.lock().unwrap();
+            assert_eq!(st.edges.len(), 1, "one record fits");
+            assert_eq!(
+                st.rect_hits_walked, 2,
+                "the walk must stop at the first refused hit, not visit all 5,000"
+            );
+        }
+
+        // Linear path (<= RECT_INDEX_THRESHOLD members), no record left.
+        let small: Vec<CellRef> = (0..RECT_INDEX_THRESHOLD as u32)
+            .map(|r| CellRef::new(0, Coord::new(r, 0, true, true)))
+            .collect();
+        let collector = LiveEdgeCollector::new(&small);
+        collector.begin_member_with_raw_limit(0, 0);
+        collector.record_rect(0, 0, 0, 100, 0);
+        assert_eq!(collector.raw_edge_count(), None);
+        assert_eq!(collector.state.lock().unwrap().rect_hits_walked, 1);
+    }
+
+    #[test]
     fn intersects_rect_covers_small_and_indexed_collectors() {
         // Small SCC (linear scan path, <= RECT_INDEX_THRESHOLD).
         let small = LiveEdgeCollector::new(&[
@@ -1421,5 +1537,133 @@ mod unit_tests {
                 .is_some()
         );
         assert_eq!(engine.last_lookup_index_cache_report().hits, 3);
+    }
+
+    #[test]
+    fn record_view_ignores_temporary_views_even_when_sheet_named_tmp_exists() {
+        use crate::engine::named_range::{NameScope, NamedDefinition};
+        use crate::engine::{CycleConfig, CycleDetection, CyclePolicy, EvalConfig};
+        use crate::test_workbook::TestWorkbook;
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                cycle: CycleConfig {
+                    detection: CycleDetection::Runtime,
+                    policy: CyclePolicy::Error,
+                },
+                ..EvalConfig::default()
+            },
+        );
+        engine.add_sheet("__tmp").unwrap();
+        engine
+            .define_name(
+                "ConstScalar",
+                NamedDefinition::Literal(LiteralValue::Number(7.0)),
+                NameScope::Workbook,
+            )
+            .unwrap();
+        engine
+            .set_cell_formula("__tmp", 1, 1, parse("=IF(TRUE,ConstScalar,A2)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("__tmp", 2, 1, parse("=A1").unwrap())
+            .unwrap();
+
+        // Low-level check: resolving the literal name produces an owned temporary view
+        // whose backing sheet happens to be named `"__tmp"`, yet `is_sheet_backed()` is
+        // false, so `record_view` must record no edge to `"__tmp"!A1`.
+        let tmp_sid = engine.sheet_id("__tmp").unwrap();
+        let a1 = CellRef::new(tmp_sid, Coord::from_excel(1, 1, true, true));
+        let a2 = CellRef::new(tmp_sid, Coord::from_excel(2, 1, true, true));
+        let collector = LiveEdgeCollector::new(&[a1, a2]);
+        collector.begin_member(0);
+        let ctx = RecordingContext::new(&engine, &collector);
+        let view = ctx
+            .resolve_range_view(
+                &ReferenceType::NamedRange("ConstScalar".to_string()),
+                "__tmp",
+            )
+            .unwrap();
+        assert_eq!(view.sheet_name(), "__tmp");
+        assert!(
+            !view.is_sheet_backed(),
+            "literal named view must not claim sheet provenance"
+        );
+        let mut recorded = Vec::new();
+        collector.finish_member_targets(&mut recorded);
+        assert!(
+            recorded.is_empty(),
+            "temporary view must not record an edge to real sheet `__tmp`, got {recorded:?}"
+        );
+
+        // End-to-end frontier check: without provenance filtering, `"__tmp"!A1` reading
+        // `ConstScalar` recorded a spurious self-edge and stamped `#CIRC!`.
+        let res = engine.evaluate_all().unwrap();
+        assert_eq!(res.cycle_errors, 0);
+        assert_eq!(
+            engine.get_cell_value("__tmp", 1, 1),
+            Some(LiteralValue::Number(7.0))
+        );
+        assert_eq!(
+            engine.get_cell_value("__tmp", 2, 1),
+            Some(LiteralValue::Number(7.0))
+        );
+        let t = engine.last_cycle_telemetry();
+        assert_eq!(t.phantom_sccs, 1);
+        assert_eq!(t.live_cycles_witnessed, 0);
+        assert_eq!(t.circ_cells_stamped, 0);
+    }
+
+    #[test]
+    fn data_table_trial_view_retains_sheet_provenance_and_records_edges() {
+        use crate::engine::EvalConfig;
+        use crate::test_workbook::TestWorkbook;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(10.0))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(20.0))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+
+        let sid = engine.sheet_id("Sheet1").unwrap();
+        let a1 = CellRef::new(sid, Coord::from_excel(1, 1, true, true));
+        let a2 = CellRef::new(sid, Coord::from_excel(2, 1, true, true));
+        let base_view = engine
+            .resolve_range_view(
+                &ReferenceType::range(None, Some(1), Some(1), Some(2), Some(1)),
+                "Sheet1",
+            )
+            .unwrap();
+        assert!(base_view.is_sheet_backed());
+
+        // Substituting A1 forces `DataTableTrial::range` to return an owned-sheet snapshot
+        // via `RangeView::with_owned_sheet`, which must preserve `source_sheet == true`.
+        let trial = DataTableTrial::new_for_test(vec![(a1, LiteralValue::Number(99.0))]);
+        let trial_view = trial.range(&engine, base_view).unwrap();
+        assert!(
+            trial_view.is_sheet_backed(),
+            "data-table trial view must stay sheet-backed"
+        );
+        assert_eq!(trial_view.get_cell(0, 0), LiteralValue::Number(99.0));
+        assert_eq!(trial_view.get_cell(1, 0), LiteralValue::Number(20.0));
+
+        let sliced = trial_view.sub_view(0, 0, 1, 1);
+        assert!(
+            sliced.is_sheet_backed(),
+            "sliced data-table trial view must stay sheet-backed"
+        );
+
+        let collector = LiveEdgeCollector::new(&[a1, a2]);
+        collector.begin_member(0);
+        let ctx = RecordingContext::new(&engine, &collector);
+        ctx.record_view(&trial_view);
+        let mut recorded = Vec::new();
+        collector.finish_member_targets(&mut recorded);
+        assert_eq!(recorded, vec![0, 1]);
     }
 }
