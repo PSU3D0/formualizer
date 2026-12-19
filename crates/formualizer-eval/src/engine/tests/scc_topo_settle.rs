@@ -4843,6 +4843,81 @@ fn handback_targeted_active_token_cancel_returns_at_once_with_pass1_state() {
 }
 
 #[test]
+fn handback_for_a_live_cycle_after_a_targeted_trip_returns_cancelled_with_pass1_state() {
+    // R2: during the sweep, `A2`'s commit (the second) opens a back edge
+    // `A2 -> A4`, and reclassification finds the live cycle `A2 -> A4 -> A3`.
+    // The active-only token of a targeted request trips from that commit
+    // hook, after the member poll, so the sweep hands back for the live
+    // cycle, not for the cancellation. The request must still fail at once
+    // with the post-pass-1 state standing: no frontier pass, no `#CIRC!`.
+    for family in FAMILY_MODES {
+        let label = format!("live_cycle_after_trip(family={family})");
+        let mut e = build_r2(CyclePolicy::Error, family);
+        let sid = e.graph.sheet_id("Sheet1").unwrap();
+        let members: Vec<VertexId> = (0..5)
+            .map(|r| {
+                e.graph
+                    .get_vertex_id_for_address(&CellRef::new_absolute(sid, r, 0))
+                    .expect("member vertex")
+            })
+            .collect();
+        let token = crate::engine::CancelToken::new();
+        let hook_token = token.clone();
+        e.topo_test_hooks.on_after_member_commit = Some(Arc::new(move |n| {
+            if n == 2 {
+                hook_token.cancel();
+            }
+        }));
+        let target = crate::engine::EvaluationTarget::Cell {
+            sheet: "Sheet1".to_string(),
+            row: 4,
+            col: 1,
+        };
+        let err = e
+            .evaluate_targets_with_options(
+                std::slice::from_ref(&target),
+                crate::engine::TargetEvalOptions {
+                    cancel: Some(token),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled, "{label}: {err:?}");
+
+        let rec = e.last_topo_scc_record().expect("rec").clone();
+        assert_handback_record(&rec, TopoFallbackReason::LiveCycleMidSweep, true, &label);
+        assert_eq!(
+            rec.sweep_evals, 2,
+            "{label}: the trip followed A2's commit: {rec:?}"
+        );
+        let oracle = rec.rollback_oracle_before.as_ref().expect("oracle");
+        for (r, expected) in oracle.task.last_value.iter().enumerate() {
+            let stored = e
+                .get_stored_cell_value("Sheet1", r as u32 + 1, 1)
+                .as_ref()
+                .map(RawLiteralValue::from_literal);
+            assert_eq!(
+                stored.as_ref(),
+                Some(expected),
+                "{label}: A{} must keep its post-pass-1 value",
+                r + 1
+            );
+        }
+        for r in 1..=5 {
+            assert!(
+                !is_circ(&e, "Sheet1", r, 1),
+                "{label}: no frontier pass may stamp A{r}"
+            );
+        }
+        let dirty = e.debug_dirty_vertices();
+        assert!(
+            members.iter().all(|v| dirty.contains(v)),
+            "{label}: members stay dirty for the retry"
+        );
+    }
+}
+
+#[test]
 fn handback_discards_a_function_limit_trip_latched_only_by_the_sweep() {
     // With a caller token, `REGEXEXTRACT` refuses an oversized search and
     // latches a work-limit trip although the token itself never trips. The

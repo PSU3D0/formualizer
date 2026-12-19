@@ -512,9 +512,11 @@ pub(crate) struct TopoTestHooks {
 pub(super) enum TopoSweepOutcome {
     Settled,
     HandedBack,
-    /// Handed back because the request's cancel token tripped: the caller
-    /// must fail the request at once, with the post-pass-1 state standing,
-    /// whichever token source tripped.
+    /// Handed back with the request's cancel token tripped, either source,
+    /// whether the trip caused the hand-back or arrived after the last member
+    /// poll (the sweep then handed back for another reason, such as a live
+    /// cycle). The caller must fail the request at once, with the
+    /// post-pass-1 state standing, before any frontier pass.
     Cancelled,
 }
 
@@ -1745,7 +1747,14 @@ impl<R: EvaluationContext> Engine<R> {
             });
         }
 
-        if reason == TopoFallbackReason::Cancelled {
+        // After every successful rollback, whatever the reason, check both
+        // token sources before the caller enters the frontier: a token can
+        // trip after the last member poll (for example from a commit) and
+        // the sweep then hand back for another reason. The frontier's own
+        // pass-boundary check reads only `cancel_flag`, so without this a
+        // request whose token is only in `active_cancel_flag` would run
+        // frontier passes (and could stamp `#CIRC!`) before failing.
+        if reason == TopoFallbackReason::Cancelled || self.scc_topo_cancel_requested(cancel_flag) {
             TopoSweepOutcome::Cancelled
         } else {
             TopoSweepOutcome::HandedBack
