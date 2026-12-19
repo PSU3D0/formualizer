@@ -584,11 +584,16 @@ impl<R: EvaluationContext> Engine<R> {
     /// work or pass-1 format tracking so bypassed requests do today's work
     /// only.
     ///
-    /// A cancel token that has not tripped is admitted: the sweep polls it
-    /// after every member evaluation and hands back on a trip, so the result
-    /// never depends on whether a token is present. Deadlines and work limits
-    /// still bypass, because a hand-back would discard finished work, which a
-    /// deadline must not do (see [`Engine::live_cancellation_after_work`]).
+    /// A cancel token that has not tripped does not by itself keep a request
+    /// out of the sweep: the sweep polls it after every member evaluation and
+    /// hands back on a trip. Its presence can still change the result where a
+    /// built-in refuses a step only when a token is present (`REGEXEXTRACT`
+    /// refuses an oversized search under a caller token's per-search bound):
+    /// the sweep then hands back and the frontier's result stands, where a
+    /// request without a token could stay on the sweep. Deadlines and work
+    /// limits still bypass, because a hand-back would discard finished work,
+    /// which a deadline must not do (see
+    /// [`Engine::live_cancellation_after_work`]).
     #[inline(never)]
     pub(super) fn scc_topo_request_eligible(
         &self,
