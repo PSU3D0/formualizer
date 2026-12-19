@@ -4584,6 +4584,76 @@ fn handback_cancel_token_tripped_mid_sweep_returns_cancelled_with_pass1_state() 
     }
 }
 
+/// Vertex ids of the hop-skew group's members `A1:A8`.
+fn hop_skew_member_vertices<R: EvaluationContext>(e: &Engine<R>) -> Vec<VertexId> {
+    let sid = e.graph.sheet_id("Sheet1").unwrap();
+    (0..8)
+        .map(|r| {
+            e.graph
+                .get_vertex_id_for_address(&CellRef::new_absolute(sid, r, 0))
+                .expect("member vertex")
+        })
+        .collect()
+}
+
+#[test]
+fn sweep_cancel_after_last_member_poll_keeps_settled_values_like_completed_frontier_passes() {
+    // The token trips from the commit hook of the sixth and last sweep
+    // evaluation (`A6`), after the sweep's last cancellation poll. The sweep
+    // settles and drops its undo log; the post-work boundary then fails the
+    // request with the settled values standing and the group unfinalised,
+    // which is the state a frontier leaves when cancellation arrives after
+    // its last completed pass.
+    for family in FAMILY_MODES {
+        let label = format!("final_commit_trip(family={family})");
+        let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        let members = hop_skew_member_vertices(&e);
+        let flag = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&flag);
+        e.topo_test_hooks.on_after_member_commit = Some(Arc::new(move |n| {
+            if n == 6 {
+                hook_flag.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let err = e
+            .evaluate_all_cancellable(crate::engine::CancelToken::from_flag(Arc::clone(&flag)))
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled, "{label}: {err:?}");
+        let rec = e.last_topo_scc_record().expect("rec");
+        assert!(rec.sweep_succeeded, "{label}: {rec:?}");
+        assert_eq!(
+            rec.sweep_evals, 6,
+            "{label}: the trip follows the last evaluation"
+        );
+
+        // Completed work stands: the sweep's settled values are published.
+        assert_hop_skew_glitch_free(&e, &label);
+        // The group is not finalised: every member stays dirty for the retry
+        // and none holds a current-value attestation.
+        let dirty = e.debug_dirty_vertices();
+        let host = e.graph.authority_host();
+        for v in &members {
+            assert!(dirty.contains(v), "{label}: member {v:?} must stay dirty");
+            assert!(
+                host.committed_observed(*v).is_none(),
+                "{label}: member {v:?} must not be attested"
+            );
+        }
+
+        // The retry re-evaluates the group and publishes the same values.
+        e.topo_test_hooks.on_after_member_commit = None;
+        let res = e.evaluate_all().unwrap();
+        assert_eq!(res.cycle_errors, 0, "{label}: retry");
+        assert_hop_skew_glitch_free(&e, &format!("{label}: retry"));
+        let dirty = e.debug_dirty_vertices();
+        assert!(
+            members.iter().all(|v| !dirty.contains(v)),
+            "{label}: the retry finalises the group"
+        );
+    }
+}
+
 #[test]
 fn bypass_deadline_budget_keeps_frontier_result_on_glitch_shape() {
     for family in FAMILY_MODES {

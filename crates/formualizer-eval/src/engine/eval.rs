@@ -23279,6 +23279,14 @@ where
         // task still must not complete (no delta, retention or iteration
         // state). The members stay dirty for the retry, as with the
         // mid-task checks above.
+        //
+        // This also decides a cancellation that arrives after a topological
+        // sweep's last member poll: the sweep has settled and released its
+        // undo log, and its values stand, as a frontier's completed passes
+        // do ("completed passes stand"). The state is the frontier's after
+        // its last pass: values committed to the overlay and the graph,
+        // attestation withdrawn, members dirty, and no finalisation below
+        // (deltas, retention, iteration state, telemetry) has run.
         self.live_cancellation_after_work(SCC_CANCELLED)?;
 
         // Iteration that ended because the live cycle dissolved and the

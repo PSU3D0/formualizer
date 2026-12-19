@@ -1467,7 +1467,11 @@ impl<R: EvaluationContext> Engine<R> {
                 );
             }
 
-            // Success!
+            // Success: the undo log is dropped. No cancellation poll here: a
+            // token that trips after the last member poll is decided by the
+            // post-work boundary in `evaluate_scc_unit`, which fails the
+            // request with the settled values standing, as a frontier's
+            // completed passes do.
             task.passes += sweeps;
             task.cached_analysis = Some(current_analysis.unwrap_or(pass1_analysis));
             task.edges_changed = false;
