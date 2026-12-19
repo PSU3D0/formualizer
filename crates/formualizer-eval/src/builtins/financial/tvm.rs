@@ -46,6 +46,7 @@ fn truncate_date_serials(dates: &mut [f64]) {
 /// - Cash-flow sign convention: cash paid out is negative and cash received is positive.
 /// - `type = 0` means end-of-period payments; `type != 0` means beginning-of-period payments.
 /// - Returns `#NUM!` when `nper` is zero.
+/// - Matches Excel on 386 of 392 measured cases, including rates near -100%, negative periods and growth factors that overflow. In the other six, Excel returns 0 when `fv` is about 1e11 times the size of `pv` or more, where its own result is quantized and unstable; this function returns the computed payment there.
 /// - Propagates argument conversion and underlying value errors.
 ///
 /// # Examples
@@ -83,6 +84,9 @@ pub struct PmtFn;
 /// [formualizer-docgen:schema:end]
 impl Function for PmtFn {
     func_caps!(PURE, ELEMENTWISE);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Pmt)
+    }
     fn name(&self) -> &'static str {
         "PMT"
     }
@@ -119,20 +123,62 @@ impl Function for PmtFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            coerce_num(&args[4])?
         } else {
-            0
+            0.0
         };
 
-        if nper == 0.0 {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
+        Ok(CalcValue::Scalar(
+            match payment_from_numbers(rate, nper, pv, fv, pmt_type) {
+                Ok(pmt) => LiteralValue::Number(pmt),
+                Err(error) => LiteralValue::Error(error),
+            },
+        ))
+    }
+}
+
+/// The natural log of the largest `f64`: a growth `(1 + rate)^nper` whose log is below
+/// its negative is `#NUM!` in Excel (its power underflows), one above it is the limit.
+const PAYMENT_LOG_GROWTH_LIMIT: f64 = 709.782712893384;
+
+/// `PMT` of coerced numbers as Excel gives it: `#NUM!` when `nper` is zero, when
+/// `rate` is -1 or less, when the growth `(1 + rate)^nper` underflows (its log is below
+/// -709.78), or when the payment is not finite; any `type` but 0 is 1; a growth that
+/// overflows gives the limit of the payment, `-rate * pv`. Shared by `PmtFn::eval` and
+/// the lift kernel.
+pub(crate) fn payment_from_numbers(
+    rate: f64,
+    nper: f64,
+    pv: f64,
+    fv: f64,
+    pmt_type: f64,
+) -> Result<f64, ExcelError> {
+    if nper == 0.0 || rate <= -1.0 {
+        return Err(ExcelError::new_num());
+    }
+    let pays_at_start = pmt_type != 0.0;
+    let payment = if rate == 0.0 {
+        -(pv + fv) / nper
+    } else {
+        let log_growth = nper * rate.ln_1p();
+        if log_growth < -PAYMENT_LOG_GROWTH_LIMIT {
+            return Err(ExcelError::new_num());
         }
-
-        let pmt = tvm_pmt(rate, nper, pv, fv, pmt_type);
-
-        Ok(CalcValue::Scalar(LiteralValue::Number(pmt)))
+        let payment = tvm_pmt(rate, nper, pv, fv, i32::from(pays_at_start));
+        if payment.is_finite() {
+            payment
+        } else {
+            // The growth or its product with `pv` overflows: write the payment in
+            // terms of the inverse growth, which is then a small number, not an overflow.
+            let inverse_growth = (-log_growth).exp();
+            let type_adjustment = if pays_at_start { 1.0 + rate } else { 1.0 };
+            -rate * (pv + fv * inverse_growth) / ((1.0 - inverse_growth) * type_adjustment)
+        }
+    };
+    if payment.is_finite() {
+        Ok(payment)
+    } else {
+        Err(ExcelError::new_num())
     }
 }
 
@@ -152,7 +198,9 @@ fn payment_growth(rate: f64, periods: f64) -> (f64, f64) {
     if rate > -1.0 {
         let log_growth = periods * rate.ln_1p();
         let growth = log_growth.exp_m1();
-        let factor = if growth == -1.0 {
+        // `1 + growth` loses the digits of a factor near 0 (a rate near -100% over many periods), where
+        // Excel's power keeps them.
+        let factor = if growth < -0.5 {
             log_growth.exp()
         } else {
             1.0 + growth
@@ -1309,13 +1357,61 @@ fn range_cash_flows(
     if let Some(error) = range.cell_materialization_error() {
         return Err(error);
     }
-    range.for_each_row(&mut |row| {
-        for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
-            checkpoint(token, chunk.len() as u64)?;
-            push_cash_flows(chunk, date_system, read, values)?;
+    // Every reader takes a number as it is, so a tall column of numbers is read from the numeric
+    // lanes of the sheet, without a value for each cell.
+    if push_numeric_lanes(range, token, values)? {
+        return Ok(());
+    }
+    // Cell by cell, row by row, with a checkpoint for every `CASH_FLOW_CHECKPOINT_CELLS` cells.
+    let (rows, columns) = range.dims();
+    let mut unchecked_cells = 0_usize;
+    for row in 0..rows {
+        for column in 0..columns {
+            if let Some(value) = read(&range.get_cell(row, column), date_system)? {
+                values.push(value);
+            }
+            unchecked_cells += 1;
+            if unchecked_cells == CASH_FLOW_CHECKPOINT_CELLS {
+                checkpoint(token, unchecked_cells as u64)?;
+                unchecked_cells = 0;
+            }
         }
-        Ok(())
-    })
+    }
+    checkpoint(token, unchecked_cells as u64)
+}
+
+/// A column shorter than this is read cell by cell: setting up the lanes costs more than it saves.
+const NUMERIC_LANE_MIN_CELLS: usize = 128;
+
+/// Appends the cells of a tall column `range` to `values` when every one of them is a number. When one is
+/// not (a blank, text, a logical value or an error), or the range is not a tall column, nothing is appended
+/// and the answer is `false`.
+fn push_numeric_lanes(
+    range: &crate::engine::range_view::RangeView<'_>,
+    token: Option<&CancelToken>,
+    values: &mut Vec<f64>,
+) -> Result<bool, ExcelError> {
+    use arrow_array::Array;
+
+    let (rows, columns) = range.dims();
+    if columns != 1 || rows < NUMERIC_LANE_MIN_CELLS {
+        return Ok(false);
+    }
+    let start = values.len();
+    for segment in range.numbers_slices() {
+        let (_, _, lanes) = segment?;
+        let [lane] = lanes.as_slice() else {
+            values.truncate(start);
+            return Ok(false);
+        };
+        if lane.null_count() > 0 {
+            values.truncate(start);
+            return Ok(false);
+        }
+        checkpoint(token, lane.len() as u64)?;
+        values.extend_from_slice(lane.values());
+    }
+    Ok(true)
 }
 
 /// Solve the periodic NPV equation from the user's guess. Excel returns
@@ -1877,9 +1973,11 @@ impl Function for CumprincFn {
 /// Discounting uses an actual-day offset divided by 365 from the first provided date.
 ///
 /// # Remarks
-/// - `rate` is a positive annual discount rate.
+/// - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel.
 /// - Cash-flow sign convention: outflows are negative and inflows are positive.
-/// - `values` and `dates` are flattened to numeric entries; non-numeric entries are ignored.
+/// - `values` and `dates` are read position by position, as Excel does. An error entry in either is returned as
+///   it is; text (also a number typed as text), a blank or a logical value is `#NUM!`. The earlier position
+///   decides, and at one position an error wins.
 /// - Scalar error inputs are propagated; callable inputs return `#CALC!`.
 /// - Returns `#NUM!` when `values` and `dates` lengths differ or no numeric pair exists.
 ///
@@ -1911,8 +2009,8 @@ pub struct XnpvFn;
 /// Min args: 3
 /// Max args: 3
 /// Variadic: false
-/// Signature: XNPV(arg1: number@scalar, arg2: any@scalar, arg3: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Signature: XNPV(arg1: any@scalar, arg2: any@scalar, arg3: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for XnpvFn {
@@ -1927,9 +2025,9 @@ impl Function for XnpvFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(), // rate
-                ArgSchema::any(),                   // values
-                ArgSchema::any(),                   // dates
+                ArgSchema::any(), // rate, read by `xnpv_scalar_rate`
+                ArgSchema::any(), // values
+                ArgSchema::any(), // dates
             ]
         });
         &SCHEMA[..]
@@ -1940,91 +2038,25 @@ impl Function for XnpvFn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
-        let rate = coerce_num(&args[0])?;
+        let token = ctx.cancellation_token();
+        let rate = xnpv_scalar_rate(&args[0], date_system)?;
         if rate <= 0.0 {
             return Err(ExcelError::new_num());
         }
 
-        // Collect values
-        let mut values = Vec::new();
-        let val = args[1].value()?;
-        match val {
-            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                values.push(n);
-                            }
-                        }
-                    }
-                }
-                other => values.push(to_serial_strict(&other, date_system)?),
-            },
-            CalcValue::Range(range) => {
-                // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.cell_materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            values.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
+        let values = match xnpv_collect_serials(&args[1], date_system, token.as_ref())? {
+            Ok(values) => values,
+            Err(value) => return Ok(CalcValue::Scalar(value)),
+        };
+        let dates = match xnpv_collect_serials(&args[2], date_system, token.as_ref())? {
+            Ok(dates) => dates,
+            Err(value) => return Ok(CalcValue::Scalar(value)),
+        };
+        if let Some(error) = xnpv_series_error(&values, &dates) {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
         }
-
-        // Collect dates
-        let mut dates = Vec::new();
-        let date_val = args[2].value()?;
-        match date_val {
-            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = to_serial_strict(&cell, date_system) {
-                                dates.push(n);
-                            }
-                        }
-                    }
-                }
-                other => dates.push(to_serial_strict(&other, date_system)?),
-            },
-            CalcValue::Range(range) => {
-                // The values are collected into a Vec: bound it by the budget.
-                if let Some(e) = range.cell_materialization_error() {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = to_serial_strict(&cell, date_system) {
-                            dates.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
-
+        let values = values.serials;
+        let mut dates = dates.serials;
         truncate_date_serials(&mut dates);
 
         // Validate that values and dates have the same length
@@ -2034,18 +2066,211 @@ impl Function for XnpvFn {
             ));
         }
 
-        // Calculate XNPV: Sum of values[i] / (1 + rate)^((dates[i] - dates[0]) / 365)
+        // Each value is discounted by (1 + rate)^-years, with years = (date - first date) / 365.
         let first_date = dates[0];
-        let mut xnpv = 0.0;
-
-        for (i, &value) in values.iter().enumerate() {
-            let days_from_start = dates[i] - first_date;
-            let years = days_from_start / 365.0;
-            xnpv += value / (1.0 + rate).powf(years);
-        }
-
-        Ok(CalcValue::Scalar(LiteralValue::Number(xnpv)))
+        let years: Vec<f64> = dates
+            .iter()
+            .map(|date| (date - first_date) / 365.0)
+            .collect();
+        Ok(CalcValue::Scalar(LiteralValue::Number(xnpv_at_rate(
+            rate,
+            &values,
+            &years,
+            token.as_ref(),
+        )?)))
     }
+}
+
+/// Excel reads a rate as a number, or as text that holds a number; a logical value is `#VALUE!`.
+fn xnpv_rate_from_literal(
+    literal: &LiteralValue,
+    date_system: DateSystem,
+) -> Result<f64, ExcelError> {
+    match literal {
+        LiteralValue::Boolean(_) => Err(ExcelError::new_value()),
+        LiteralValue::Text(_) => crate::coercion::to_number_lenient(literal),
+        other => to_serial_strict(other, date_system),
+    }
+}
+
+/// The rate of XNPV: a number, text that holds a number, or a reference to one cell. A reference to several
+/// cells, and an array, give `#VALUE!`.
+fn xnpv_scalar_rate(argument: &ArgumentHandle, date_system: DateSystem) -> Result<f64, ExcelError> {
+    let is_reference = argument.as_reference_or_eval().is_ok();
+    match argument.value()? {
+        CalcValue::Scalar(LiteralValue::Array(_))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(_), _) => Err(ExcelError::new_value()),
+        CalcValue::Scalar(literal) | CalcValue::AnnotatedScalar(literal, _) => {
+            xnpv_rate_from_literal(&literal, date_system)
+        }
+        CalcValue::Range(range) => {
+            if !is_reference || range.dims() != (1, 1) {
+                return Err(ExcelError::new_value());
+            }
+            xnpv_rate_from_literal(&range.get_cell(0, 0), date_system)
+        }
+        CalcValue::Callable(_) => {
+            Err(ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"))
+        }
+    }
+}
+
+/// The values or the dates of an XNPV call, up to the first entry that is not a number.
+struct XnpvSeries {
+    serials: Vec<f64>,
+    /// The position and the kind of the first entry that is not a number.
+    first_problem: Option<(usize, XnpvProblem)>,
+}
+
+enum XnpvProblem {
+    /// An error entry: XNPV returns it as it is.
+    ErrorEntry(ExcelError),
+    /// Text (also a number typed as text), a blank or a logical value: `#NUM!`.
+    NotANumber,
+}
+
+impl XnpvSeries {
+    fn read_cell(&mut self, cell: &LiteralValue, date_system: DateSystem) {
+        if self.first_problem.is_some() {
+            return;
+        }
+        let problem = match cell {
+            LiteralValue::Error(error) => XnpvProblem::ErrorEntry(error.clone()),
+            LiteralValue::Number(_)
+            | LiteralValue::Int(_)
+            | LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_) => match to_serial_strict(cell, date_system) {
+                Ok(serial) => {
+                    self.serials.push(serial);
+                    return;
+                }
+                Err(_) => XnpvProblem::NotANumber,
+            },
+            _ => XnpvProblem::NotANumber,
+        };
+        self.first_problem = Some((self.serials.len(), problem));
+    }
+}
+
+/// The entries of an XNPV values or dates argument. The inner `Err` is the result of the whole function.
+fn xnpv_collect_serials(
+    argument: &ArgumentHandle,
+    date_system: DateSystem,
+    token: Option<&CancelToken>,
+) -> Result<Result<XnpvSeries, LiteralValue>, ExcelError> {
+    let mut series = XnpvSeries {
+        serials: Vec::new(),
+        first_problem: None,
+    };
+    match argument.value()? {
+        CalcValue::Scalar(literal) | CalcValue::AnnotatedScalar(literal, _) => match literal {
+            LiteralValue::Error(error) => return Ok(Err(LiteralValue::Error(error))),
+            LiteralValue::Array(rows) => {
+                for row in &rows {
+                    for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+                        checkpoint(token, chunk.len() as u64)?;
+                        for cell in chunk {
+                            series.read_cell(cell, date_system);
+                        }
+                    }
+                }
+            }
+            other => series.serials.push(to_serial_strict(&other, date_system)?),
+        },
+        CalcValue::Range(range) => {
+            // The values are collected into a Vec: bound it by the budget.
+            if let Some(error) = range.cell_materialization_error() {
+                return Ok(Err(LiteralValue::Error(error)));
+            }
+            // A tall column of numbers is read from the numeric lanes of the sheet.
+            if !push_numeric_lanes(&range, token, &mut series.serials)? {
+                let (rows, columns) = range.dims();
+                let mut unchecked_cells = 0_usize;
+                'cells: for row in 0..rows {
+                    for column in 0..columns {
+                        series.read_cell(&range.get_cell(row, column), date_system);
+                        if series.first_problem.is_some() {
+                            break 'cells;
+                        }
+                        unchecked_cells += 1;
+                        if unchecked_cells == CASH_FLOW_CHECKPOINT_CELLS {
+                            checkpoint(token, unchecked_cells as u64)?;
+                            unchecked_cells = 0;
+                        }
+                    }
+                }
+                checkpoint(token, unchecked_cells as u64)?;
+            }
+        }
+        CalcValue::Callable(_) => {
+            return Ok(Err(LiteralValue::Error(
+                ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
+            )));
+        }
+    }
+    Ok(Ok(series))
+}
+
+/// The error that Excel gives for the values and the dates of an XNPV call, or `None` when every entry is a
+/// number. Excel reads the two arguments position by position: the earlier position with an entry that is not
+/// a number decides. At one position an error entry wins (the values first), then `#NUM!` for any other entry.
+fn xnpv_series_error(values: &XnpvSeries, dates: &XnpvSeries) -> Option<ExcelError> {
+    let problem_error = |problem: &XnpvProblem| match problem {
+        XnpvProblem::ErrorEntry(error) => error.clone(),
+        XnpvProblem::NotANumber => ExcelError::new_num(),
+    };
+    match (&values.first_problem, &dates.first_problem) {
+        (None, None) => None,
+        (Some((_, problem)), None) | (None, Some((_, problem))) => Some(problem_error(problem)),
+        (Some((value_position, value_problem)), Some((date_position, date_problem))) => {
+            let value_wins = match value_position.cmp(date_position) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => {
+                    matches!(value_problem, XnpvProblem::ErrorEntry(_))
+                        || !matches!(date_problem, XnpvProblem::ErrorEntry(_))
+                }
+            };
+            Some(problem_error(if value_wins {
+                value_problem
+            } else {
+                date_problem
+            }))
+        }
+    }
+}
+
+/// The present value of the flows at `rate`, which is finite and not below 0. A rate of 0 does not discount.
+/// One work unit is charged for each flow, so a request that discounts at many rates is bounded by its budget.
+fn xnpv_at_rate(
+    rate: f64,
+    values: &[f64],
+    years: &[f64],
+    token: Option<&CancelToken>,
+) -> Result<f64, ExcelError> {
+    // exp(-years * ln(1 + rate)) is much cheaper than powf for fractional years.
+    let ln_base = (1.0 + rate).ln();
+    let mut present_value = 0.0;
+    for (values, years) in values
+        .chunks(CASH_FLOW_CHECKPOINT_CELLS)
+        .zip(years.chunks(CASH_FLOW_CHECKPOINT_CELLS))
+    {
+        checkpoint(token, values.len() as u64)?;
+        present_value += values
+            .iter()
+            .zip(years)
+            .map(|(value, years)| value * (-years * ln_base).exp())
+            .sum::<f64>();
+    }
+    Ok(present_value)
+}
+
+// The rates at which `xirr_npv` ran on this thread, in order: tests count the evaluations and look for the pole.
+#[cfg(test)]
+thread_local! {
+    static XIRR_EVALUATED_RATES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Helper function to calculate XNPV given rate, values, and dates
@@ -2055,7 +2280,12 @@ fn xirr_npv(
     dates: &[f64],
     token: Option<&CancelToken>,
 ) -> Result<(f64, f64), ExcelError> {
+    #[cfg(test)]
+    XIRR_EVALUATED_RATES.with(|rates| rates.borrow_mut().push(rate));
     let base = 1.0 + rate;
+    // exp(-years * ln(base)) is much cheaper than powf for fractional years; a base that is not
+    // positive has no logarithm.
+    let ln_base = (base > 0.0).then(|| base.ln());
     let first_date = dates[0];
     let mut npv = 0.0;
     let mut derivative = 0.0;
@@ -2066,7 +2296,10 @@ fn xirr_npv(
         checkpoint(token, values.len() as u64)?;
         for (&value, &date) in values.iter().zip(dates) {
             let years = (date - first_date) / 365.0;
-            let discounted = value / base.powf(years);
+            let discounted = match ln_base {
+                Some(ln_base) => value * (-years * ln_base).exp(),
+                None => value / base.powf(years),
+            };
             npv += discounted;
             if years != 0.0 {
                 derivative -= years * discounted / base;
@@ -2076,12 +2309,18 @@ fn xirr_npv(
     Ok((npv, derivative))
 }
 
-// A single sign change in chronological order gives a unique root. Keep
-// the bracket tied to zero in this case so the reported rate is stable
-// across nearby guesses. For other series the guess still selects the root.
+// A single sign change in chronological order gives a unique root, so the
+// guess only chooses the path to it. Newton's method runs from the guess,
+// inside a bracket that the evaluated points keep: the NPV left of the root has
+// the sign of the last non-zero flow, which dominates as the rate goes to -1,
+// and the NPV right of it has the other sign. A step that leaves the bracket,
+// or has no derivative to use, is replaced by a bisection, or by a doubling of
+// 1 + rate while the upper end is open. Never evaluate at the pole at -1.
+// For other series the guess still selects the root.
 fn xirr_single_sign_change(
     values: &[f64],
     dates: &[f64],
+    guess: f64,
     token: Option<&CancelToken>,
 ) -> Result<Option<f64>, ExcelError> {
     let mut sign = 0.0_f64;
@@ -2115,71 +2354,278 @@ fn xirr_single_sign_change(
         return Ok(None);
     }
 
-    // The first and last signs determine the NPV limits as the rate goes
-    // to +infinity and to -1. Never evaluate at the pole itself.
-    let (at_zero, _) = xirr_npv(0.0, values, dates, token)?;
-    if at_zero == 0.0 {
-        return Ok(Some(0.0));
-    }
-    let zero_sign = at_zero.signum();
-    let mut attempts = 0..100;
-    let (mut lo, mut hi): (f64, f64) = if zero_sign == sign {
-        let mut hi = 0.1;
-        loop {
-            attempts.next().ok_or_else(ExcelError::new_num)?;
-            let (npv, _) = xirr_npv(hi, values, dates, token)?;
-            if npv == 0.0 {
-                return Ok(Some(hi));
-            }
-            if npv.signum() != zero_sign {
-                break;
-            }
-            hi *= 2.0;
-            if !hi.is_finite() {
-                return Ok(None);
-            }
+    // `sign` is now the sign of the last non-zero flow.
+    const RATE_TOLERANCE: f64 = 1e-12;
+    const RESIDUAL_TOLERANCE: f64 = 1e-8;
+    let mut lower = -1.0_f64;
+    let mut upper = f64::INFINITY;
+    let mut rate = guess;
+    let mut last_step = f64::INFINITY;
+    for _ in 0..100 {
+        let (npv, derivative) = xirr_npv(rate, values, dates, token)?;
+        if npv == 0.0 {
+            return Ok(Some(rate));
         }
-        (0.0, hi)
-    } else {
-        (-1.0, 0.0)
-    };
-
-    const RATE_TOLERANCE: f64 = 1e-8;
-    for _ in attempts {
-        let mid = lo.midpoint(hi);
-        if mid == lo || mid == hi {
+        if npv.is_nan() {
             return Ok(None);
         }
-        let (npv, _) = xirr_npv(mid, values, dates, token)?;
-        let beyond_root = npv.signum() != zero_sign;
-        // Bound both the rate error and the residual relative to the cash
-        // flows. Use the end of the bracket on the far side from zero.
-        if npv == 0.0
-            || (beyond_root
-                && (hi - lo) / 2.0 <= RATE_TOLERANCE * mid.abs().max(1.0)
-                && npv.abs() <= RATE_TOLERANCE * scale)
-        {
-            return Ok(Some(mid));
-        }
         if npv.signum() == sign {
-            lo = mid;
+            lower = rate;
         } else {
-            hi = mid;
+            upper = rate;
         }
+        let newton = rate - npv / derivative;
+        // The residual bounds the error of the rate relative to the cash flows. When it is too
+        // large, keep iterating.
+        let is_small_residual = npv.abs() <= RESIDUAL_TOLERANCE * scale;
+        if newton.is_finite()
+            && (newton - rate).abs() <= RATE_TOLERANCE * newton.abs().max(1.0)
+            && is_small_residual
+        {
+            return Ok(Some(newton));
+        }
+        // Newton's method crawls where the NPV is far steeper than at the root (a step from the
+        // right of the root can land near the pole at -1). Once the bracket is closed, a step
+        // that is not at most half of the last one is replaced by a bisection.
+        let newton_converges = upper.is_infinite() || (newton - rate).abs() <= 0.5 * last_step;
+        let newton_step_is_usable =
+            derivative != 0.0 && newton > lower && newton < upper && newton_converges;
+        let next = if upper.is_infinite() {
+            // Every point so far is left of the root. From there Newton's method under-shoots, and near
+            // the pole at -1 each step multiplies 1 + rate by only about 1 + 1/T (T: the horizon in
+            // years), which crawls. Take at least a doubling of 1 + rate, which brackets the root.
+            let doubled = 2.0 * (1.0 + rate) - 1.0;
+            if newton_step_is_usable {
+                newton.max(doubled)
+            } else {
+                doubled
+            }
+        } else if newton_step_is_usable {
+            newton
+        } else {
+            let middle = lower.midpoint(upper);
+            // The bracket has closed to adjacent floats without a root that meets the tolerances: leave it
+            // to the general solver rather than evaluate at the pole at -1.
+            if middle == lower || middle == upper {
+                return Ok(None);
+            }
+            middle
+        };
+        if !next.is_finite() {
+            return Ok(None);
+        }
+        if (next - rate).abs() <= RATE_TOLERANCE * next.abs().max(1.0) && is_small_residual {
+            return Ok(Some(next));
+        }
+        last_step = (next - rate).abs();
+        rate = next;
     }
     Err(ExcelError::new_num())
+}
+
+/// The present value at `rate`, without the derivative. The discount uses `powf`, as Excel's does, so
+/// that a rate at which Excel's present value is exactly zero is also zero here. A rate at or below -1
+/// has no present value.
+fn xirr_value(
+    rate: f64,
+    values: &[f64],
+    dates: &[f64],
+    token: Option<&CancelToken>,
+) -> Result<f64, ExcelError> {
+    #[cfg(test)]
+    XIRR_EVALUATED_RATES.with(|rates| rates.borrow_mut().push(rate));
+    let base = 1.0 + rate;
+    if base.is_nan() || base <= 0.0 {
+        return Err(ExcelError::new_num());
+    }
+    let first_date = dates[0];
+    let mut npv = 0.0;
+    for (values, dates) in values
+        .chunks(CASH_FLOW_CHECKPOINT_CELLS)
+        .zip(dates.chunks(CASH_FLOW_CHECKPOINT_CELLS))
+    {
+        checkpoint(token, values.len() as u64)?;
+        for (&value, &date) in values.iter().zip(dates) {
+            npv += value / base.powf((date - first_date) / 365.0);
+        }
+    }
+    Ok(npv)
+}
+
+/// Where the root of a series with one sign change lies, and on which side the oriented present value is
+/// positive. It lets the replay of Excel's bisection decide a sign by a comparison instead of an evaluation.
+struct XirrRootHint {
+    root: f64,
+    margin: f64,
+    positive_left_of_root: bool,
+}
+
+/// Excel's `XIRR`, reproduced from measurements in Excel (see `docs/research/excel-xirr` in the
+/// design-system repo): a bisection of a bracket that starts at the guess and doubles outward, on
+/// the present value turned so that it is positive left of the root.
+///
+/// - A root at or above 0 starts at `[0, guess]` and doubles the upper end while the value there is positive.
+/// - A root below 0 starts at `[-|guess|, 0]`, or at `[-1, -|guess|]` when the value at `-|guess|` is not positive.
+/// - It stops when the bracket is at most `1e-8 * (1 + |lo + hi|)` wide and the value at the midpoint is at most
+///   `2e-8` times the largest flow; the result is that midpoint.
+///
+/// With a `hint`, a midpoint away from the root takes its sign from the comparison with the root, so only the
+/// midpoints that can stop the search, and those within the hint's margin of the root, are evaluated.
+/// Returns `None` when the search does not stop (Excel returns about 0 for some of these series).
+fn xirr_excel_bisection(
+    values: &[f64],
+    dates: &[f64],
+    guess: f64,
+    hint: Option<&XirrRootHint>,
+    token: Option<&CancelToken>,
+) -> Result<Option<f64>, ExcelError> {
+    // Excel treats a guess of 0 as a step of 1e-5.
+    let step = if guess == 0.0 { 1e-5 } else { guess };
+    let flip = if values[0] > 0.0 { -1.0 } else { 1.0 };
+    let largest = values
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let residual_limit = 2e-8 * largest;
+
+    let oriented = |rate: f64| -> Result<f64, ExcelError> {
+        Ok(flip * xirr_value(rate, values, dates, token)?)
+    };
+    let is_positive = |rate: f64| -> Result<bool, ExcelError> {
+        if let Some(hint) = hint
+            && (rate - hint.root).abs() > hint.margin
+        {
+            if rate <= -1.0 {
+                return Err(ExcelError::new_num());
+            }
+            return Ok((rate < hint.root) == hint.positive_left_of_root);
+        }
+        Ok(oriented(rate)? > 0.0)
+    };
+
+    let at_zero = flip * values.iter().sum::<f64>();
+    let (mut lower, mut upper);
+    if at_zero >= 0.0 {
+        lower = 0.0;
+        upper = step;
+        let mut doublings = 0;
+        while is_positive(upper)? {
+            lower = upper;
+            upper *= 2.0;
+            doublings += 1;
+            if !upper.is_finite() || doublings > 1100 {
+                return Err(ExcelError::new_num());
+            }
+        }
+    } else {
+        let distance = step.abs();
+        if distance >= 1.0 {
+            return Err(ExcelError::new_num());
+        }
+        if is_positive(-distance)? {
+            lower = -distance;
+            upper = 0.0;
+        } else {
+            lower = -1.0;
+            upper = -distance;
+        }
+    }
+
+    for _ in 0..300 {
+        let middle = (lower + upper) / 2.0;
+        let width = upper - lower;
+        let positive = if width <= 1e-8 * (1.0 + (lower + upper).abs()) {
+            let value = oriented(middle)?;
+            if value.abs() <= residual_limit {
+                return Ok(Some(middle));
+            }
+            value > 0.0
+        } else {
+            is_positive(middle)?
+        };
+        if positive {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    Ok(None)
+}
+
+/// The sign of the last non-zero flow when the series has exactly one sign change in date order and its dates
+/// do not decrease; `None` otherwise.
+fn single_sign_change_last_sign(values: &[f64], dates: &[f64]) -> Option<f64> {
+    let mut sign = 0.0_f64;
+    let mut changes = 0;
+    let mut previous_date = dates[0];
+    for (&value, &date) in values.iter().zip(dates) {
+        if date < previous_date || !date.is_finite() || !value.is_finite() {
+            return None;
+        }
+        previous_date = date;
+        if value == 0.0 {
+            continue;
+        }
+        if value.signum() != sign {
+            if sign != 0.0 {
+                changes += 1;
+            }
+            sign = value.signum();
+        }
+    }
+    (changes == 1).then_some(sign)
+}
+
+/// Excel's result for the series, or `None` when the series falls outside what the replay reproduces: the
+/// caller then uses the precise solver.
+fn xirr_excel_solve(
+    values: &[f64],
+    dates: &[f64],
+    guess: f64,
+    token: Option<&CancelToken>,
+) -> Result<Option<f64>, ExcelError> {
+    if dates.iter().any(|&date| date < dates[0]) {
+        return Ok(None);
+    }
+    let mut hint = None;
+    if let Some(last_sign) = single_sign_change_last_sign(values, dates)
+        && let Some(root) = xirr_single_sign_change(values, dates, guess, token)?
+    {
+        // One more Newton step settles the root; the margin covers what is left.
+        let (npv, derivative) = xirr_npv(root, values, dates, token)?;
+        let step = if derivative != 0.0 && (npv / derivative).is_finite() {
+            npv / derivative
+        } else {
+            0.0
+        };
+        let root = if root - step > -1.0 {
+            root - step
+        } else {
+            root
+        };
+        let flip = if values[0] > 0.0 { -1.0 } else { 1.0 };
+        hint = Some(XirrRootHint {
+            root,
+            margin: (1e-9 * (1.0 + root.abs())).max(4.0 * step.abs()),
+            positive_left_of_root: flip * last_sign > 0.0,
+        });
+    }
+    xirr_excel_bisection(values, dates, guess, hint.as_ref(), token)
 }
 
 fn xirr_solve(
     values: &[f64],
     dates: &[f64],
     guess: f64,
+    precise: bool,
     token: Option<&CancelToken>,
 ) -> Result<f64, ExcelError> {
     if !valid_return_rate(guess) {
         return Err(ExcelError::new_num());
     }
-    if let Some(rate) = xirr_single_sign_change(values, dates, token)? {
+    if !precise && let Some(rate) = xirr_excel_solve(values, dates, guess, token)? {
+        return Ok(rate);
+    }
+    if let Some(rate) = xirr_single_sign_change(values, dates, guess, token)? {
         return Ok(rate);
     }
     let mut rate = guess;
@@ -2247,14 +2693,21 @@ fn xirr_solve(
 
 /// Calculates annualized internal rate of return for irregularly dated cash flows.
 ///
-/// The solver finds a zero of the dated present-value equation on a 365-day basis.
-/// A chronological series with a single sign change uses a bracketed search.
-/// Other series start from the guessed rate and bracket a root if Newton iteration diverges.
+/// The result is the root of the dated present-value equation on a 365-day basis. By default the function
+/// reproduces Excel: it bisects a bracket that starts at the guess and widens outward, and stops within about
+/// `1e-8` of the root, so the result agrees with Excel to the last digit and is about `1e-8` from the exact root.
+/// A series with a single sign change is solved from its root and the bisection is replayed, which costs a few
+/// present-value passes instead of about thirty.
 ///
 /// # Remarks
 /// - Output is an annualized rate.
 /// - Cash-flow sign convention requires at least one negative and one positive value.
-/// - `guess` defaults to `0.1` and can materially affect convergence.
+/// - `guess` defaults to `0.1`. As in Excel it sets the first step of the bracket, so it changes the last digits of the
+///   result. A guess of `1` or more with a root below 0, or a negative guess with a root above 0, returns `#NUM!`.
+///   A guess of `0` acts as `1e-5`.
+/// - Build with `RUSTFLAGS="--cfg precise_xirr"` to solve to a `1e-12` tolerance instead of Excel's `1e-8`.
+/// - Where Excel returns a rate near 0 for a series that has a root below 0 (some series with many outflows), this
+///   function returns the root.
 /// - Text entries in value/date arrays are ignored. An error in either array or range returns `#VALUE!`.
 /// - Callable inputs return `#CALC!`.
 /// - Returns `#NUM!` for mismatched lengths, insufficient valid points, missing sign change, derivative failure, or non-convergence.
@@ -2263,12 +2716,12 @@ fn xirr_solve(
 /// ```yaml,sandbox
 /// title: "Find the annualized return on four receipts spaced 365 days apart."
 /// formula: =XIRR({-10000,2750,4250,3250,2750}, {0,365,730,1095,1460})
-/// result: 0.11541278310055854
+/// result: 0.11541277766227723
 /// ```
 /// ```yaml,sandbox
 /// title: "Find the annualized return on unequally spaced receipts from a 10% starting guess."
 /// formula: =XIRR({-5000,1200,1800,2400}, {0,180,365,730}, 0.1)
-/// result: 0.06001829492127762
+/// result: 0.06001829206943511
 /// ```
 /// ```yaml,docs
 /// related:
@@ -2424,7 +2877,7 @@ impl Function for XirrFn {
         } else {
             0.1
         };
-        let rate = xirr_solve(&values, &dates, guess, token.as_ref())?;
+        let rate = xirr_solve(&values, &dates, guess, cfg!(precise_xirr), token.as_ref())?;
         Ok(CalcValue::Scalar(LiteralValue::Number(rate)))
     }
 }

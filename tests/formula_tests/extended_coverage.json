@@ -1104,7 +1104,7 @@
     },
     {
       "formula": "=XIRR({-1000, 300, 400, 500}, {44927, 45292, 45657, 46022})",
-      "result": 0.088963394693363,
+      "result": 0.08896339237689975,
       "result_type": "float",
       "description": "XIRR simple investment"
     },

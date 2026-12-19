@@ -17,7 +17,8 @@ dead_code = "allow"
 
 [lints.rust.unexpected_cfgs]
 level = "allow"
-check-cfg = ['cfg(skip_until_transaction_context_impl)']
+# precise_xirr: build with RUSTFLAGS="--cfg precise_xirr" for XIRR to a 1e-12 tolerance (see XIRR's docs).
+check-cfg = ['cfg(skip_until_transaction_context_impl)', 'cfg(precise_xirr)']
 
 [lints.clippy]
 too_many_arguments = "allow"
