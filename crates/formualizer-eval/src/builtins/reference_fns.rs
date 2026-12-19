@@ -341,6 +341,12 @@ impl IndexFn {
         let (row_shape, column_shape) = (dimensions(rows), dimensions(columns));
         let out_height = row_shape.0.max(column_shape.0);
         let out_width = row_shape.1.max(column_shape.1);
+        if let Some(error) = crate::builtins::utils::materialized_shape_too_large(
+            (out_height, out_width),
+            ctx.materialized_array_cells(),
+        ) {
+            return as_error(error);
+        }
         let row_scalar = if rows.is_none() {
             match scalar_position(&args[1]) {
                 Ok(value) => Some(value),
