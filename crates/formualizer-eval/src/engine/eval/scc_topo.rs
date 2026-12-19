@@ -511,6 +511,10 @@ pub(crate) struct TopoTestHooks {
 pub(super) enum TopoSweepOutcome {
     Settled,
     HandedBack,
+    /// Handed back because the request's cancel token tripped: the caller
+    /// must fail the request at once, with the post-pass-1 state standing,
+    /// whichever token source tripped.
+    Cancelled,
 }
 
 const SWEEP_EVAL_BUDGET_FACTOR: usize = 4;
@@ -1055,7 +1059,7 @@ impl<R: EvaluationContext> Engine<R> {
         #[cfg(test)]
         let mut last_folds_during_sweep = 0u64;
 
-        let _reason: TopoFallbackReason = 'sweep_loop: loop {
+        let reason: TopoFallbackReason = 'sweep_loop: loop {
             if !setup_seeded {
                 // Pre-charge the single-pass setup scan (`n` visits) before allocating
                 // per-member buffers or seeding staleness timestamps from pass 1's exact
@@ -1185,8 +1189,10 @@ impl<R: EvaluationContext> Engine<R> {
                 // Post-work cancellation boundary, as in
                 // `live_cancellation_after_work`: a value computed across a
                 // trip is not a result. Hand back before committing it; the
-                // frontier's first cancellation check then fails the request
-                // with the post-pass-1 state standing (completed passes stand).
+                // caller then fails the request at once, before any frontier
+                // pass, with the post-pass-1 state standing (completed passes
+                // stand). It does not rely on the frontier's pass-boundary
+                // check, which reads only the task's own flag.
                 if self.scc_topo_cancel_requested(cancel_flag) {
                     task.collector.discard_current_edges();
                     break 'sweep_loop TopoFallbackReason::Cancelled;
@@ -1678,7 +1684,7 @@ impl<R: EvaluationContext> Engine<R> {
                 already_settled: false,
                 sweep_attempted: true,
                 sweep_succeeded: false,
-                fallback_reason: Some(_reason),
+                fallback_reason: Some(reason),
                 pass1_evals,
                 pass1_edges,
                 setup_scan_ran: setup_seeded,
@@ -1709,7 +1715,11 @@ impl<R: EvaluationContext> Engine<R> {
             });
         }
 
-        TopoSweepOutcome::HandedBack
+        if reason == TopoFallbackReason::Cancelled {
+            TopoSweepOutcome::Cancelled
+        } else {
+            TopoSweepOutcome::HandedBack
+        }
     }
 
     /// Require every original touched chunk to remain present with exact

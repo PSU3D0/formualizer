@@ -4655,6 +4655,73 @@ fn sweep_cancel_after_last_member_poll_keeps_settled_values_like_completed_front
 }
 
 #[test]
+fn handback_targeted_active_token_cancel_returns_at_once_with_pass1_state() {
+    // A targeted request carries its token only in the engine's active token
+    // and hands the SCC task no flag of its own, so the frontier's
+    // pass-boundary check cannot see it. A trip during the sweep must still
+    // fail the request at once, with the post-pass-1 state standing: no
+    // settle pass, and no `#CIRC!` on the hop-skew group's `A6:A7`.
+    for family in FAMILY_MODES {
+        let label = format!("targeted_trip(family={family})");
+        let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        let members = hop_skew_member_vertices(&e);
+        let token = crate::engine::CancelToken::new();
+        let hook_token = token.clone();
+        e.topo_test_hooks.on_sweep_member_evaluated = Some(Arc::new(move |k| {
+            if k == 2 {
+                hook_token.cancel();
+            }
+        }));
+        let target = crate::engine::EvaluationTarget::Cell {
+            sheet: "Sheet1".to_string(),
+            row: 7,
+            col: 1,
+        };
+        let err = e
+            .evaluate_targets_with_options(
+                std::slice::from_ref(&target),
+                crate::engine::TargetEvalOptions {
+                    cancel: Some(token),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Cancelled, "{label}: {err:?}");
+
+        let rec = e.last_topo_scc_record().expect("rec").clone();
+        assert_handback_record(&rec, TopoFallbackReason::Cancelled, true, &label);
+        // Against the post-pass-1 oracle: every member still holds its
+        // pass-1 value after the request returned.
+        let oracle = rec.rollback_oracle_before.as_ref().expect("oracle");
+        for (r, expected) in oracle.task.last_value.iter().enumerate() {
+            let stored = e
+                .get_stored_cell_value("Sheet1", r as u32 + 1, 1)
+                .as_ref()
+                .map(RawLiteralValue::from_literal);
+            assert_eq!(
+                stored.as_ref(),
+                Some(expected),
+                "{label}: A{} must keep its post-pass-1 value",
+                r + 1
+            );
+        }
+        assert!(
+            !is_circ(&e, "Sheet1", 6, 1),
+            "{label}: no settle pass may stamp A6"
+        );
+        assert!(
+            !is_circ(&e, "Sheet1", 7, 1),
+            "{label}: no settle pass may stamp A7"
+        );
+        let dirty = e.debug_dirty_vertices();
+        assert!(
+            members.iter().all(|v| dirty.contains(v)),
+            "{label}: members stay dirty for the retry"
+        );
+    }
+}
+
+#[test]
 fn bypass_deadline_budget_keeps_frontier_result_on_glitch_shape() {
     for family in FAMILY_MODES {
         let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);

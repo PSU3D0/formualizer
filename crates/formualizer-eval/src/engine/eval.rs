@@ -23002,6 +23002,17 @@ where
                             scc_topo::TopoSweepOutcome::HandedBack => {
                                 topo_handed_back = true;
                             }
+                            // The sweep rolled back to the post-pass-1 state on
+                            // a trip of either token source. Fail now: the
+                            // frontier's pass-boundary check reads only
+                            // `cancel_flag`, so a targeted request whose token
+                            // is only in `active_cancel_flag` would otherwise
+                            // run settle passes (and could stamp `#CIRC!`)
+                            // before the post-work boundary reports it.
+                            scc_topo::TopoSweepOutcome::Cancelled => {
+                                return Err(ExcelError::new(ExcelErrorKind::Cancelled)
+                                    .with_message(SCC_CANCELLED));
+                            }
                         }
                     }
                 }
