@@ -2777,12 +2777,21 @@ fn handback_fault_injection_refused_undo_write_poisons_engine() {
     e.topo_test_hooks.force_handback_after = Some(3);
     e.topo_test_hooks.inject_refuse_undo_write_idx = Some(1);
 
+    // The hook only removes the entry's overlay point; the refusal and the
+    // panic come from the real undo branch (`replace_point` → `NotReplaceable`).
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = e.evaluate_all();
     }));
-    assert!(
-        unwind.is_err(),
-        "refused undo write must raise an internal invariant failure"
+    let payload = unwind.expect_err("refused undo write must raise an internal invariant failure");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("<non-string panic payload>");
+    assert_eq!(
+        message,
+        "internal invariant failure: refused undo write during SCC topological sweep rollback",
+        "the panic must come from the real refused-undo branch"
     );
     assert!(
         e.is_poisoned(),

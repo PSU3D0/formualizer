@@ -436,6 +436,8 @@ pub(crate) struct TopoTestHooks {
     pub(crate) undo_budget_override: Option<usize>,
     pub(crate) sweep_cap_override: Option<usize>,
     pub(crate) inject_missing_point_before_write_idx: Option<usize>,
+    /// Remove the overlay point of committed-undo entry `idx` (in undo order)
+    /// right before its undo write, so the real `replace_point` refuses it.
     pub(crate) inject_refuse_undo_write_idx: Option<usize>,
     pub(crate) inject_real_staleness_before_end_check: bool,
     /// `(commit_write_idx, non_member_offset)`: after commit write `commit_write_idx`,
@@ -1533,12 +1535,18 @@ impl<R: EvaluationContext> Engine<R> {
 
         for (undo_idx, entry) in committed_undo.into_iter().rev().enumerate() {
             if let Some(loc) = entry.overlay_loc {
+                // Fault injection: remove this entry's point so the real
+                // `replace_point` below refuses the undo write. A removal
+                // leaves `fold_count` unchanged, so the pre-undo guard that
+                // already passed stays valid.
                 #[cfg(test)]
                 if self.topo_test_hooks.inject_refuse_undo_write_idx == Some(undo_idx) {
-                    self.poisoned.store(true, Ordering::Release);
-                    panic!(
-                        "internal invariant failure: injected refused undo write during SCC topological sweep rollback"
-                    );
+                    let removed_bytes = self
+                        .arrow_sheet_by_id_mut(loc.sheet_id)
+                        .and_then(|s| s.columns.get_mut(loc.col0))
+                        .and_then(|c| c.chunk_mut(loc.chunk_idx))
+                        .map_or(0, |ch| ch.computed_overlay.debug_remove_point(loc.in_off));
+                    self.adjust_computed_overlay_bytes(-(removed_bytes as isize));
                 }
                 let _ = undo_idx;
                 let old_ov = entry
