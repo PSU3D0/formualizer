@@ -2579,9 +2579,13 @@ pub struct CycleTelemetry {
     /// Members of the SCCs counted in `reused_sccs`.
     pub reused_scc_members: usize,
     /// Phantom SCC tasks settled by the topological sweep.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub topo_settled_sccs: usize,
     /// Eligible SCC tasks that entered the topological sweep and handed back
     /// to the frontier scheduler.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub settle_fallbacks: usize,
     /// Total wall-clock time spent inside Runtime SCC tasks.
     pub elapsed_ms: u128,
@@ -22932,6 +22936,7 @@ where
         task.classify_if_needed();
 
         let mut topo_settled = false;
+        #[cfg(any(test, feature = "test-support"))]
         let mut topo_handed_back = false;
         if topo_request_eligible {
             let is_acyclic = task
@@ -23005,7 +23010,10 @@ where
                                 topo_settled = true;
                             }
                             scc_topo::TopoSweepOutcome::HandedBack => {
-                                topo_handed_back = true;
+                                #[cfg(any(test, feature = "test-support"))]
+                                {
+                                    topo_handed_back = true;
+                                }
                             }
                             // The sweep rolled back to the post-pass-1 state
                             // and either token source has tripped, whatever
@@ -23420,11 +23428,10 @@ where
             if capped {
                 t.capped_sccs += 1;
             }
-            if topo_settled {
-                t.topo_settled_sccs += 1;
-            }
-            if topo_handed_back {
-                t.settle_fallbacks += 1;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                t.topo_settled_sccs += usize::from(topo_settled);
+                t.settle_fallbacks += usize::from(topo_handed_back);
             }
             t.elapsed_ms += task_start.elapsed().as_millis();
         }

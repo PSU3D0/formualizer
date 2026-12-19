@@ -1471,10 +1471,8 @@ pub formualizer_eval::engine::eval::CycleTelemetry::nan_converged: usize
 pub formualizer_eval::engine::eval::CycleTelemetry::phantom_sccs: usize
 pub formualizer_eval::engine::eval::CycleTelemetry::reused_scc_members: usize
 pub formualizer_eval::engine::eval::CycleTelemetry::reused_sccs: usize
-pub formualizer_eval::engine::eval::CycleTelemetry::settle_fallbacks: usize
 pub formualizer_eval::engine::eval::CycleTelemetry::settle_passes_total: usize
 pub formualizer_eval::engine::eval::CycleTelemetry::static_sccs: usize
-pub formualizer_eval::engine::eval::CycleTelemetry::topo_settled_sccs: usize
 impl core::clone::Clone for formualizer_eval::engine::eval::CycleTelemetry
 pub fn formualizer_eval::engine::eval::CycleTelemetry::clone(&self) -> formualizer_eval::engine::eval::CycleTelemetry
 impl core::cmp::PartialEq for formualizer_eval::engine::eval::CycleTelemetry
@@ -6419,10 +6417,8 @@ pub formualizer_eval::engine::CycleTelemetry::nan_converged: usize
 pub formualizer_eval::engine::CycleTelemetry::phantom_sccs: usize
 pub formualizer_eval::engine::CycleTelemetry::reused_scc_members: usize
 pub formualizer_eval::engine::CycleTelemetry::reused_sccs: usize
-pub formualizer_eval::engine::CycleTelemetry::settle_fallbacks: usize
 pub formualizer_eval::engine::CycleTelemetry::settle_passes_total: usize
 pub formualizer_eval::engine::CycleTelemetry::static_sccs: usize
-pub formualizer_eval::engine::CycleTelemetry::topo_settled_sccs: usize
 impl core::clone::Clone for formualizer_eval::engine::eval::CycleTelemetry
 pub fn formualizer_eval::engine::eval::CycleTelemetry::clone(&self) -> formualizer_eval::engine::eval::CycleTelemetry
 impl core::cmp::PartialEq for formualizer_eval::engine::eval::CycleTelemetry
