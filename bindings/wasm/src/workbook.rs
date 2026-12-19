@@ -8,6 +8,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 
+/// A JS value handed to the engine's progress callback. The wasm build has one
+/// thread (no `atomics` target feature, checked in `Cargo.toml` and
+/// `.cargo/config.toml`), so the value is never touched from another thread;
+/// `ProgressCallback` requires `Send`.
+struct OnlyThread<T>(T);
+// SAFETY: wasm32-unknown-unknown without the `atomics` feature has one thread.
+unsafe impl<T> Send for OnlyThread<T> {}
+
 pub(crate) fn recalc_job_active_error() -> ExcelError {
     ExcelError::new(ExcelErrorKind::Value)
         .with_message(
@@ -1583,6 +1591,24 @@ impl Workbook {
 
     #[wasm_bindgen(js_name = "evaluateAll")]
     pub fn evaluate_all(&self) -> Result<(), JsValue> {
+        self.evaluate_all_with_progress(None)
+    }
+
+    /// Evaluate everything pending, as `evaluateAll()` does, and report progress.
+    ///
+    /// `onProgress(done, total)` is called about 5 to 10 times a second from
+    /// inside this call, with `done` never decreasing and never above `total`,
+    /// and a last call with `done === total` on success. `total` can grow once
+    /// or twice. If it throws, the evaluation still finishes, the workbook
+    /// stays complete and usable, and the first error is thrown afterwards. It
+    /// must not call this workbook (the workbook is busy: the call fails with
+    /// `REENTRANT_CALL`); `cancel()` is allowed.
+    #[wasm_bindgen(js_name = "evaluateAllWithProgress")]
+    #[allow(non_snake_case)]
+    pub fn evaluate_all_with_progress(
+        &self,
+        onProgress: Option<js_sys::Function>,
+    ) -> Result<(), JsValue> {
         let mut wb = self.inner.try_write().map_err(crate::recalc::lock_error)?;
         if wb.has_active_recalc_job()
             || self
@@ -1597,12 +1623,35 @@ impl Workbook {
         }
         self.cancel_flag
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let result = wb.evaluate_all_cancellable(
-            formualizer::eval::engine::CancelToken::from_flag(self.cancel_flag.clone()),
-        );
+        let thrown: Arc<std::sync::Mutex<Option<OnlyThread<JsValue>>>> = Arc::default();
+        let callback = onProgress.map(|function| {
+            let function = OnlyThread(function);
+            let slot = thrown.clone();
+            Box::new(move |done: u64, total: u64| -> Result<(), ExcelError> {
+                match function.0.call2(
+                    &JsValue::UNDEFINED,
+                    &JsValue::from_f64(done as f64),
+                    &JsValue::from_f64(total as f64),
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        slot.lock().unwrap().get_or_insert(OnlyThread(error));
+                        Err(ExcelError::new(ExcelErrorKind::Value)
+                            .with_message("progress callback threw".to_string()))
+                    }
+                }
+            }) as formualizer::eval::engine::ProgressCallback
+        });
+        let cancel = formualizer::eval::engine::CancelToken::from_flag(self.cancel_flag.clone());
+        let result = wb.with_progress(callback, |wb| wb.evaluate_all_cancellable(cancel));
         drop(wb);
-        result.map_err(workbook_error_to_js)?;
-        Ok(())
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => match thrown.lock().unwrap().take() {
+                Some(OnlyThread(value)) => Err(value),
+                None => Err(workbook_error_to_js(error)),
+            },
+        }
     }
 
     #[wasm_bindgen(js_name = "evaluateCells")]

@@ -817,7 +817,7 @@ export interface PreservingStateError extends Error {
 }
 
 /** Bulk methods use the input validation and per-chunk commit semantics of {@link SheetApi}. */
-export interface WorkbookApi extends Omit<wasm.Workbook, 'sheet' | 'beginRecalc' | 'pendingCellsInRect' | 'hasPendingInRect' | '_beginRecalcDriver'> {
+export interface WorkbookApi extends Omit<wasm.Workbook, 'sheet' | 'beginRecalc' | 'pendingCellsInRect' | 'hasPendingInRect' | '_beginRecalcDriver' | 'evaluateAllWithProgress'> {
   sheet(name: string): SheetApi;
   setValues(sheet: string, startRow: number, startCol: number, rows: readonly (readonly CellScalarInput[])[]): WriteRangeReport;
   setColumns(
@@ -841,6 +841,16 @@ export interface WorkbookApi extends Omit<wasm.Workbook, 'sheet' | 'beginRecalc'
   pendingCellsInRect(area: FiniteRangeAddress): CellAddress[];
   recalc(options?: RecalcOptions): RecalcOutcome;
   evaluateWithYield(options?: EvaluateWithYieldOptions): Promise<RecalcOutcome>;
+  /**
+   * Evaluate everything pending, as `evaluateAll()` does, and report progress.
+   * `onProgress(done, total)` is called about 5 to 10 times a
+   * second from inside the call, with `done` never decreasing and never above `total`, and a
+   * last call with `done === total` on success. `total` can grow once or twice. If it throws,
+   * the evaluation still finishes, the workbook stays complete and usable, and the first error
+   * is thrown afterwards. It must not call this workbook (the workbook is busy: the call fails
+   * with `REENTRANT_CALL`); `cancel()` is allowed.
+   */
+  evaluateAllWithProgress(onProgress?: (done: number, total: number) => void): void;
   /**
    * Evaluate everything pending, as `evaluateAll()` does, and return what
    * changed. Available on every workbook; on one from

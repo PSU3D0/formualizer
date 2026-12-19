@@ -1463,12 +1463,60 @@ impl PyWorkbook {
     }
 
     pub fn evaluate_all(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
+        self.evaluate_all_with_progress(py, None)
+    }
+
+    /// Evaluate everything pending, as `evaluate_all()` does, and report progress.
+    ///
+    /// `progress(done, total)` is called about 5 to 10 times a second from the thread that
+    /// called this method, `done` never decreasing and never above `total`, with a last call
+    /// `done == total` on success. If it raises, the evaluation still finishes, the workbook
+    /// stays complete, and the first exception is raised afterwards. It must not use this
+    /// workbook: that raises `RuntimeError`. `cancel()` is allowed.
+    #[pyo3(signature = (progress=None))]
+    pub fn evaluate_all_with_progress(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[typing.Callable[[builtins.int, builtins.int], None]]",
+            imports = ("typing", "builtins")
+        ))]
+        progress: Option<PyObject>,
+    ) -> PyResult<()> {
+        let raised: std::sync::Arc<std::sync::Mutex<Option<PyErr>>> = Default::default();
+        let callback = progress.map(|callable| {
+            let slot = raised.clone();
+            let workbook_id = self.workbook_id();
+            Box::new(move |done: u64, total: u64| -> Result<(), ExcelError> {
+                // The workbook is locked for the whole call: mark it so that a
+                // re-entrant call raises instead of deadlocking.
+                let _active = reentrancy::ActiveCallback::enter(workbook_id);
+                Python::attach(|py| {
+                    callable
+                        .bind(py)
+                        .call1((done, total))
+                        .map(|_| ())
+                        .map_err(|error| {
+                            slot.lock().unwrap().get_or_insert(error);
+                            ExcelError::new(ExcelErrorKind::Value)
+                                .with_message("progress callback raised".to_string())
+                        })
+                })
+            }) as formualizer::eval::engine::ProgressCallback
+        });
+        let result = py.detach(|| {
             let mut wb = self.write_inner_detached()?;
-            self.evaluate_under_cancel_flag(&mut wb, |wb, token| wb.evaluate_all_cancellable(token))
-        })
-        .map_err(workbook_error_to_pyerr)?;
-        Ok(())
+            self.evaluate_under_cancel_flag(&mut wb, |wb, token| {
+                wb.with_progress(callback, |wb| wb.evaluate_all_cancellable(token))
+            })
+        });
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => match raised.lock().unwrap().take() {
+                Some(python_error) => Err(python_error),
+                None => Err(workbook_error_to_pyerr(error)),
+            },
+        }
     }
 
     /// Evaluate everything that is pending, as `evaluate_all()` does, and
