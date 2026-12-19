@@ -705,6 +705,16 @@ fn single_cell_condition(condition: LiteralValue) -> Result<LiteralValue, Litera
     }
 }
 
+/// A blank cell that is selected into an array becomes 0, as in Excel. A range
+/// that is returned whole keeps its blanks.
+#[inline]
+pub(crate) fn blank_as_zero(value: LiteralValue) -> LiteralValue {
+    match value {
+        LiteralValue::Empty => LiteralValue::Number(0.0),
+        other => other,
+    }
+}
+
 /// Array-only IF path. Keeping this out of line leaves the scalar coercion,
 /// reference selection and family kernel independent of materialization.
 #[inline(never)]
@@ -712,6 +722,33 @@ pub(crate) fn eval_array_if<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
     condition: crate::traits::CalcValue<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    select_elementwise(
+        ctx,
+        condition,
+        || {
+            report_if_selected_function_reference(&args[1], ctx);
+            args[1].value()
+        },
+        || match args.get(2) {
+            Some(arg) => {
+                report_if_selected_function_reference(arg, ctx);
+                arg.value()
+            }
+            None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
+                false,
+            ))),
+        },
+    )
+}
+
+/// Select from two branches by each element of an array condition. A branch
+/// that no element selects is not evaluated. IF and IFS share this.
+pub(crate) fn select_elementwise<'b>(
+    ctx: &dyn FunctionContext<'b>,
+    condition: crate::traits::CalcValue<'b>,
+    when_true: impl FnOnce() -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+    when_false: impl FnOnce() -> Result<crate::traits::CalcValue<'b>, ExcelError>,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
     use super::utils::{CancelPoll, materialized_shape_too_large};
     use crate::broadcast::broadcast_shape;
@@ -771,19 +808,12 @@ pub(crate) fn eval_array_if<'b>(
     }
     // An unused branch contributes only a singleton shape, and is not evaluated.
     let yes = if needs_true {
-        report_if_selected_function_reference(&args[1], ctx);
-        TailedOperand::from_calc_value(args[1].value()?)
+        TailedOperand::from_calc_value(when_true()?)
     } else {
         TailedOperand::Scalar(LiteralValue::Empty)
     };
     let no = if needs_false {
-        match args.get(2) {
-            Some(arg) => {
-                report_if_selected_function_reference(arg, ctx);
-                TailedOperand::from_calc_value(arg.value()?)
-            }
-            None => TailedOperand::Scalar(LiteralValue::Boolean(false)),
-        }
+        TailedOperand::from_calc_value(when_false()?)
     } else {
         TailedOperand::Scalar(LiteralValue::Empty)
     };
@@ -816,7 +846,7 @@ pub(crate) fn eval_array_if<'b>(
         {
             return Err(error.clone());
         }
-        Ok(selected)
+        Ok(blank_as_zero(selected))
     }
 
     let active = combined_active_dims(shape, &[&condition, &yes, &no]);

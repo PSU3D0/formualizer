@@ -26,6 +26,25 @@ fn coerce_to_int(arg: &ArgumentHandle) -> Result<i32, ExcelError> {
     }
 }
 
+/// A `DATE` argument as a number, not yet rounded: a number, a text that is a number, a
+/// boolean (1 or 0) or a blank (0); an error is the result.
+fn coerce_to_number(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
+    match arg.value()?.into_literal() {
+        LiteralValue::Int(i) => Ok(i as f64),
+        LiteralValue::Number(f) => Ok(f),
+        LiteralValue::Text(s) => crate::locale::Locale::invariant()
+            .parse_number_invariant(&s)
+            .ok_or_else(|| {
+                ExcelError::new_value().with_message("DATE/TIME argument is not a valid number")
+            }),
+        LiteralValue::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
+        LiteralValue::Empty => Ok(0.0),
+        LiteralValue::Error(e) => Err(e),
+        _ => Err(ExcelError::new_value()
+            .with_message("DATE/TIME expects numeric or text-numeric arguments")),
+    }
+}
+
 /// Returns the serial number for a calendar date from year, month, and day.
 ///
 /// `DATE` normalizes out-of-range month and day values to produce a valid calendar date.
@@ -79,6 +98,9 @@ impl Function for DateFn {
     }
 
     func_caps!(PURE, ELEMENTWISE);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Date)
+    }
 
     fn name(&self) -> &'static str {
         "DATE"
@@ -106,34 +128,65 @@ impl Function for DateFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let year = coerce_to_int(&args[0])?;
-        let month = coerce_to_int(&args[1])?;
-        let day = coerce_to_int(&args[2])?;
-
-        // Excel interprets years 0-1899 as 1900-3799
-        let adjusted_year = if (0..=1899).contains(&year) {
-            year + 1900
-        } else {
-            year
-        };
-
-        if !(0..=9999).contains(&adjusted_year) {
-            return Err(ExcelError::new_num());
-        }
-
-        // Normalize the month on the calendar and the day on the serial
-        // timeline, which includes Excel's fictitious February 29, 1900.
-        let first_of_month = create_date_normalized(adjusted_year, month, 1)?;
-        let system = ctx.date_system();
-        let serial = date_to_serial_for(system, &first_of_month) + f64::from(day) - 1.0;
-        if !(0.0..=max_excel_serial_for(system)).contains(&serial) {
-            return Err(ExcelError::new_num());
-        }
-
+        let year = coerce_to_number(&args[0])?;
+        let month = coerce_to_number(&args[1])?;
+        let day = coerce_to_number(&args[2])?;
+        let serial = date_serial_from_parts(year, month, day, ctx.date_system())?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             serial,
         )))
     }
+}
+
+/// A part of a date rounded down as Excel does: a value within 2^-22 below a whole number counts as that
+/// whole number (`DATE(2024, 1, 1.9999999)` is January 2), measured against Excel at that threshold.
+fn excel_floor(part: f64) -> f64 {
+    (part + f64::powi(2.0, -22)).floor()
+}
+
+/// The serial `DATE(year, month, day)` returns in the workbook's date system, as
+/// Excel gives it: shared by `DateFn::eval` and the lift kernel.
+/// - Each part rounds down (`-0.5` is `-1`), counting a value within 2^-22 below a whole number as that number.
+/// - A year from 0 to 1899 counts as 1900 to 3799; a year outside 0 to 9999 is `#NUM!`.
+/// - A month outside -32767 to 32766 is `#NUM!`; one inside it carries over into the year.
+/// - A day outside -32768 to 32767, however far, counts as 32767; one inside it carries
+///   over into the months. A result outside the serial range is `#NUM!`.
+pub(crate) fn date_serial_from_parts(
+    year: f64,
+    month: f64,
+    day: f64,
+    system: formualizer_common::DateSystem,
+) -> Result<f64, ExcelError> {
+    let year = excel_floor(year);
+    let month = excel_floor(month);
+    let day = excel_floor(day);
+    // Excel interprets years 0-1899 as 1900-3799
+    let adjusted_year = if (0.0..=1899.0).contains(&year) {
+        year + 1900.0
+    } else {
+        year
+    };
+
+    if !(0.0..=9999.0).contains(&adjusted_year) || !(-32767.0..=32766.0).contains(&month) {
+        return Err(ExcelError::new_num());
+    }
+    if day.is_nan() {
+        return Err(ExcelError::new_num());
+    }
+    let day = if (-32768.0..=32767.0).contains(&day) {
+        day
+    } else {
+        32767.0
+    };
+
+    // Normalize the month on the calendar and the day on the serial
+    // timeline, which includes Excel's fictitious February 29, 1900.
+    let first_of_month = create_date_normalized(adjusted_year as i32, month as i32, 1)?;
+    let serial = date_to_serial_for(system, &first_of_month) + day - 1.0;
+    if !(0.0..=max_excel_serial_for(system)).contains(&serial) {
+        return Err(ExcelError::new_num());
+    }
+    Ok(serial)
 }
 
 /// Returns the fractional-day serial for a time built from hour, minute, and second.
@@ -430,5 +483,23 @@ mod tests {
             }
             _ => panic!("TIME should return a number"),
         }
+    }
+
+    #[test]
+    fn date_serial_from_parts_returns_num_for_a_nan_day_year_or_month() {
+        use formualizer_common::{DateSystem, ExcelErrorKind};
+        for (year, month, day) in [
+            (2024.0, 1.0, f64::NAN),
+            (f64::NAN, 1.0, 1.0),
+            (2024.0, f64::NAN, 1.0),
+        ] {
+            let error = date_serial_from_parts(year, month, day, DateSystem::Excel1900)
+                .expect_err("a NaN part has no date");
+            assert_eq!(error.kind, ExcelErrorKind::Num, "{year} {month} {day}");
+        }
+        assert_eq!(
+            date_serial_from_parts(2024.0, 1.0, 15.0, DateSystem::Excel1900).unwrap(),
+            45306.0
+        );
     }
 }

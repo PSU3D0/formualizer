@@ -75,7 +75,12 @@ fn omitted_argument_oracle_table() {
         ("=MAX(-5,)", "oracle: lo-verified", Expected::Number(0.0)),
         ("=MIN(5,)", "oracle: lo-verified", Expected::Number(0.0)),
         ("=AVERAGE(2,)", "oracle: lo-verified", Expected::Number(1.0)),
-        ("=PRODUCT(2,)", "oracle: lo-verified", Expected::Number(0.0)),
+        // Excel 16.0.20527 gives 2: an omitted argument of PRODUCT is left out (LibreOffice gave 0).
+        (
+            "=PRODUCT(2,)",
+            "oracle: excel-verified",
+            Expected::Number(2.0),
+        ),
         ("=COUNT(1,)", "oracle: lo-verified", Expected::Number(2.0)),
         ("=COUNTA(1,)", "oracle: lo-verified", Expected::Number(2.0)),
         (

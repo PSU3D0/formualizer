@@ -43,6 +43,36 @@ pub(crate) fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralV
     })
 }
 
+/// The numbers of a reference or array view, in order: numbers and dates count,
+/// text, booleans and blanks are left out, an error is the result.
+fn push_numbers_of_view(
+    view: &crate::engine::range_view::RangeView<'_>,
+    date_system: formualizer_common::DateSystem,
+    out: &mut Vec<f64>,
+) -> Result<(), ExcelError> {
+    view.for_each_cell(&mut |v| {
+        match v {
+            LiteralValue::Error(e) => return Err(e.clone()),
+            LiteralValue::Number(n) => out.push(*n),
+            LiteralValue::Int(i) => out.push(*i as f64),
+            // A date cell is a number on the sheet: SUM/AVERAGE/COUNT
+            // already include it, so dropping it here made MEDIAN,
+            // STDEV, LARGE, CORREL, ... silently disagree with SUM
+            // over the very same range.
+            LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_) => {
+                if let Ok(n) = crate::coercion::to_serial_strict(v, date_system) {
+                    out.push(n);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
 /// Collect numeric inputs applying Excel statistical semantics:
 /// - Range references: include only numeric cells; skip text, logical, blank. Errors propagate.
 /// - Direct scalar arguments: attempt numeric coercion (so TRUE/FALSE, numeric text are included if
@@ -71,28 +101,7 @@ fn collect_numeric_stats(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError
         }
 
         if let Ok(view) = a.range_view() {
-            let date_system = a.date_system();
-            view.for_each_cell(&mut |v| {
-                match v {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    LiteralValue::Number(n) => out.push(*n),
-                    LiteralValue::Int(i) => out.push(*i as f64),
-                    // A date cell is a number on the sheet: SUM/AVERAGE/COUNT
-                    // already include it, so dropping it here made MEDIAN,
-                    // STDEV, LARGE, CORREL, ... silently disagree with SUM
-                    // over the very same range.
-                    LiteralValue::Date(_)
-                    | LiteralValue::DateTime(_)
-                    | LiteralValue::Time(_)
-                    | LiteralValue::Duration(_) => {
-                        if let Ok(n) = crate::coercion::to_serial_strict(v, date_system) {
-                            out.push(n);
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            })?;
+            push_numbers_of_view(&view, a.date_system(), &mut out)?;
         } else {
             let v = scalar_like_value(a)?;
             match v {
@@ -1760,7 +1769,8 @@ impl Function for QuartileExc {
 /// # Remarks
 /// - Non-numeric values in referenced ranges are ignored.
 /// - Returns `0` when no numeric values are found.
-/// - Direct scalar arguments still attempt numeric coercion.
+/// - Direct scalar arguments still attempt numeric coercion; a typed text that is not a number returns `#VALUE!`.
+/// - A product that is not finite (an overflow) returns `#NUM!`.
 ///
 /// # Examples
 ///
@@ -1803,6 +1813,9 @@ pub struct ProductFn;
 /// [formualizer-docgen:schema:end]
 impl Function for ProductFn {
     func_caps!(PURE, NUMERIC_ONLY, REDUCTION);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Product)
+    }
     fn name(&self) -> &'static str {
         "PRODUCT"
     }
@@ -1823,15 +1836,66 @@ impl Function for ProductFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_stats(args)?;
-        if nums.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
-        }
-        let result = nums.iter().product::<f64>();
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            result,
-        )))
+        let factors = collect_product_factors(args)?;
+        Ok(crate::traits::CalcValue::Scalar(
+            match product_of_numbers(&factors) {
+                Ok(product) => LiteralValue::Number(product),
+                Err(error) => LiteralValue::Error(error),
+            },
+        ))
     }
+}
+
+/// The product of the collected numbers in argument order, 0 for none, `#NUM!`
+/// when it is not finite (an overflow, also one that a later 0 or small factor
+/// would have undone): shared by `ProductFn::eval` and the lift kernel.
+pub(crate) fn product_of_numbers(numbers: &[f64]) -> Result<f64, ExcelError> {
+    if numbers.is_empty() {
+        return Ok(0.0);
+    }
+    let product = numbers.iter().product::<f64>();
+    if product.is_finite() {
+        Ok(product)
+    } else {
+        Err(ExcelError::new_num())
+    }
+}
+
+/// The numbers `PRODUCT` multiplies, as Excel reads its arguments:
+/// - a reference or an array: numbers only, text, booleans and blanks are left out;
+/// - an argument that is a single value (typed in, or the result of a function):
+///   a number, a boolean (1 or 0) or a text that is a number counts; any other
+///   text is `#VALUE!`; a blank (an argument that is left out) is left out;
+/// - an argument that is left out (`PRODUCT(,2)`) is left out;
+/// - the first error, in argument order, is the result.
+fn collect_product_factors(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
+    let mut factors = Vec::new();
+    for argument in args {
+        if argument.is_omitted() {
+            continue;
+        }
+        if let Some(array) = argument.inline_array_literal()? {
+            for value in array.into_iter().flatten() {
+                match value {
+                    LiteralValue::Error(error) => return Err(error),
+                    LiteralValue::Number(number) => factors.push(number),
+                    LiteralValue::Int(integer) => factors.push(integer as f64),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Ok(view) = argument.range_view() {
+            push_numbers_of_view(&view, argument.date_system(), &mut factors)?;
+            continue;
+        }
+        match scalar_like_value(argument)? {
+            LiteralValue::Error(error) => return Err(error),
+            LiteralValue::Empty => {}
+            other => factors.push(coerce_num(&other)?),
+        }
+    }
+    Ok(factors)
 }
 
 /// Returns the geometric mean of positive numeric values.

@@ -51,12 +51,12 @@ fn array_if_errors_text_broadcast_and_consumers_tree() {
 }
 
 #[test]
-fn ifs_and_switch_array_behavior_is_unchanged() {
+fn ifs_selects_elements_and_switch_array_behavior_is_unchanged() {
     crate::builtins::load_builtins();
     let wb = TestWorkbook::new();
     let interp = wb.interpreter();
     for (formula, expected) in [
-        ("=IFS({TRUE;FALSE},7,TRUE,8)", "#VALUE!"),
+        ("=IFS({TRUE;FALSE},7,TRUE,8)", "[7;8]"),
         ("=SWITCH({1;2},1,7,2,8,9)", "9"),
         ("=SWITCH({1;2},1,7,2,8)", "#N/A"),
     ] {

@@ -136,7 +136,7 @@ mod find_search_exact; // FIND, SEARCH, EXACT
 mod len_left_right; // LEN, LEFT, RIGHT
 mod mid_sub_replace; // MID, SUBSTITUTE, REPLACE
 mod number_format; // Number-format rendering for TEXT
-mod regex_extract; // REGEXEXTRACT
+pub(crate) mod regex_extract; // REGEXEXTRACT
 mod trim_case_concat; // TRIM, UPPER, LOWER, PROPER, CONCAT, CONCATENATE, TEXTJOIN
 mod units;
 mod value_text; // VALUE, TEXT

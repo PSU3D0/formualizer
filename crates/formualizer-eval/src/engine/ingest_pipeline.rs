@@ -1981,10 +1981,9 @@ mod tests {
     fn ingest_has_no_formula_plane_producer_sites() {
         // Census of executable producer call sites, not timings: these APIs
         // must not be reintroduced on either memo hits or misses.
-        let production = include_str!("ingest_pipeline.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap();
+        // Normalize CRLF so the split also works in a Windows checkout (core.autocrlf).
+        let source = include_str!("ingest_pipeline.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
         for producer in [
             "span_read_summary_from_projections(",
             "build_template_slot_map(",

@@ -21,6 +21,8 @@ use std::cmp::Ordering;
 /// What match mode -1 or 1 selects when no cell equals the lookup value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Neighbour {
+    /// Match mode 0: no neighbour, only an equal cell.
+    Exact,
     /// Match mode -1: the next smaller value.
     NextSmaller,
     /// Match mode 1: the next larger value.
@@ -238,6 +240,7 @@ fn scan(
                 match neighbour {
                     Neighbour::NextSmaller => toward == Ordering::Greater,
                     Neighbour::NextLarger => toward == Ordering::Less,
+                    Neighbour::Exact => false,
                 }
             }
         };
@@ -278,7 +281,7 @@ fn binary_search(
             lo = mid;
         }
     }
-    if hit.is_some() {
+    if hit.is_some() || neighbour == Neighbour::Exact {
         return hit;
     }
     // Ascending: `hi` is the first cell above the value, `lo` the one before.
@@ -287,6 +290,7 @@ fn binary_search(
     let pick = match neighbour {
         Neighbour::NextLarger => larger,
         Neighbour::NextSmaller => smaller,
+        Neighbour::Exact => return None,
     };
     usize::try_from(pick).ok().filter(|&p| p < declared_len)
 }

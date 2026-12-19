@@ -189,6 +189,16 @@ fn resolve_reference_bounds<'b>(
 #[derive(Debug)]
 struct AreasFn;
 
+/// [formualizer-docgen:schema:start]
+/// Name: AREAS
+/// Type: AreasFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: AREAS(arg1: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
 impl Function for AreasFn {
     fn name(&self) -> &'static str {
         "AREAS"
@@ -354,7 +364,9 @@ impl IndexFn {
         let (row, col) = match explicit_col {
             Some(col) => (position, col),
             None if sr == er => (1, position),
-            None => (position, 1),
+            None if sc == ec => (position, 1),
+            // Excel needs both positions for a table of cells.
+            None => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
         };
         if row < 0 || col < 0 {
             return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
@@ -492,7 +504,8 @@ impl IndexFn {
 /// - Indexing is 1-based for both `row_num` and `column_num`.
 /// - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
 ///   position along that 1D vector.
-/// - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
+/// - For a rectangular 2D range of cells, an omitted `column_num` returns `#REF!`, as in Excel.
+///   For a 2D array it returns the whole row.
 /// - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
 ///   An area number outside the union returns `#REF!`.
 /// - A `row_num` or `column_num` of `0` selects the entire column or row respectively
@@ -533,7 +546,7 @@ impl IndexFn {
 ///   - OFFSET
 /// faq:
 ///   - q: "How does INDEX behave when column_num is omitted?"
-///     a: "For single-row or single-column inputs, row_num selects the position along that vector; for 2D inputs, omitted column_num defaults to the first column."
+///     a: "For single-row or single-column inputs, row_num selects the position along that vector; for a 2D range of cells, an omitted column_num returns #REF!."
 ///   - q: "Which errors indicate bad indexes?"
 ///     a: "Text that is not a number returns #VALUE! (a blank index is 0, TRUE is 1, numeric text is parsed). A 0 row_num/column_num selects an entire column/row (Excel behavior); negative or out-of-bounds indexes return #REF!."
 /// ```
@@ -541,10 +554,10 @@ impl IndexFn {
 /// Name: INDEX
 /// Type: IndexFn
 /// Min args: 2
-/// Max args: 3
+/// Max args: 4
 /// Variadic: false
-/// Signature: INDEX(arg1: any@range, arg2: number@scalar, arg3?: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: INDEX(arg1: any@range, arg2: number@scalar, arg3?: number@scalar, arg4?: number@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE, RETURNS_REFERENCE
 /// [formualizer-docgen:schema:end]
 impl Function for IndexFn {
@@ -680,13 +693,15 @@ impl Function for IndexFn {
             let ncols = table.iter().map(|r| r.len()).max().unwrap_or(0);
             let single_row = nrows == 1;
 
-            // Map (index, optional column) to (row, col) exactly like eval_reference:
+            // Map (index, optional column) to (row, col):
             // for a single-row input the lone index selects the column, otherwise it
-            // selects the row and the column defaults to 1.
+            // selects the row.
             let (row, col) = match explicit_col {
                 Some(c) => (index, c),
                 None if single_row => (1, index),
-                None => (index, 1),
+                None if ncols == 1 => (index, 1),
+                // Excel gives the whole row of a two-dimensional array.
+                None => (index, 0),
             };
 
             // Negative indices are #REF!. A 0 selects the entire row (column_num == 0)
@@ -1787,7 +1802,7 @@ mod tests {
     }
 
     #[test]
-    fn index_rectangular_reference_defaults_omitted_col_to_first_column() {
+    fn index_rectangular_reference_without_column_is_ref() {
         let wb = TestWorkbook::new()
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(10))
             .with_cell_a1("Sheet1", "A2", LiteralValue::Int(20))
@@ -1795,7 +1810,7 @@ mod tests {
             .with_function(std::sync::Arc::new(IndexFn));
 
         let value = evaluate_formula("=INDEX(A1:B2,2)", &wb).unwrap();
-        assert_eq!(value, LiteralValue::Number(20.0));
+        assert!(matches!(value, LiteralValue::Error(error) if error.kind == ExcelErrorKind::Ref));
     }
 
     #[test]

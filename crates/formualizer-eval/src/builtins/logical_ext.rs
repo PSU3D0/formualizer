@@ -62,6 +62,9 @@ pub struct NotFn;
 /// [formualizer-docgen:schema:end]
 impl Function for NotFn {
     func_caps!(PURE, ELEMENTWISE);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Not)
+    }
     fn name(&self) -> &'static str {
         "NOT"
     }
@@ -394,8 +397,10 @@ impl Function for IfNaFn {
  * Scalar values keep the historical behaviour exactly. For an array or range
  * value:
  * - the value is probed for a matching error (Arrow error lanes for views,
- *   a direct scan for owned arrays); a clean value is returned untouched and
- *   the fallback is never evaluated, however large it would be;
+ *   a direct scan for owned arrays); a clean value with no blanks is returned
+ *   untouched and the fallback is never evaluated, however large it would be;
+ * - a blank element becomes 0, as in Excel, so a clean value with blanks is
+ *   rebuilt, also without the fallback;
  * - otherwise the fallback is evaluated exactly once and the output shape is
  *   the operator broadcast of both shapes (`broadcast.rs`: singleton axes
  *   broadcast, incompatible axes are `#VALUE!`);
@@ -456,6 +461,7 @@ pub(crate) fn error_guard<'b>(
     let token = ctx.cancellation_token();
     let is_cancelled = || token.as_ref().is_some_and(CancelToken::is_cancelled);
 
+    let has_match;
     let value_grid = match value {
         CalcValue::Scalar(LiteralValue::Error(ref e))
         | CalcValue::AnnotatedScalar(LiteralValue::Error(ref e), _)
@@ -468,7 +474,13 @@ pub(crate) fn error_guard<'b>(
         // every other array result.
         CalcValue::Scalar(LiteralValue::Array(ref rows))
         | CalcValue::AnnotatedScalar(LiteralValue::Array(ref rows), _) => {
-            if !array_has_match(rows, guard, &mut CancelPoll::new(&is_cancelled))? {
+            has_match = array_has_match(rows, guard, &mut CancelPoll::new(&is_cancelled))?;
+            let has_blank = || {
+                rows.iter()
+                    .flatten()
+                    .any(|cell| *cell == LiteralValue::Empty)
+            };
+            if !has_match && !has_blank() {
                 return Ok(value);
             }
             let (CalcValue::Scalar(LiteralValue::Array(rows))
@@ -483,7 +495,8 @@ pub(crate) fn error_guard<'b>(
                 Some(token) => view.clone().with_cancel_token(Some(token.clone())),
                 None => view.clone(),
             };
-            if !view_has_match(&probe, guard, &mut CancelPoll::new(&is_cancelled))? {
+            has_match = view_has_match(&probe, guard, &mut CancelPoll::new(&is_cancelled))?;
+            if !has_match && (probe.dims() == (1, 1) || !view_has_blank(&probe)?) {
                 return Ok(value);
             }
             Grid::Range(probe)
@@ -491,10 +504,15 @@ pub(crate) fn error_guard<'b>(
         other => return Ok(other),
     };
 
-    let fallback = match fallback() {
-        Ok(fallback) => fallback,
-        Err(error) if is_live_fault(&error) => return Err(error),
-        Err(error) => CalcValue::Scalar(LiteralValue::Error(error)),
+    let fallback = if has_match {
+        match fallback() {
+            Ok(fallback) => fallback,
+            Err(error) if is_live_fault(&error) => return Err(error),
+            Err(error) => CalcValue::Scalar(LiteralValue::Error(error)),
+        }
+    } else {
+        // Only blanks change, so no element reads the fallback.
+        CalcValue::Scalar(LiteralValue::Empty)
     };
 
     // A single matching element with a single fallback is the scalar case.
@@ -506,7 +524,7 @@ pub(crate) fn error_guard<'b>(
         CalcValue::Range(view) => view.dims() == (1, 1),
         _ => true,
     };
-    if value_grid.shape() == (1, 1) && fallback_is_single {
+    if has_match && value_grid.shape() == (1, 1) && fallback_is_single {
         CancelPoll::new(&is_cancelled).advance(1)?;
         return Ok(fallback);
     }
@@ -562,7 +580,8 @@ pub(crate) fn error_guard<'b>(
                         (value_op.get_corner_tail(), fallback_op.get_corner_tail())
                     }
                 };
-                Ok(if guard.matches(&cell) { fb } else { cell })
+                let selected = if guard.matches(&cell) { fb } else { cell };
+                Ok(super::logical::blank_as_zero(selected))
             },
         )?;
         return Ok(CalcValue::Range(view));
@@ -627,6 +646,25 @@ fn view_has_match(
     })
 }
 
+/// True when a view may hold a blank cell. Cells past the used part of the
+/// sheet are blank.
+fn view_has_blank(view: &RangeView<'_>) -> Result<bool, ExcelError> {
+    if view.has_uniform_tail() {
+        return Ok(true);
+    }
+    for segment in view.type_tags_slices() {
+        let (_, _, columns) = segment?;
+        let blank = crate::arrow_store::TypeTag::Empty as u8;
+        if columns
+            .iter()
+            .any(|tags| tags.null_count() > 0 || tags.values().contains(&blank))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Builds the broadcast selection of `value` and `fallback`.
 ///
 /// The outer `Result` carries live faults (cancellation); the inner one is a
@@ -664,6 +702,7 @@ fn select_elementwise(
             } else {
                 cell
             };
+            let selected = super::logical::blank_as_zero(selected);
             if let Err(error) = text.charge(&selected) {
                 return Ok(Err(error));
             }
@@ -686,6 +725,7 @@ pub struct IfsFn; // IFS(cond1, val1, cond2, val2, ...)
 /// - Text spelling `TRUE`/`FALSE` (any case) is that logical, as in `IF`.
 /// - Other text conditions return `#VALUE!`; error conditions propagate.
 /// - If no condition is TRUE, returns `#N/A`.
+/// - Array and range conditions select elementwise, as in `IF`.
 ///
 /// # Examples
 ///
@@ -759,40 +799,14 @@ impl Function for IfsFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() < 2 || !args.len().is_multiple_of(2) {
+        if !crate::interpreter::ifs_chain_arity(args.len()) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         }
-        for pair in args.chunks(2) {
-            let cond = pair[0].value()?.into_literal();
-            let is_true = match cond {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                // Text spelling a logical is that logical (Excel coerces
-                // "TRUE"/"FALSE" in any case, as IF does); other text is #VALUE!.
-                LiteralValue::Text(ref t) if t.eq_ignore_ascii_case("TRUE") => true,
-                LiteralValue::Text(ref t) if t.eq_ignore_ascii_case("FALSE") => false,
-                LiteralValue::Empty => false,
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                _ => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::from_error_string("#VALUE!"),
-                    )));
-                }
-            };
-            if is_true {
-                return pair[1].value();
-            }
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_na(),
-        )))
+        eval_ifs_pairs(args, ctx)
     }
 }
 
@@ -809,16 +823,67 @@ fn value_error_resolution<'b>() -> FunctionResolution<'b> {
     )))
 }
 
+/// `IFS(a, x, b, y)` is `IF(a, x, IF(b, y, #N/A))`, so an array condition
+/// selects elementwise as it does in IF.
+/// The caller has checked `ifs_chain_arity`: Excel allows 127 pairs at most, so the nested
+/// calls are at most 127 deep.
+fn eval_ifs_pairs<'b>(
+    pairs: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if pairs.is_empty() {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+            ExcelError::new_na(),
+        )));
+    }
+    select_ifs_pair(pairs[0].value()?, pairs, ctx)
+}
+
+fn select_ifs_pair<'b>(
+    condition: crate::traits::CalcValue<'b>,
+    pairs: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    super::logical::select_if_value(
+        condition,
+        3,
+        |condition| {
+            super::logical::select_elementwise(
+                ctx,
+                condition,
+                || pairs[1].value(),
+                || eval_ifs_pairs(&pairs[2..], ctx),
+            )
+        },
+        |branch| {
+            if branch == 1 {
+                pairs[1].value()
+            } else {
+                eval_ifs_pairs(&pairs[2..], ctx)
+            }
+        },
+    )
+}
+
 fn resolve_ifs_reference_or_value<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<FunctionResolution<'b>, ExcelError> {
-    if args.len() < 2 || !args.len().is_multiple_of(2) {
+    if !crate::interpreter::ifs_chain_arity(args.len()) {
         return Ok(value_error_resolution());
     }
-    for pair in args.chunks(2) {
-        let condition = pair[0].value()?.into_literal();
-        let selected = match condition {
+    for (index, pair) in args.chunks(2).enumerate() {
+        let condition = pair[0].value()?;
+        // An array selects values, never a single reference.
+        if matches!(
+            condition,
+            crate::traits::CalcValue::Range(_)
+                | crate::traits::CalcValue::Scalar(LiteralValue::Array(_))
+        ) {
+            return select_ifs_pair(condition, &args[index * 2..], ctx)
+                .map(FunctionResolution::Value);
+        }
+        let selected = match condition.into_literal() {
             LiteralValue::Boolean(value) => value,
             LiteralValue::Number(value) => value != 0.0,
             LiteralValue::Int(value) => value != 0,

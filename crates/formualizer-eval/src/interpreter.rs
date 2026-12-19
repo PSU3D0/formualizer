@@ -110,7 +110,15 @@ pub struct LocalEnv {
 #[derive(Clone)]
 struct EnvFrame {
     parent: Option<Arc<EnvFrame>>,
-    bindings: FxHashMap<String, LocalBinding>,
+    /// Names are upper case. A frame holds one binding (`LET`) or one call's
+    /// parameters (`LAMBDA`, names distinct), so a linear scan beats a map.
+    bindings: smallvec::SmallVec<[FrameSlot; 2]>,
+}
+
+#[derive(Clone)]
+struct FrameSlot {
+    name: Arc<str>,
+    binding: LocalBinding,
     omitted: bool,
 }
 
@@ -128,10 +136,9 @@ impl LocalEnv {
         if self.head.is_none() {
             return false;
         }
-        let key = Self::norm(name);
         let mut current = self.head.as_deref();
         while let Some(frame) = current {
-            if frame.bindings.contains_key(&key) {
+            if frame.slot(name).is_some() {
                 return true;
             }
             current = frame.parent.as_deref();
@@ -145,10 +152,9 @@ impl LocalEnv {
 
     fn lookup_slot(&self, name: &str) -> Option<(&LocalBinding, bool)> {
         let mut current = Some(self.head.as_deref()?);
-        let key = Self::norm(name);
         while let Some(frame) = current {
-            if let Some(value) = frame.bindings.get(&key) {
-                return Some((value, frame.omitted));
+            if let Some(slot) = frame.slot(name) {
+                return Some((&slot.binding, slot.omitted));
             }
             current = frame.parent.as_deref();
         }
@@ -164,15 +170,37 @@ impl LocalEnv {
     }
 
     pub(crate) fn with_parameter(&self, name: &str, value: LocalBinding, omitted: bool) -> Self {
-        let mut bindings = FxHashMap::default();
-        bindings.insert(Self::norm(name), value);
+        self.with_parameters([(Arc::from(Self::norm(name)), value, omitted)])
+    }
+
+    /// One frame for all of a call's parameters. `name` is upper case and the
+    /// names are distinct.
+    pub(crate) fn with_parameters(
+        &self,
+        parameters: impl IntoIterator<Item = (Arc<str>, LocalBinding, bool)>,
+    ) -> Self {
         Self {
             head: Some(Arc::new(EnvFrame {
                 parent: self.head.clone(),
-                bindings,
-                omitted,
+                bindings: parameters
+                    .into_iter()
+                    .map(|(name, binding, omitted)| FrameSlot {
+                        name,
+                        binding,
+                        omitted,
+                    })
+                    .collect(),
             })),
         }
+    }
+}
+
+impl EnvFrame {
+    #[inline]
+    fn slot(&self, name: &str) -> Option<&FrameSlot> {
+        self.bindings
+            .iter()
+            .find(|slot| slot.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -183,6 +211,21 @@ pub(crate) struct InterpreterParameterBindings<'a> {
     /// Program 3: values of a family template's run-invariant calls,
     /// computed once per run (the same cells for every member).
     pub(crate) invariant_values: Option<&'a InvariantValues>,
+    /// The template's calls that the run can answer from an index.
+    pub(crate) indexed_calls: Option<&'a dyn IndexedCalls>,
+}
+
+/// Calls of a family template that its run answers from an index when a
+/// member's evaluation reaches them.
+pub(crate) trait IndexedCalls {
+    /// The value of call `node` at the member's offset. `None`: evaluate it.
+    fn value(
+        &self,
+        node: AstNodeId,
+        interpreter: &Interpreter<'_>,
+        row_delta: i64,
+        col_delta: i64,
+    ) -> Result<Option<LiteralValue>, ExcelError>;
 }
 
 /// Values of run-invariant calls by node (see `InterpreterParameterBindings`).
@@ -237,6 +280,21 @@ pub(crate) struct ResolvedFunctions {
     ast_functions: rustc_hash::FxHashMap<Box<str>, ResolvedCallable>,
     capabilities: Vec<Option<crate::function::FnCaps>>,
     reporting: Vec<ProviderReporting>,
+    /// The provider's `IF` is the sealed builtin, so `IFS` may be evaluated as the
+    /// `IF` chain it stands for (see `IFS_CHAIN_MAX_PAIRS`).
+    if_is_sealed_builtin: bool,
+}
+
+/// `IFS(c1,v1,...,cn,vn)` is evaluated as `IF(c1,v1,IF(c2,v2,...,IF(cn,vn,#N/A)))` for an even
+/// argument count of at most this many pairs, Excel's own limit. A longer chain, and an odd or
+/// empty argument list, stay with `IfsFn`.
+pub(crate) const IFS_CHAIN_MAX_PAIRS: usize = 127;
+
+/// Whether `IFS` called with `argument_count` arguments is evaluated as an `IF` chain.
+pub(crate) fn ifs_chain_arity(argument_count: usize) -> bool {
+    argument_count >= 2
+        && argument_count.is_multiple_of(2)
+        && argument_count / 2 <= IFS_CHAIN_MAX_PAIRS
 }
 
 impl ResolvedFunctions {
@@ -287,8 +345,32 @@ impl ResolvedFunctions {
             self.functions.push(function);
             self.capabilities.push(caps);
         }
+        // Only an `IFS` call reads this flag: any other arena makes no extra provider lookup.
+        self.if_is_sealed_builtin = store
+            .function_names()
+            .any(|id| store.resolve_ast_string(id) == "IFS")
+            && provider.get_function("", "IF").is_some_and(|function| {
+                crate::function_registry::operation_reporting_contract("", "IF", &function)
+                    == ProviderReporting::SealedBuiltin
+            });
         // Capture before resolving so racing registration invalidates next pass.
         self.revision = Some(revision);
+    }
+
+    /// Whether the call `id` (a function name in the arena) is the sealed builtin `IFS`
+    /// and the provider's `IF` is the sealed builtin: the call is evaluated as an `IF`
+    /// chain when its argument count allows (`ifs_chain_arity`).
+    pub(crate) fn is_ifs_if_chain(
+        &self,
+        store: &DataStore,
+        id: crate::engine::arena::StringId,
+    ) -> bool {
+        self.if_is_sealed_builtin
+            && store.resolve_ast_string(id) == "IFS"
+            && !crate::external_callbacks::planning_failed()
+            && self
+                .get_with_reporting(id)
+                .is_some_and(|(_, reporting)| reporting == ProviderReporting::SealedBuiltin)
     }
 
     /// Whether the table describes `store` and `provider` as they are now:
@@ -957,6 +1039,18 @@ impl<'a> Interpreter<'a> {
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
             call_checkpoint: Default::default(),
+        }
+    }
+
+    /// This interpreter without the run's indexed calls.
+    #[cfg(debug_assertions)]
+    pub(crate) fn without_indexed_calls(&self) -> Self {
+        match self.parameter_bindings {
+            Some(bindings) => self.with_parameter_bindings(InterpreterParameterBindings {
+                indexed_calls: None,
+                ..bindings
+            }),
+            None => self.with_local_env(self.local_env.clone()),
         }
     }
 
@@ -2639,6 +2733,81 @@ impl<'a> Interpreter<'a> {
         )
     }
 
+    /// Whether the provider's `IF` is the sealed builtin (the table's answer when the
+    /// interpreter has one, else a lookup).
+    fn if_is_sealed_builtin(&self) -> bool {
+        match self.resolved_functions {
+            Some(table) => table.if_is_sealed_builtin,
+            None => self.context.get_function("", "IF").is_some_and(|function| {
+                crate::function_registry::operation_reporting_contract("", "IF", &function)
+                    == ProviderReporting::SealedBuiltin
+            }),
+        }
+    }
+
+    /// `IFS(c1,v1,c2,v2,...)` with an even argument count, as the chain
+    /// `IF(c1,v1,IF(c2,v2,...,#N/A))`. A scalar condition walks the chain in a loop, so a
+    /// long chain is no deeper than a single `IF`; an array condition selects elementwise
+    /// and continues with the rest of the chain for the elements that are FALSE.
+    fn arena_ifs_value(
+        &self,
+        args: &[AstNodeId],
+        ds: &DataStore,
+        reg: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        use crate::builtins::logical::{select_elementwise, select_if_value};
+        let ctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
+        let no_match = || {
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_na(),
+            )))
+        };
+        let mut pairs = args;
+        loop {
+            let condition = self.evaluate_arena_ast_inner(pairs[0], ds, reg)?;
+            let rest = &pairs[2..];
+            let continue_with_rest = std::cell::Cell::new(false);
+            let selected = select_if_value(
+                condition,
+                3,
+                |condition| {
+                    select_elementwise(
+                        &ctx,
+                        condition,
+                        || self.evaluate_arena_ast_inner(pairs[1], ds, reg),
+                        || {
+                            if rest.is_empty() {
+                                no_match()
+                            } else {
+                                self.arena_ifs_value(rest, ds, reg)
+                            }
+                        },
+                    )
+                },
+                |branch| {
+                    if branch == 1 {
+                        self.evaluate_arena_ast_inner(pairs[1], ds, reg)
+                    } else {
+                        continue_with_rest.set(true);
+                        no_match()
+                    }
+                },
+            )?;
+            if !continue_with_rest.get() {
+                let format = selected.format_id();
+                return Ok(selected.with_format(format));
+            }
+            if rest.is_empty() {
+                return Ok(selected);
+            }
+            pairs = rest;
+        }
+    }
+
     fn builtin_args<'s>(
         &self,
         ds: &'s DataStore,
@@ -2996,6 +3165,16 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(Self::annotated(value.clone(), *format));
                 }
+                if let Some(calls) = self.parameter_bindings.and_then(|b| b.indexed_calls)
+                    && let Some(value) = calls.value(
+                        node_id,
+                        self,
+                        self.reference_row_delta,
+                        self.reference_col_delta,
+                    )?
+                {
+                    return Ok(crate::traits::CalcValue::Scalar(value));
+                }
                 let function = self.arena_function(*name_id, data_store);
                 let args = data_store.get_args(node_id).ok_or_else(|| {
                     ExcelError::new(ExcelErrorKind::Value).with_message("Missing function args")
@@ -3030,6 +3209,24 @@ impl<'a> Interpreter<'a> {
                                 &*fun,
                                 fun.reports_known_limitations(),
                                 || self.arena_if_value(args, data_store, sheet_registry),
+                                crate::operation_diagnostics::is_unimplemented,
+                            )
+                            .map(crate::numeric_cmp::canonicalize_zero_result);
+                    }
+                    // `IFS(c1,v1,...)` is `IF(c1,v1,IF(c2,v2,...,#N/A))`: the same direct
+                    // path as `IF`, without a handle per argument.
+                    if name == "IFS"
+                        && ifs_chain_arity(args.len())
+                        && self.diagnostics.is_none()
+                        && fun.is_sealed_builtin()
+                        && self.if_is_sealed_builtin()
+                    {
+                        return self
+                            .diagnostic_dispatch(
+                                name,
+                                &*fun,
+                                fun.reports_known_limitations(),
+                                || self.arena_ifs_value(args, data_store, sheet_registry),
                                 crate::operation_diagnostics::is_unimplemented,
                             )
                             .map(crate::numeric_cmp::canonicalize_zero_result);
@@ -3239,6 +3436,32 @@ impl<'a> Interpreter<'a> {
             .with_range_probe(&range_probe)
             .with_function_lookup(&fn_lookup);
         let plan = planner.plan(node);
+        self.eval_with_plan(node, &plan.root)
+    }
+
+    /// `evaluate_ast_uncached` for a body evaluated many times (a LAMBDA called
+    /// by `SCAN`, `REDUCE`, `MAP`, ...): the plan is made on the first call and
+    /// kept in `plan`. A callable lives within one evaluation, so the range
+    /// sizes and functions the plan was made from do not change under it.
+    pub(crate) fn evaluate_ast_with_cached_plan(
+        &self,
+        node: &ASTNode,
+        plan: &std::sync::OnceLock<crate::planner::ExecPlan>,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if self.disable_ast_planner {
+            return self.eval_tree_uncached(node);
+        }
+        let plan = plan.get_or_init(|| {
+            let current_sheet = self.current_sheet.to_string();
+            let range_probe = |reference: &ReferenceType| {
+                probe_range_dimensions(self.context, &current_sheet, reference)
+            };
+            let fn_lookup = |ns: &str, name: &str| self.ast_function_arc(ns, name);
+            crate::planner::Planner::new(crate::planner::PlanConfig::default())
+                .with_range_probe(&range_probe)
+                .with_function_lookup(&fn_lookup)
+                .plan(node)
+        });
         self.eval_with_plan(node, &plan.root)
     }
 

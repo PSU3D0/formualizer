@@ -173,6 +173,13 @@ pub enum FamilyKernel {
     Month,
     Day,
     Weekday,
+    /// Program 3: `NOT`, `PRODUCT` and `COUNTA` of scalar operands, `DATE`
+    /// and `PMT` on typed lanes.
+    Not,
+    Product,
+    Date,
+    Pmt,
+    CountA,
 }
 
 impl FamilyKernel {
@@ -202,6 +209,11 @@ impl FamilyKernel {
             Self::Month => "MONTH",
             Self::Day => "DAY",
             Self::Weekday => "WEEKDAY",
+            Self::Not => "NOT",
+            Self::Product => "PRODUCT",
+            Self::Date => "DATE",
+            Self::Pmt => "PMT",
+            Self::CountA => "COUNTA",
         }
     }
 }

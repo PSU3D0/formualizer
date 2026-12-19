@@ -95,6 +95,29 @@ fn invariant_call_allowed(
         })
 }
 
+/// Whether call `id` can give names a meaning of its own (`LET`, `LAMBDA`,
+/// or a callee that is not a known function). A name inside it is not
+/// always the workbook's, so its arguments cannot be evaluated on their own.
+pub(super) fn binds_local_names(
+    functions: &crate::interpreter::ResolvedFunctions,
+    ds: &DataStore,
+    id: AstNodeId,
+) -> bool {
+    let Some(AstNodeData::Function { name_id, .. }) = ds.get_node(id) else {
+        return false;
+    };
+    functions
+        .get_for_optimized_call(*name_id, false)
+        .is_none_or(|fun| {
+            crate::external_callbacks::metadata(
+                fun,
+                || crate::function::FnCaps::LOCAL_ENVIRONMENT,
+                || fun.caps(),
+            )
+            .contains(crate::function::FnCaps::LOCAL_ENVIRONMENT)
+        })
+}
+
 pub(super) const INVARIANT_FUNCTIONS: &[&str] = &[
     "INDEX",
     "MATCH",
@@ -118,6 +141,7 @@ pub(super) const INVARIANT_FUNCTIONS: &[&str] = &[
     "ROUND",
     "ABS",
     "IF",
+    "IFS",
     "IFERROR",
     "IFNA",
     "ISNA",
@@ -243,7 +267,9 @@ impl LiftProgram {
                 Some(AstNodeData::Function { .. }) => {
                     if !is_root && LiftProgram::invariant(functions, ds, id, names) {
                         out.push(id);
-                    } else if let Some(args) = ds.get_args(id) {
+                    } else if !binds_local_names(functions, ds, id)
+                        && let Some(args) = ds.get_args(id)
+                    {
                         for &arg in args {
                             visit(functions, ds, arg, false, names, out);
                         }
@@ -442,6 +468,19 @@ impl LiftProgram {
                 ref_type: CompactRefType::NamedRange(_),
                 ..
             } if Self::invariant(functions, ds, id, names) => LiftNode::Invariant { node: id },
+            // `IFS(c1,v1,...,cn,vn)` is `IF(c1,v1,IF(c2,v2,...,IF(cn,vn,#N/A)))`: the chain
+            // lifts like the nested IF it stands for. An odd or empty argument list, a
+            // chain past Excel's 127 pairs and an overridden `IF` or `IFS` stay on the walk.
+            AstNodeData::Function { name_id, .. }
+                if functions.is_ifs_if_chain(ds, *name_id)
+                    && ds
+                        .get_args(id)
+                        .is_some_and(|args| crate::interpreter::ifs_chain_arity(args.len())) =>
+            {
+                let pairs: smallvec::SmallVec<[AstNodeId; 8]> =
+                    ds.get_args(id)?.iter().copied().collect();
+                return self.compile_ifs_chain(functions, evidence, ds, &pairs, names);
+            }
             AstNodeData::Function { name_id, .. } => {
                 // Only the built-in IF (an override keeps `family_kernel`
                 // `None`), with the arities its `eval` accepts.
@@ -468,6 +507,11 @@ impl LiftProgram {
                     | K::Month
                     | K::Day => args.len() == 1,
                     K::Weekday => (1..=2).contains(&args.len()),
+                    K::Not => args.len() == 1,
+                    K::Date => args.len() == 3,
+                    K::Pmt => (3..=5).contains(&args.len()),
+                    // Scalar operands only (ranges do not compile).
+                    K::Product | K::CountA => !args.is_empty() && args.len() <= 30,
                     _ => false,
                 };
                 if !arity_ok {
@@ -501,6 +545,38 @@ impl LiftProgram {
             _ => return None,
         };
         self.nodes.push(node);
+        Some(self.nodes.len() - 1)
+    }
+}
+
+impl LiftProgram {
+    /// The `IF` chain of `pairs` (condition, value, condition, value, ...): each pair is an
+    /// `If` whose else-branch is the chain of the pairs after it, and `#N/A` after the last.
+    fn compile_ifs_chain(
+        &mut self,
+        functions: &crate::interpreter::ResolvedFunctions,
+        evidence: bool,
+        ds: &DataStore,
+        pairs: &[AstNodeId],
+        names: &dyn Fn(&str, bool) -> bool,
+    ) -> Option<usize> {
+        if self.nodes.len() >= MAX_LIFT_NODES {
+            return None;
+        }
+        let cond = self.compile_node(functions, evidence, ds, pairs[0], names)?;
+        let then = self.compile_node(functions, evidence, ds, pairs[1], names)?;
+        let otherwise = if pairs.len() == 2 {
+            self.nodes
+                .push(LiftNode::Value(LiteralValue::Error(ExcelError::new_na())));
+            self.nodes.len() - 1
+        } else {
+            self.compile_ifs_chain(functions, evidence, ds, &pairs[2..], names)?
+        };
+        self.nodes.push(LiftNode::If {
+            cond,
+            then,
+            otherwise: Some(otherwise),
+        });
         Some(self.nodes.len() - 1)
     }
 }
@@ -1431,6 +1507,7 @@ impl Lane {
         let kind = match kernel {
             K::And
             | K::Or
+            | K::Not
             | K::IsNumber
             | K::IsText
             | K::IsLogical
@@ -1633,6 +1710,135 @@ impl Lane {
                         continue;
                     }
                     None
+                }
+                // `NOT(x)`: `to_logical` of a clean number (nonzero is
+                // true) or boolean, negated; text, blanks and errors take
+                // the walk.
+                K::Not => {
+                    let truth = match &elems[0] {
+                        Elem::Num(x) => crate::coercion::to_logical(&LiteralValue::Number(*x)).ok(),
+                        Elem::Bool(b) => Some(*b),
+                        _ => None,
+                    };
+                    match truth {
+                        Some(truth) => {
+                            out.vals[i] = if truth { 0.0 } else { 1.0 };
+                            continue;
+                        }
+                        None => None,
+                    }
+                }
+                // `PRODUCT` of clean finite numbers: the builtin's own
+                // product, in operand order; a product that is not finite is
+                // `#NUM!`, as in the walk. A blank, text, boolean or error
+                // operand (a cell reference ignores some of them, a typed
+                // text is an error) is left to the walk.
+                K::Product => {
+                    let mut numbers: smallvec::SmallVec<[f64; 8]> = smallvec::SmallVec::new();
+                    let mut ok = true;
+                    for e in &elems {
+                        match num(e) {
+                            Some(x) if x.is_finite() => numbers.push(x),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        match crate::builtins::stats::product_of_numbers(&numbers) {
+                            Ok(product) => Some(product),
+                            Err(error) => {
+                                out.put(i, Ok((LiteralValue::Error(error), None)));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                // `DATE(year, month, day)` of clean numbers: the builtin's
+                // own serial in the workbook's date system (the parts round
+                // down, a day beyond the 16-bit range counts as 32767, a
+                // month beyond its range is an error). The result carries
+                // the DATE format; an error is the walk's.
+                K::Date => {
+                    if let (Some(year), Some(month), Some(day)) =
+                        (num(&elems[0]), num(&elems[1]), num(&elems[2]))
+                        && let Ok(serial) =
+                            crate::builtins::datetime::date_time::date_serial_from_parts(
+                                year,
+                                month,
+                                day,
+                                date_system,
+                            )
+                    {
+                        out.boxed.push((
+                            i as u32,
+                            Ok((
+                                LiteralValue::Number(crate::numeric_cmp::canonicalize_zero(serial)),
+                                Some(crate::format::FormatId::DATE),
+                            )),
+                        ));
+                        continue;
+                    }
+                    None
+                }
+                // `PMT(rate, nper, pv[, fv[, type]])` of clean numbers
+                // through the builtin's own `payment_from_numbers` (a `type`
+                // that is not 0 is 1); its error, `#NUM!`, is the result.
+                K::Pmt => {
+                    let operand = |index: usize, default: f64| match elems.get(index) {
+                        None => Some(default),
+                        Some(e) => num(e),
+                    };
+                    if let (Some(rate), Some(nper), Some(pv), Some(fv), Some(pmt_type)) = (
+                        operand(0, 0.0),
+                        operand(1, 0.0),
+                        operand(2, 0.0),
+                        operand(3, 0.0),
+                        operand(4, 0.0),
+                    ) {
+                        match crate::builtins::financial::tvm::payment_from_numbers(
+                            rate, nper, pv, fv, pmt_type,
+                        ) {
+                            Ok(payment) => Some(payment),
+                            Err(error) => {
+                                out.put(i, Ok((LiteralValue::Error(error), None)));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                // `COUNTA` of scalar operands: every non-empty value counts
+                // (a number, boolean, text including `""`); a blank cell
+                // counts 0. Errors and other values take the walk.
+                K::CountA => {
+                    let mut count = 0u32;
+                    let mut ok = true;
+                    for e in &elems {
+                        match e {
+                            Elem::Num(_) | Elem::Bool(_) => count += 1,
+                            Elem::Boxed(Ok((value, _))) => match value {
+                                LiteralValue::Empty => {}
+                                LiteralValue::Number(_)
+                                | LiteralValue::Int(_)
+                                | LiteralValue::Boolean(_)
+                                | LiteralValue::Text(_) => count += 1,
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(f64::from(count))
                 }
                 _ => None,
             };

@@ -213,7 +213,11 @@ impl Function for LetFn {
 #[derive(Clone)]
 struct LambdaClosure {
     params: Vec<String>,
+    /// `params` upper-cased once, the keys of a call's environment frame.
+    keys: Vec<Arc<str>>,
     body: ASTNode,
+    /// The body's plan, made on the first call (shared by clones).
+    plan: Arc<std::sync::OnceLock<crate::planner::ExecPlan>>,
     captured_env: LocalEnv,
 }
 
@@ -250,39 +254,39 @@ impl CustomCallable for LambdaClosure {
             ))));
         }
 
-        let mut env = self.captured_env.clone();
-        for (idx, name) in self.params.iter().enumerate() {
-            let Some(value) = args.get(idx) else {
-                env = env.with_parameter(
-                    name,
-                    LocalBinding::Value(LiteralValue::Error(value_error(format!(
-                        "Missing LAMBDA argument: {name}"
-                    )))),
-                    true,
-                );
-                continue;
-            };
-            // A LAMBDA argument binds as a callable the body can call
-            // (`LAMBDA(f,f(3))(LAMBDA(x,x*2))`). A parameter written as a
-            // range keeps that range beside the value the caller already
-            // materialized, so a by-ref slot in the body sees the range
-            // rather than the lifted array.
-            let binding = match (
-                interp.call_argument_callable(idx),
-                references.get(idx).and_then(Option::as_ref),
-            ) {
-                (Some(callable), _) => LocalBinding::Callable(callable),
-                (None, Some(reference)) => LocalBinding::ValueWithReference {
-                    value: value.clone(),
-                    reference: reference.clone(),
-                },
-                (None, None) => LocalBinding::Value(value.clone()),
-            };
-            env = env.with_parameter(name, binding, interp.is_call_argument_omitted(idx));
-        }
-
+        let env = self
+            .captured_env
+            .with_parameters(self.params.iter().enumerate().map(|(idx, name)| {
+                let key = Arc::clone(&self.keys[idx]);
+                let Some(value) = args.get(idx) else {
+                    return (
+                        key,
+                        LocalBinding::Value(LiteralValue::Error(value_error(format!(
+                            "Missing LAMBDA argument: {name}"
+                        )))),
+                        true,
+                    );
+                };
+                // A LAMBDA argument binds as a callable the body can call
+                // (`LAMBDA(f,f(3))(LAMBDA(x,x*2))`). A parameter written as a
+                // range keeps that range beside the value the caller already
+                // materialized, so a by-ref slot in the body sees the range
+                // rather than the lifted array.
+                let binding = match (
+                    interp.call_argument_callable(idx),
+                    references.get(idx).and_then(Option::as_ref),
+                ) {
+                    (Some(callable), _) => LocalBinding::Callable(callable),
+                    (None, Some(reference)) => LocalBinding::ValueWithReference {
+                        value: value.clone(),
+                        reference: reference.clone(),
+                    },
+                    (None, None) => LocalBinding::Value(value.clone()),
+                };
+                (key, binding, interp.is_call_argument_omitted(idx))
+            }));
         let scoped = interp.with_local_env(env);
-        scoped.evaluate_ast_uncached(&self.body)
+        scoped.evaluate_ast_with_cached_plan(&self.body, &self.plan)
     }
 }
 
@@ -412,8 +416,13 @@ impl Function for LambdaFn {
         }
 
         let closure = LambdaClosure {
+            keys: params
+                .iter()
+                .map(|name| Arc::from(name.to_ascii_uppercase()))
+                .collect(),
             params,
             body: args[args.len() - 1].ast().clone(),
+            plan: Arc::default(),
             captured_env: args[0].current_env(),
         };
 
