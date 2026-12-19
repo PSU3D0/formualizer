@@ -1004,8 +1004,8 @@
     "sha256": "d3d9be63583b5517e3738d1b3c22c2440915f3c03305ea33d55589d633892f05"
   },
   "docs-site/content/docs/reference/functions/lookup/take.mdx": {
-    "date": "2026-12-17",
-    "sha256": "9fc73158fa4c01940056e2679082c8729ac5ceedc8ca147ed773ec5f1f1bf780"
+    "date": "2026-12-19",
+    "sha256": "ff29c81aadc04713c37fffab86fa9f4c642214a04d522666d6ef337006de9d2e"
   },
   "docs-site/content/docs/reference/functions/lookup/tocol.mdx": {
     "date": "2026-12-17",
@@ -1421,7 +1421,7 @@
   },
   "docs-site/content/docs/reference/functions/reference-fns/index-fn.mdx": {
     "date": "2026-12-19",
-    "sha256": "04eec7a16fc7e4cad8a27e73da74730637296cb953d95ffb9102f930dfff2d6d"
+    "sha256": "cfea73d38f6ccd3526c136259aa0e7e75f2000b41088250bb7eacf05419e3b50"
   },
   "docs-site/content/docs/reference/functions/reference-fns/index.mdx": {
     "date": "2026-11-29",
