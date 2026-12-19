@@ -41,6 +41,7 @@ use crate::engine::used_extent::{
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
 use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use scc_topo::TopoSweepDebugSettings;
 #[cfg(test)]
@@ -1354,6 +1355,7 @@ pub struct Engine<R> {
 
     // Runtime-cycle SCC evaluation telemetry (RFC #112, Stage 2)
     last_cycle_telemetry: CycleTelemetry,
+    #[cfg(feature = "test-support")]
     topo_sweep_debug: scc_topo::TopoSweepDebugSettings,
     #[cfg(any(test, feature = "test-support"))]
     last_topo_bypass_reason: Option<&'static str>,
@@ -3664,6 +3666,7 @@ where
             last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
             virtual_dep_fallback_activations: 0,
             last_cycle_telemetry: CycleTelemetry::default(),
+            #[cfg(feature = "test-support")]
             topo_sweep_debug: scc_topo::TopoSweepDebugSettings::default(),
             #[cfg(any(test, feature = "test-support"))]
             last_topo_bypass_reason: None,
@@ -7151,6 +7154,7 @@ where
     }
 
     /// Hidden debug switch for controlling the SCC topological sweep.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn topo_sweep_debug_settings(&self) -> scc_topo::TopoSweepDebugSettings {
         self.topo_sweep_debug
@@ -7160,6 +7164,7 @@ where
     ///
     /// # Panics
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_topo_sweep_debug_settings(&mut self, settings: scc_topo::TopoSweepDebugSettings) {
         self.assert_not_poisoned();

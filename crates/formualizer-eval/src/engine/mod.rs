@@ -88,6 +88,7 @@ mod tests;
 
 pub use arena::AstNodeId;
 pub use cancel::CancelToken;
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use eval::TopoSweepDebugSettings;
 pub use eval::{

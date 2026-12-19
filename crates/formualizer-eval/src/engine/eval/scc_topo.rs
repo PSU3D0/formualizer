@@ -48,7 +48,8 @@ use crate::arrow_store::OverlayRawSnapshot;
 use crate::engine::authority::host::ObservedRect;
 
 /// Hidden debug switch for controlling the SCC topological sweep in tests and
-/// differential verification runs (off by default).
+/// differential verification runs (requires `test-support`, off by default).
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TopoSweepDebugSettings {
@@ -329,6 +330,7 @@ pub(super) struct TopoGatePlan {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TopoBypassReason {
+    #[cfg(any(test, feature = "test-support"))]
     ForcedFrontier,
     /// The request's cancel token had already tripped (an untripped token is
     /// admitted and polled during the sweep).
@@ -367,6 +369,7 @@ impl TopoBypassReason {
     #[allow(dead_code)]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            #[cfg(any(test, feature = "test-support"))]
             Self::ForcedFrontier => "forced_frontier",
             Self::CancelToken => "cancel_token",
             Self::DeadlineOrWorkLimit => "deadline_or_work_limit",
@@ -413,6 +416,7 @@ pub(crate) enum TopoFallbackReason {
     UndoBudget,
     SweepCap,
     EndCheckFailed,
+    #[cfg(any(test, feature = "test-support"))]
     ForcedHandback,
     /// The request's cancel token tripped during a sweep member evaluation.
     Cancelled,
@@ -431,6 +435,7 @@ impl TopoFallbackReason {
             Self::UndoBudget => "undo_budget",
             Self::SweepCap => "sweep_cap",
             Self::EndCheckFailed => "end_check_failed",
+            #[cfg(any(test, feature = "test-support"))]
             Self::ForcedHandback => "forced_handback",
             Self::Cancelled => "cancelled",
         }
@@ -599,6 +604,7 @@ impl<R: EvaluationContext> Engine<R> {
         &self,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<(), TopoBypassReason> {
+        #[cfg(feature = "test-support")]
         if self.topo_sweep_debug.force_frontier {
             return Err(TopoBypassReason::ForcedFrontier);
         }
@@ -1059,11 +1065,11 @@ impl<R: EvaluationContext> Engine<R> {
         let sweep_cap = n.saturating_add(2);
 
         #[cfg(test)]
-        let force_handback_after = self
-            .topo_test_hooks
-            .force_handback_after
-            .or(self.topo_sweep_debug.force_handback_after);
-        #[cfg(not(test))]
+        let force_handback_after = self.topo_test_hooks.force_handback_after;
+        #[cfg(all(test, feature = "test-support"))]
+        let force_handback_after =
+            force_handback_after.or(self.topo_sweep_debug.force_handback_after);
+        #[cfg(all(not(test), feature = "test-support"))]
         let force_handback_after = self.topo_sweep_debug.force_handback_after;
 
         // Per-member sweep buffers stay empty until the setup pre-charge passes on
@@ -1397,6 +1403,7 @@ impl<R: EvaluationContext> Engine<R> {
                 }
 
                 // Forced hand-back debug/test switch (after `k` sweep evaluations).
+                #[cfg(any(test, feature = "test-support"))]
                 if force_handback_after.is_some_and(|k| sweep_evals >= k) {
                     break 'sweep_loop TopoFallbackReason::ForcedHandback;
                 }
