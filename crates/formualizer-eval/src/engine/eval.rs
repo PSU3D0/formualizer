@@ -22639,8 +22639,8 @@ where
     ) -> Result<usize, ExcelError> {
         let task_start = crate::instant::FzInstant::now();
 
-        // Request-level gate (D2) runs before any gate work or pre-pass-1
-        // format snapshot so bypassed requests do today's work only.
+        // Request-level gate (D2) runs before any gate work or pass-1 format
+        // tracking so bypassed requests do today's work only.
         #[cfg(any(test, feature = "test-support"))]
         {
             self.last_topo_bypass_reason = None;
@@ -22856,8 +22856,10 @@ where
             }
         }
 
-        let pre_pass1_formats = (topo_request_eligible && stamped == 0)
-            .then(|| self.scc_topo_snapshot_effective_formats(&members));
+        // Pass 1 of a group that may reach the sweep gate records, per member,
+        // whether its derived format changed (the gate's format-only check),
+        // instead of snapshotting every member's effective format up front.
+        let track_pass1_formats = topo_request_eligible && stamped == 0;
 
         let mut task = scc_topo::SccTask {
             members,
@@ -22883,6 +22885,11 @@ where
             // Whether each member's committed value changed in the most recent pass.
             changed: vec![false; n],
             passes: 1,
+            pass1_derived_format_changed: if track_pass1_formats {
+                vec![false; n]
+            } else {
+                Vec::new()
+            },
             #[cfg(any(test, feature = "benchmark_internal"))]
             member_evaluations: 0,
         };
@@ -22912,6 +22919,8 @@ where
         }
         #[cfg(any(test, feature = "benchmark_internal"))]
         let members_evaluated = task.member_evaluations;
+        // Stop tracking: later passes run members through the same path.
+        let pass1_format_changed = std::mem::take(&mut task.pass1_derived_format_changed);
 
         // First classification runs before the sweep point and before the
         // settle loop's iteration state is declared.
@@ -22934,15 +22943,40 @@ where
                 self.topo_scc_records.push(scc_topo::TopoSccRecord {
                     members: n,
                     request_bypassed: false,
-                    format_snapshot_taken: pre_pass1_formats.is_some(),
+                    format_snapshot_taken: false,
                     gate_ran: false,
                     eligible: false,
                     bypass_reason: Some(scc_topo::TopoBypassReason::Pass1Cyclic),
                     pass1_evals: members_evaluated,
                     ..Default::default()
                 });
+            } else if task.stamped == 0
+                && !task.excluded.iter().any(|&excluded| excluded)
+                && !task.any_stale_after_pass1()
+                && !(track_pass1_formats
+                    && task.any_format_only_stale_after_pass1(&pass1_format_changed))
+            {
+                // Already settled: nothing to sweep, so skip the group gate
+                // (AST walk, chunk scan, format snapshot) and its plan. The
+                // frontier loop below finds nothing stale either. A stamped
+                // or excluded member, or a format-only change left after
+                // pass 1, still goes through the gate, which bypasses it as
+                // before (a stamped group at its first check).
+                #[cfg(test)]
+                self.topo_scc_records.push(scc_topo::TopoSccRecord {
+                    members: n,
+                    request_bypassed: false,
+                    format_snapshot_taken: false,
+                    gate_ran: false,
+                    eligible: false,
+                    already_settled: true,
+                    pass1_evals: members_evaluated,
+                    ..Default::default()
+                });
             } else {
-                match self.scc_topo_group_eligible(&task, pre_pass1_formats.as_deref()) {
+                let pass1_format_changed =
+                    track_pass1_formats.then_some(pass1_format_changed.as_slice());
+                match self.scc_topo_group_eligible(&task, pass1_format_changed) {
                     Err(reason) => {
                         #[cfg(any(test, feature = "test-support"))]
                         {
@@ -22952,23 +22986,10 @@ where
                         self.topo_scc_records.push(scc_topo::TopoSccRecord {
                             members: n,
                             request_bypassed: false,
-                            format_snapshot_taken: pre_pass1_formats.is_some(),
+                            format_snapshot_taken: false,
                             gate_ran: true,
                             eligible: false,
                             bypass_reason: Some(reason),
-                            pass1_evals: members_evaluated,
-                            ..Default::default()
-                        });
-                    }
-                    Ok(gate_plan) if !gate_plan.any_stale_after_pass1 => {
-                        #[cfg(test)]
-                        self.topo_scc_records.push(scc_topo::TopoSccRecord {
-                            members: n,
-                            request_bypassed: false,
-                            format_snapshot_taken: pre_pass1_formats.is_some(),
-                            gate_ran: true,
-                            eligible: true,
-                            already_settled: true,
                             pass1_evals: members_evaluated,
                             ..Default::default()
                         });

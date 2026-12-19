@@ -2160,8 +2160,10 @@ fn bypass_cyclic_after_pass1_never_reaches_gate() {
         let (_, df) = ef.evaluate_all_with_delta().unwrap();
         let rec = ep.last_topo_scc_record().expect("record");
         assert!(
-            !rec.gate_ran && rec.bypass_reason == Some(TopoBypassReason::Pass1Cyclic),
-            "cyclic after pass 1 must never reach gate: {rec:?}"
+            !rec.gate_ran
+                && !rec.format_snapshot_taken
+                && rec.bypass_reason == Some(TopoBypassReason::Pass1Cyclic),
+            "cyclic after pass 1 must never reach gate or snapshot formats: {rec:?}"
         );
         assert_eq!(ep.last_cycle_telemetry().settle_passes_total, 5);
         assert_eq!(ep.last_cycle_telemetry().topo_settled_sccs, 0);
@@ -2176,6 +2178,64 @@ fn bypass_cyclic_after_pass1_never_reaches_gate() {
             "cyclic_after_pass1",
             &capture_publication(&ep, &check, dp.changed_cells),
             &capture_publication(&ef, &check, df.changed_cells),
+        );
+    }
+}
+
+#[test]
+fn settled_after_pass1_skips_the_group_gate_and_plan() {
+    for family in FAMILY_MODES {
+        // Pass 1 runs A1 (reads C1), then A2 (reads A1), then A3 (reads A2):
+        // member order is already topological, so nothing is stale after it.
+        // `A1`'s untaken `A3` branch closes the static cycle.
+        let build = || {
+            let mut e = mk_engine(CyclePolicy::Error, family);
+            set_v(&mut e, "Sheet1", 1, 3, 10.0);
+            set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,C1,A3)");
+            set_f(&mut e, "Sheet1", 2, 1, "=A1+1");
+            set_f(&mut e, "Sheet1", 3, 1, "=A2+1");
+            e
+        };
+        let mut ep = build();
+        let gate_entries = Arc::new(AtomicUsize::new(0));
+        let entries = Arc::clone(&gate_entries);
+        ep.topo_test_hooks.on_gate_boundary = Some(Arc::new(move |entering| {
+            if entering {
+                entries.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let mut ef = build();
+        ef.topo_test_hooks.force_frontier = true;
+        ef.topo_test_hooks.verify_rollback_oracle = false;
+        let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+        let (_, df) = ef.evaluate_all_with_delta().unwrap();
+
+        let rec = ep.last_topo_scc_record().expect("record");
+        let label = format!("settled(family={family})");
+        assert!(
+            rec.already_settled
+                && !rec.gate_ran
+                && !rec.format_snapshot_taken
+                && !rec.sweep_attempted
+                && rec.bypass_reason.is_none(),
+            "{label}: an already-settled group must skip the gate: {rec:?}"
+        );
+        assert_eq!(
+            gate_entries.load(Ordering::SeqCst),
+            0,
+            "{label}: gate entered"
+        );
+        let t = ep.last_cycle_telemetry();
+        assert_eq!(t.phantom_sccs, 1, "{label}: {t:?}");
+        assert_eq!(t.settle_passes_total, 1, "{label}: {t:?}");
+        assert_eq!(t.topo_settled_sccs, 0, "{label}: {t:?}");
+        assert_eq!(t.settle_fallbacks, 0, "{label}: {t:?}");
+        assert_eq!(num(&ep, "Sheet1", 3, 1), 12.0);
+        let cells = col_a_cells("Sheet1", 3);
+        assert_publication_parity(
+            &label,
+            &capture_publication(&ep, &cells, dp.changed_cells),
+            &capture_publication(&ef, &cells, df.changed_cells),
         );
     }
 }

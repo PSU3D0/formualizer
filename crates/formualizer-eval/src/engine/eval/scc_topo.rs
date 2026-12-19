@@ -86,6 +86,11 @@ pub(super) struct SccTask {
     pub(super) pos: Vec<i64>,
     pub(super) changed: Vec<bool>,
     pub(super) passes: usize,
+    /// Per member: whether its derived format changed while it ran. Tracked
+    /// only during pass 1 of a request-eligible group (empty otherwise); the
+    /// group gate reads it to detect format-only changes left after pass 1,
+    /// without a pre-pass-1 effective-format snapshot.
+    pub(super) pass1_derived_format_changed: Vec<bool>,
     #[cfg(any(test, feature = "benchmark_internal"))]
     pub(super) member_evaluations: usize,
 }
@@ -115,6 +120,34 @@ impl SccTask {
         }
     }
 
+    /// Whether any member is value-stale after pass 1 under the frontier's
+    /// exact seeding rule: it read a member that changed later in the pass
+    /// (or did not run). When none is, the group is already settled.
+    pub(super) fn any_stale_after_pass1(&self) -> bool {
+        self.any_reader_stale_on(|t| self.changed[t])
+    }
+
+    /// Whether a member whose value did not change in pass 1 but whose derived
+    /// format did (`fmt_changed`, from pass-1 tracking) was read by a member
+    /// that ran before it, under the same seeding rule.
+    pub(super) fn any_format_only_stale_after_pass1(&self, fmt_changed: &[bool]) -> bool {
+        debug_assert_eq!(fmt_changed.len(), self.members.len());
+        fmt_changed
+            .iter()
+            .zip(&self.changed)
+            .any(|(&fmt, &value)| fmt && !value)
+            && self.any_reader_stale_on(|t| fmt_changed[t] && !self.changed[t])
+    }
+
+    fn any_reader_stale_on(&self, changed: impl Fn(usize) -> bool) -> bool {
+        (0..self.members.len()).any(|i| {
+            self.out_edges[i].iter().any(|&t| {
+                let t = t as usize;
+                changed(t) && (self.pos[i] < 0 || (self.pos[t] >= 0 && self.pos[i] < self.pos[t]))
+            })
+        })
+    }
+
     /// Evaluate-and-commit one member on the standard frontier path; records its
     /// live out-edges and returns whether its edge set and spill identity changed.
     pub(super) fn run_member<R: EvaluationContext>(
@@ -128,6 +161,12 @@ impl SccTask {
         } else {
             self.collector.clear_current();
         }
+        let derived_format_before = match m.cell {
+            Some(cell) if i < self.pass1_derived_format_changed.len() => {
+                Some(engine.derived_formats.get(&cell))
+            }
+            _ => None,
+        };
         #[cfg(any(test, feature = "benchmark_internal"))]
         {
             self.member_evaluations += 1;
@@ -247,6 +286,14 @@ impl SccTask {
             spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
             self.changed[i] = self.last_value[i] != value || spill_identity_changed;
             self.last_value[i] = value;
+            // The commit mirrors the derived format into the overlay, so the
+            // member's effective format can change in this pass only if its
+            // derived format did.
+            if let (Some(before), Some(cell)) = (derived_format_before, m.cell)
+                && engine.derived_formats.get(&cell) != before
+            {
+                self.pass1_derived_format_changed[i] = true;
+            }
         }
         Ok(MemberOutcome {
             edges_changed: member_edges_changed,
@@ -276,7 +323,6 @@ pub(super) struct TopoGatePlan {
     pub(super) member_locs: Vec<Option<MemberOverlayLoc>>,
     pub(super) touched_chunks: Vec<TouchedChunkInfo>,
     pub(super) post_pass1_formats: Vec<Option<FormatId>>,
-    pub(super) any_stale_after_pass1: bool,
 }
 
 #[allow(dead_code)]
@@ -395,6 +441,8 @@ impl TopoFallbackReason {
 pub(crate) struct TopoSccRecord {
     pub(crate) members: usize,
     pub(crate) request_bypassed: bool,
+    /// The gate took the post-pass-1 effective-format snapshot (only groups
+    /// stale after pass 1 that pass the gate's earlier checks take it).
     pub(crate) format_snapshot_taken: bool,
     pub(crate) gate_ran: bool,
     pub(crate) eligible: bool,
@@ -510,7 +558,7 @@ impl<R: EvaluationContext> Engine<R> {
     }
 
     /// Request-level eligibility check (D2). Runs out-of-line before any gate
-    /// work or pre-pass-1 format snapshot so bypassed requests do today's work
+    /// work or pass-1 format tracking so bypassed requests do today's work
     /// only.
     ///
     /// A cancel token that has not tripped is admitted: the sweep polls it
@@ -564,20 +612,20 @@ impl<R: EvaluationContext> Engine<R> {
         Ok(())
     }
 
-    /// Snapshot effective formats for every cell member before pass 1. Called
-    /// only when [`Self::scc_topo_request_eligible`] succeeded.
-    #[inline(never)]
-    pub(super) fn scc_topo_snapshot_effective_formats(
-        &self,
-        members: &[SccMember],
-    ) -> Vec<Option<FormatId>> {
+    /// [`Engine::effective_format_id`] for a cell, through the indexed
+    /// `SheetId` lookup instead of a by-name scan of the sheets.
+    fn scc_topo_effective_format(&self, cell: CellRef) -> Option<FormatId> {
+        self.arrow_sheet_by_id(cell.sheet_id)
+            .and_then(|arrow| arrow.format_id(cell.coord.row() as usize, cell.coord.col() as usize))
+            .or_else(|| self.derived_formats.get(&cell))
+    }
+
+    /// Snapshot effective formats for every cell member after pass 1. Taken
+    /// only by the group gate, for groups that are stale after pass 1.
+    fn scc_topo_snapshot_effective_formats(&self, members: &[SccMember]) -> Vec<Option<FormatId>> {
         members
             .iter()
-            .map(|m| {
-                let cell = m.cell?;
-                let sheet_name = self.graph.sheet_name(cell.sheet_id);
-                self.effective_format_id(sheet_name, cell.coord.row() + 1, cell.coord.col() + 1)
-            })
+            .map(|m| self.scc_topo_effective_format(m.cell?))
             .collect()
     }
 
@@ -744,12 +792,17 @@ impl<R: EvaluationContext> Engine<R> {
 
     /// Group-level eligibility gate (part 2): checks post-pass-1 group
     /// conditions, the replay walk with D4 name admission, in-place overlay
-    /// readiness, and post-pass-1 format-only staleness.
+    /// readiness, and post-pass-1 format-only staleness. Called only for an
+    /// acyclic group with a member value-stale or format-only-stale after
+    /// pass 1; an already-settled group skips it.
+    ///
+    /// `pass1_format_changed` holds, per member, whether its derived format
+    /// changed during pass 1 (`None` when pass 1 did not track it).
     #[inline(never)]
     pub(super) fn scc_topo_group_eligible(
         &self,
         task: &SccTask,
-        pre_pass1_formats: Option<&[Option<FormatId>]>,
+        pass1_format_changed: Option<&[bool]>,
     ) -> Result<TopoGatePlan, TopoBypassReason> {
         #[cfg(test)]
         struct GateBoundaryGuard(Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>);
@@ -862,47 +915,22 @@ impl<R: EvaluationContext> Engine<R> {
             touched_chunks.sort_unstable_by_key(|c| (c.sheet_id, c.col0, c.chunk_idx));
         }
 
-        // 6. Post-pass-1 effective formats and format-only staleness check (part 3).
-        let post_pass1_formats = self.scc_topo_snapshot_effective_formats(&task.members);
-        if let Some(pre_fmts) = pre_pass1_formats {
-            debug_assert_eq!(pre_fmts.len(), n);
-            let mut fmt_only_changed = vec![false; n];
-            let mut any_fmt_only = false;
-            for i in 0..n {
-                if !task.changed[i] && post_pass1_formats[i] != pre_fmts[i] {
-                    fmt_only_changed[i] = true;
-                    any_fmt_only = true;
-                }
-            }
-            if any_fmt_only {
-                for i in 0..n {
-                    if task.out_edges[i].iter().any(|&t| {
-                        let t = t as usize;
-                        fmt_only_changed[t]
-                            && (task.pos[i] < 0 || (task.pos[t] >= 0 && task.pos[i] < task.pos[t]))
-                    }) {
-                        return Err(TopoBypassReason::FormatOnlyStale);
-                    }
-                }
-            }
+        // 6. Format-only staleness check (part 3): a member whose value did not
+        //    change in pass 1 but whose derived format did, read by a member
+        //    that ran before it, bypasses.
+        if pass1_format_changed.is_some_and(|fmt| task.any_format_only_stale_after_pass1(fmt)) {
+            return Err(TopoBypassReason::FormatOnlyStale);
         }
 
-        // 7. Determine whether any member is value-stale after pass 1 under
-        //    today's exact seeding rule.
-        let any_stale_after_pass1 = (0..n).any(|i| {
-            task.out_edges[i].iter().any(|&t| {
-                let t = t as usize;
-                task.changed[t]
-                    && (task.pos[i] < 0 || (task.pos[t] >= 0 && task.pos[i] < task.pos[t]))
-            })
-        });
+        // 7. Post-pass-1 effective formats, the sweep's baseline for detecting
+        //    format-only changes during the sweep.
+        let post_pass1_formats = self.scc_topo_snapshot_effective_formats(&task.members);
 
         Ok(TopoGatePlan {
             mirroring_active,
             member_locs,
             touched_chunks,
             post_pass1_formats,
-            any_stale_after_pass1,
         })
     }
 
@@ -920,7 +948,7 @@ impl<R: EvaluationContext> Engine<R> {
         cancel_flag: Option<&AtomicBool>,
     ) -> TopoSweepOutcome {
         let n = task.members.len();
-        debug_assert!(plan.any_stale_after_pass1);
+        debug_assert!(task.any_stale_after_pass1());
 
         #[cfg(test)]
         let pass1_evals = task.member_evaluations;
@@ -1309,12 +1337,7 @@ impl<R: EvaluationContext> Engine<R> {
                 }
 
                 let value_changed = task.last_value[i] != value;
-                let sheet_name = self.graph.sheet_name(cell.sheet_id);
-                let new_eff_fmt = self.effective_format_id(
-                    sheet_name,
-                    cell.coord.row() + 1,
-                    cell.coord.col() + 1,
-                );
+                let new_eff_fmt = self.scc_topo_effective_format(cell);
                 let fmt_changed = new_eff_fmt != current_eff_formats[i];
 
                 task.last_value[i] = value;
@@ -2149,6 +2172,7 @@ mod tests {
             pos: vec![0],
             changed: vec![false],
             passes: 1,
+            pass1_derived_format_changed: Vec::new(),
             member_evaluations: 1,
         };
         let snap1 = PostPass1OracleSnapshot::capture(&engine, &task);
