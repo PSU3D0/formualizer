@@ -3073,7 +3073,8 @@ mod tests {
         DocsSchemaArgs, DocsSchemaEntry, RegistrationVisitor, apply_schema_sections_to_source,
         count_fenced_blocks_by_lang, count_formula_example_blocks, ensure_matches_or_filtered,
         explicit_filter_zero_match_note, inventory_summary_lines, parse_fenced_blocks,
-        run_docs_audit_with_inventory, run_docs_ref_with_inventory, run_docs_schema_with_inventory,
+        path_to_repo_string, run_docs_audit_with_inventory, run_docs_ref_with_inventory,
+        run_docs_schema_with_inventory,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -3164,8 +3165,9 @@ fn register() {
         );
 
         let diagnostics = inventory_summary_lines(&inventory).join("\n");
-        let a_site = temp.path().join("a.rs").display().to_string();
-        let b_site = temp.path().join("b.rs").display().to_string();
+        // Diagnostics print repo-style paths: forward slashes on every platform.
+        let a_site = path_to_repo_string(&temp.path().join("a.rs")).unwrap();
+        let b_site = path_to_repo_string(&temp.path().join("b.rs")).unwrap();
         assert!(diagnostics.contains(&format!(
             "duplicate ALPHA: {a_site} (AlphaFn), {b_site} (AlphaFn)"
         )));
@@ -3363,7 +3365,13 @@ fn register() { register_builtin(Arc::new(RefFn)); }
         )
         .unwrap();
 
-        let page_path = out_dir.join("function/ref-test.mdx");
+        // The category directory comes from the fixture's absolute path, so it differs by
+        // platform (a Windows path starts with a drive letter): find the page instead.
+        let page_path = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|category| category.unwrap().path().join("ref-test.mdx"))
+            .find(|page| page.exists())
+            .expect("the generated page for REF.TEST");
         fs::write(&page_path, "stale page\n").unwrap();
         fs::write(&metadata_path, "{}\n").unwrap();
 

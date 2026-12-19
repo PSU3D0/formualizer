@@ -4,6 +4,25 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Performance
+
+- **A LAMBDA call builds one environment frame and the closure plans its body once.** `SCAN`, `REDUCE`, `MAP`, `BYROW`, `BYCOL` and `MAKEARRAY` called the body through a frame per parameter and planned the body again on every call. A frame now holds all of a call's parameters, names are upper-cased once when the LAMBDA is created, and the plan is kept by the closure. `SCAN` and `REDUCE` over 100,000 numbers with `LAMBDA(a,x,a+x)` run about 2x faster; results are unchanged.
+- **`SUMIF`, `SUMIFS`, `COUNTIF`, `COUNTIFS`, `AVERAGEIF` and `AVERAGEIFS` inside a larger formula share one index down a column of repeated formulas.** A call such as `=SUMIFS(..)/B5` used to read the whole range in every formula. Formulas whose criteria admit the same rows now share one reduction, and `COUNTIF` of an equality keeps using the range's sorted counts.
+- **`IFS` is evaluated as a chain of `IF`s,** so the fast paths of `IF` and the column lift apply to it.
+- **`NOT`, `PRODUCT`, `DATE`, `PMT` and `COUNTA` have kernels for a single cell in a column of repeated formulas.**
+- **`XMATCH` in its exact modes uses the lookup index.**
+- **A conditional sum keeps the criteria fast path when the summed range holds errors.**
+- **`XNPV` and `XIRR` discount with `exp` and `ln`, and `XIRR` brackets its root lazily.** The gain grows with the number of cash flows: 1.3 to 4.5 times faster at 144 flows. Results are unchanged.
+
+### Correctness
+
+- **`IFS` with more than 127 pairs (254 arguments), Excel's limit, is `#VALUE!`.** The call is refused whatever its conditions say, as `NPV` over 255 arguments is. Before, `IFS` as a function evaluated its pairs by nested calls, one per pair, with no limit, so a very long call could overflow the stack and end the process. Calls of 127 pairs or fewer are unchanged.
+- **`XIRR`, `XNPV`, `PMT`, `PRODUCT`, `DATE`, `IFS`, `INDEX`, `XMATCH` and `COUNTIF` match Excel in cases they did not.** `XIRR` stops where Excel's search stops (its default result equals Excel's on every case measured) and handles guesses near -100%; `XNPV` reads a rate given as text, returns an error among the cash flows as it is, and gives `#NUM!` for text, blanks and logical values among them; `PMT` near -100% keeps its digits; `DATE` rounds and treats a NaN day as Excel does; `XMATCH` binary exact mode, regex mode and array modes follow Excel; `IFS` over ranges and blanks in arrays follow Excel; `COUNTIF(range,"<>n")` over text follows Excel. About 1,200 cases were measured in Excel; they are in the test data.
+- **`XIRR` can be built to solve to a `1e-12` tolerance** with `RUSTFLAGS="--cfg precise_xirr"`. The default matches Excel's `1e-8` stopping rule.
+- **A call waits for a builtin load pass before it reads the registry.**
+- **The CLI closes its input file before `recalc` replaces it,** as Windows requires.
+- **Text files are checked out with LF on every platform** (`.gitattributes`), so golden files and generated reference pages compare byte for byte.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
