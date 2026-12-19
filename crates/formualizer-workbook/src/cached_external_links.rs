@@ -753,6 +753,8 @@ impl LocalNames {
         // replaced, as engine construction replaces it; inserting only missing
         // builtins under the registry write lock in `formualizer-eval` is a
         // separate follow-up.
+        // A load pass on another thread leaves the registry non-empty but incomplete.
+        formualizer_eval::function_registry::wait_for_builtin_load_pass();
         if formualizer_eval::function_registry::snapshot_registered().is_empty() {
             formualizer_eval::builtins::load_builtins();
         }

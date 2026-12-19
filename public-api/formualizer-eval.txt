@@ -8467,6 +8467,7 @@ pub fn formualizer_eval::function_registry::semantic_epoch() -> u64
 pub fn formualizer_eval::function_registry::snapshot_registered() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String, alloc::sync::Arc<dyn formualizer_eval::function::Function>)>
 pub fn formualizer_eval::function_registry::snapshot_semantics() -> alloc::vec::Vec<formualizer_eval::function_registry::ResolvedFunction>
 pub fn formualizer_eval::function_registry::try_register_function(alloc::sync::Arc<dyn formualizer_eval::function::Function>) -> core::result::Result<(), formualizer_eval::function_registry::RegistrationError>
+pub fn formualizer_eval::function_registry::wait_for_builtin_load_pass()
 pub mod formualizer_eval::instant
 pub use formualizer_eval::instant::FzInstant
 pub mod formualizer_eval::interpreter
