@@ -10148,7 +10148,7 @@
     "shortSummary": "Returns a subset from the start or end of rows and optional columns.",
     "signature": "=TAKE(array, rows, [columns])",
     "typeName": "TakeFn",
-    "uniqueShare": 0.694300518134715,
+    "uniqueShare": 0.719047619047619,
     "variadic": false
   },
   "lookup/tocol": {
@@ -14914,7 +14914,7 @@
     "shortSummary": "Returns the value or reference at a 1-based row and column within an array or range.",
     "signature": "=INDEX(array, row_num, [column_num], [area_num])",
     "typeName": "IndexFn",
-    "uniqueShare": 0.8135135135135135,
+    "uniqueShare": 0.8312958435207825,
     "variadic": false
   },
   "reference-fns/indirect": {

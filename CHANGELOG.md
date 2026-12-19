@@ -22,6 +22,8 @@ All notable changes to Formualizer will be documented in this file.
 - **A call waits for a builtin load pass before it reads the registry.**
 - **The CLI closes its input file before `recalc` replaces it,** as Windows requires.
 - **Text files are checked out with LF on every platform** (`.gitattributes`), so golden files and generated reference pages compare byte for byte.
+- **`TAKE` and `DROP` on a whole-column reference, and `TAKE` counts past the array, match Excel.** `ROWS(TAKE(A:A,20))` is 20 and `SUM(DROP(A:A,5))` reads the rows down to the last sheet row, as Excel does; before, a whole column counted only its used rows. A `TAKE` row or column count larger than the array returns the whole array, where it was `#VALUE!`.
+- **`INDEX` with a range or array of row or column positions returns an array.** `SUM(INDEX(B1:B10,C1:C3))` is 60 and `INDEX(A1:B10,{1;2},{1,2})` spills 2 by 2; before, both were `#VALUE!`. Row and column positions broadcast as in Excel, a position past the base is `#REF!` in its element, and a 0 gives the first cell of its row or column.
 
 ## [0.18.0] - 2026-12-17
 

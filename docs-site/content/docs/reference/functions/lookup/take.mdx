@@ -25,10 +25,11 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 ## Remarks
  - Positive counts take from the start; negative counts take from the end.
  - Provide at least one row or column count.
+ - A count larger than the source dimension keeps the whole dimension, as in Excel.
+ - A whole-column or whole-row reference has its full sheet height or width.
 
 ## Error cases
 
- - Absolute counts larger than the source dimension return `#VALUE!`.
  - Empty selections return `#CALC!`.
 
 ## Examples
@@ -86,8 +87,8 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 ### How are negative rows or columns interpreted?
 Negative counts take from the end of the array, so TAKE(...,-1) returns the last row and TAKE(...,,-1) returns the last column.
 
-### When does TAKE return #VALUE!?
-If the absolute requested row or column count exceeds source dimensions, TAKE returns #VALUE!.
+### What if the count is larger than the array?
+TAKE keeps the whole array, as in Excel.
 
 ## Implementation
 

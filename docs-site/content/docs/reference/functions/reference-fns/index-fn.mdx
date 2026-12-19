@@ -37,6 +37,8 @@ Can return a reference when evaluated in a reference context.
    An area number outside the union returns `#REF!`.
  - A `row_num` or `column_num` of `0` selects the entire column or row respectively
    (both `0` selects the whole range), matching Excel.
+ - A row or column argument that is a range or an array of several values gives an array of the same
+   shape, one cell for each position, as in Excel 365 (a position of 0 inside such an array is `#VALUE!`).
  - Index arguments coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
    parsed; other text returns `#VALUE!`.
 

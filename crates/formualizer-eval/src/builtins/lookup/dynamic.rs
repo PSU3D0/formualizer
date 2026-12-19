@@ -4315,7 +4315,8 @@ pub struct TakeFn;
 /// # Remarks
 /// - Positive counts take from the start; negative counts take from the end.
 /// - Provide at least one row or column count.
-/// - Absolute counts larger than the source dimension return `#VALUE!`.
+/// - A count larger than the source dimension keeps the whole dimension, as in Excel.
+/// - A whole-column or whole-row reference has its full sheet height or width.
 /// - Empty selections return `#CALC!`.
 ///
 /// # Examples
@@ -4350,8 +4351,8 @@ pub struct TakeFn;
 /// faq:
 ///   - q: "How are negative rows or columns interpreted?"
 ///     a: "Negative counts take from the end of the array, so TAKE(...,-1) returns the last row and TAKE(...,,-1) returns the last column."
-///   - q: "When does TAKE return #VALUE!?"
-///     a: "If the absolute requested row or column count exceeds source dimensions, TAKE returns #VALUE!."
+///   - q: "What if the count is larger than the array?"
+///     a: "TAKE keeps the whole array, as in Excel."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TAKE
@@ -4417,7 +4418,7 @@ impl Function for TakeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let view = match args[0].range_view_or_scalar() {
+        let view = match args[0].range_view_or_scalar_with_sheet_bounds() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -4447,11 +4448,8 @@ impl Function for TakeFn {
             .map(num)
             .transpose()?;
 
-        if take_rows.unsigned_abs() > height.unsigned_abs() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
+        // Excel keeps the whole array when more rows or columns are asked for than it has.
+        let take_rows = take_rows.clamp(-height, height);
 
         let (row_start, row_end) = if take_rows >= 0 {
             (0usize, take_rows as usize)
@@ -4460,11 +4458,7 @@ impl Function for TakeFn {
         };
 
         let (col_start, col_end) = if let Some(tc) = take_cols {
-            if tc.unsigned_abs() > width.unsigned_abs() {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
+            let tc = tc.clamp(-width, width);
             if tc >= 0 {
                 (0usize, tc as usize)
             } else {
@@ -4609,7 +4603,7 @@ impl Function for DropFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let view = match args[0].range_view_or_scalar() {
+        let view = match args[0].range_view_or_scalar_with_sheet_bounds() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
