@@ -3,7 +3,7 @@
 //! Write audit for an eligible cell-formula SCC member evaluation (Step 1):
 //! - `evaluate_vertex_recorded`:
 //!   - `Interpreter::evaluate_formula_view`: task-local live edges in `LiveEdgeCollector`;
-//!     physical caches only (`lookup_index_cache` for views disjoint from SCC members,
+//!     physical caches only (`lookup_index_cache` for sheet-backed views disjoint from SCC members,
 //!     epoch-keyed `criteria_mask_cache` and `ColumnChunk::merged`, immutable-metadata
 //!     `row_visibility_mask_cache`). `record_cell_derived_format` on `EvaluationContext`
 //!     has no interpreter/builtin callers.

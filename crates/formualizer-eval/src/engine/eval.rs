@@ -5023,6 +5023,15 @@ where
             self.lookup_index_cache.note_skipped_tiny();
             return None;
         }
+        // Only a sheet-backed view has a cache identity. An owned temporary
+        // view (a literal, or an array result such as `SEQUENCE(64)`) carries
+        // the synthetic sheet name `__tmp`: keyed by name it would serve, or
+        // poison, the index of a real worksheet named `__tmp`, and since its
+        // contents are not covered by `data_snapshot_id`, an index built
+        // during a topological sweep that hands back would outlive the undo.
+        if !view.is_sheet_backed() {
+            return None;
+        }
 
         let sheet_id = self.graph.sheet_id(view.sheet_name())?;
         let start_row = u32::try_from(view.start_row()).ok()?;

@@ -4252,6 +4252,99 @@ fn assert_hop_skew_glitch_free<R: EvaluationContext>(e: &Engine<R>, label: &str)
     assert_eq!(num(e, "Sheet1", 8, 1), 10.0, "{label}: A8");
 }
 
+/// A real worksheet named `__tmp`, the synthetic sheet name of owned
+/// temporary range views: `A1:A64` holds 101..=164 and `B1:B64` holds 1..=64.
+fn add_real_tmp_sheet<R: EvaluationContext>(e: &mut Engine<R>) {
+    e.add_sheet("__tmp").unwrap();
+    for r in 1..=64 {
+        set_v(e, "__tmp", r, 1, 100.0 + f64::from(r));
+        set_v(e, "__tmp", r, 2, f64::from(r));
+    }
+}
+
+/// An exact lookup over an owned 64×1 array view (sheet name `__tmp`, rows
+/// 0..=63), four times: the lookup-index cache builds an entry only once a
+/// key was requested more than three times. Evaluates to 5.
+const SEQ_LOOKUP_X4: &str = "(XLOOKUP(5,SEQUENCE(64),SEQUENCE(64))\
+    +XLOOKUP(5,SEQUENCE(64),SEQUENCE(64))\
+    +XLOOKUP(5,SEQUENCE(64),SEQUENCE(64))\
+    +XLOOKUP(5,SEQUENCE(64),SEQUENCE(64)))/4";
+/// The same lookup rectangle on the real `__tmp` worksheet, four times.
+/// Evaluates to 5.
+const TMP_SHEET_LOOKUP_X4: &str = "(XLOOKUP(105,'__tmp'!$A$1:$A$64,'__tmp'!$B$1:$B$64)\
+    +XLOOKUP(105,'__tmp'!$A$1:$A$64,'__tmp'!$B$1:$B$64)\
+    +XLOOKUP(105,'__tmp'!$A$1:$A$64,'__tmp'!$B$1:$B$64)\
+    +XLOOKUP(105,'__tmp'!$A$1:$A$64,'__tmp'!$B$1:$B$64))/4";
+
+#[test]
+fn lookup_index_over_owned_array_never_shares_the_real_tmp_sheet_entry() {
+    for (first, second) in [
+        (SEQ_LOOKUP_X4, TMP_SHEET_LOOKUP_X4),
+        (TMP_SHEET_LOOKUP_X4, SEQ_LOOKUP_X4),
+    ] {
+        let mut e = mk_engine(CyclePolicy::Error, false);
+        add_real_tmp_sheet(&mut e);
+        // `A2` reads `A1`, so both lookups run in this order within one
+        // evaluation, under the same `data_snapshot_id`.
+        set_f(&mut e, "Sheet1", 1, 1, &format!("={first}"));
+        set_f(&mut e, "Sheet1", 2, 1, &format!("={second}+0*A1"));
+        let res = e.evaluate_all().unwrap();
+        assert_eq!(res.cycle_errors, 0);
+        assert!(e.last_topo_scc_record().is_none(), "no SCC expected");
+        assert!(
+            e.lookup_index_cache_report_for_test().builds >= 1,
+            "the sheet lookup must reach the build threshold, or this test checks nothing"
+        );
+        assert_eq!(num(&e, "Sheet1", 1, 1), 5.0, "{first} then {second}: A1");
+        assert_eq!(num(&e, "Sheet1", 2, 1), 5.0, "{first} then {second}: A2");
+    }
+}
+
+#[test]
+fn handback_lookup_index_built_only_by_the_sweep_does_not_survive_the_undo() {
+    // The hop-skew group's `A6` reaches the owned-array lookup only once
+    // `A2` and `A5` agree at 10, which happens during the sweep and never
+    // in the frontier (which stamps `A6:A7` mid-wave). `C1`, downstream of
+    // the group, then looks up the same rectangle on the real `__tmp` sheet.
+    let a6 = format!("=IF(A2=A5,IF(A5=10,{SEQ_LOOKUP_X4}*10,50),A7)");
+    let c1 = format!("=IFERROR(A6,0)*0+{TMP_SHEET_LOOKUP_X4}");
+    for family in FAMILY_MODES {
+        let build = || {
+            let mut e = build_hop_skew(CyclePolicy::Error, family, &a6, false);
+            add_real_tmp_sheet(&mut e);
+            set_f(&mut e, "Sheet1", 1, 3, &c1);
+            e
+        };
+
+        // Control: the sweep settles and reaches the lookup in `A6`.
+        {
+            let mut e = build();
+            e.evaluate_all().unwrap();
+            let rec = e.last_topo_scc_record().expect("rec");
+            assert!(rec.sweep_succeeded, "control(family={family}): {rec:?}");
+            assert_eq!(rec.sweep_evals, 6, "control(family={family}): {rec:?}");
+            assert_hop_skew_glitch_free(&e, "control");
+            assert_eq!(num(&e, "Sheet1", 1, 3), 5.0, "control(family={family}): C1");
+        }
+
+        // Forced hand-back right after `A6`, the sixth sweep evaluation.
+        let mut e = build();
+        e.topo_test_hooks.force_handback_after = Some(6);
+        e.evaluate_all().unwrap();
+        let rec = e.last_topo_scc_record().expect("rec");
+        let label = format!("handback(family={family})");
+        assert_handback_record(rec, TopoFallbackReason::ForcedHandback, true, &label);
+        assert_eq!(rec.sweep_evals, 6, "{label}: {rec:?}");
+        assert!(is_circ(&e, "Sheet1", 6, 1), "{label}: frontier stamps A6");
+        assert!(is_circ(&e, "Sheet1", 7, 1), "{label}: frontier stamps A7");
+        assert_eq!(
+            num(&e, "Sheet1", 1, 3),
+            5.0,
+            "{label}: C1 must not be served an index built from the sweep's owned array"
+        );
+    }
+}
+
 #[test]
 fn sweep_d1_glitch_free_with_untripped_cancel_token_matches_evaluate_all() {
     for family in FAMILY_MODES {
