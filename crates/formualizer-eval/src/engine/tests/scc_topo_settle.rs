@@ -4722,6 +4722,48 @@ fn handback_targeted_active_token_cancel_returns_at_once_with_pass1_state() {
 }
 
 #[test]
+fn handback_discards_a_function_limit_trip_latched_only_by_the_sweep() {
+    // With a caller token, `REGEXEXTRACT` refuses an oversized search and
+    // latches a work-limit trip although the token itself never trips. The
+    // hop-skew group's `A6` reaches that search only once `A2` and `A5`
+    // agree at 10, which only the sweep sees; the frontier stamps `A6:A7`
+    // mid-wave and never makes the call. The sweep hands back on the trip,
+    // and the trip must not survive the rollback to fail the request.
+    const A6: &str = r#"=IF(A2=A5,IF(A5=10,LEN(REGEXEXTRACT(REPT("a",32767),"(?:a{1,100}){1,100}b"))*0+50,50),A7)"#;
+    for family in FAMILY_MODES {
+        let label = format!("sweep_only_regex(family={family})");
+        let cells = col_a_cells("Sheet1", 8);
+        let mut e = build_hop_skew(CyclePolicy::Error, family, A6, false);
+        let token = crate::engine::CancelToken::new();
+        let res = e
+            .evaluate_all_cancellable(token.clone())
+            .unwrap_or_else(|err| panic!("{label}: the request must not fail: {err:?}"));
+        assert!(!token.is_cancelled(), "{label}");
+        let rec = e.last_topo_scc_record().expect("rec");
+        assert_handback_record(rec, TopoFallbackReason::EvalBudget, true, &label);
+        assert_eq!(
+            rec.sweep_evals, 6,
+            "{label}: the refused search ran in A6: {rec:?}"
+        );
+
+        // The frontier's own result, as with a forced frontier.
+        assert_eq!(res.cycle_errors, 1, "{label}");
+        assert!(is_circ(&e, "Sheet1", 6, 1), "{label}: A6");
+        assert!(is_circ(&e, "Sheet1", 7, 1), "{label}: A7");
+        let mut f = build_hop_skew(CyclePolicy::Error, family, A6, false);
+        f.topo_test_hooks.force_frontier = true;
+        f.topo_test_hooks.verify_rollback_oracle = false;
+        f.evaluate_all_cancellable(crate::engine::CancelToken::new())
+            .unwrap();
+        assert_eq!(
+            capture_publication(&e, &cells, Vec::new()).values,
+            capture_publication(&f, &cells, Vec::new()).values,
+            "{label}: values must equal the forced frontier"
+        );
+    }
+}
+
+#[test]
 fn bypass_deadline_budget_keeps_frontier_result_on_glitch_shape() {
     for family in FAMILY_MODES {
         let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);

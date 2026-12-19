@@ -977,6 +977,17 @@ impl<R: EvaluationContext> Engine<R> {
             .verify_rollback_oracle
             .then(|| PostPass1OracleSnapshot::capture(self, task));
 
+        // The request's function-limit latch before any speculative work.
+        // With a caller token, a built-in may latch a trip by itself even
+        // though the token never trips (`REGEXEXTRACT` refuses an oversized
+        // search). Every hand-back restores this state, so a trip caused only
+        // by a call the sweep made and then discarded cannot fail the request;
+        // if the frontier makes the same call, it trips again on its own.
+        let trip_state_before = self
+            .request_limits
+            .as_ref()
+            .map(|limits| limits.trip_state());
+
         let pass1_analysis = task
             .cached_analysis
             .take()
@@ -1641,6 +1652,11 @@ impl<R: EvaluationContext> Engine<R> {
             task.last_value[entry.member_idx] = entry.last_value;
             task.pos[entry.member_idx] = entry.pos;
             task.changed[entry.member_idx] = entry.changed;
+        }
+
+        // Discard any function-limit trip the speculative work latched.
+        if let (Some(limits), Some(state)) = (self.request_limits.as_ref(), trip_state_before) {
+            limits.restore_trip_state(state);
         }
 
         task.cached_analysis = Some(pass1_analysis);
