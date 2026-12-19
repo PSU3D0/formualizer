@@ -1973,7 +1973,11 @@ impl Function for CumprincFn {
 /// Discounting uses an actual-day offset divided by 365 from the first provided date.
 ///
 /// # Remarks
-/// - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel.
+/// - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel. Text that holds
+///   a number is read as a number; a logical value is `#VALUE!`.
+/// - `rate` can be an array. The result is then an array of the same shape, with one value for each rate, and
+///   each rate is checked like a single rate (an error in one element stays in that element). A range of several
+///   cells as the rate is `#VALUE!`, as in Excel; a range of one cell is that cell.
 /// - Cash-flow sign convention: outflows are negative and inflows are positive.
 /// - `values` and `dates` are read position by position, as Excel does. An error entry in either is returned as
 ///   it is; text (also a number typed as text), a blank or a logical value is `#NUM!`. The earlier position
@@ -2014,7 +2018,7 @@ pub struct XnpvFn;
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for XnpvFn {
-    func_caps!(PURE);
+    func_caps!(PURE, MAY_SPILL);
     fn name(&self) -> &'static str {
         "XNPV"
     }
@@ -2025,7 +2029,7 @@ impl Function for XnpvFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::any(), // rate, read by `xnpv_scalar_rate`
+                ArgSchema::any(), // rate: a number, or an array of numbers (read by `xnpv_rates`)
                 ArgSchema::any(), // values
                 ArgSchema::any(), // dates
             ]
@@ -2039,11 +2043,16 @@ impl Function for XnpvFn {
     ) -> Result<CalcValue<'b>, ExcelError> {
         let date_system = ctx.date_system();
         let token = ctx.cancellation_token();
-        let rate = xnpv_scalar_rate(&args[0], date_system)?;
-        if rate <= 0.0 {
-            return Err(ExcelError::new_num());
+        let rates = match xnpv_rates(&args[0], date_system, token.as_ref())? {
+            XnpvRateArgument::Rates(rates) => rates,
+            XnpvRateArgument::Result(value) => return Ok(CalcValue::Scalar(value)),
+        };
+        // A rate that is not valid ends a single result before the cash flows are read.
+        if let XnpvRates::Single(rate) = &rates {
+            xnpv_checked_rate(rate.clone())?;
         }
 
+        // The cash flows are read once, however many rates there are.
         let values = match xnpv_collect_serials(&args[1], date_system, token.as_ref())? {
             Ok(values) => values,
             Err(value) => return Ok(CalcValue::Scalar(value)),
@@ -2072,13 +2081,44 @@ impl Function for XnpvFn {
             .iter()
             .map(|date| (date - first_date) / 365.0)
             .collect();
-        Ok(CalcValue::Scalar(LiteralValue::Number(xnpv_at_rate(
-            rate,
-            &values,
-            &years,
-            token.as_ref(),
-        )?)))
+        // An invalid rate is an error value in its own element; a stop of the request (a cancellation or a
+        // spent budget) is an `Err` that ends the whole function, so it is never stored in an array element.
+        let value_at = |rate: Result<f64, ExcelError>| -> Result<LiteralValue, ExcelError> {
+            match xnpv_checked_rate(rate) {
+                Ok(rate) => Ok(LiteralValue::Number(xnpv_at_rate(
+                    rate,
+                    &values,
+                    &years,
+                    token.as_ref(),
+                )?)),
+                Err(error) => Ok(LiteralValue::Error(error)),
+            }
+        };
+        Ok(CalcValue::Scalar(match rates {
+            XnpvRates::Single(rate) => value_at(rate)?,
+            XnpvRates::Grid(rows) => LiteralValue::Array(
+                rows.into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(&value_at)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+        }))
     }
+}
+
+/// The rate argument of XNPV: one rate, or an array of rates that gives an array of results.
+enum XnpvRates {
+    Single(Result<f64, ExcelError>),
+    Grid(Vec<Vec<Result<f64, ExcelError>>>),
+}
+
+enum XnpvRateArgument {
+    Rates(XnpvRates),
+    /// The result of the whole function, without a calculation.
+    Result(LiteralValue),
 }
 
 /// Excel reads a rate as a number, or as text that holds a number; a logical value is `#VALUE!`.
@@ -2093,26 +2133,79 @@ fn xnpv_rate_from_literal(
     }
 }
 
-/// The rate of XNPV: a number, text that holds a number, or a reference to one cell. A reference to several
-/// cells, and an array, give `#VALUE!`.
-fn xnpv_scalar_rate(argument: &ArgumentHandle, date_system: DateSystem) -> Result<f64, ExcelError> {
+/// A rate that XNPV can use: finite and above 0, as in Excel.
+fn xnpv_checked_rate(rate: Result<f64, ExcelError>) -> Result<f64, ExcelError> {
+    let rate = rate?;
+    if rate.is_finite() && rate > 0.0 {
+        Ok(rate)
+    } else {
+        Err(ExcelError::new_num())
+    }
+}
+
+fn xnpv_rates(
+    argument: &ArgumentHandle,
+    date_system: DateSystem,
+    token: Option<&CancelToken>,
+) -> Result<XnpvRateArgument, ExcelError> {
+    let rate_of = |literal: &LiteralValue| xnpv_rate_from_literal(literal, date_system);
+    // Excel takes a reference to one cell as that cell and gives `#VALUE!` for a reference to several, but
+    // it takes an array (a constant, or the result of a formula) as one rate for each element.
     let is_reference = argument.as_reference_or_eval().is_ok();
-    match argument.value()? {
-        CalcValue::Scalar(LiteralValue::Array(_))
-        | CalcValue::AnnotatedScalar(LiteralValue::Array(_), _) => Err(ExcelError::new_value()),
+    Ok(XnpvRateArgument::Rates(match argument.value()? {
+        CalcValue::Scalar(LiteralValue::Array(rows))
+        | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
+            let mut grid = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut rates = Vec::with_capacity(row.len());
+                for chunk in row.chunks(CASH_FLOW_CHECKPOINT_CELLS) {
+                    checkpoint(token, chunk.len() as u64)?;
+                    rates.extend(chunk.iter().map(rate_of));
+                }
+                grid.push(rates);
+            }
+            XnpvRates::Grid(grid)
+        }
         CalcValue::Scalar(literal) | CalcValue::AnnotatedScalar(literal, _) => {
-            xnpv_rate_from_literal(&literal, date_system)
+            XnpvRates::Single(rate_of(&literal))
         }
         CalcValue::Range(range) => {
-            if !is_reference || range.dims() != (1, 1) {
-                return Err(ExcelError::new_value());
+            let (rows, columns) = range.dims();
+            if is_reference && (rows, columns) != (1, 1) {
+                return Ok(XnpvRateArgument::Result(LiteralValue::Error(
+                    ExcelError::new_value(),
+                )));
             }
-            xnpv_rate_from_literal(&range.get_cell(0, 0), date_system)
+            if let Some(error) = range.cell_materialization_error() {
+                return Ok(XnpvRateArgument::Result(LiteralValue::Error(error)));
+            }
+            let mut grid: Vec<Vec<Result<f64, ExcelError>>> = Vec::with_capacity(rows);
+            let mut unchecked_cells = 0_usize;
+            for row in 0..rows {
+                let mut rates = Vec::with_capacity(columns);
+                for column in 0..columns {
+                    rates.push(rate_of(&range.get_cell(row, column)));
+                    unchecked_cells += 1;
+                    if unchecked_cells == CASH_FLOW_CHECKPOINT_CELLS {
+                        checkpoint(token, unchecked_cells as u64)?;
+                        unchecked_cells = 0;
+                    }
+                }
+                grid.push(rates);
+            }
+            checkpoint(token, unchecked_cells as u64)?;
+            if is_reference {
+                XnpvRates::Single(grid.into_iter().next().unwrap().into_iter().next().unwrap())
+            } else {
+                XnpvRates::Grid(grid)
+            }
         }
         CalcValue::Callable(_) => {
-            Err(ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"))
+            return Ok(XnpvRateArgument::Result(LiteralValue::Error(
+                ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
+            )));
         }
-    }
+    }))
 }
 
 /// The values or the dates of an XNPV call, up to the first entry that is not a number.
@@ -2242,7 +2335,7 @@ fn xnpv_series_error(values: &XnpvSeries, dates: &XnpvSeries) -> Option<ExcelErr
     }
 }
 
-/// The present value of the flows at `rate`, which is finite and not below 0. A rate of 0 does not discount.
+/// The present value of the flows at `rate`, which is finite and above 0.
 /// One work unit is charged for each flow, so a request that discounts at many rates is bounded by its budget.
 fn xnpv_at_rate(
     rate: f64,

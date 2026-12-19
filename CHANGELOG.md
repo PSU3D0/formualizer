@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`XNPV` accepts an array of rates.** An array of rates, a constant or the result of a formula, gives an array of the same shape with one result for each rate; each rate is checked like a single rate, so an invalid element is an error in that element. A reference to several cells as the rate stays `#VALUE!`, as in Excel. The work of a rate grid is charged to the work-unit budget and honors cancellation.
+
 ### Performance
 
 - **A LAMBDA call builds one environment frame and the closure plans its body once.** `SCAN`, `REDUCE`, `MAP`, `BYROW`, `BYCOL` and `MAKEARRAY` called the body through a frame per parameter and planned the body again on every call. A frame now holds all of a call's parameters, names are upper-cased once when the LAMBDA is created, and the plan is kept by the closure. `SCAN` and `REDUCE` over 100,000 numbers with `LAMBDA(a,x,a+x)` run about 2x faster; results are unchanged.

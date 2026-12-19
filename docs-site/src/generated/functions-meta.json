@@ -6646,7 +6646,7 @@
     "shortSummary": "Calculates annualized net present value for irregularly dated cash flows.",
     "signature": "=XNPV(rate, values, dates)",
     "typeName": "XnpvFn",
-    "uniqueShare": 0.776173285198556,
+    "uniqueShare": 0.8238636363636364,
     "variadic": false
   },
   "financial/yield": {

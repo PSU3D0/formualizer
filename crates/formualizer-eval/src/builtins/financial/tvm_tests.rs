@@ -687,6 +687,40 @@ fn xnpv_evaluates_a_rate_expression_once() {
 }
 
 #[test]
+fn xnpv_computed_arrays_of_rates_give_the_results_of_the_constants() {
+    for (formula, plain) in [
+        (
+            "=XNPV({0.05,0.1,0.2}*1,A1:D1,A2:D2)",
+            "=XNPV({0.05,0.1,0.2},A1:D1,A2:D2)",
+        ),
+        (
+            "=XNPV(A4:A6*1,A1:D1,A2:D2)",
+            "=XNPV({0.05;0.1;0.2},A1:D1,A2:D2)",
+        ),
+    ] {
+        let actual = eval_xnpv_rate_grid_formula(formula);
+        assert_eq!(actual, eval_xnpv_rate_grid_formula(plain), "{formula}");
+        assert!(
+            matches!(actual, LiteralValue::Array(_)),
+            "{formula}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn xnpv_at_rate_zero_is_num_like_excel() {
+    for formula in [
+        "=XNPV(0,A1:D1,A2:D2)",
+        "=XNPV(0.0,A1:D1,A2:D2)",
+        "=XNPV(D3,A1:D1,A2:D2)",
+        "=XNPV(0,{-1000,300,400,500},{46000,46100,46365,46730})",
+    ] {
+        let value = eval_xnpv_rate_grid_formula(formula);
+        assert_error_kind(&value, ExcelErrorKind::Num, formula);
+    }
+}
+
+#[test]
 fn xnpv_negative_rates_are_num() {
     for formula in [
         "=XNPV(-0.1,A1:D1,A2:D2)",
@@ -720,11 +754,82 @@ fn expect_number_at(
 }
 
 #[test]
+fn xnpv_array_of_rates_gives_one_value_per_element_in_the_same_shape() {
+    let row = expect_array("=XNPV({0.05,0.1,0.2},A1:D1,A2:D2)");
+    assert_eq!((row.len(), row[0].len()), (1, 3));
+    expect_number_at(&row, 0, 0, XNPV_GRID_AT_5_PERCENT, "row 0");
+    expect_number_at(&row, 0, 1, XNPV_GRID_AT_10_PERCENT, "row 1");
+    expect_number_at(&row, 0, 2, XNPV_GRID_AT_20_PERCENT, "row 2");
+
+    let column = expect_array("=XNPV({0.05;0.1;0.2},A1:D1,A2:D2)");
+    assert_eq!((column.len(), column[0].len()), (3, 1));
+    expect_number_at(&column, 0, 0, XNPV_GRID_AT_5_PERCENT, "column 0");
+    expect_number_at(&column, 1, 0, XNPV_GRID_AT_10_PERCENT, "column 1");
+    expect_number_at(&column, 2, 0, XNPV_GRID_AT_20_PERCENT, "column 2");
+
+    let block = expect_array("=XNPV({0.05,0.1;0.2,0.3},A1:D1,A2:D2)");
+    assert_eq!((block.len(), block[0].len()), (2, 2));
+    expect_number_at(&block, 1, 0, XNPV_GRID_AT_20_PERCENT, "block (1,0)");
+    expect_number_at(&block, 1, 1, -117.25710748808757, "block (1,1)");
+}
+
+#[test]
+fn xnpv_array_expression_of_rates_matches_the_array_constant() {
+    for formula in ["=XNPV(A3:C3+0,A1:D1,A2:D2)", "=XNPV(A3:C3*1,A1:D1,A2:D2)"] {
+        let row = expect_array(formula);
+        assert_eq!((row.len(), row[0].len()), (1, 3), "{formula}");
+        expect_number_at(&row, 0, 2, XNPV_GRID_AT_20_PERCENT, formula);
+    }
+    let column = expect_array("=XNPV(A4:A6+0,A1:D1,A2:D2)");
+    assert_eq!((column.len(), column[0].len()), (3, 1));
+    expect_number_at(&column, 1, 0, XNPV_GRID_AT_10_PERCENT, "column expression");
+}
+
+#[test]
 fn xnpv_multi_cell_range_as_the_rate_is_value_like_excel() {
     for formula in ["=XNPV(A3:C3,A1:D1,A2:D2)", "=XNPV(A4:A6,A1:D1,A2:D2)"] {
         let value = eval_xnpv_rate_grid_formula(formula);
         assert_error_kind(&value, ExcelErrorKind::Value, formula);
     }
+}
+
+#[test]
+fn xnpv_array_of_rates_validates_each_element_like_a_scalar() {
+    let negative = expect_array("=XNPV({0.05,-0.1,0.2},A1:D1,A2:D2)");
+    expect_number_at(&negative, 0, 0, XNPV_GRID_AT_5_PERCENT, "negative first");
+    assert_error_kind(&negative[0][1], ExcelErrorKind::Num, "negative element");
+    expect_number_at(&negative, 0, 2, XNPV_GRID_AT_20_PERCENT, "negative last");
+
+    let text = expect_array("=XNPV({0.05,\"x\",0.2},A1:D1,A2:D2)");
+    assert_error_kind(&text[0][1], ExcelErrorKind::Value, "text element");
+    expect_number_at(&text, 0, 2, XNPV_GRID_AT_20_PERCENT, "text last");
+
+    let logical = expect_array("=XNPV({0.05,TRUE,0.2},A1:D1,A2:D2)");
+    assert_error_kind(&logical[0][1], ExcelErrorKind::Value, "logical element");
+
+    let numeric_text = expect_array("=XNPV({0.05,\"0.1\",0.2},A1:D1,A2:D2)");
+    expect_number_at(
+        &numeric_text,
+        0,
+        1,
+        XNPV_GRID_AT_10_PERCENT,
+        "numeric text element",
+    );
+
+    let error = expect_array("=XNPV({0.05,#N/A,0.2},A1:D1,A2:D2)");
+    assert_error_kind(&error[0][1], ExcelErrorKind::Na, "error element");
+    expect_number_at(&error, 0, 2, XNPV_GRID_AT_20_PERCENT, "error last");
+
+    let zero = expect_array("=XNPV({0.05,0,0.2},A1:D1,A2:D2)");
+    expect_number_at(&zero, 0, 0, XNPV_GRID_AT_5_PERCENT, "zero first");
+    assert_error_kind(&zero[0][1], ExcelErrorKind::Num, "zero element");
+    expect_number_at(&zero, 0, 2, XNPV_GRID_AT_20_PERCENT, "zero last");
+}
+
+#[test]
+fn xnpv_array_of_rates_with_unequal_cash_flows_and_dates_is_num() {
+    let value = eval_xnpv_rate_grid_formula("=XNPV({0.05,0.1,0.2},A1:D1,A2:C2)");
+    assert_error_kind(&value, ExcelErrorKind::Num, "unequal lengths");
 }
 
 /// NPV of dated flows at `rate`, discounting with `powf`; independent of `xirr_npv`.
@@ -938,6 +1043,63 @@ fn xirr_single_sign_change_needs_few_npv_passes() {
             xirr_evaluates_within_work_budget(&values, &dates, budget_passes * flows as u64),
             "seed {seed}"
         );
+    }
+}
+
+#[test]
+fn xnpv_array_of_rates_spills_into_the_cells_next_to_the_formula() {
+    use crate::engine::{Engine, EvalConfig};
+    use formualizer_parse::parser::parse;
+
+    let mut engine = Engine::new(TestWorkbook::default(), EvalConfig::default());
+    for (column, (value, date)) in (1..=4).zip(
+        [-1000.0, 300.0, 400.0, 500.0]
+            .into_iter()
+            .zip([46000.0, 46100.0, 46365.0, 46730.0]),
+    ) {
+        engine
+            .set_cell_value("Sheet1", 1, column, LiteralValue::Number(value))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, column, LiteralValue::Number(date))
+            .unwrap();
+    }
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            4,
+            1,
+            parse("=XNPV({0.05,0.1,0.2},A1:D1,A2:D2)").unwrap(),
+        )
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            6,
+            1,
+            parse("=SUM(XNPV({0.05,0.1,0.2},A1:D1,A2:D2))").unwrap(),
+        )
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    for (column, expected) in (1..=3).zip([
+        XNPV_GRID_AT_5_PERCENT,
+        XNPV_GRID_AT_10_PERCENT,
+        XNPV_GRID_AT_20_PERCENT,
+    ]) {
+        match engine.get_cell_value("Sheet1", 4, column) {
+            Some(LiteralValue::Number(actual)) => {
+                assert_relative(actual, expected, &format!("spilled column {column}"))
+            }
+            other => panic!("spilled column {column}: expected a number, got {other:?}"),
+        }
+    }
+    match engine.get_cell_value("Sheet1", 6, 1) {
+        Some(LiteralValue::Number(actual)) => assert_relative(
+            actual,
+            XNPV_GRID_AT_5_PERCENT + XNPV_GRID_AT_10_PERCENT + XNPV_GRID_AT_20_PERCENT,
+            "SUM of the array",
+        ),
+        other => panic!("SUM of the array: expected a number, got {other:?}"),
     }
 }
 
@@ -1780,6 +1942,95 @@ fn assert_work_units_exhausted(error: &ExcelError, context: &str) {
         ),
         "{context}: expected the work-unit resource error, got {error:?}"
     );
+}
+
+#[test]
+fn xnpv_array_of_rates_over_many_flows_exceeds_a_small_work_budget() {
+    // Collecting the 200 flows and 200 dates costs about 400 units and reading the 50 rates 50; the 50 x 200
+    // discounting steps cost 10,000 more, which a budget of 5,000 does not cover.
+    let formula = format!("=XNPV({},A1:A200,B1:B200)", array_constant_of_rates(50));
+    let mut engine = engine_with_xnpv_formula(200, Some(5_000), &formula);
+    let error = engine.evaluate_all().unwrap_err();
+    assert_work_units_exhausted(&error, "array of rates");
+    assert!(
+        !matches!(
+            engine.get_cell_value("Sheet1", 1, 10),
+            Some(LiteralValue::Array(_))
+        ),
+        "the budget error must not leave an array behind"
+    );
+}
+
+#[test]
+fn xnpv_array_of_rates_charges_work_in_proportion_to_rates_times_flows() {
+    let formula = format!("=XNPV({},A1:A200,B1:B200)", array_constant_of_rates(50));
+    let mut engine = engine_with_xnpv_formula(200, Some(50_000), &formula);
+    engine.evaluate_all().unwrap();
+    for column in 10..60 {
+        assert!(
+            matches!(
+                engine.get_cell_value("Sheet1", 1, column),
+                Some(LiteralValue::Number(_))
+            ),
+            "column {column}"
+        );
+    }
+}
+
+#[test]
+fn xnpv_array_of_many_rates_over_one_flow_charges_work_for_the_rates() {
+    // The flow count is one, so only the reading of the 3,000 rates and the one step for each of them can
+    // reach a budget of 1,000.
+    let formula = format!("=XNPV({},A1:A1,B1:B1)", array_constant_of_rates(3_000));
+    let mut engine = engine_with_xnpv_formula(1, Some(1_000), &formula);
+    let error = engine.evaluate_all().unwrap_err();
+    assert_work_units_exhausted(&error, "many rates");
+}
+
+#[test]
+fn xnpv_array_of_rates_with_a_normal_budget_matches_the_scalar_results() {
+    let flow_count = 200_u32;
+    let rates = [0.05, 0.1, 0.2, 0.3];
+    let formula = format!("=XNPV({},A1:A200,B1:B200)", array_constant(&rates));
+    let mut engine = engine_with_xnpv_formula(flow_count, None, &formula);
+    engine.evaluate_all().unwrap();
+    let (values, dates) = tall_column_of_cash_flows(flow_count);
+    let mut scalar_engine = engine_with_columns(&values, &dates);
+    for (offset, rate) in rates.iter().enumerate() {
+        let scalar = evaluate_number(
+            &mut scalar_engine,
+            &format!("=XNPV({rate},A1:A200,B1:B200)"),
+        );
+        match engine.get_cell_value("Sheet1", 1, 10 + offset as u32) {
+            Some(LiteralValue::Number(actual)) => {
+                assert_eq!(actual, scalar, "rate {rate}");
+            }
+            other => panic!("rate {rate}: expected a number, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn xnpv_array_of_rates_keeps_ordinary_element_errors_over_many_flows() {
+    // An error element stays in its place; with a budget that covers the work the function does not abort.
+    let formula = "=XNPV({0.05,-0.1,\"x\",#N/A,0.2},A1:A200,B1:B200)";
+    let mut engine = engine_with_xnpv_formula(200, Some(50_000), formula);
+    engine.evaluate_all().unwrap();
+    let element = |column: u32| engine.get_cell_value("Sheet1", 1, column);
+    assert!(matches!(element(10), Some(LiteralValue::Number(_))));
+    assert!(matches!(
+        element(11),
+        Some(LiteralValue::Error(ref error)) if error.kind == ExcelErrorKind::Num
+    ));
+    assert!(matches!(
+        element(12),
+        Some(LiteralValue::Error(ref error)) if error.kind == ExcelErrorKind::Value
+    ));
+    assert!(matches!(
+        element(13),
+        Some(LiteralValue::Error(ref error)) if error.kind == ExcelErrorKind::Na
+    ));
+    assert!(matches!(element(14), Some(LiteralValue::Number(_))));
 }
 
 #[test]

@@ -23,7 +23,11 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 | `dates` | any | Required | — |
 
 ## Remarks
- - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel.
+ - `rate` is an annual discount rate above 0; a rate of 0 or below gives `#NUM!`, as in Excel. Text that holds
+   a number is read as a number; a logical value is `#VALUE!`.
+ - `rate` can be an array. The result is then an array of the same shape, with one value for each rate, and
+   each rate is checked like a single rate (an error in one element stays in that element). A range of several
+   cells as the rate is `#VALUE!`, as in Excel; a range of one cell is that cell.
  - Cash-flow sign convention: outflows are negative and inflows are positive.
  - `values` and `dates` are read position by position, as Excel does. An error entry in either is returned as
    it is; text (also a number typed as text), a blank or a logical value is `#NUM!`. The earlier position
