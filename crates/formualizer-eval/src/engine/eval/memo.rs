@@ -260,6 +260,14 @@ pub(super) fn arg_use(function: &str, index: usize, outer: ArgUse) -> ArgUse {
                 outer
             }
         }
+        // The conditions are read by value; each value argument can be the result.
+        "IFS" => {
+            if index.is_multiple_of(2) {
+                Content
+            } else {
+                outer
+            }
+        }
         "IFERROR" | "IFNA" => outer,
         "INDEX" => {
             if index == 0 {
@@ -424,6 +432,8 @@ pub(super) struct SharedMemo {
     seen: std::sync::atomic::AtomicUsize,
     /// The run's criteria index (built by the first chunk that needs it).
     pub(super) criteria: std::sync::OnceLock<Option<super::criteria::CriteriaIndex>>,
+    /// The criteria calls inside a larger formula, each with its index.
+    pub(super) nested_criteria: std::sync::OnceLock<Vec<super::criteria::NestedCriteria>>,
     /// The run's invariant call values (computed by the first chunk that
     /// reaches a member with the template's literals).
     pub(super) invariant: std::sync::OnceLock<crate::interpreter::InvariantValues>,
@@ -585,6 +595,28 @@ mod tests {
             );
         }
         assert_eq!(arg_use("IF", 0, ArgUse::Address), ArgUse::Content);
+    }
+
+    /// `IFS(c1,v1,...)` is an `IF` chain: it is a run-invariant call like `IF`, its conditions
+    /// are read by value, and each value argument passes the outer use on.
+    #[test]
+    fn ifs_arguments_are_used_like_the_arguments_of_a_nested_if() {
+        assert!(super::super::lift::INVARIANT_FUNCTIONS.contains(&"IFS"));
+        for (index, outer, expected) in [
+            (0, ArgUse::Address, ArgUse::Content),
+            (1, ArgUse::Address, ArgUse::Address),
+            (1, ArgUse::Content, ArgUse::Content),
+            (2, ArgUse::Address, ArgUse::Content),
+            (3, ArgUse::Address, ArgUse::Address),
+            (4, ArgUse::Content, ArgUse::Content),
+            (5, ArgUse::Address, ArgUse::Address),
+        ] {
+            assert_eq!(
+                arg_use("IFS", index, outer),
+                expected,
+                "IFS argument {index} used as {outer:?}"
+            );
+        }
     }
 
     #[test]

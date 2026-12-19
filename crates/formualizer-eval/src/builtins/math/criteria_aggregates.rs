@@ -318,7 +318,7 @@ fn lifting_shape(value: &LiteralValue) -> Option<(usize, usize)> {
 /// From this many criteria elements, one pass over `COUNTIF`'s range replaces a
 /// walk per element. Below it the walk wins: its vectorized number comparison
 /// and shared masks cost less than a pass that reads every cell.
-const EQUALITY_COUNTS_MIN_ELEMENTS: usize = 32;
+pub(crate) const EQUALITY_COUNTS_MIN_ELEMENTS: usize = 32;
 
 /// The equality counts of `COUNTIF`'s range. `None` when the argument is not a
 /// range or cannot be read; each element then takes the walk, which reports it.
@@ -1120,7 +1120,7 @@ pub struct AverageIfFn;
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - Criteria support comparison operators and wildcard text patterns.
 /// - Non-numeric values in the averaged cells are ignored.
 /// - If no cells match, `AVERAGEIF` returns `#DIV/0!`.
@@ -1232,7 +1232,7 @@ pub struct SumIfFn;
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - If `sum_range` is omitted, matching cells from `range` are summed.
 /// - Criteria support operators like `">10"` and wildcard text patterns.
 /// - Cells that do not coerce to numbers in the sum target contribute `0`.
@@ -1344,7 +1344,7 @@ pub struct CountIfFn;
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - Criteria support numeric comparisons and wildcard text matching.
 /// - Matching is case-insensitive for text criteria.
 /// - Non-matching or blank cells are not counted.
@@ -1456,7 +1456,7 @@ pub struct SumIfsFn; // SUMIFS(sum_range, criteria_range1, criteria1, ...)
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - The first argument is always the sum target range.
 /// - Criteria are supplied in `(criteria_range, criteria)` pairs.
 /// - The target and criteria ranges must have the same dimensions.
@@ -1564,7 +1564,7 @@ pub struct CountIfsFn; // COUNTIFS(criteria_range1, criteria1, ...)
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - Requires one or more criteria pairs.
 /// - Criteria support operators and wildcard matching.
 /// - A row contributes to the result only when every criterion evaluates true.
@@ -1669,7 +1669,7 @@ pub struct AverageIfsFn;
 ///
 /// # Remarks
 /// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
-///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
+///   matches text cells holding that date or number (`=3` counts the text "3"); `<>` counts every text cell and ordering criteria skip it.
 /// - The first argument is the average target range.
 /// - Criteria are supplied in `(criteria_range, criteria)` pairs.
 /// - If no numeric cells match, the function returns `#DIV/0!`.
@@ -1827,6 +1827,9 @@ pub struct CountAFn; // counts non-empty (including empty text "")
 /// [formualizer-docgen:schema:end]
 impl Function for CountAFn {
     func_caps!(PURE, REDUCTION);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::CountA)
+    }
     fn name(&self) -> &'static str {
         "COUNTA"
     }
@@ -2423,9 +2426,10 @@ mod tests {
         let target = lit(LiteralValue::Array(vec![
             (0..6).map(|i| LiteralValue::Int(1 << i)).collect(),
         ]));
-        // Only equality reads the date text as a serial. Both predicates
-        // compare numeric text at Excel's 15 significant digits.
-        for (criterion, expected) in [("=36459", 4 + 8 + 16), ("<>36459", 1 + 2 + 8 + 32)] {
+        // Only equality reads the text as a serial, comparing numeric text at Excel's 15
+        // significant digits. `<>` counts every text cell (measured in Excel 16.0).
+        for (criterion, expected) in [("=36459", 4 + 8 + 16), ("<>36459", 1 + 2 + 4 + 8 + 16 + 32)]
+        {
             let crit = lit(LiteralValue::Text(criterion.into()));
             let args = [
                 ArgumentHandle::new(&range, &ctx),
@@ -2700,7 +2704,7 @@ mod tests {
         ingest.finish().unwrap();
         let cases = [
             ("=COUNTIF(A1:H1,5)", 3.0),
-            (r#"=COUNTIF(A1:H1,"<>5")"#, 5.0),
+            (r#"=COUNTIF(A1:H1,"<>5")"#, 7.0),
             (r#"=COUNTIFS(A1:H1,5,A2:H2,">0")"#, 2.0),
             (r#"=COUNTIFS(A1:H1,">4",A1:H1,"<7")"#, 1.0),
             (r#"=SUMIFS(A2:H2,A1:H1,5,A2:H2,">0")"#, 4.0),
@@ -2732,14 +2736,14 @@ mod tests {
             Some(LiteralValue::Error(ExcelError::new_na()))
         );
 
-        // The clipped row still includes the unstored blanks for <>5.
+        // The clipped row still includes the unstored blanks for <>5, and the text cells (only the number 5 is out).
         engine
             .set_cell_formula("S", 9, 1, parse(r#"=COUNTIF(1:1,"<>5")"#).unwrap())
             .unwrap();
         engine.evaluate_all().unwrap();
         assert_eq!(
             engine.get_cell_value("S", 9, 1),
-            Some(LiteralValue::Number(16_384.0 - 3.0))
+            Some(LiteralValue::Number(16_384.0 - 1.0))
         );
     }
 

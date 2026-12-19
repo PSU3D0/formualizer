@@ -420,6 +420,32 @@ where
         } else {
             Vec::new()
         };
+        // Criteria calls inside a larger formula (`SUMIFS(..)/B5`) take the
+        // same kind of index when a member's walk reaches them.
+        let local_nested = std::sync::OnceLock::new();
+        let nested_criteria: &[super::criteria::NestedCriteria] = if criteria_plan.is_none()
+            && self.config.family_kernels
+            && (members.len() > 1 || shared_memo.is_some())
+            && !members.iter().any(|&v| self.graph.is_volatile(v))
+        {
+            shared_memo
+                .map_or(&local_nested, |shared| &shared.nested_criteria)
+                .get_or_init(|| {
+                    self.plan_nested_criteria(ds, template, &invariant_nodes, run.sheet)
+                })
+        } else {
+            &[]
+        };
+        let nested_calls = super::criteria::NestedCriteriaCalls {
+            engine: self,
+            calls: nested_criteria,
+            sheet: sheet_name,
+            run_len: shared_memo.map_or(run.len, |shared| shared.run_len),
+        };
+        let indexed_calls: Option<&dyn crate::interpreter::IndexedCalls> =
+            (!nested_criteria.is_empty()).then_some(&nested_calls);
+        static NO_SLOTS: std::sync::LazyLock<FxHashMap<AstNodeId, LiteralSlotId>> =
+            std::sync::LazyLock::new(FxHashMap::default);
         let mut local_invariant: Option<crate::interpreter::InvariantValues> = None;
         for (i, &v) in members.iter().enumerate() {
             let row = run.row0 + i as u32;
@@ -472,18 +498,23 @@ where
                         literal_slots_by_node: map,
                         literal_values: &bound,
                         invariant_values: None,
+                        indexed_calls,
                     })
                 }
-                (false, _) if invariant_values.is_some_and(|m| !m.is_empty()) => {
+                (false, _)
+                    if indexed_calls.is_some()
+                        || invariant_values.is_some_and(|values| !values.is_empty()) =>
+                {
                     #[cfg(test)]
-                    self.invariant_bound_members_for_test
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    static NO_SLOTS: std::sync::LazyLock<FxHashMap<AstNodeId, LiteralSlotId>> =
-                        std::sync::LazyLock::new(FxHashMap::default);
+                    if invariant_values.is_some_and(|values| !values.is_empty()) {
+                        self.invariant_bound_members_for_test
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     interpreter.with_parameter_bindings(InterpreterParameterBindings {
                         literal_slots_by_node: &NO_SLOTS,
                         literal_values: &[],
                         invariant_values,
+                        indexed_calls,
                     })
                 }
                 _ => interpreter,
@@ -1242,6 +1273,12 @@ where
     /// Members evaluated through the criteria kernel so far.
     pub(crate) fn criteria_kernel_members_for_test(&self) -> u64 {
         self.criteria_kernel_members_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Criteria aggregate calls inside larger formulas bound from an index.
+    pub(crate) fn criteria_bound_calls_for_test(&self) -> u64 {
+        self.criteria_bound_calls_for_test
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
