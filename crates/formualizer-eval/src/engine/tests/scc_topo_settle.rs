@@ -4550,7 +4550,7 @@ fn lookup_index_over_owned_array_never_shares_the_real_tmp_sheet_entry() {
         assert_eq!(res.cycle_errors, 0);
         assert!(e.last_topo_scc_record().is_none(), "no SCC expected");
         assert!(
-            e.lookup_index_cache_report_for_test().builds >= 1,
+            e.last_lookup_index_cache_report().builds >= 1,
             "the sheet lookup must reach the build threshold, or this test checks nothing"
         );
         assert_eq!(num(&e, "Sheet1", 1, 1), 5.0, "{first} then {second}: A1");
