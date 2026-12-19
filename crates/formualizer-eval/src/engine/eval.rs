@@ -1328,6 +1328,8 @@ pub struct Engine<R> {
     formula_ingest_report_total: FormulaIngestReport,
     /// Transient cancellation flag used during evaluation
     active_cancel_flag: Option<crate::engine::CancelToken>,
+    /// Progress reporter of the current evaluation call, set by [`Self::begin_progress`].
+    pub(super) progress: Option<std::sync::Arc<crate::engine::progress::ProgressReporter>>,
     /// Transient absolute deadline used by composed target and plan requests.
     active_evaluation_deadline: Option<Instant>,
     /// Lock-free mirror of the active request's deadline and work budget, polled
@@ -3642,6 +3644,7 @@ where
             last_formula_ingest_report: None,
             formula_ingest_report_total: FormulaIngestReport::default(),
             active_cancel_flag: None,
+            progress: None,
             active_evaluation_deadline: None,
             request_limits: None,
             action_depth: 0,
@@ -11620,6 +11623,10 @@ where
         }
 
         let diagnostics_len = self.formula_parse_diagnostics.len();
+        let staged_formula_total: u64 = collected
+            .iter()
+            .map(|(_, staged)| staged.len() as u64)
+            .sum();
         let mut collected = collected;
         // A kept preparation resumes only a build of the same sheets, which
         // it prepares in its own order.
@@ -11703,7 +11710,7 @@ where
             Ok(())
         })();
         if let Some(saved) = first_build {
-            self.leave_deferred_first_load(saved, &built_sheets);
+            self.leave_deferred_first_load(saved, &built_sheets, staged_formula_total);
         }
         if let Err(error) = result {
             self.formula_parse_diagnostics.truncate(diagnostics_len);
@@ -11790,13 +11797,19 @@ where
         &mut self,
         (index_mode, range_limit): (crate::engine::SheetIndexMode, usize),
         sheets: &[String],
+        staged_formula_total: u64,
     ) {
         self.graph.set_first_load_assume_new(false);
         self.graph.reset_ensure_touched();
         self.graph.set_sheet_index_mode(index_mode);
         self.config.range_expansion_limit = range_limit;
+        // Each sheet's finalize scans every cell of the workbook, so its cost
+        // is the same for every sheet: an equal share of the finalize weight.
+        let budget_per_sheet = crate::engine::progress::WEIGHT_FINALIZE * staged_formula_total
+            / sheets.len().max(1) as u64;
         for sheet in sheets {
-            self.graph.finalize_sheet_index(sheet);
+            self.graph
+                .finalize_sheet_index_budgeted(sheet, budget_per_sheet);
         }
     }
 
@@ -11949,6 +11962,13 @@ where
                 )
             };
             let staged_order_base = u64::MAX.saturating_sub(n_entries as u64);
+            crate::engine::progress::heartbeat(self.progress.as_ref());
+            let mut prepare_span = crate::engine::progress::ProgressSpan::new(
+                self.progress.as_ref(),
+                crate::engine::progress::WEIGHT_PREPARE * n_entries as u64,
+                n_entries as u64,
+            );
+            prepare_span.set_steps(consumed as u64);
             loop {
                 if consumed >= staged.entries.len() && replayed.as_slice().is_empty() {
                     break;
@@ -11959,6 +11979,9 @@ where
                 // what was prepared for the next build of the same staged
                 // formulas. No work is charged: `max_work_units` budgets
                 // execution.
+                if consumed % STAGED_PREPARATION_CHECK_INTERVAL == 0 {
+                    prepare_span.set_steps(consumed as u64);
+                }
                 if consumed % STAGED_PREPARATION_CHECK_INTERVAL == 0
                     && let Err(error) = self
                         .cancellation_checkpoint("Evaluation cancelled while building the graph")
@@ -12096,6 +12119,7 @@ where
                 }
             }
 
+            prepare_span.finish();
             self.finish_family_grouper(&mut grouper);
             let batch = FormulaIngestBatch::new(sheet.clone(), formulas);
             if let Some((report, preparation)) = deferred_source {
@@ -18974,6 +18998,7 @@ where
                 .with_message(format!("unified_authority planner: {message}"))
         };
         self.cancellation_checkpoint("Evaluation cancelled before authority planning")?;
+        crate::engine::progress::heartbeat(self.progress.as_ref());
         // A graph build's ingestion and authority build do not stop part-way.
         // A request whose deadline passed during them ends here, before the
         // planner runs.
@@ -19118,6 +19143,7 @@ where
                     cells
                 }
             };
+            crate::engine::progress::heartbeat(self.progress.as_ref());
             let mut i = 0;
             while i < cells.len() {
                 let (sheet, col, r0) = cells[i];
@@ -19184,6 +19210,11 @@ where
             }
         }
         hints.sort_unstable_by_key(|hint| hint.reader);
+        let mut scheduling_span = crate::engine::progress::ProgressSpan::new(
+            self.progress.as_ref(),
+            crate::engine::progress::WEIGHT_SCHEDULE * candidates.len() as u64,
+            candidates.len() as u64,
+        );
         let checkpoint = ledger
             .as_ref()
             .map_or(0, |ledger| ledger.scratch_checkpoint());
@@ -19200,7 +19231,8 @@ where
             scratch_limit,
             None,
             None,
-            &mut |_work| {
+            &mut |work| {
+                scheduling_span.step(work);
                 self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
                 if let Some(ledger) = ledger.as_deref_mut() {
                     ledger
@@ -19226,7 +19258,8 @@ where
                     .authority_vertex_of_formula(cell.id, (cell.sheet, cell.row, cell.col))
                     .ok_or_else(|| failure("missing executor identity".to_owned()))
             },
-            |_work| {
+            |work| {
+                scheduling_span.step(work);
                 self.cancellation_checkpoint("Evaluation cancelled during authority planning")?;
                 if let Some(ledger) = ledger.as_deref_mut() {
                     ledger
@@ -19240,6 +19273,7 @@ where
             plan_schedule::ScheduleError::Runtime(error) => error,
             other => failure(format!("{other:?}")),
         })?;
+        scheduling_span.finish();
         if let Some(ledger) = ledger {
             let peak = ordered.peak_heap_bytes.max(adapted.peak_heap_bytes);
             ledger
@@ -19593,6 +19627,73 @@ where
     }
 
     /// Evaluate all dirty/volatile vertices with cancellation support
+    /// Runs `run` (any full-pass entry such as `evaluate_all` or
+    /// `evaluate_all_cancellable`) and reports its progress to `callback`.
+    ///
+    /// The callback is called only on this thread. If it returns an error,
+    /// the evaluation still finishes and that first error is returned after
+    /// it. If the evaluation itself fails, its error is returned instead.
+    /// With `None`, nothing changes.
+    pub fn with_progress<T>(
+        &mut self,
+        callback: Option<crate::engine::progress::ProgressCallback>,
+        run: impl FnOnce(&mut Self) -> Result<T, ExcelError>,
+    ) -> Result<T, ExcelError> {
+        let Some(callback) = callback else {
+            return run(self);
+        };
+        self.with_progress_reporter(
+            crate::engine::progress::ProgressReporter::new(callback),
+            run,
+        )
+    }
+
+    pub(crate) fn with_progress_reporter<T>(
+        &mut self,
+        reporter: std::sync::Arc<crate::engine::progress::ProgressReporter>,
+        run: impl FnOnce(&mut Self) -> Result<T, ExcelError>,
+    ) -> Result<T, ExcelError> {
+        self.begin_progress(reporter.clone());
+        let result = run(self);
+        self.end_progress();
+        match result {
+            Ok(value) => match reporter.finish_success() {
+                Some(error) => Err(error),
+                None => Ok(value),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Starts reporting to `reporter` until [`Self::end_progress`]: sets the
+    /// expected work (graph build and evaluation of what is staged, and
+    /// evaluation of what is already in the graph) and reports `(0, total)`.
+    pub fn begin_progress(
+        &mut self,
+        reporter: std::sync::Arc<crate::engine::progress::ProgressReporter>,
+    ) {
+        use crate::engine::progress::{WEIGHT_BUILD, WEIGHT_EVALUATE, WEIGHT_SCHEDULE};
+        let staged = self.staged_formula_count() as u64;
+        let existing = self.graph.formula_vertex_count() as u64;
+        reporter.add_total(
+            WEIGHT_BUILD * staged + (WEIGHT_SCHEDULE + WEIGHT_EVALUATE) * (staged + existing),
+        );
+        self.progress = Some(reporter.clone());
+        self.graph.set_progress(Some(reporter.clone()));
+        reporter.emit_now();
+    }
+
+    /// Stops reporting.
+    pub fn end_progress(&mut self) {
+        self.progress = None;
+        self.graph.set_progress(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn progress_is_idle(&self) -> bool {
+        self.progress.is_none() && self.graph.progress().is_none()
+    }
+
     pub fn evaluate_all_cancellable(
         &mut self,
         cancel: crate::engine::CancelToken,
@@ -24533,6 +24634,11 @@ where
         let mut computed_writes = ComputedWriteBuffer::default();
         let mut next_check = 0usize;
         let mut done = 0usize;
+        let mut progress_span = crate::engine::progress::ProgressSpan::new(
+            self.progress.as_ref(),
+            crate::engine::progress::WEIGHT_EVALUATE * layer.vertices.len() as u64,
+            layer.vertices.len() as u64,
+        );
         for unit in layer_units(layer) {
             if done > 0
                 && let Some(stop_at) = stop_at
@@ -24542,6 +24648,7 @@ where
                 if track_unflushed {
                     self.freshness_flushed();
                 }
+                progress_span.set_steps(done as u64);
                 return Ok(done);
             }
             if let Some((flag, every, message)) = cancel
@@ -24602,6 +24709,7 @@ where
                     ) {
                         Ok(true) => {
                             done += numbers.len();
+                            progress_span.set_steps(done as u64);
                             continue;
                         }
                         Ok(false) => {}
@@ -24625,6 +24733,7 @@ where
                 return Err(e);
             }
             done += values.len();
+            progress_span.set_steps(done as u64);
             if let LayerUnit::Run(run) = unit {
                 let members = &layer.vertices[run.start as usize..(run.start + run.len) as usize];
                 let delta_active = delta.as_deref().is_some_and(|d| d.mode != DeltaMode::Off);
@@ -24712,6 +24821,7 @@ where
         }
         #[cfg(not(debug_assertions))]
         let _ = chained;
+        progress_span.finish();
         Ok(layer.vertices.len())
     }
 
@@ -24758,6 +24868,16 @@ where
             "Demand-driven evaluation cancelled within layer",
         );
         self.evaluate_layer_units(layer, None, None, Some(cancel), buffered)
+    }
+
+    /// Credits the progress of one parallel group the pool just evaluated.
+    fn credit_parallel_group(&self, group: &[VertexId]) {
+        if let Some(reporter) = &self.progress {
+            reporter.advance(
+                crate::engine::progress::WEIGHT_EVALUATE * group.len() as u64,
+                true,
+            );
+        }
     }
 
     fn publish_parallel_group(
@@ -24873,6 +24993,7 @@ where
                         None,
                         &mut computed_writes,
                     )?);
+                    self.credit_parallel_group(group);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;
@@ -24928,6 +25049,7 @@ where
                         Some(delta),
                         &mut computed_writes,
                     )?);
+                    self.credit_parallel_group(group);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;
@@ -24989,6 +25111,7 @@ where
                         None,
                         &mut computed_writes,
                     )?);
+                    self.credit_parallel_group(group);
                 }
                 Err(e) => {
                     self.flush_computed_write_buffer(&mut computed_writes)?;

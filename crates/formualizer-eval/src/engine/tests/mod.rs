@@ -44,6 +44,7 @@ mod load_fast_mappings;
 mod observed_dirty_routing;
 mod perf_ranges;
 mod perf_tranche;
+mod progress;
 mod provider_optimized_evidence;
 mod recalc_job;
 mod resumable_evaluation;

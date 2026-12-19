@@ -204,11 +204,20 @@ impl<R: EvaluationContext> Engine<R> {
     /// Volatility seeds the first pass of a request. Freshness keeps skipped
     /// and stale candidates dirty for retries within that same request.
     pub(super) fn full_pass_candidates(&self, replan_iterations: usize) -> Vec<VertexId> {
-        if replan_iterations == 0 {
+        let candidates = if replan_iterations == 0 {
             self.graph.get_evaluation_vertices()
         } else {
             self.graph.dirty_evaluation_vertices()
+        };
+        if let Some(reporter) = &self.progress {
+            // The build is over: what is left is scheduling and evaluation of
+            // these candidates. Never lowers the total.
+            let remaining = (crate::engine::progress::WEIGHT_SCHEDULE
+                + crate::engine::progress::WEIGHT_EVALUATE)
+                * candidates.len() as u64;
+            reporter.raise_total_to(reporter.done() + remaining);
         }
+        candidates
     }
 
     /// Start a pass: every pass under the authority is armed (commit-time
