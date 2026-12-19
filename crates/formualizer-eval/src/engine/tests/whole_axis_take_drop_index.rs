@@ -209,3 +209,32 @@ fn index_zero_in_an_array_gives_the_first_cell_of_the_axis() {
         column(&[number(1.0), number(2.0)])
     );
 }
+
+#[test]
+fn drop_negative_count_from_a_whole_column_keeps_the_sheet_height() {
+    assert_eq!(scalar("=ROWS(DROP(A:A,-5))"), number(1_048_571.0));
+    assert_eq!(scalar("=SUM(DROP(A:A,-5))"), number(55.0));
+    assert_eq!(scalar("=SUM(DROP(A1:A10,-5))"), number(15.0));
+    assert_eq!(scalar("=ROWS(DROP(A1:A10,-5))"), number(5.0));
+}
+
+#[test]
+fn nested_take_and_drop_match_excel() {
+    let cases: [(&str, f64); 12] = [
+        ("=ROWS(DROP(TAKE(A:A,20),5))", 15.0),
+        ("=SUM(DROP(TAKE(A:A,20),5))", 40.0),
+        ("=SUM(DROP(TAKE(A:A,-5),2))", 0.0),
+        ("=ROWS(TAKE(DROP(A:A,5),3))", 3.0),
+        ("=SUM(TAKE(DROP(A:A,5),3))", 21.0),
+        ("=SUM(TAKE(DROP(A:A,5),-3))", 0.0),
+        ("=SUM(TAKE(DROP(A:A,-5),3))", 6.0),
+        ("=SUM(DROP(TAKE(A1:B10,5,2),1,1))", 140.0),
+        ("=ROWS(DROP(TAKE(A:A,20),-5))", 15.0),
+        ("=SUM(DROP(DROP(A:A,2),3))", 40.0),
+        ("=ROWS(TAKE(TAKE(A:A,30),20))", 20.0),
+        ("=SUM(TAKE(DROP(A:A,2),20))", 52.0),
+    ];
+    for (formula, expected) in cases {
+        assert_eq!(scalar(formula), number(expected), "{formula}");
+    }
+}
