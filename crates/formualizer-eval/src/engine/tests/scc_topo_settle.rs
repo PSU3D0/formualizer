@@ -767,7 +767,7 @@ fn bypass_d2_request_conditions_zero_gate_work_and_eligible_controls() {
             capture_publication(&ef, &cells, d.changed_cells)
         };
 
-        // 1. Cancel token
+        // 1. A cancel token that never trips is admitted: the sweep polls it.
         {
             let mut e = build_chain_scc(CyclePolicy::Error, family, 6);
             let flag = Arc::new(AtomicBool::new(false));
@@ -775,12 +775,21 @@ fn bypass_d2_request_conditions_zero_gate_work_and_eligible_controls() {
                 .unwrap();
             let rec = e.last_topo_scc_record().expect("record");
             assert!(
-                rec.request_bypassed && !rec.format_snapshot_taken && !rec.gate_ran,
-                "cancel(family={family}): {rec:?}"
+                !rec.request_bypassed && rec.eligible && rec.sweep_succeeded,
+                "untripped_cancel(family={family}): {rec:?}"
             );
-            assert_eq!(rec.bypass_reason, Some(TopoBypassReason::CancelToken));
-            assert_eq!(e.last_cycle_telemetry().topo_settled_sccs, 0);
+            assert_eq!(e.last_cycle_telemetry().topo_settled_sccs, 1);
             assert_eq!(e.last_cycle_telemetry().settle_fallbacks, 0);
+            let sp = capture_publication(&e, &cells, Vec::new());
+            assert_eq!(sp.values, frontier_pub.values, "untripped_cancel values");
+            assert_eq!(
+                sp.stored_values, frontier_pub.stored_values,
+                "untripped_cancel stored values"
+            );
+            assert_eq!(
+                sp.dirty_vertices, frontier_pub.dirty_vertices,
+                "untripped_cancel dirty vertices"
+            );
         }
 
         // 2. Configured deadline
@@ -1048,9 +1057,10 @@ fn bypass_d2_real_interruption_outcomes_match_frontier() {
         assert_eq!(pc, fc);
         assert_eq!(pd, fd);
         assert_eq!(pv, fv);
+        // The untripped token is admitted; this live cycle bypasses after pass 1.
         let rec = prec.expect("record");
-        assert!(rec.request_bypassed && !rec.gate_ran);
-        assert_eq!(rec.bypass_reason, Some(TopoBypassReason::CancelToken));
+        assert!(!rec.request_bypassed && !rec.gate_ran, "{rec:?}");
+        assert_eq!(rec.bypass_reason, Some(TopoBypassReason::Pass1Cyclic));
     }
 }
 
@@ -4204,27 +4214,183 @@ fn sweep_early_cutoff_skips_downstream_readers() {
     }
 }
 
+/// Hop-skew ("glitch") group: `A6` compares an early-hop copy (`A2`) and a
+/// late-hop copy (`A5`) of `A1`. The sweep settles it to Excel's consistent
+/// values; the frontier stamps a mid-wave `#CIRC!` on `A6:A7`.
+fn build_hop_skew(
+    policy: CyclePolicy,
+    family: bool,
+    a6: &str,
+    seed_grid: bool,
+) -> Engine<TestWorkbook> {
+    let mut e = mk_engine(policy, family);
+    if seed_grid {
+        set_v(&mut e, "Sheet1", 1, 4, 1.0);
+        set_v(&mut e, "Sheet1", 1, 5, 2.0);
+        set_v(&mut e, "Sheet1", 2, 4, 3.0);
+        set_v(&mut e, "Sheet1", 2, 5, 4.0);
+    }
+    set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A8,A7)");
+    set_f(&mut e, "Sheet1", 2, 1, "=A1");
+    set_f(&mut e, "Sheet1", 3, 1, "=A1");
+    set_f(&mut e, "Sheet1", 4, 1, "=A3");
+    set_f(&mut e, "Sheet1", 5, 1, "=A4");
+    set_f(&mut e, "Sheet1", 6, 1, a6);
+    set_f(&mut e, "Sheet1", 7, 1, "=IF(TRUE,A6,A8)");
+    set_f(&mut e, "Sheet1", 8, 1, "=IF(TRUE,10,A7)");
+    e
+}
+
+const HOP_SKEW_A6: &str = "=IF(A2=A5,50,A7)";
+
+fn assert_hop_skew_glitch_free<R: EvaluationContext>(e: &Engine<R>, label: &str) {
+    for r in 1..=5 {
+        assert_eq!(num(e, "Sheet1", r, 1), 10.0, "{label}: A{r}");
+    }
+    assert_eq!(num(e, "Sheet1", 6, 1), 50.0, "{label}: A6");
+    assert_eq!(num(e, "Sheet1", 7, 1), 50.0, "{label}: A7");
+    assert_eq!(num(e, "Sheet1", 8, 1), 10.0, "{label}: A8");
+}
+
+#[test]
+fn sweep_d1_glitch_free_with_untripped_cancel_token_matches_evaluate_all() {
+    for family in FAMILY_MODES {
+        let cells = col_a_cells("Sheet1", 8);
+        let mut plain = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        let plain_res = plain.evaluate_all().unwrap();
+        assert_eq!(plain_res.cycle_errors, 0);
+        let plain_pub = capture_publication(&plain, &cells, Vec::new());
+
+        let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        let flag = Arc::new(AtomicBool::new(false));
+        let res = e
+            .evaluate_all_cancellable(crate::engine::CancelToken::from_flag(flag))
+            .unwrap();
+        let rec = e.last_topo_scc_record().expect("rec");
+        assert!(
+            !rec.request_bypassed && rec.sweep_succeeded,
+            "untripped_token(family={family}): {rec:?}"
+        );
+        assert_eq!(res.cycle_errors, 0);
+        assert_eq!(e.last_cycle_telemetry().topo_settled_sccs, 1);
+        assert_hop_skew_glitch_free(&e, "untripped_token");
+        assert_publication_parity(
+            &format!("untripped_token(family={family})"),
+            &capture_publication(&e, &cells, Vec::new()),
+            &plain_pub,
+        );
+    }
+}
+
+#[test]
+fn handback_cancel_token_tripped_mid_sweep_returns_cancelled_with_pass1_state() {
+    for family in FAMILY_MODES {
+        for trip_at in [1usize, 2] {
+            let label = format!("trip_at={trip_at}(family={family})");
+            let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+            let flag = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&flag);
+            let evaluated_after_trip = Arc::new(AtomicUsize::new(0));
+            let after_trip = Arc::clone(&evaluated_after_trip);
+            e.topo_test_hooks.on_sweep_member_evaluated = Some(Arc::new(move |k| {
+                if k == trip_at {
+                    hook_flag.store(true, Ordering::SeqCst);
+                } else if k > trip_at {
+                    after_trip.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            let commits = Arc::new(AtomicUsize::new(0));
+            let commits_seen = Arc::clone(&commits);
+            e.topo_test_hooks.on_after_member_commit = Some(Arc::new(move |n| {
+                commits_seen.store(n, Ordering::SeqCst);
+            }));
+
+            let err = e
+                .evaluate_all_cancellable(crate::engine::CancelToken::from_flag(Arc::clone(&flag)))
+                .unwrap_err();
+            assert_eq!(err.kind, ExcelErrorKind::Cancelled, "{label}: {err:?}");
+
+            let rec = e.last_topo_scc_record().expect("rec").clone();
+            assert_handback_record(&rec, TopoFallbackReason::Cancelled, trip_at > 1, &label);
+            assert_eq!(rec.sweep_evals, trip_at, "{label}: {rec:?}");
+            assert_eq!(
+                commits.load(Ordering::SeqCst),
+                trip_at - 1,
+                "{label}: the member evaluated across the trip must not commit"
+            );
+            assert_eq!(
+                evaluated_after_trip.load(Ordering::SeqCst),
+                0,
+                "{label}: no sweep evaluation after the trip"
+            );
+            // The frontier's first cancellation check failed the request
+            // before any settle pass: pass 1's values stand (the rollback
+            // oracle above checks the full post-pass-1 state).
+            for r in 1..=5 {
+                assert_ne!(
+                    e.get_cell_value("Sheet1", r, 1),
+                    Some(LiteralValue::Number(10.0)),
+                    "{label}: A{r} must keep its post-pass-1 value"
+                );
+            }
+            assert_eq!(num(&e, "Sheet1", 6, 1), 50.0, "{label}: A6 post-pass-1");
+            assert_eq!(num(&e, "Sheet1", 7, 1), 50.0, "{label}: A7 post-pass-1");
+            assert_eq!(num(&e, "Sheet1", 8, 1), 10.0, "{label}: A8 post-pass-1");
+
+            // Members stay dirty: a retry without a token settles normally.
+            // (It starts from the post-pass-1 values, so its own pass 1 may
+            // already be consistent and need no sweep.)
+            e.topo_test_hooks.on_sweep_member_evaluated = None;
+            e.topo_test_hooks.on_after_member_commit = None;
+            let res = e.evaluate_all().unwrap();
+            assert_eq!(res.cycle_errors, 0, "{label}: retry");
+            let retry = e.last_topo_scc_record().expect("retry rec");
+            assert!(
+                retry.bypass_reason.is_none() && retry.fallback_reason.is_none(),
+                "{label}: retry must neither bypass nor hand back: {retry:?}"
+            );
+            assert_hop_skew_glitch_free(&e, &format!("{label}: retry"));
+        }
+    }
+}
+
+#[test]
+fn bypass_deadline_budget_keeps_frontier_result_on_glitch_shape() {
+    for family in FAMILY_MODES {
+        let mut e = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        let mut b = e.evaluation_resource_budgets().clone();
+        b.deadline.max_elapsed = Some(Duration::from_secs(60));
+        e.set_evaluation_resource_budgets(b);
+        let res = e.evaluate_all().unwrap();
+        let rec = e.last_topo_scc_record().expect("rec");
+        assert!(
+            rec.request_bypassed && !rec.gate_ran,
+            "deadline(family={family}): {rec:?}"
+        );
+        assert_eq!(
+            rec.bypass_reason,
+            Some(TopoBypassReason::DeadlineOrWorkLimit)
+        );
+        assert_eq!(e.last_cycle_telemetry().topo_settled_sccs, 0);
+        // The frontier's mid-wave verdict, as before the sweep existed.
+        assert_eq!(res.cycle_errors, 1);
+        assert!(is_circ(&e, "Sheet1", 6, 1));
+        assert!(is_circ(&e, "Sheet1", 7, 1));
+
+        let mut f = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
+        f.topo_test_hooks.force_frontier = true;
+        f.evaluate_all().unwrap();
+        let cells = col_a_cells("Sheet1", 8);
+        assert_eq!(
+            capture_publication(&e, &cells, Vec::new()).values,
+            capture_publication(&f, &cells, Vec::new()).values,
+            "deadline(family={family}): values must equal the forced frontier"
+        );
+    }
+}
+
 #[test]
 fn sweep_d1_glitch_free_matches_excel_while_forced_frontier_stamps_circ() {
-    let build_hop_skew = |policy: CyclePolicy, family: bool, a6: &str, seed_grid: bool| {
-        let mut e = mk_engine(policy, family);
-        if seed_grid {
-            set_v(&mut e, "Sheet1", 1, 4, 1.0);
-            set_v(&mut e, "Sheet1", 1, 5, 2.0);
-            set_v(&mut e, "Sheet1", 2, 4, 3.0);
-            set_v(&mut e, "Sheet1", 2, 5, 4.0);
-        }
-        set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A8,A7)");
-        set_f(&mut e, "Sheet1", 2, 1, "=A1");
-        set_f(&mut e, "Sheet1", 3, 1, "=A1");
-        set_f(&mut e, "Sheet1", 4, 1, "=A3");
-        set_f(&mut e, "Sheet1", 5, 1, "=A4");
-        set_f(&mut e, "Sheet1", 6, 1, a6);
-        set_f(&mut e, "Sheet1", 7, 1, "=IF(TRUE,A6,A8)");
-        set_f(&mut e, "Sheet1", 8, 1, "=IF(TRUE,10,A7)");
-        e
-    };
-
     for family in FAMILY_MODES {
         // 1. Hop-skew cycle under Error & Iterate: sweep -> Excel glitch-free (50, 50), phantom, not redirtied!
         for policy in [
@@ -4238,7 +4404,7 @@ fn sweep_d1_glitch_free_matches_excel_while_forced_frontier_stamps_circ() {
                 max_change: 0.001,
             },
         ] {
-            let mut e = build_hop_skew(policy, family, "=IF(A2=A5,50,A7)", false);
+            let mut e = build_hop_skew(policy, family, HOP_SKEW_A6, false);
             let res = e.evaluate_all().unwrap();
             let t = e.last_cycle_telemetry();
             let rec = e.last_topo_scc_record().expect("rec");
@@ -4257,7 +4423,7 @@ fn sweep_d1_glitch_free_matches_excel_while_forced_frontier_stamps_circ() {
         }
         // Forced frontier control still gives #CIRC! under Error
         {
-            let mut f = build_hop_skew(CyclePolicy::Error, family, "=IF(A2=A5,50,A7)", false);
+            let mut f = build_hop_skew(CyclePolicy::Error, family, HOP_SKEW_A6, false);
             f.topo_test_hooks.force_frontier = true;
             let fres = f.evaluate_all().unwrap();
             assert_eq!(fres.cycle_errors, 1);

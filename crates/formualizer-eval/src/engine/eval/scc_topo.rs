@@ -283,6 +283,8 @@ pub(super) struct TopoGatePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TopoBypassReason {
     ForcedFrontier,
+    /// The request's cancel token had already tripped (an untripped token is
+    /// admitted and polled during the sweep).
     CancelToken,
     DeadlineOrWorkLimit,
     Resumable,
@@ -365,6 +367,8 @@ pub(crate) enum TopoFallbackReason {
     SweepCap,
     EndCheckFailed,
     ForcedHandback,
+    /// The request's cancel token tripped during a sweep member evaluation.
+    Cancelled,
 }
 
 impl TopoFallbackReason {
@@ -381,6 +385,7 @@ impl TopoFallbackReason {
             Self::SweepCap => "sweep_cap",
             Self::EndCheckFailed => "end_check_failed",
             Self::ForcedHandback => "forced_handback",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -447,6 +452,9 @@ pub(crate) struct TopoTestHooks {
     pub(crate) inject_post_pass1_member_error: Option<(usize, ExcelError)>,
     pub(crate) on_gate_boundary: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
     pub(crate) on_after_member_commit: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+    /// Called with the sweep evaluation count right after each sweep member
+    /// evaluation, before the cancellation poll (for example to trip a token).
+    pub(crate) on_sweep_member_evaluated: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,9 +496,26 @@ struct CommittedUndoEntry {
 }
 
 impl<R: EvaluationContext> Engine<R> {
+    /// Whether the request's caller token has tripped: the SCC task's own flag
+    /// (what the frontier's pass-boundary checks read) or the request's
+    /// active token (what [`Engine::live_cancellation_after_work`] reads).
+    pub(super) fn scc_topo_cancel_requested(&self, cancel_flag: Option<&AtomicBool>) -> bool {
+        cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self
+                .active_cancel_flag
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled())
+    }
+
     /// Request-level eligibility check (D2). Runs out-of-line before any gate
     /// work or pre-pass-1 format snapshot so bypassed requests do today's work
     /// only.
+    ///
+    /// A cancel token that has not tripped is admitted: the sweep polls it
+    /// after every member evaluation and hands back on a trip, so the result
+    /// never depends on whether a token is present. Deadlines and work limits
+    /// still bypass, because a hand-back would discard finished work, which a
+    /// deadline must not do (see [`Engine::live_cancellation_after_work`]).
     #[inline(never)]
     pub(super) fn scc_topo_request_eligible(
         &self,
@@ -503,7 +528,7 @@ impl<R: EvaluationContext> Engine<R> {
         if self.topo_test_hooks.force_frontier {
             return Err(TopoBypassReason::ForcedFrontier);
         }
-        if cancel_flag.is_some() || self.active_cancel_flag.is_some() {
+        if self.scc_topo_cancel_requested(cancel_flag) {
             return Err(TopoBypassReason::CancelToken);
         }
         if self.active_evaluation_deadline.is_some()
@@ -890,6 +915,7 @@ impl<R: EvaluationContext> Engine<R> {
         &mut self,
         task: &mut SccTask,
         plan: TopoGatePlan,
+        cancel_flag: Option<&AtomicBool>,
     ) -> TopoSweepOutcome {
         let n = task.members.len();
         debug_assert!(plan.any_stale_after_pass1);
@@ -1114,6 +1140,21 @@ impl<R: EvaluationContext> Engine<R> {
                         Err(e) => LiteralValue::Error(e),
                     }
                 };
+
+                #[cfg(test)]
+                if let Some(cb) = &self.topo_test_hooks.on_sweep_member_evaluated {
+                    cb(sweep_evals);
+                }
+
+                // Post-work cancellation boundary, as in
+                // `live_cancellation_after_work`: a value computed across a
+                // trip is not a result. Hand back before committing it; the
+                // frontier's first cancellation check then fails the request
+                // with the post-pass-1 state standing (completed passes stand).
+                if self.scc_topo_cancel_requested(cancel_flag) {
+                    task.collector.discard_current_edges();
+                    break 'sweep_loop TopoFallbackReason::Cancelled;
+                }
 
                 // Check function-limit errors FIRST so a resource stop never
                 // becomes an array fallback (part 4).

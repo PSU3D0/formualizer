@@ -22964,14 +22964,16 @@ where
                             ..Default::default()
                         });
                     }
-                    Ok(gate_plan) => match self.scc_topo_try_sweep(&mut task, gate_plan) {
-                        scc_topo::TopoSweepOutcome::Settled => {
-                            topo_settled = true;
+                    Ok(gate_plan) => {
+                        match self.scc_topo_try_sweep(&mut task, gate_plan, cancel_flag) {
+                            scc_topo::TopoSweepOutcome::Settled => {
+                                topo_settled = true;
+                            }
+                            scc_topo::TopoSweepOutcome::HandedBack => {
+                                topo_handed_back = true;
+                            }
                         }
-                        scc_topo::TopoSweepOutcome::HandedBack => {
-                            topo_handed_back = true;
-                        }
-                    },
+                    }
                 }
             }
         }
