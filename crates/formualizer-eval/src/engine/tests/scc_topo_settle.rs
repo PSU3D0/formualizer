@@ -2132,6 +2132,127 @@ fn bypass_format_only_stale_after_pass1() {
     }
 }
 
+/// Format-only fixture: `A1` reads `A2` before `A2` runs in pass 1; `A2`
+/// yields 45292 either way, as a `DATE` when `C1 = 1` and unformatted
+/// otherwise. `A2`'s untaken `A1` branch closes the static cycle.
+fn build_format_only_group(policy: CyclePolicy, family: bool, c1: f64) -> Engine<TestWorkbook> {
+    let mut e = mk_engine(policy, family);
+    set_v(&mut e, "Sheet1", 1, 3, c1);
+    set_f(&mut e, "Sheet1", 1, 1, "=IF(TRUE,A2,A2)");
+    set_f(
+        &mut e,
+        "Sheet1",
+        2,
+        1,
+        "=IF(C1=1,DATE(2024,1,1),45292)+IF(FALSE,A1,0)",
+    );
+    e
+}
+
+/// Sets a format point on `Sheet1!A2`: in the computed overlay (`explicit ==
+/// false`) or in the user overlay, as an explicit format (`explicit == true`).
+fn set_a2_format_point<R: EvaluationContext>(e: &mut Engine<R>, format: FormatId, explicit: bool) {
+    let sid = e.graph.sheet_id("Sheet1").unwrap();
+    let asheet = e.arrow_sheet_by_id_mut(sid).expect("arrow sheet");
+    let (chunk_idx, in_off) = asheet.chunk_of_row(1).expect("A2 chunk");
+    let chunk = asheet.columns[0].chunk_mut(chunk_idx).expect("A2 chunk");
+    if explicit {
+        chunk.overlay.set_format(in_off, Some(format));
+    } else {
+        chunk.computed_overlay.set_format(in_off, Some(format));
+    }
+}
+
+fn mark_a1_a2_dirty<R: EvaluationContext>(e: &mut Engine<R>) {
+    let sid = e.graph.sheet_id("Sheet1").unwrap();
+    for row0 in 0..2 {
+        let v = e
+            .graph
+            .get_vertex_id_for_address(&CellRef::new_absolute(sid, row0, 0))
+            .expect("member vertex");
+        e.graph.debug_mark_dirty(v);
+    }
+}
+
+#[test]
+fn bypass_format_only_stale_when_stored_format_disagrees_with_derived() {
+    // A cancelled ordinary unit can record a new derived format and then have
+    // its overlay write refused, leaving `A2`'s stored point at `TIME` while
+    // the derived map says `DATE`. Pass 1 then mirrors `DATE` with the same
+    // value: the derived map does not change, but what `A1` read (`TIME`)
+    // does, so the group must bypass as format-only stale.
+    for family in FAMILY_MODES {
+        let setup = |force_frontier: bool| {
+            let mut e = build_format_only_group(CyclePolicy::Error, family, 1.0);
+            e.topo_test_hooks.force_frontier = true;
+            e.evaluate_all().unwrap();
+            e.topo_test_hooks.force_frontier = force_frontier;
+            e.topo_test_hooks.verify_rollback_oracle = !force_frontier;
+            assert_eq!(
+                e.debug_derived_format_0based("Sheet1", 1, 0),
+                Some(FormatId::DATE)
+            );
+            set_a2_format_point(&mut e, FormatId::TIME, false);
+            assert_eq!(e.effective_format_id("Sheet1", 2, 1), Some(FormatId::TIME));
+            mark_a1_a2_dirty(&mut e);
+            e
+        };
+        let mut ep = setup(false);
+        let mut ef = setup(true);
+        let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+        let (_, df) = ef.evaluate_all_with_delta().unwrap();
+        let rec = ep.last_topo_scc_record().expect("record");
+        assert!(
+            rec.bypass_reason == Some(TopoBypassReason::FormatOnlyStale),
+            "stored/derived mismatch(family={family}): {rec:?}"
+        );
+        assert_eq!(ep.effective_format_id("Sheet1", 2, 1), Some(FormatId::DATE));
+        assert_publication_parity(
+            "stored_derived_mismatch",
+            &capture_publication(&ep, &col_a_cells("Sheet1", 2), dp.changed_cells),
+            &capture_publication(&ef, &col_a_cells("Sheet1", 2), df.changed_cells),
+        );
+    }
+}
+
+#[test]
+fn explicit_format_masking_a_derived_change_is_not_format_only_stale() {
+    // An explicit `TIME` format on `A2` masks its derived change to `DATE`:
+    // what `A1` read does not change, so nothing is stale after pass 1 and
+    // the group is already settled, without a format-only bypass.
+    for family in FAMILY_MODES {
+        let setup = |force_frontier: bool| {
+            let mut e = build_format_only_group(CyclePolicy::Error, family, 0.0);
+            e.topo_test_hooks.force_frontier = true;
+            e.evaluate_all().unwrap();
+            e.topo_test_hooks.force_frontier = force_frontier;
+            e.topo_test_hooks.verify_rollback_oracle = !force_frontier;
+            set_a2_format_point(&mut e, FormatId::TIME, true);
+            set_v(&mut e, "Sheet1", 1, 3, 1.0);
+            e
+        };
+        let mut ep = setup(false);
+        let mut ef = setup(true);
+        let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+        let (_, df) = ef.evaluate_all_with_delta().unwrap();
+        assert_eq!(
+            ep.debug_derived_format_0based("Sheet1", 1, 0),
+            Some(FormatId::DATE)
+        );
+        assert_eq!(ep.effective_format_id("Sheet1", 2, 1), Some(FormatId::TIME));
+        let rec = ep.last_topo_scc_record().expect("record");
+        assert!(
+            rec.already_settled && rec.bypass_reason.is_none(),
+            "masked derived change(family={family}): {rec:?}"
+        );
+        assert_publication_parity(
+            "masked_derived_change",
+            &capture_publication(&ep, &col_a_cells("Sheet1", 2), dp.changed_cells),
+            &capture_publication(&ef, &col_a_cells("Sheet1", 2), df.changed_cells),
+        );
+    }
+}
+
 #[test]
 fn bypass_cyclic_after_pass1_never_reaches_gate() {
     for family in FAMILY_MODES {

@@ -86,11 +86,11 @@ pub(super) struct SccTask {
     pub(super) pos: Vec<i64>,
     pub(super) changed: Vec<bool>,
     pub(super) passes: usize,
-    /// Per member: whether its derived format changed while it ran. Tracked
-    /// only during pass 1 of a request-eligible group (empty otherwise); the
-    /// group gate reads it to detect format-only changes left after pass 1,
-    /// without a pre-pass-1 effective-format snapshot.
-    pub(super) pass1_derived_format_changed: Vec<bool>,
+    /// Per member: whether its effective format changed across its own
+    /// evaluation and commit. Tracked only during pass 1 of a request-eligible
+    /// group (empty otherwise); the group gate reads it to detect format-only
+    /// changes left after pass 1, without a group-wide pre-pass-1 snapshot.
+    pub(super) pass1_effective_format_changed: Vec<bool>,
     #[cfg(any(test, feature = "benchmark_internal"))]
     pub(super) member_evaluations: usize,
 }
@@ -127,7 +127,7 @@ impl SccTask {
         self.any_reader_stale_on(|t| self.changed[t])
     }
 
-    /// Whether a member whose value did not change in pass 1 but whose derived
+    /// Whether a member whose value did not change in pass 1 but whose effective
     /// format did (`fmt_changed`, from pass-1 tracking) was read by a member
     /// that ran before it, under the same seeding rule.
     pub(super) fn any_format_only_stale_after_pass1(&self, fmt_changed: &[bool]) -> bool {
@@ -161,9 +161,9 @@ impl SccTask {
         } else {
             self.collector.clear_current();
         }
-        let derived_format_before = match m.cell {
-            Some(cell) if i < self.pass1_derived_format_changed.len() => {
-                Some(engine.derived_formats.get(&cell))
+        let effective_format_before = match m.cell {
+            Some(cell) if i < self.pass1_effective_format_changed.len() => {
+                Some(engine.scc_topo_effective_format(cell))
             }
             _ => None,
         };
@@ -286,13 +286,14 @@ impl SccTask {
             spill_identity_changed = is_cell_formula && had_spill != is_single_cell_array;
             self.changed[i] = self.last_value[i] != value || spill_identity_changed;
             self.last_value[i] = value;
-            // The commit mirrors the derived format into the overlay, so the
-            // member's effective format can change in this pass only if its
-            // derived format did.
-            if let (Some(before), Some(cell)) = (derived_format_before, m.cell)
-                && engine.derived_formats.get(&cell) != before
+            // Compare what readers see, not the derived map: a stored point
+            // can disagree with it (a cancelled unit records a derived format
+            // before its overlay write is refused), and an explicit format
+            // masks a derived change.
+            if let (Some(before), Some(cell)) = (effective_format_before, m.cell)
+                && engine.scc_topo_effective_format(cell) != before
             {
-                self.pass1_derived_format_changed[i] = true;
+                self.pass1_effective_format_changed[i] = true;
             }
         }
         Ok(MemberOutcome {
@@ -800,7 +801,7 @@ impl<R: EvaluationContext> Engine<R> {
     /// acyclic group with a member value-stale or format-only-stale after
     /// pass 1; an already-settled group skips it.
     ///
-    /// `pass1_format_changed` holds, per member, whether its derived format
+    /// `pass1_format_changed` holds, per member, whether its effective format
     /// changed during pass 1 (`None` when pass 1 did not track it).
     #[inline(never)]
     pub(super) fn scc_topo_group_eligible(
@@ -920,7 +921,7 @@ impl<R: EvaluationContext> Engine<R> {
         }
 
         // 6. Format-only staleness check (part 3): a member whose value did not
-        //    change in pass 1 but whose derived format did, read by a member
+        //    change in pass 1 but whose effective format did, read by a member
         //    that ran before it, bypasses.
         if pass1_format_changed.is_some_and(|fmt| task.any_format_only_stale_after_pass1(fmt)) {
             return Err(TopoBypassReason::FormatOnlyStale);
@@ -2202,7 +2203,7 @@ mod tests {
             pos: vec![0],
             changed: vec![false],
             passes: 1,
-            pass1_derived_format_changed: Vec::new(),
+            pass1_effective_format_changed: Vec::new(),
             member_evaluations: 1,
         };
         let snap1 = PostPass1OracleSnapshot::capture(&engine, &task);

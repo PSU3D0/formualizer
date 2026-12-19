@@ -22857,7 +22857,7 @@ where
         }
 
         // Pass 1 of a group that may reach the sweep gate records, per member,
-        // whether its derived format changed (the gate's format-only check),
+        // whether its effective format changed (the gate's format-only check),
         // instead of snapshotting every member's effective format up front.
         let track_pass1_formats = topo_request_eligible && stamped == 0;
 
@@ -22885,7 +22885,7 @@ where
             // Whether each member's committed value changed in the most recent pass.
             changed: vec![false; n],
             passes: 1,
-            pass1_derived_format_changed: if track_pass1_formats {
+            pass1_effective_format_changed: if track_pass1_formats {
                 vec![false; n]
             } else {
                 Vec::new()
@@ -22920,7 +22920,7 @@ where
         #[cfg(any(test, feature = "benchmark_internal"))]
         let members_evaluated = task.member_evaluations;
         // Stop tracking: later passes run members through the same path.
-        let pass1_format_changed = std::mem::take(&mut task.pass1_derived_format_changed);
+        let pass1_format_changed = std::mem::take(&mut task.pass1_effective_format_changed);
 
         // First classification runs before the sweep point and before the
         // settle loop's iteration state is declared.
