@@ -275,6 +275,28 @@ struct CollectorState {
     /// Reusable scratch buffer for per-member target deduplication in
     /// `finish_member_targets`.
     scratch_targets: Vec<u32>,
+    /// Cap on raw (not yet deduplicated) edge records for the current member,
+    /// set by [`LiveEdgeCollector::begin_member_with_raw_limit`]. `None`
+    /// records without a cap.
+    raw_edge_limit: Option<usize>,
+    /// Set when a record was refused because `edges` reached `raw_edge_limit`;
+    /// the member's edge set is then incomplete and must be discarded.
+    raw_edge_overflow: bool,
+}
+
+impl CollectorState {
+    /// Push one raw edge record, refusing it once the cap is reached.
+    #[inline]
+    fn push_edge(&mut self, from: u32, to: u32) {
+        if self
+            .raw_edge_limit
+            .is_some_and(|limit| self.edges.len() >= limit)
+        {
+            self.raw_edge_overflow = true;
+            return;
+        }
+        self.edges.push((from, to));
+    }
 }
 
 /// Records which reads actually occurred targeting SCC members during a
@@ -370,10 +392,33 @@ impl LiveEdgeCollector {
     /// Begin recording for a single member in `evaluate_scc_unit`, clearing
     /// any previously buffered edges.
     pub(crate) fn begin_member(&self, member_idx: u32) {
+        self.begin_member_capped(member_idx, None);
+    }
+
+    /// [`Self::begin_member`] with a cap of `limit` raw edge records, counted
+    /// before deduplication. A read past the cap is refused and flags an
+    /// overflow ([`Self::raw_edge_count`] returns `None`), so a member that
+    /// reads the same members many times cannot build an unbounded buffer
+    /// before the topological sweep charges it.
+    pub(crate) fn begin_member_with_raw_limit(&self, member_idx: u32, limit: usize) {
+        self.begin_member_capped(member_idx, Some(limit));
+    }
+
+    fn begin_member_capped(&self, member_idx: u32, limit: Option<usize>) {
         debug_assert!((member_idx as usize) < self.total_members);
         let mut st = self.state.lock().unwrap();
         st.current = Some(member_idx);
         st.edges.clear();
+        st.raw_edge_limit = limit;
+        st.raw_edge_overflow = false;
+    }
+
+    /// Raw edge records buffered for the current member, before
+    /// deduplication, or `None` when a record was refused by the cap set in
+    /// [`Self::begin_member_with_raw_limit`].
+    pub(crate) fn raw_edge_count(&self) -> Option<usize> {
+        let st = self.state.lock().unwrap();
+        (!st.raw_edge_overflow).then_some(st.edges.len())
     }
 
     /// Discard edges recorded for the current member (e.g. when the member is
@@ -394,6 +439,7 @@ impl LiveEdgeCollector {
             current,
             edges,
             scratch_targets,
+            ..
         } = &mut *st;
         debug_assert!(
             current.is_some(),
@@ -471,7 +517,10 @@ impl LiveEdgeCollector {
     /// Stop attributing reads to any member (used between passes so that
     /// out-of-band reads — snapshots, deltas — never record edges).
     pub fn clear_current(&self) {
-        self.state.lock().unwrap().current = None;
+        let mut st = self.state.lock().unwrap();
+        st.current = None;
+        st.raw_edge_limit = None;
+        st.raw_edge_overflow = false;
     }
 
     /// Record a scalar read of `(sheet_id, row, col)` (0-based).
@@ -493,7 +542,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.edges.push((from, to));
+            st.push_edge(from, to);
         }
     }
 
@@ -509,6 +558,10 @@ impl LiveEdgeCollector {
         let Some(from) = st.current else {
             return;
         };
+        // The member's edge set is already incomplete and will be discarded.
+        if st.raw_edge_overflow {
+            return;
+        }
         if self.members.len() <= RECT_INDEX_THRESHOLD {
             for (i, m) in self.members.iter().enumerate() {
                 if m.sheet_id == sheet_id
@@ -517,7 +570,7 @@ impl LiveEdgeCollector {
                     && m.col >= sc
                     && m.col <= ec
                 {
-                    st.edges.push((from, i as u32));
+                    st.push_edge(from, i as u32);
                 }
             }
             return;
@@ -530,7 +583,7 @@ impl LiveEdgeCollector {
             return;
         };
         sheet_idx.for_each_in_rect(sr, sc, er, ec, |idx| {
-            st.edges.push((from, idx));
+            st.push_edge(from, idx);
         });
     }
 
@@ -578,7 +631,7 @@ impl LiveEdgeCollector {
         };
         let mut st = self.state.lock().unwrap();
         if let Some(from) = st.current {
-            st.edges.push((from, to));
+            st.push_edge(from, to);
         }
     }
 

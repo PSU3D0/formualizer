@@ -3105,7 +3105,9 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
             expected_reason: TopoFallbackReason::VisitBudget,
             expect_committed: true,
             eval_cap: None,
-            visit_cap: Some(16), // > setup(6)+rank_build(6)=12, stops mid-staleness scan after 1 eval
+            // setup(6) + rank_build(6) + A6 scan(1) + A5 scan(2) + A5 raw edge(1)
+            // + A5 rank check(1) = 17: stops at A4's staleness scan after 1 eval.
+            visit_cap: Some(17),
             undo_cap: None,
             sweep_cap: None,
         },
@@ -3258,6 +3260,72 @@ fn handback_all_budgets_exact_stopping_points_cold_and_warm() {
         }
     }
     assert!(flip_uncapped.sweep_visits > flip_cap1_visits);
+}
+
+/// Chain `A1..A8` (`A_r = A_{r+1}+1`, `A8 = IF(TRUE,C1,A1+B1)`) plus `B1`, whose
+/// branch reads `A2:A8` `reads` times once `A1 > 15`. Pass 1 sees `A1 = 1`, so
+/// its graph is sparse (9 members, 8 edges); the branch opens only during the
+/// sweep, after `A1` settles to 17, and its reads all target members earlier
+/// in the topological order (no back edge, so no reclassification).
+fn build_duplicate_read_scc(family: bool, reads: usize) -> Engine<TestWorkbook> {
+    let mut e = mk_engine(CyclePolicy::Error, family);
+    set_v(&mut e, "Sheet1", 1, 3, 10.0);
+    for r in 1..8 {
+        set_f(&mut e, "Sheet1", r, 1, &format!("=A{}+1", r + 1));
+    }
+    set_f(&mut e, "Sheet1", 8, 1, "=IF(TRUE,C1,A1+B1)");
+    let sums = vec!["SUM(A2:A8)"; reads].join("+");
+    set_f(
+        &mut e,
+        "Sheet1",
+        1,
+        2,
+        &format!("=IF(A1>15,({sums})/{reads},0)"),
+    );
+    e
+}
+
+#[test]
+fn handback_raw_duplicate_reads_charged_against_visit_budget() {
+    for family in FAMILY_MODES {
+        let mut cells = col_a_cells("Sheet1", 8);
+        cells.push(("Sheet1", 1, 2));
+
+        // Control: a few duplicate reads stay within the budget and settle.
+        {
+            let mut e = build_duplicate_read_scc(family, 2);
+            e.evaluate_all().unwrap();
+            let rec = e.last_topo_scc_record().expect("rec");
+            assert!(rec.sweep_succeeded, "control(family={family}): {rec:?}");
+            assert_eq!(rec.pass1_edges, 8, "control(family={family}): {rec:?}");
+            assert_eq!(num(&e, "Sheet1", 1, 1), 17.0);
+            assert_eq!(num(&e, "Sheet1", 1, 2), 91.0, "SUM(A2:A8) = 10+11+..+16");
+        }
+
+        // 80 reads of 7 members (560 raw records) exceed the visit budget
+        // of 32 * (9 + 8) = 544 before deduplication: hand back.
+        let label = format!("duplicate_reads(family={family})");
+        let mut ep = build_duplicate_read_scc(family, 80);
+        let mut ef = build_duplicate_read_scc(family, 80);
+        ef.topo_test_hooks.force_frontier = true;
+        ef.topo_test_hooks.verify_rollback_oracle = false;
+        let (_, dp) = ep.evaluate_all_with_delta().unwrap();
+        let (_, df) = ef.evaluate_all_with_delta().unwrap();
+        let rec = ep.last_topo_scc_record().expect("rec");
+        assert_handback_record(rec, TopoFallbackReason::VisitBudget, true, &label);
+        assert_eq!(rec.pass1_edges, 8, "{label}: {rec:?}");
+        assert!(
+            rec.sweep_visits <= 32 * (9 + 8),
+            "{label}: charged visits must stay within the budget: {rec:?}"
+        );
+        assert_eq!(ep.last_cycle_telemetry().settle_fallbacks, 1, "{label}");
+        assert_publication_parity(
+            &label,
+            &capture_publication(&ep, &cells, dp.changed_cells),
+            &capture_publication(&ef, &cells, df.changed_cells),
+        );
+        assert_eq!(num(&ep, "Sheet1", 1, 2), 91.0, "{label}: frontier result");
+    }
 }
 
 #[test]

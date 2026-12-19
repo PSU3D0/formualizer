@@ -1122,8 +1122,14 @@ impl<R: EvaluationContext> Engine<R> {
                     evaluated_saved[i] = true;
                 }
 
-                // Evaluate member `i` without committing yet.
-                task.collector.begin_member(i as u32);
+                // Evaluate member `i` without committing yet. Its raw (not yet
+                // deduplicated) edge records are capped at the remaining visit
+                // budget, so a member that reads the same members many times
+                // cannot build an unbounded buffer before it is charged.
+                task.collector.begin_member_with_raw_limit(
+                    i as u32,
+                    visit_budget.saturating_sub(sweep_visits),
+                );
                 sweep_evals += 1;
                 #[cfg(any(test, feature = "benchmark_internal"))]
                 {
@@ -1170,6 +1176,16 @@ impl<R: EvaluationContext> Engine<R> {
                     task.collector.discard_current_edges();
                     break 'sweep_loop TopoFallbackReason::ArrayResult;
                 }
+
+                // Charge the raw edge records before copying, sorting and
+                // deduplicating them. A record refused by the cap means the
+                // member read past the remaining visit budget.
+                let Some(raw_edges) = task.collector.raw_edge_count() else {
+                    task.collector.discard_current_edges();
+                    break 'sweep_loop TopoFallbackReason::VisitBudget;
+                };
+                debug_assert!(sweep_visits.saturating_add(raw_edges) <= visit_budget);
+                sweep_visits += raw_edges;
 
                 // Finish recording live edges and keep `current_edges` exact.
                 let old_edge_len = task.out_edges[i].len();
