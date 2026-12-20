@@ -55,6 +55,9 @@ pub fn load_builtins() {
 /// only partly filled is never taken for one holding host registrations. A
 /// registration made while the pass runs can still be replaced, as
 /// `load_builtins` replaces it.
+///
+/// Not part of the public API: the `formualizer-workbook` loader calls it.
+#[doc(hidden)]
 pub fn load_builtins_into_empty_registry() {
     if crate::function_registry::builtins_loaded() {
         return;
