@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- Fixed `XMATCH` reading `match_mode` and `search_mode` numbers leniently: it truncated them toward zero and a search mode such as `0` or `3` searched first to last. `XLOOKUP` and `XMATCH` now read both modes as Excel does: a mode reads as its floor (`-0.1` is `-1`), text reads as in arithmetic (`"1/1/1900"` is `1`), and a mode outside the allowed values returns `#VALUE!`. Both modes are read before either is checked, and before the lookup array's shape: `=XMATCH(2,{1,2;3,4},0,NA())` is `#N/A`, as in Excel. **Behaviour change:** `XMATCH` with such a mode returns `#VALUE!` instead of a position, and fractional modes that returned `#VALUE!` now find a match. Regex mode `3` and array or range modes remain unsupported.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
