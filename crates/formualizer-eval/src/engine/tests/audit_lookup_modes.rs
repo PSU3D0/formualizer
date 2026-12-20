@@ -234,3 +234,46 @@ fn xlookup_exact_ascending_approximate_and_error_controls() {
         ExcelErrorKind::Div,
     );
 }
+
+#[test]
+fn xlookup_and_xmatch_read_text_and_boolean_modes_as_numbers() {
+    // J20 holds -1; K20 is blank and reads as 0.
+    for (formula, expected) in [
+        ("=XMATCH(2,{1;2;2},\"0\")", 2.),
+        ("=XMATCH(2,{1;2;2},FALSE)", 2.),
+        ("=XMATCH(2.5,{1;2;3},TRUE)", 3.),
+        ("=XMATCH(2,{1;2;2},0,\"-1\")", 3.),
+        ("=XMATCH(2,{1;2;2},0,TRUE)", 2.),
+        ("=XMATCH(2.5,{1;2;3},J20)", 2.),
+        ("=XMATCH(2,{1;2;2},K20)", 2.),
+        ("=XMATCH(2,{1;2;2},,)", 2.),
+        ("=XLOOKUP(2.5,{1;2;3},{10;20;30},,TRUE,\"2\")", 30.),
+    ] {
+        assert_grid(formula, &[&[expected]]);
+    }
+}
+
+#[test]
+fn xlookup_and_xmatch_reject_other_modes() {
+    for formula in [
+        "=XMATCH(2,{1;2;3},3)",
+        "=XMATCH(2,{1;2;3},-2)",
+        "=XMATCH(2,{1;2;3},0.5)",
+        "=XMATCH(2,{1;2;3},\"exact\")",
+        "=XMATCH(2,{1;2;3},0,0)",
+        "=XMATCH(2,{1;2;3},0,3)",
+        "=XMATCH(2,{1;2;3},0,1.5)",
+        "=XMATCH(2,{1;2;3},0,FALSE)",
+        "=XMATCH(2,{1;2;3},0,K20)",
+        "=XMATCH(2,{1;2;3},-1,\"x\")",
+        "=XMATCH(2,{1,2},5)",
+        "=XLOOKUP(2,{1;2;3},{10;20;30},,\"exact\")",
+        "=XLOOKUP(2,{1;2;3},{10;20;30},,0,FALSE)",
+    ] {
+        assert_error(formula, ExcelErrorKind::Value);
+    }
+    // The first faulty argument decides the error, as in Excel.
+    assert_error("=XMATCH(1/0,{1;2;3},5)", ExcelErrorKind::Div);
+    assert_error("=XMATCH(2,{1;2;3},1/0,5)", ExcelErrorKind::Div);
+    assert_error("=XMATCH(2,{1;2;3},0,1/0)", ExcelErrorKind::Div);
+}

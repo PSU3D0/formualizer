@@ -45,6 +45,7 @@ Can return a reference when evaluated in a reference context.
 
  - `if_not_found` is optional; if omitted and no match exists, returns `#N/A`.
  - `lookup_array` must be 1D. Invalid shape returns `#VALUE!`.
+ - A `match_mode` or `search_mode` outside the values above returns `#VALUE!`; numeric text and booleans read as numbers.
 
 ## Examples
 

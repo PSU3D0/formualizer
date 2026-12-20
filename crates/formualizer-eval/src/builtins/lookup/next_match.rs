@@ -53,7 +53,8 @@ pub(crate) enum SearchMode {
 
 impl SearchMode {
     /// The search mode of a `search_mode` argument. Any value other than
-    /// -1, 2 or -2 searches first to last (`XLOOKUP` rejects them earlier).
+    /// -1, 2 or -2 searches first to last (`XLOOKUP` and `XMATCH` reject them
+    /// earlier).
     pub(crate) fn from_code(search_mode: i64) -> Self {
         match search_mode {
             -1 => SearchMode::LastToFirst,
