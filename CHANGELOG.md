@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- Fixed loading an XLSX file with external links, when no host function or alias is registered, while another thread loads the builtin functions (for example, by building an engine). The loader could find `IFERROR` missing from the registry and refuse a formula with `#REF!`, even when it read no linked workbook, as in `=IFERROR(Twin,99)` over a workbook name. Builtin load passes now run one at a time, and the loader waits for a running pass, then loads the builtins only when no function or alias is registered.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
