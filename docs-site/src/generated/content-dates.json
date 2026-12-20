@@ -1040,12 +1040,12 @@
     "sha256": "3f2359498fc30481e60135ef2474ab5c6f90b09887c4e3bc88361be5e5a043af"
   },
   "docs-site/content/docs/reference/functions/lookup/xlookup.mdx": {
-    "date": "2026-12-17",
-    "sha256": "a33f1b84f6666e4eefb9ca121cd9845149bbd4871963b237fbc350b4b0a23e7d"
+    "date": "2026-12-20",
+    "sha256": "b7ee1358d5806d6a5257cdb3ce9056079f80c3694ab0ee651701e11384c824bc"
   },
   "docs-site/content/docs/reference/functions/lookup/xmatch.mdx": {
-    "date": "2026-12-17",
-    "sha256": "1113b61c55abd8fd09d8c6010a8a4e18b417b8f64a62783b860b0fcd1b238374"
+    "date": "2026-12-20",
+    "sha256": "ff28fb99165a7643307b281a201d313250ca81c923e00a43b312d14214d8b632"
   },
   "docs-site/content/docs/reference/functions/math/abs.mdx": {
     "date": "2026-12-17",

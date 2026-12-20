@@ -66,6 +66,63 @@ fn lookup_value_arg(handle: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Exc
     }
 }
 
+/// The `match_mode` values of `XLOOKUP` and `XMATCH`. Excel's `3` (regex)
+/// is not supported.
+const MATCH_MODES: &[i64] = &[-1, 0, 1, 2];
+/// The `search_mode` values of `XLOOKUP` and `XMATCH`.
+const SEARCH_MODES: &[i64] = &[-2, -1, 1, 2];
+
+/// How close to an integer a mode number must be to read as that integer
+/// rather than as its floor. Excel 16 (build 20625) reads `-1.0000001` and
+/// `0.9999999` as `-1` and `1`, but `-1.00000015` and `0.9999997` as `-2` and
+/// `0`. Its boundary is not symmetric (`1.9999998` reads as `2`), so this
+/// differs from Excel only within about 2.5e-7 of an integer.
+const MODE_SNAP: f64 = 1.25e-7;
+
+/// The `match_mode` and `search_mode` of `XLOOKUP` or `XMATCH`, at `idx` and
+/// `idx + 1`, with their defaults `0` and `1` when absent or omitted.
+///
+/// A mode reads as an arithmetic operand does: booleans, blank cells, numeric
+/// and date or time text are numbers. A number reads as its floor (`-0.1` is
+/// `-1`), or as the integer it is within `MODE_SNAP` of. Both modes are read
+/// before either is checked, as in Excel: `XMATCH(2,A1:A3,5,NA())` is `#N/A`,
+/// and only then is a mode outside the allowed values `#VALUE!`.
+fn lookup_modes(
+    args: &[ArgumentHandle<'_, '_>],
+    idx: usize,
+    date_system: crate::engine::DateSystem,
+) -> Result<(i64, i64), ExcelError> {
+    let number = |idx: usize, default: f64| match args.get(idx) {
+        Some(arg) if !arg.is_omitted() => {
+            let value = arg.range_view_or_scalar()?.get_cell(0, 0);
+            crate::coercion::to_arithmetic_number_with_locale(
+                &value,
+                &crate::locale::Locale::invariant(),
+                date_system,
+            )
+        }
+        _ => Ok(default),
+    };
+    let match_mode = number(idx, 0.0)?;
+    let search_mode = number(idx + 1, 1.0)?;
+    let code = |n: f64, allowed: &[i64]| {
+        let nearest = n.round();
+        let code = if (n - nearest).abs() < MODE_SNAP {
+            nearest
+        } else {
+            n.floor()
+        };
+        // `as` saturates, so a huge number is outside `allowed` too.
+        Some(code as i64)
+            .filter(|code| allowed.contains(code))
+            .ok_or_else(|| ExcelError::new(ExcelErrorKind::Value))
+    };
+    Ok((
+        code(match_mode, MATCH_MODES)?,
+        code(search_mode, SEARCH_MODES)?,
+    ))
+}
+
 pub fn super_wildcard_match(pattern: &str, text: &str) -> bool {
     super::lookup_utils::wildcard_pattern_match(pattern, text)
 }
@@ -125,6 +182,7 @@ pub struct XLookupFn;
 /// - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
 /// - Exact/wildcard `2`/`-2` retain forward fallback.
 /// - `lookup_array` must be 1D. Invalid shape returns `#VALUE!`.
+/// - `match_mode` and `search_mode` read as numbers do in arithmetic (booleans, numeric and date text), then as their floor (`-0.1` is `-1`); a mode outside the values above returns `#VALUE!`. Excel's regex mode (`match_mode` `3`) is not supported. An array or range mode uses its first cell, where Excel returns one result per cell.
 /// - If `return_array` is multi-column or multi-row, the matched row/column is returned as a spill.
 ///
 /// # Examples
@@ -174,7 +232,7 @@ pub struct XLookupFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: XLOOKUP(arg1: any@scalar, arg2: range@range, arg3: range@range, arg4?: any@scalar, arg5?: number@scalar, arg6?...: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg5{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; arg6{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg5{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}; arg6{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}
 /// Caps: PURE, LOOKUP, RETURNS_REFERENCE
 /// [formualizer-docgen:schema:end]
 impl Function for XLookupFn {
@@ -242,7 +300,8 @@ impl Function for XLookupFn {
                     required: false,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberLenientText,
+                    // The function reads the mode itself (`lookup_modes`).
+                    coercion: CoercionPolicy::None,
                     max: None,
                     repeating: None,
                     default: Some(LiteralValue::Int(0)),
@@ -253,7 +312,8 @@ impl Function for XLookupFn {
                     required: false,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberLenientText,
+                    // The function reads the mode itself (`lookup_modes`).
+                    coercion: CoercionPolicy::None,
                     max: None,
                     repeating: None,
                     default: Some(LiteralValue::Int(1)),
@@ -352,6 +412,10 @@ impl XLookupFn {
         let (lookup_rows, lookup_cols) = lookup_view.dims();
         let (ret_rows, ret_cols) = ret_view.dims();
 
+        // The modes come before the length and shape checks, as in Excel:
+        // `XLOOKUP(2,{1;2;3},{1;2},,NA())` is `#N/A`.
+        let (match_mode, search_mode) = lookup_modes(args, 4, _ctx.date_system())?;
+
         // A lookup array and a return array of different declared lengths along
         // the lookup axis are `#VALUE!` before any search, and `if_not_found`
         // does not apply. A declared single column searches down, a declared
@@ -413,22 +477,6 @@ impl XLookupFn {
         } else {
             declared_lookup_cols
         };
-
-        let mode = |idx: usize, default: f64, allowed: &[f64]| -> Result<i64, ExcelError> {
-            let number = if idx >= args.len() || args[idx].is_omitted() {
-                default
-            } else {
-                let value = args[idx].range_view_or_scalar()?.get_cell(0, 0);
-                crate::coercion::to_number_lenient(&value)?
-            };
-            if allowed.contains(&number) {
-                Ok(number as i64)
-            } else {
-                Err(ExcelError::new(ExcelErrorKind::Value))
-            }
-        };
-        let match_mode = mode(4, 0.0, &[-1.0, 0.0, 1.0, 2.0])?;
-        let search_mode = mode(5, 1.0, &[-2.0, -1.0, 1.0, 2.0])?;
 
         let wildcard = match_mode == 2;
 
@@ -733,6 +781,7 @@ pub struct XMatchFn;
 /// - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
 /// - Exact and wildcard modes scan: `2` first-to-last, `-2` last-to-first.
 /// - `lookup_array` must be a single row or single column, otherwise returns `#VALUE!`.
+/// - `match_mode` and `search_mode` read as numbers do in arithmetic (booleans, numeric and date text), then as their floor (`-0.1` is `-1`); a mode outside the values above returns `#VALUE!`. Excel's regex mode (`match_mode` `3`) is not supported. An array or range mode uses its first cell, where Excel returns one result per cell.
 /// - Not found returns `#N/A`.
 ///
 /// # Examples
@@ -780,7 +829,7 @@ pub struct XMatchFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: XMATCH(arg1: any@scalar, arg2: range@range, arg3?: number@scalar, arg4?...: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}
 /// Caps: PURE, LOOKUP
 /// [formualizer-docgen:schema:end]
 impl Function for XMatchFn {
@@ -827,7 +876,8 @@ impl Function for XMatchFn {
                     required: false,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberLenientText,
+                    // The function reads the mode itself (`lookup_modes`).
+                    coercion: CoercionPolicy::None,
                     max: None,
                     repeating: None,
                     default: Some(LiteralValue::Int(0)),
@@ -839,7 +889,8 @@ impl Function for XMatchFn {
                     required: false,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberLenientText,
+                    // The function reads the mode itself (`lookup_modes`).
+                    coercion: CoercionPolicy::None,
                     max: None,
                     repeating: None,
                     default: Some(LiteralValue::Int(1)),
@@ -888,6 +939,10 @@ impl XMatchFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
+        // The modes come before the shape check, as in Excel:
+        // `XMATCH(2,{1,2;3,4},0,NA())` is `#N/A`.
+        let (match_mode, search_mode) = lookup_modes(args, 2, _ctx.date_system())?;
+
         let (lookup_rows, lookup_cols) = lookup_view.dims();
         let (declared_rows, declared_cols) = declared_shape(&args[1], (lookup_rows, lookup_cols));
 
@@ -913,30 +968,6 @@ impl XMatchFn {
             declared_rows
         } else {
             declared_cols
-        };
-
-        let match_mode = if args.len() >= 3 {
-            // Defensive: value() currently materializes omission as Number(0), so this is redundant.
-            if args[2].is_omitted() {
-                0
-            } else {
-                match args[2].value()?.into_literal() {
-                    LiteralValue::Int(i) => i,
-                    LiteralValue::Number(n) => n as i64,
-                    _ => 0,
-                }
-            }
-        } else {
-            0
-        };
-        let search_mode = if args.len() >= 4 {
-            match args[3].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 1,
-            }
-        } else {
-            1
         };
 
         let wildcard = match_mode == 2;
@@ -968,7 +999,7 @@ impl XMatchFn {
                         _ctx.date_system(),
                     )?;
                 }
-            } else if search_mode == -1 || search_mode == -2 {
+            } else {
                 // Reverse search (last to first) or binary descending (treated as reverse for exact)
                 found = super::lookup_utils::find_last_exact_index_in_view(
                     &lookup_view,
@@ -976,21 +1007,6 @@ impl XMatchFn {
                     wildcard,
                     _ctx.date_system(),
                 )?;
-            } else {
-                // Fallback linear scan
-                let prepared_matcher =
-                    PreparedLookupMatcher::new(&needle, wildcard, _ctx.date_system());
-                for i in 0..lookup_len {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
             }
         } else if let Some(neighbour) = Neighbour::from_match_mode(match_mode) {
             // The cells past the view, up to the declared length, are blank.

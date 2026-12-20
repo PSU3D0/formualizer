@@ -234,3 +234,112 @@ fn xlookup_exact_ascending_approximate_and_error_controls() {
         ExcelErrorKind::Div,
     );
 }
+
+// The mode cases below were measured in Excel 16 (build 20625).
+
+#[test]
+fn xlookup_and_xmatch_read_modes_as_arithmetic_operands() {
+    // J20 holds -1; K20 is blank and reads as 0.
+    for (formula, expected) in [
+        ("=XMATCH(2,{1;2;2},\"0\")", 2.),
+        ("=XMATCH(2,{1;2;2},FALSE)", 2.),
+        ("=XMATCH(2.5,{1;2;3},TRUE)", 3.),
+        ("=XMATCH(2,{1;2;2},0,\"-1\")", 3.),
+        ("=XMATCH(2,{1;2;2},0,TRUE)", 2.),
+        ("=XMATCH(2.5,{1;2;3},J20)", 2.),
+        ("=XMATCH(2,{1;2;2},K20)", 2.),
+        ("=XMATCH(2,{1;2;2},,)", 2.),
+        ("=XMATCH(2,{1;2;2},0,\"-10%\")", 3.),
+        ("=XMATCH(2.5,{1;2;3},\"1/1/1900\")", 3.),
+        ("=XLOOKUP(2.5,{1;2;3},{10;20;30},,TRUE,\"2\")", 30.),
+        ("=XLOOKUP(2,{1;2;3},{10;20;30},,\"-1\",2.5)", 20.),
+    ] {
+        assert_grid(formula, &[&[expected]]);
+    }
+}
+
+#[test]
+fn xlookup_and_xmatch_read_fractional_modes_as_their_floor() {
+    for (formula, expected) in [
+        ("=XMATCH(2.5,{1;2;3},-0.1)", 2.),
+        ("=XMATCH(2.5,{1;2;3},-0.9)", 2.),
+        ("=XMATCH(2.5,{1;2;3},1.9)", 3.),
+        ("=XMATCH(2.5,{1;2;3},1.999999)", 3.),
+        ("=XMATCH(2,{1;2;2},0,-0.1)", 3.),
+        ("=XMATCH(2,{1;2;2},0,-1.9)", 3.),
+        ("=XMATCH(2,{1;2;3},0,2.9)", 2.),
+        // Within about 1e-7 of an integer, a mode is that integer.
+        ("=XMATCH(2.5,{1;2;3},0.99999999999999)", 3.),
+        ("=XMATCH(2.5,{1;2;3},0.9999999)", 3.),
+        ("=XMATCH(2.5,{1;2;3},-1.0000001)", 2.),
+        ("=XMATCH(2,{1;2;2},0,-1.0000000001)", 3.),
+        ("=XMATCH(2,{1;2;2},0,0.99999999999999)", 2.),
+        ("=XLOOKUP(2,{1;2;3},{10;20;30},,0.9,-0.1)", 20.),
+    ] {
+        assert_grid(formula, &[&[expected]]);
+    }
+    for formula in [
+        "=XMATCH(2.5,{1;2;3},0.9)",
+        "=XMATCH(2.5,{1;2;3},1.9999999)",
+        "=XMATCH(2.5,{1;2;3},-0.0000001)",
+        "=XMATCH(2.5,{1;2;3},0.9999997)",
+    ] {
+        assert_error(formula, ExcelErrorKind::Na);
+    }
+}
+
+#[test]
+fn xlookup_and_xmatch_reject_other_modes() {
+    for formula in [
+        // Excel's regex mode, which is not supported.
+        "=XMATCH(2,{1;2;3},3)",
+        "=XMATCH(2,{1;2;3},-2)",
+        "=XMATCH(2.5,{1;2;3},-1.1)",
+        "=XMATCH(2.5,{1;2;3},-1.000001)",
+        "=XMATCH(2.5,{1;2;3},-1.00000015)",
+        "=XMATCH(2,{1;2;3},1E+300)",
+        "=XMATCH(2,{1;2;3},\"exact\")",
+        "=XMATCH(2,{1;2;3},\"\")",
+        "=XMATCH(2,{1;2;3},0,\"TRUE\")",
+        "=XMATCH(2,{1;2;3},0,0)",
+        "=XMATCH(2,{1;2;3},0,0.9)",
+        "=XMATCH(2,{1;2;3},0,3)",
+        "=XMATCH(2,{1;2;3},0,-2.1)",
+        "=XMATCH(2,{1;2;3},0,FALSE)",
+        "=XMATCH(2,{1;2;3},0,K20)",
+        "=XMATCH(2,{1;2;3},-1,\"x\")",
+        "=XMATCH(2,{1,2},5)",
+        "=XLOOKUP(2,{1;2;3},{10;20;30},,\"exact\")",
+        "=XLOOKUP(2,{1;2;3},{10;20;30},,0,FALSE)",
+        "=XLOOKUP(2,{1;2;3},{1;2},,5)",
+    ] {
+        assert_error(formula, ExcelErrorKind::Value);
+    }
+}
+
+#[test]
+fn xlookup_and_xmatch_read_both_modes_before_checking_them_or_the_arrays() {
+    for (formula, kind) in [
+        // The lookup value and arrays come first.
+        ("=XMATCH(1/0,{1,2;3,4},\"bad\",NA())", ExcelErrorKind::Div),
+        ("=XMATCH(NA(),{1;2},1/0)", ExcelErrorKind::Na),
+        ("=XLOOKUP(2,{1;2;3},#REF!,,NA())", ExcelErrorKind::Ref),
+        // Then match_mode and search_mode are read, in that order.
+        ("=XMATCH(2,{1;2;3},1/0,5)", ExcelErrorKind::Div),
+        ("=XMATCH(2,{1,2;3,4},\"bad\",1/0)", ExcelErrorKind::Value),
+        // An invalid match_mode or lookup array shape does not hide an
+        // error in reading search_mode.
+        ("=XMATCH(2,{1;2;3},5,NA())", ExcelErrorKind::Na),
+        ("=XMATCH(2,{1,2;3,4},5,1/0)", ExcelErrorKind::Div),
+        ("=XMATCH(2,{1,2;3,4},0,NA())", ExcelErrorKind::Na),
+        ("=XLOOKUP(2,{1,2;3,4},{1;2},,0,NA())", ExcelErrorKind::Na),
+        ("=XLOOKUP(2,{1;2;3},{1;2},,NA())", ExcelErrorKind::Na),
+        // The modes come before if_not_found.
+        (
+            "=XLOOKUP(5,{1;2;3},{10;20;30},NA(),1/0)",
+            ExcelErrorKind::Div,
+        ),
+    ] {
+        assert_error(formula, kind);
+    }
+}
