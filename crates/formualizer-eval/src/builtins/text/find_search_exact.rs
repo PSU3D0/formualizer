@@ -116,13 +116,14 @@ pub(super) fn eval_find<'a, 'b, T: TextUnit>(
     let needle = to_text(&args[0])?;
     let hay = to_text(&args[1])?;
     let start = if args.len() == 3 {
-        let n = number_like(&args[2])?;
-        if n < 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
+        match start_offset(number_like(&args[2])?) {
+            Some(start) => start,
+            None => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new_value(),
+                )));
+            }
         }
-        usize::try_from(n - 1).map_err(|_| ExcelError::new_value())?
     } else {
         0
     };
@@ -231,13 +232,14 @@ impl SearchMode {
         let needle: Vec<u16> = pattern.encode_utf16().collect();
         let characters = matches!(self, Self::Characters) && !text.is_ascii();
         let start = if args.len() == 3 {
-            let n = number_like(&args[2])?;
-            if n < 1 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
+            match start_offset(number_like(&args[2])?) {
+                Some(start) => start,
+                None => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_value(),
+                    )));
+                }
             }
-            usize::try_from(n - 1).map_err(|_| ExcelError::new_value())?
         } else {
             0
         };
@@ -542,6 +544,12 @@ impl Function for ExactFn {
             a == b,
         )))
     }
+}
+
+/// The 0-based offset of a 1-based `start_num`, or `None` when it is below 1
+/// or does not fit a `usize` (a start past 2^32 on a 32-bit target).
+fn start_offset(start_num: i64) -> Option<usize> {
+    usize::try_from(start_num).ok()?.checked_sub(1)
 }
 
 fn number_like<'a, 'b>(a: &ArgumentHandle<'a, 'b>) -> Result<i64, ExcelError> {

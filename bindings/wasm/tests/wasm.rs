@@ -32,10 +32,10 @@ fn set_prop(obj: &Object, key: &str, value: JsValue) {
 }
 
 #[wasm_bindgen_test]
-fn search_start_cannot_wrap_to_the_first_position() {
+fn find_and_search_starts_cannot_wrap_to_the_first_position() {
     let wb = Workbook::new(None).unwrap();
     let sheet = wb.sheet("Search".to_string()).unwrap();
-    for (index, name) in ["SEARCH", "SEARCHB"].iter().enumerate() {
+    for (index, name) in ["FIND", "FINDB", "SEARCH", "SEARCHB"].iter().enumerate() {
         let row = index as u32 + 1;
         sheet
             .set_formula(row, 1, format!(r#"{name}("a","a",4294967297)"#))
