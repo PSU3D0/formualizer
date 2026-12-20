@@ -547,7 +547,8 @@ impl Function for ExactFn {
 }
 
 /// The 0-based offset of a 1-based `start_num`, or `None` when it is below 1
-/// or does not fit a `usize` (a start past 2^32 on a 32-bit target).
+/// or does not fit a `usize` (2^32 or more on a 32-bit target, a position no
+/// text reaches).
 fn start_offset(start_num: i64) -> Option<usize> {
     usize::try_from(start_num).ok()?.checked_sub(1)
 }
@@ -587,6 +588,14 @@ mod tests {
     use formualizer_parse::parser::{ASTNode, ASTNodeType};
     fn lit(v: LiteralValue) -> ASTNode {
         ASTNode::new(ASTNodeType::Literal(v), None)
+    }
+    #[test]
+    fn start_offset_rejects_starts_below_one() {
+        assert_eq!(start_offset(i64::MIN), None);
+        assert_eq!(start_offset(-1), None);
+        assert_eq!(start_offset(0), None);
+        assert_eq!(start_offset(1), Some(0));
+        assert_eq!(start_offset(2), Some(1));
     }
     #[test]
     fn find_search() {
