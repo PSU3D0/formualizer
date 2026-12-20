@@ -6,7 +6,7 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Correctness
 
-- Fixed loading an XLSX file with external links while another thread loads the builtin functions (for example, by building an engine). The loader could find `IFERROR` missing from the registry and refuse a formula with `#REF!`, even when it read no linked workbook, as in `=IFERROR(Twin,99)` over a workbook name. Builtin load passes now run one at a time. The new `formualizer_eval::builtins::load_builtins_into_empty_registry` waits for a running pass before it checks whether the registry is empty.
+- Fixed loading an XLSX file with external links, when no host function or alias is registered, while another thread loads the builtin functions (for example, by building an engine). The loader could find `IFERROR` missing from the registry and refuse a formula with `#REF!`, even when it read no linked workbook, as in `=IFERROR(Twin,99)` over a workbook name. Builtin load passes now run one at a time. The new `formualizer_eval::builtins::load_builtins_into_empty_registry` waits for a running pass, then loads the builtins only when no function or alias is registered.
 
 ## [0.18.0] - 2026-12-17
 

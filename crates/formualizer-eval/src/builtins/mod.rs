@@ -49,10 +49,12 @@ pub fn load_builtins() {
     }
 }
 
-/// Load the stock builtins only when no function is registered, so no
-/// registration is ever replaced. Waits for a `load_builtins` pass running on
-/// another thread, so a registry that pass has only partly filled is never
-/// taken for one holding host registrations.
+/// Load the stock builtins only when no function or alias is registered, so a
+/// registration made before this call is never replaced. Waits for a
+/// `load_builtins` pass running on another thread, so a registry that pass has
+/// only partly filled is never taken for one holding host registrations. A
+/// registration made while the pass runs can still be replaced, as
+/// `load_builtins` replaces it.
 pub fn load_builtins_into_empty_registry() {
     if crate::function_registry::builtins_loaded() {
         return;
