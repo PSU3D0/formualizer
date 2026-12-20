@@ -10627,7 +10627,7 @@
     "variadic": false
   },
   "lookup/xlookup": {
-    "argSchema": "lookup_value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lookup_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; return_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; if_not_found{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; search_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}",
+    "argSchema": "lookup_value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lookup_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; return_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; if_not_found{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}; search_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}",
     "args": [
       {
         "by_ref": false,
@@ -10687,7 +10687,7 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": "0",
         "has_default": true,
         "kinds": [
@@ -10701,7 +10701,7 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": "1",
         "has_default": true,
         "kinds": [
@@ -10729,11 +10729,11 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.5180722891566265,
+    "uniqueShare": 0.48405253283302063,
     "variadic": false
   },
   "lookup/xmatch": {
-    "argSchema": "lookup_value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lookup_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; search_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}",
+    "argSchema": "lookup_value{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; lookup_array{kinds=range,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; match_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}; search_mode{kinds=number,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=true}",
     "args": [
       {
         "by_ref": false,
@@ -10765,7 +10765,7 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": "0",
         "has_default": true,
         "kinds": [
@@ -10779,7 +10779,7 @@
       },
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": "1",
         "has_default": true,
         "kinds": [
@@ -10806,7 +10806,7 @@
     "shortSummary": "Returns the 1-based position of a value in a one-dimensional lookup array.",
     "signature": "=XMATCH(lookup_value, lookup_array, [match_mode], [search_mode])",
     "typeName": "XMatchFn",
-    "uniqueShare": 0.5313807531380753,
+    "uniqueShare": 0.4951267056530214,
     "variadic": false
   },
   "math/abs": {

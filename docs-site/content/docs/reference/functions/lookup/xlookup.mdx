@@ -45,7 +45,7 @@ Can return a reference when evaluated in a reference context.
 
  - `if_not_found` is optional; if omitted and no match exists, returns `#N/A`.
  - `lookup_array` must be 1D. Invalid shape returns `#VALUE!`.
- - A `match_mode` or `search_mode` outside the values above returns `#VALUE!`; numeric text and booleans read as numbers.
+ - `match_mode` and `search_mode` read as numbers do in arithmetic (booleans, numeric and date text), then as their floor (`-0.1` is `-1`); a mode outside the values above returns `#VALUE!`. Excel's regex mode (`match_mode` `3`) is not supported. An array or range mode uses its first cell, where Excel returns one result per cell.
 
 ## Examples
 
