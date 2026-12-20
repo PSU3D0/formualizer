@@ -21,14 +21,46 @@ pub(crate) use utils::criteria_match;
 #[cfg(test)]
 mod tests;
 
+/// Serializes builtin load passes, so a caller holding it never sees a registry
+/// that a pass on another thread has only partly filled.
+static LOAD_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_load_pass() -> std::sync::MutexGuard<'static, ()> {
+    LOAD_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run one full pass; the caller holds `LOAD_PASS`.
+fn run_load_pass() {
+    let pass = crate::function_registry::begin_builtin_load_pass();
+    register_all_builtins();
+    crate::function_registry::finish_builtin_load_pass(pass);
+}
+
 pub fn load_builtins() {
     crate::function_registry::count_load_builtins_call();
     if crate::function_registry::builtins_loaded() {
         return;
     }
-    let pass = crate::function_registry::begin_builtin_load_pass();
-    register_all_builtins();
-    crate::function_registry::finish_builtin_load_pass(pass);
+    let _pass = lock_load_pass();
+    if !crate::function_registry::builtins_loaded() {
+        run_load_pass();
+    }
+}
+
+/// Load the stock builtins only when no function is registered, so no
+/// registration is ever replaced. Waits for a `load_builtins` pass running on
+/// another thread, so a registry that pass has only partly filled is never
+/// taken for one holding host registrations.
+pub fn load_builtins_into_empty_registry() {
+    if crate::function_registry::builtins_loaded() {
+        return;
+    }
+    let _pass = lock_load_pass();
+    if crate::function_registry::registry_is_empty() {
+        run_load_pass();
+    }
 }
 
 /// Register every builtin module; `load_builtins` without the shortcut.

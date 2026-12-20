@@ -1384,6 +1384,14 @@ pub fn register_alias(ns: &str, alias: &str, target_ns: &str, target_name: &str)
     publish_semantic_change(&mut state, [alias_key]);
 }
 
+pub(crate) fn registry_is_empty() -> bool {
+    REGISTRY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .registrations
+        .is_empty()
+}
+
 pub fn snapshot_registered() -> Vec<(String, String, Arc<dyn Function>)> {
     let state = REGISTRY
         .read()
