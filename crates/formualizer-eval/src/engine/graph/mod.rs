@@ -496,6 +496,8 @@ pub struct DependencyGraph {
     // row-major bulk ingest; CoordBuildHasher keeps these strictly O(N).
     cell_to_vertex: std::collections::HashMap<CellRef, VertexId, CoordBuildHasher>,
     load_packed_to_vertex: std::collections::HashMap<PackedSheetCell, VertexId, CoordBuildHasher>,
+    /// Progress reporter of the current evaluation call (ticks in the first-load ingest and the sheet-index finalize).
+    progress: Option<std::sync::Arc<crate::engine::progress::ProgressReporter>>,
     #[cfg(test)]
     pub(crate) sheet_index_finalize_visits: usize,
 
@@ -1729,12 +1731,33 @@ impl DependencyGraph {
         }
     }
 
+    pub(crate) fn set_progress(
+        &mut self,
+        reporter: Option<std::sync::Arc<crate::engine::progress::ProgressReporter>>,
+    ) {
+        self.progress = reporter;
+    }
+
+    pub(crate) fn progress(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::engine::progress::ProgressReporter>> {
+        self.progress.as_ref()
+    }
+
     /// Build (or rebuild) the sheet index for a given sheet.
     pub fn finalize_sheet_index(&mut self, sheet: &str) {
         let Some(sheet_id) = self.sheet_reg.get_id(sheet) else {
             return;
         };
         self.rebuild_sheet_index(sheet_id);
+    }
+
+    /// [`Self::finalize_sheet_index`], crediting `budget` progress units over the scan.
+    pub(crate) fn finalize_sheet_index_budgeted(&mut self, sheet: &str, budget: u64) {
+        let Some(sheet_id) = self.sheet_reg.get_id(sheet) else {
+            return;
+        };
+        self.rebuild_sheet_index_budgeted(sheet_id, budget);
     }
 
     pub(crate) fn finalize_all_sheet_indexes<'a>(
@@ -1781,10 +1804,22 @@ impl DependencyGraph {
     }
 
     fn rebuild_sheet_index(&mut self, sheet_id: SheetId) {
+        self.rebuild_sheet_index_budgeted(sheet_id, 0);
+    }
+
+    fn rebuild_sheet_index_budgeted(&mut self, sheet_id: SheetId, budget: u64) {
+        let visit_total = (self.cell_to_vertex.len() + self.load_packed_to_vertex.len()) as u64;
+        let mut finalize_span =
+            crate::engine::progress::ProgressSpan::new(self.progress.as_ref(), budget, visit_total);
+        let mut visited = 0u64;
         let mut idx = SheetIndex::new();
         let mut batch: Vec<(GridAddr, VertexId)> =
             Vec::with_capacity(self.cell_to_vertex.len() + self.load_packed_to_vertex.len());
         for (cref, vid) in &self.cell_to_vertex {
+            visited += 1;
+            if visited.is_multiple_of(65_536) {
+                finalize_span.set_steps(visited);
+            }
             #[cfg(test)]
             {
                 self.sheet_index_finalize_visits =
@@ -1795,6 +1830,10 @@ impl DependencyGraph {
             }
         }
         for (&packed, &vid) in &self.load_packed_to_vertex {
+            visited += 1;
+            if visited.is_multiple_of(65_536) {
+                finalize_span.set_steps(visited);
+            }
             #[cfg(test)]
             {
                 self.sheet_index_finalize_visits =
@@ -1811,6 +1850,7 @@ impl DependencyGraph {
             batch.push((coord, vid));
         }
         idx.add_vertices_batch(&batch);
+        finalize_span.finish();
         self.sheet_indexes.insert(sheet_id, idx);
     }
 
@@ -1992,6 +2032,7 @@ impl DependencyGraph {
             cell_to_vertex: std::collections::HashMap::with_hasher(CoordBuildHasher),
             vertex_journal: Default::default(),
             load_packed_to_vertex: std::collections::HashMap::with_hasher(CoordBuildHasher),
+            progress: None,
             #[cfg(test)]
             sheet_index_finalize_visits: 0,
             formula_dirty: FormulaDirtyState::default(),

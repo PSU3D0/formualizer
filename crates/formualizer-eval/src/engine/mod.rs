@@ -39,6 +39,7 @@ pub mod plan;
 #[cfg(test)]
 mod plan_legacy_tests;
 mod poison;
+pub mod progress;
 pub mod range_view;
 pub(crate) mod refs;
 pub mod resource_ledger;
@@ -112,6 +113,7 @@ pub use formula_source::{
     SourceFamilyMembers, SourceFormulaFamily, SourceFormulaOrder, SourceRect,
 };
 pub use journal::{ActionJournal, ArrowOp, ArrowUndoBatch, GraphUndoBatch};
+pub use progress::{ProgressCallback, ProgressReporter, ProgressSpan};
 #[doc(hidden)]
 pub use source_family::{SourceFamilyCounters, SourceFamilyMode, source_family_process_totals};
 #[allow(deprecated)]

@@ -5575,6 +5575,30 @@ impl Workbook {
         self.engine.pending_cells_in_rect(sheet, r0, c0, r1, c1)
     }
 
+    /// Runs `run` (any full evaluation entry of this workbook) and reports
+    /// progress to `callback`; see [`formualizer_eval::engine::Engine::with_progress`].
+    /// Covers a source-preserving workbook too: the engine behind it is the same.
+    pub fn with_progress<T>(
+        &mut self,
+        callback: Option<formualizer_eval::engine::ProgressCallback>,
+        run: impl FnOnce(&mut Self) -> Result<T, IoError>,
+    ) -> Result<T, IoError> {
+        let Some(callback) = callback else {
+            return run(self);
+        };
+        let reporter = formualizer_eval::engine::ProgressReporter::new(callback);
+        self.engine.begin_progress(reporter.clone());
+        let result = run(self);
+        self.engine.end_progress();
+        match result {
+            Ok(value) => match reporter.finish_success() {
+                Some(error) => Err(IoError::Engine(error)),
+                None => Ok(value),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn evaluate_all_cancellable(
         &mut self,
         cancel: formualizer_eval::engine::CancelToken,

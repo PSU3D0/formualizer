@@ -498,6 +498,12 @@ impl<'g> BulkIngestBuilder<'g> {
                 let mut next_record = 0usize;
                 let mut memo_state = None;
                 let records = std::mem::take(&mut stage.records);
+                let mut ingest_span = crate::engine::progress::ProgressSpan::new(
+                    self.g.progress(),
+                    crate::engine::progress::WEIGHT_INGEST
+                        * (stage.formulas.len() + records.len()) as u64,
+                    (stage.formulas.len() + records.len()) as u64,
+                );
                 // First load: every formula target of the sheet gets its
                 // vertex up front, column by column, so each column's
                 // formulas are one id run (identity runs are the planner's
@@ -511,7 +517,9 @@ impl<'g> BulkIngestBuilder<'g> {
                         .map(|f| (f.row, f.col, None))
                         .chain(records.iter().map(|&(r, c, f)| (r, c, Some(f))))
                         .collect();
+                    crate::engine::progress::heartbeat(self.g.progress());
                     let (created, ids) = self.g.preallocate_load_targets(stage.id, targets);
+                    crate::engine::progress::heartbeat(self.g.progress());
                     total_vertices += created;
                     if !cfg!(any(test, feature = "legacy_oracle")) && self.g.retired_id_count() == 0
                     {
@@ -688,6 +696,7 @@ impl<'g> BulkIngestBuilder<'g> {
                         break;
                     };
                     batch_count += 1;
+                    ingest_span.set_steps((next_formula + next_record) as u64);
                     let phase_span = crate::engine::trace::fz_span!(
                         tracing::Level::INFO,
                         "builder",
@@ -981,6 +990,7 @@ impl<'g> BulkIngestBuilder<'g> {
                     t_edges_ms += ted0.elapsed().as_millis();
                 }
 
+                ingest_span.finish();
                 if dbg && batch_count > 1 {
                     eprintln!(
                         "[fz][ingest] sheet '{}' processed in {} formula batches (batch_size={})",
