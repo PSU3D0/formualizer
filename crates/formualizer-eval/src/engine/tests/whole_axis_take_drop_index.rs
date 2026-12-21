@@ -238,3 +238,94 @@ fn nested_take_and_drop_match_excel() {
         assert_eq!(scalar(formula), number(expected), "{formula}");
     }
 }
+
+/// An engine whose column A holds 1, 2 and 3 in A1:A3 and nothing else: three used rows in a
+/// column of 1,048,576.
+fn engine_with_three_used_rows() -> Engine<TestWorkbook> {
+    let mut engine = Engine::new(TestWorkbook::default(), EvalConfig::default());
+    for row in 1..=3u32 {
+        engine
+            .set_cell_value("Sheet1", row, 1, LiteralValue::Number(f64::from(row)))
+            .unwrap();
+    }
+    engine
+}
+
+/// The value `formula` gives in a cell of an otherwise empty column C of `engine`.
+fn evaluated_value(engine: &mut Engine<TestWorkbook>, formula: &str) -> LiteralValue {
+    engine
+        .set_cell_formula("Sheet1", 1, 3, parse(formula).unwrap())
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    engine
+        .get_cell_value("Sheet1", 1, 3)
+        .unwrap_or(LiteralValue::Empty)
+}
+
+#[test]
+fn nested_take_over_a_whole_column_reads_only_used_rows_and_keeps_excel_values() {
+    // Results of the current engine reported with the request, which Excel gives too: the nested
+    // TAKE is 5, the TAKE of the sheet height keeps 1,048,576 rows.
+    let cases: [(&str, f64); 6] = [
+        ("=SUM(TAKE(TAKE(A:A,1048576),-1048575))", 5.0),
+        ("=SUM(TAKE(A:A,2))", 3.0),
+        ("=ROWS(TAKE(A:A,1048576))", 1_048_576.0),
+        ("=ROWS(TAKE(TAKE(A:A,1048576),-1048575))", 1_048_575.0),
+        ("=SUM(DROP(A:A,1))", 5.0),
+        ("=ROWS(DROP(A:A,1))", 1_048_575.0),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (formula, expected) in cases {
+        let mut engine = engine_with_three_used_rows();
+        crate::traits::RANGE_MATERIALIZED_CELLS.with(|cells| cells.set(0));
+        crate::engine::range_view::range_work::begin();
+        let value = evaluated_value(&mut engine, formula);
+        let work = crate::engine::range_view::range_work::take();
+        let materialized_cells = crate::traits::RANGE_MATERIALIZED_CELLS.with(|cells| cells.get());
+        if value != number(expected) {
+            failures.push(format!("{formula}: {value:?}, expected {expected}"));
+        }
+        // No view is copied into a dense array: ROWS of a lazy view reads its dimensions.
+        if materialized_cells > 64 {
+            failures.push(format!(
+                "{formula}: materialized {materialized_cells} cells"
+            ));
+        }
+        // Only the rows the sheet stores are walked (a handful, counted once per walk); the
+        // blank rows below them are never visited one by one. A dense copy of the column is
+        // walked row by row: 1,048,575 rows or more.
+        if work.segment_rows > 64 {
+            failures.push(format!("{formula}: walked {} rows", work.segment_rows));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn take_and_drop_of_a_reference_return_a_sheet_backed_view() {
+    let engine = engine_with_three_used_rows();
+    let interpreter = crate::interpreter::Interpreter::new(&engine, "Sheet1");
+    let cases: [(&str, (usize, usize)); 7] = [
+        ("=TAKE(A:A,1048576)", (1_048_576, 1)),
+        ("=TAKE(A:A,2)", (2, 1)),
+        ("=TAKE(TAKE(A:A,1048576),-1048575)", (1_048_575, 1)),
+        ("=DROP(A:A,1)", (1_048_575, 1)),
+        ("=TAKE(A1:B10,-4,1)", (4, 1)),
+        ("=TAKE(2:2,,3)", (1, 3)),
+        ("=DROP(2:2,,1)", (1, 16_383)),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (formula, expected_dimensions) in cases {
+        match interpreter.evaluate_ast(&parse(formula).unwrap()) {
+            Ok(crate::traits::CalcValue::Range(view))
+                if view.is_sheet_backed() && view.dims() == expected_dimensions => {}
+            Ok(crate::traits::CalcValue::Range(view)) => failures.push(format!(
+                "{formula}: sheet backed {}, dimensions {:?}",
+                view.is_sheet_backed(),
+                view.dims()
+            )),
+            other => failures.push(format!("{formula}: not a range view: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

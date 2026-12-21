@@ -609,6 +609,9 @@ impl IndexFn {
         let Ok(FunctionResolution::Reference(base)) = argument.resolve_reference_or_value() else {
             return None;
         };
+        // A whole column or row has its sheet bounds, so `INDEX(H:H,n)` reads only the cell
+        // it selects, as `reference_from_base` does, and not the used region of the axis.
+        let base = crate::reference::bounded_whole_axis(&base, None).unwrap_or(base);
         let (rows, cols) = Self::bounded_dimensions(&base)?;
         let (row_offset, col_offset) = Self::precise_offsets(args, rows, cols)?;
         let (sheet, row, col) = match base {

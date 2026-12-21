@@ -4413,6 +4413,13 @@ impl Function for TakeFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        dispatch_take_or_drop(self, args, ctx, take_window)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -4426,71 +4433,283 @@ impl Function for TakeFn {
         if rows == 0 || cols == 0 {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
-        };
-        let take_rows = if args[1].is_omitted() {
-            height
-        } else {
-            num(&args[1])?
-        };
-        let take_cols = args
-            .get(2)
-            .filter(|arg| !arg.is_omitted())
-            .map(num)
-            .transpose()?;
-
-        // Excel keeps the whole array when more rows or columns are asked for than it has.
-        let take_rows = take_rows.clamp(-height, height);
-
-        let (row_start, row_end) = if take_rows >= 0 {
-            (0usize, take_rows as usize)
-        } else {
-            ((height + take_rows) as usize, height as usize)
-        };
-
-        let (col_start, col_end) = if let Some(tc) = take_cols {
-            let tc = tc.clamp(-width, width);
-            if tc >= 0 {
-                (0usize, tc as usize)
-            } else {
-                ((width + tc) as usize, width as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        if row_start >= row_end || col_start >= col_end {
+        let window = take_window(args, rows, cols)?;
+        if window.is_empty() {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        if let Some(e) = view.window_materialization_error(
-            row_start,
-            col_start,
-            row_end - row_start,
-            col_end - col_start,
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(kept_window_of_view(&view, window, _ctx.date_system()))
     }
+}
+
+/// The part of an array that `TAKE` or `DROP` keeps: rows `row_start..row_end` and columns
+/// `column_start..column_end` (end exclusive), counted from the top left of the array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptWindow {
+    row_start: usize,
+    row_end: usize,
+    column_start: usize,
+    column_end: usize,
+}
+
+impl KeptWindow {
+    fn height(&self) -> usize {
+        self.row_end.saturating_sub(self.row_start)
+    }
+
+    fn width(&self) -> usize {
+        self.column_end.saturating_sub(self.column_start)
+    }
+
+    /// A window with no row or no column, which `TAKE` and `DROP` report as `#CALC!`.
+    fn is_empty(&self) -> bool {
+        self.height() == 0 || self.width() == 0
+    }
+}
+
+/// A row or column count of `TAKE` or `DROP`, truncated toward zero; a value that is not a
+/// number counts as 0.
+fn signed_count_argument(count_argument: &ArgumentHandle<'_, '_>) -> Result<i64, ExcelError> {
+    Ok(match count_argument.value()?.into_literal() {
+        LiteralValue::Int(count) => count,
+        LiteralValue::Number(count) => count as i64,
+        _ => 0,
+    })
+}
+
+/// The window `TAKE` keeps of a `height` by `width` array. A count past the array keeps the
+/// whole axis, as in Excel; an omitted count keeps the whole axis.
+fn take_window(
+    args: &[ArgumentHandle<'_, '_>],
+    height: usize,
+    width: usize,
+) -> Result<KeptWindow, ExcelError> {
+    let signed_height = height as i64;
+    let signed_width = width as i64;
+    let take_rows = if args[1].is_omitted() {
+        signed_height
+    } else {
+        signed_count_argument(&args[1])?
+    };
+    let take_columns = args
+        .get(2)
+        .filter(|count_argument| !count_argument.is_omitted())
+        .map(signed_count_argument)
+        .transpose()?;
+
+    // Excel keeps the whole array when more rows or columns are asked for than it has.
+    let take_rows = take_rows.clamp(-signed_height, signed_height);
+    let (row_start, row_end) = if take_rows >= 0 {
+        (0usize, take_rows as usize)
+    } else {
+        ((signed_height + take_rows) as usize, height)
+    };
+    let (column_start, column_end) = match take_columns {
+        Some(take_columns) => {
+            let take_columns = take_columns.clamp(-signed_width, signed_width);
+            if take_columns >= 0 {
+                (0usize, take_columns as usize)
+            } else {
+                ((signed_width + take_columns) as usize, width)
+            }
+        }
+        None => (0usize, width),
+    };
+    Ok(KeptWindow {
+        row_start,
+        row_end,
+        column_start,
+        column_end,
+    })
+}
+
+/// The window `DROP` keeps of a `height` by `width` array.
+fn drop_window(
+    args: &[ArgumentHandle<'_, '_>],
+    height: usize,
+    width: usize,
+) -> Result<KeptWindow, ExcelError> {
+    let signed_height = height as i64;
+    let signed_width = width as i64;
+    let drop_rows = signed_count_argument(&args[1])?;
+    let drop_columns = if args.len() >= 3 {
+        Some(signed_count_argument(&args[2])?)
+    } else {
+        None
+    };
+    let (row_start, row_end) = if drop_rows >= 0 {
+        (drop_rows.min(signed_height) as usize, height)
+    } else {
+        (0usize, (signed_height + drop_rows).max(0) as usize)
+    };
+    let (column_start, column_end) = match drop_columns {
+        Some(drop_columns) if drop_columns >= 0 => (drop_columns.min(signed_width) as usize, width),
+        Some(drop_columns) => (0usize, (signed_width + drop_columns).max(0) as usize),
+        None => (0usize, width),
+    };
+    Ok(KeptWindow {
+        row_start,
+        row_end,
+        column_start,
+        column_end,
+    })
+}
+
+/// The window `TAKE` or `DROP` keeps of a `height` by `width` array, given the call's arguments.
+type ChooseKeptWindow =
+    fn(&[ArgumentHandle<'_, '_>], usize, usize) -> Result<KeptWindow, ExcelError>;
+
+/// Dispatch of `TAKE` and `DROP`. A reference argument is narrowed to the kept rectangle before
+/// anything reads it ([`kept_window_of_reference`]). The default dispatch would first resolve
+/// the whole reference to validate it, which reads a whole column and records a read of every
+/// used cell in it, the formula's own cell included. Every other call is validated against the
+/// schema and evaluated, as the default dispatch does.
+fn dispatch_take_or_drop<'a, 'b, 'c>(
+    function: &dyn Function,
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    choose_window: ChooseKeptWindow,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    // Only the arities the schema accepts; validation reports the others.
+    if (2..=3).contains(&args.len())
+        && let Some(result) = kept_window_of_reference(&args[0], ctx, |height, width| {
+            choose_window(args, height, width)
+        })
+    {
+        return Ok(function.apply_format_propagation(result));
+    }
+    use crate::args::{ValidationOptions, validate_and_prepare_inline};
+    if let Err(error) = validate_and_prepare_inline(
+        args,
+        function.arg_schema(),
+        ValidationOptions {
+            warn_only: false,
+            min_args: function.min_args(),
+        },
+    ) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+    function
+        .eval(args, ctx)
+        .map(|result| function.apply_format_propagation(result))
+}
+
+/// `TAKE` or `DROP` of a reference, with the kept rectangle worked out from the reference's
+/// bounds so that only that rectangle is read: a whole column reads only its used rows, the
+/// blank rows below them stay virtual, and a runtime cycle check records only the kept cells.
+/// The result is a lazy view of the workbook cells.
+///
+/// `None` hands the argument to the view path in the caller: an argument that is not a bounded
+/// reference (an array, a computed value, a defined name, a whole axis over the array budget),
+/// a count that is an error, an empty window, or a window over the array budget. The view path
+/// reports those exactly as before.
+fn kept_window_of_reference<'a, 'b>(
+    array_argument: &ArgumentHandle<'a, 'b>,
+    ctx: &dyn FunctionContext<'b>,
+    choose_window: impl FnOnce(usize, usize) -> Result<KeptWindow, ExcelError>,
+) -> Option<crate::traits::CalcValue<'b>> {
+    if !array_argument.may_return_reference() {
+        return None;
+    }
+    let Ok(FunctionResolution::Reference(reference)) = array_argument.resolve_reference_or_value()
+    else {
+        return None;
+    };
+    let array_cell_budget = ctx.materialized_array_cells();
+    let bounded_reference =
+        crate::reference::bounded_whole_axis(&reference, Some(array_cell_budget))
+            .unwrap_or(reference);
+    let ReferenceType::Range {
+        sheet,
+        start_row: Some(start_row),
+        start_col: Some(start_column),
+        end_row: Some(end_row),
+        end_col: Some(end_column),
+        ..
+    } = bounded_reference
+    else {
+        return None;
+    };
+    let height = usize::try_from(end_row.checked_sub(start_row)?.checked_add(1)?).ok()?;
+    let width = usize::try_from(end_column.checked_sub(start_column)?.checked_add(1)?).ok()?;
+    let window = choose_window(height, width).ok()?;
+    if window.is_empty()
+        || crate::engine::resource_ledger::materialized_cells_exceed(
+            window.height(),
+            window.width(),
+            array_cell_budget,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let offset = |position: usize| u32::try_from(position).ok();
+    let kept_reference = ReferenceType::Range {
+        sheet,
+        start_row: Some(start_row.checked_add(offset(window.row_start)?)?),
+        start_col: Some(start_column.checked_add(offset(window.column_start)?)?),
+        end_row: Some(start_row.checked_add(offset(window.row_end - 1)?)?),
+        end_col: Some(start_column.checked_add(offset(window.column_end - 1)?)?),
+        start_row_abs: false,
+        start_col_abs: false,
+        end_row_abs: false,
+        end_col_abs: false,
+    };
+    let kept_view = ctx
+        .resolve_range_view(&kept_reference, ctx.current_sheet())
+        .ok()?;
+    let kept_view = array_argument.with_context_cancel_token(kept_view);
+    if kept_view.dims() != (window.height(), window.width()) {
+        return None;
+    }
+    Some(single_cell_as_scalar(kept_view, ctx.date_system()))
+}
+
+/// The `window` of `view` that `TAKE` or `DROP` keeps. A view of workbook cells is narrowed
+/// without copying; an array or a computed view is copied into a dense array. Both are held
+/// to the array budget of a dense copy.
+fn kept_window_of_view<'b>(
+    view: &crate::engine::range_view::RangeView<'b>,
+    window: KeptWindow,
+    date_system: crate::engine::DateSystem,
+) -> crate::traits::CalcValue<'b> {
+    if let Some(error) = view.window_materialization_error(
+        window.row_start,
+        window.column_start,
+        window.height(),
+        window.width(),
+    ) {
+        return crate::traits::CalcValue::Scalar(LiteralValue::Error(error));
+    }
+    if view.is_sheet_backed() {
+        let kept_view = view.sub_view(
+            window.row_start,
+            window.column_start,
+            window.height(),
+            window.width(),
+        );
+        return single_cell_as_scalar(kept_view, date_system);
+    }
+    let mut kept_rows: Vec<Vec<LiteralValue>> = Vec::with_capacity(window.height());
+    for row in window.row_start..window.row_end {
+        let mut kept_row: Vec<LiteralValue> = Vec::with_capacity(window.width());
+        for column in window.column_start..window.column_end {
+            kept_row.push(view.get_cell(row, column));
+        }
+        kept_rows.push(kept_row);
+    }
+    collapse_if_scalar(kept_rows, date_system)
+}
+
+/// A one-cell view as the scalar a dense `TAKE` or `DROP` result of one cell gives; any larger
+/// view unchanged.
+fn single_cell_as_scalar<'b>(
+    view: crate::engine::range_view::RangeView<'b>,
+    date_system: crate::engine::DateSystem,
+) -> crate::traits::CalcValue<'b> {
+    if view.dims() == (1, 1) {
+        return collapse_if_scalar(vec![vec![view.get_cell(0, 0)]], date_system);
+    }
+    crate::traits::CalcValue::Range(view)
 }
 
 /* ───────────────────────── DROP() ───────────────────────── */
@@ -4598,6 +4817,13 @@ impl Function for DropFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        dispatch_take_or_drop(self, args, ctx, drop_window)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -4611,62 +4837,11 @@ impl Function for DropFn {
         if rows == 0 || cols == 0 {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
-        };
-        let drop_rows = num(&args[1])?;
-        let drop_cols = if args.len() >= 3 {
-            Some(num(&args[2])?)
-        } else {
-            None
-        };
-
-        let (row_start, row_end) = if drop_rows >= 0 {
-            (drop_rows.min(height) as usize, height as usize)
-        } else {
-            (0usize, (height + drop_rows).max(0) as usize)
-        };
-
-        let (col_start, col_end) = if let Some(dc) = drop_cols {
-            if dc >= 0 {
-                (dc.min(width) as usize, width as usize)
-            } else {
-                (0usize, (width + dc).max(0) as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        if row_start >= row_end || col_start >= col_end {
+        let window = drop_window(args, rows, cols)?;
+        if window.is_empty() {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        if let Some(e) = view.window_materialization_error(
-            row_start,
-            col_start,
-            row_end - row_start,
-            col_end - col_start,
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(kept_window_of_view(&view, window, _ctx.date_system()))
     }
 }
 
