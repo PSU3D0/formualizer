@@ -77,19 +77,20 @@ pnpm dev
 ```
 
 After any docs edit, refresh the generated pages and the content date manifest
-from the repository root. Run the refresh on Linux, as CI does: on other
-platforms some financial example results differ in their last digits and their
-pages are rewritten. Run it from an untagged commit: when `HEAD` is a release
-tag, commit your edit first, or the refresh marks the reference as released and
-rewrites every function page.
+from the repository root. Run the refresh on Linux, the platform CI checks it
+on: on other platforms some financial example results differ in their last
+digits and their pages are rewritten. Run it from an untagged commit: when
+`HEAD` is a release tag, commit your edit first, or the refresh marks the
+reference as released and rewrites every function page.
 
 ```bash
 cargo run -p xtask -- ref --apply --allow-dirty
 ```
 
-Check the result with `git diff --stat`: a docs-only edit changes only the
-entries of the edited files in `docs-site/src/generated/content-dates.json`.
-Include the generated files in the same change.
+Check the result before you commit it. For a docs-only edit, `git diff --stat`
+lists only the edited files and `docs-site/src/generated/content-dates.json`,
+and `git diff -- docs-site/src/generated/content-dates.json` changes only the
+entries of the edited files. Include the generated files in the same change.
 
 ## Pull request guidelines
 
