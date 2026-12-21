@@ -1,0 +1,263 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none">
+  <title>Formualizer — The fastest open-source spreadsheet engine</title>
+  <metadata>
+    Render from the repository root (Inter 4.1 static TTFs from https://github.com/rsms/inter/releases/tag/v4.1, extras/ttf/):
+    npx --yes @resvg/resvg-js-cli@2.6.2-beta.1 --no-system-font --font-dir &lt;inter-ttf-dir&gt; --font-default-family Inter --log-level warn assets/social-preview-holiday.svg assets/social-preview-holiday.png
+  </metadata>
+
+  <defs>
+    <!-- Canvas navy gradient from docs-site/src/app/icon.svg -->
+    <linearGradient id="bg-navy" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14182B"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+
+    <!-- Subtle ambient glows behind the right-half mark (kept inside 80px safe area) -->
+    <radialGradient id="glow-blue" cx="955" cy="336" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E55F7" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#40D2D4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#3E55F7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-gold" cx="1078" cy="218" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCC85C" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#FC9F3A" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#FC9F3A" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft elliptical fade mask for the right-half spreadsheet grid -->
+    <radialGradient id="grid-fade" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="54%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="80%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect x="708" y="84" width="488" height="472" fill="url(#grid-fade)"/>
+    </mask>
+
+    <!-- Soft elevation shadow in canvas coordinates so the large mark rises from the grid -->
+    <filter id="mark-shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feOffset dx="0" dy="12" in="SourceAlpha" result="off"/>
+      <feGaussianBlur stdDeviation="12" in="off" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="0 0 0 0 0.01  0 0 0 0 0.02  0 0 0 0 0.06  0 0 0 0.58 0" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Brand gradients from docs-site/src/app/icon.svg (64x64 local user space); the rim is a little brighter than the favicon's to read at this size -->
+    <linearGradient id="fz-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14182B"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+    <linearGradient id="fz-rim" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="fz-gold" x1="39.4" y1="13" x2="52.4" y2="23.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCC85C"/>
+      <stop offset="100%" stop-color="#FC9F3A"/>
+    </linearGradient>
+    <linearGradient id="fz-blue" x1="15.4" y1="27" x2="44.4" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E55F7"/>
+      <stop offset="100%" stop-color="#40D2D4"/>
+    </linearGradient>
+
+    <!-- Pill chip fill -->
+    <linearGradient id="chip-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.095"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark navy canvas -->
+  <rect width="1280" height="640" fill="url(#bg-navy)"/>
+
+  <!-- Ambient glows behind the right-half emblem -->
+  <circle cx="955" cy="336" r="220" fill="url(#glow-blue)"/>
+  <circle cx="1078" cy="218" r="118" fill="url(#glow-gold)"/>
+
+  <!-- Right half: faint spreadsheet grid inside the 80px safe area -->
+  <g mask="url(#grid-mask)">
+    <!-- Subtle highlighted cells echoing brand palette -->
+    <rect x="772" y="196" width="60" height="36" fill="#3E55F7" fill-opacity="0.14"/>
+    <rect x="832" y="124" width="60" height="36" fill="#FFFFFF" fill-opacity="0.06"/>
+    <rect x="1072" y="196" width="60" height="36" fill="#FCC85C" fill-opacity="0.14"/>
+    <rect x="1012" y="412" width="60" height="36" fill="#40D2D4" fill-opacity="0.13"/>
+    <rect x="952" y="412" width="60" height="36" fill="#3E55F7" fill-opacity="0.12"/>
+    <rect x="892" y="448" width="60" height="36" fill="#FFFFFF" fill-opacity="0.055"/>
+    <rect x="1072" y="304" width="60" height="36" fill="#40D2D4" fill-opacity="0.09"/>
+
+    <!-- Grid lines: 60x36 spreadsheet cells across x=712..1192, y=88..556 -->
+    <path d="M712 88V556 M772 88V556 M832 88V556 M892 88V556 M952 88V556 M1012 88V556 M1072 88V556 M1132 88V556 M1192 88V556
+             M712 88H1192 M712 124H1192 M712 160H1192 M712 196H1192 M712 232H1192 M712 268H1192 M712 304H1192
+             M712 340H1192 M712 376H1192 M712 412H1192 M712 448H1192 M712 484H1192 M712 520H1192 M712 556H1192"
+          stroke="#94A3B8" stroke-opacity="0.30" stroke-width="1"/>
+
+    <!-- Faint active cell frame with fill handle -->
+    <rect x="1012" y="412" width="60" height="36" stroke="#40D2D4" stroke-opacity="0.42" stroke-width="1.25"/>
+    <rect x="1069" y="445" width="6" height="6" fill="#40D2D4" fill-opacity="0.65"/>
+  </g>
+
+  <!-- Right half: large F mark rising from the grid (scaled 8.5x from icon.svg) -->
+  <g filter="url(#mark-shadow)">
+    <g id="large-mark" transform="translate(694, 62) scale(8.5)">
+      <polygon points="19.2,13 38.7,13 36.5,23 17,23" fill="#F8FAFC"/>
+      <polygon points="41.7,13 53.2,13 51,23 39.5,23" fill="url(#fz-gold)"/>
+      <polygon points="16.12,27 42.62,27 40.42,37 13.92,37" fill="url(#fz-blue)"/>
+      <polygon points="13.04,41 25.04,41 22.84,51 10.84,51" fill="#F8FAFC"/>
+    </g>
+  </g>
+
+  <!-- Left column: small icon + wordmark, tagline, three pill chips -->
+  <g id="left-column">
+    <!-- Small logo mark (scaled 1.0625x from icon.svg -> 68x68) -->
+    <g transform="translate(88, 138) scale(1.0625)">
+      <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="url(#fz-bg)" stroke="url(#fz-rim)" stroke-width="1.5"/>
+      <polygon points="19.2,13 38.7,13 36.5,23 17,23" fill="#F8FAFC"/>
+      <polygon points="41.7,13 53.2,13 51,23 39.5,23" fill="url(#fz-gold)"/>
+      <polygon points="16.12,27 42.62,27 40.42,37 13.92,37" fill="url(#fz-blue)"/>
+      <polygon points="13.04,41 25.04,41 22.84,51 10.84,51" fill="#F8FAFC"/>
+    </g>
+
+    <!-- Wordmark -->
+    <text x="176" y="198" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="70" font-weight="700" letter-spacing="-1.8">Formualizer</text>
+
+    <!-- Tagline (two lines, no trailing period) -->
+    <text x="88" y="280" fill="#D8E1EC" font-family="Inter, sans-serif" font-size="40" font-weight="400" letter-spacing="-0.6">The fastest open-source</text>
+    <text x="88" y="332" fill="#D8E1EC" font-family="Inter, sans-serif" font-size="40" font-weight="400" letter-spacing="-0.6">spreadsheet engine</text>
+
+    <!-- Pill chip 1: Rust · Python · WASM -->
+    <g transform="translate(88, 386)">
+      <rect x="0.75" y="0.75" width="312.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#FCC85C"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">Rust · Python · WASM</text>
+    </g>
+
+    <!-- Pill chip 2: Arrow-powered -->
+    <g transform="translate(88, 452)">
+      <rect x="0.75" y="0.75" width="242.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#40D2D4"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">Arrow-powered</text>
+    </g>
+
+    <!-- Pill chip 3: 400+ Excel functions -->
+    <g transform="translate(346, 452)">
+      <rect x="0.75" y="0.75" width="308.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#637BFF"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">400+ Excel functions</text>
+    </g>
+  </g>
+
+  <g id="holiday">
+    <!-- Seasonal holiday overlay: Santa hat on top-left white bar + faint snow over grid -->
+    <defs>
+      <!-- Santa hat red cone gradient (holiday red #D62F3A with subtle 3D volume shading) -->
+      <linearGradient id="holiday-hat-red" x1="820" y1="88" x2="958" y2="178" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#E74854"/>
+        <stop offset="46%" stop-color="#D62F3A"/>
+        <stop offset="100%" stop-color="#A81F29"/>
+      </linearGradient>
+
+      <!-- Darker shading inside the drooping tail fold -->
+      <linearGradient id="holiday-hat-fold" x1="866" y1="114" x2="848" y2="184" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#8A141E" stop-opacity="0.42"/>
+        <stop offset="75%" stop-color="#8A141E" stop-opacity="0.12"/>
+        <stop offset="100%" stop-color="#8A141E" stop-opacity="0"/>
+      </linearGradient>
+
+      <!-- Soft shading on the #F8FAFC fur cuff and pompom -->
+      <linearGradient id="holiday-fur" x1="905" y1="156" x2="914" y2="202" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FFFFFF"/>
+        <stop offset="56%" stop-color="#F8FAFC"/>
+        <stop offset="100%" stop-color="#D7E0EC"/>
+      </linearGradient>
+      <radialGradient id="holiday-pompom" cx="38%" cy="32%" r="68%">
+        <stop offset="0%" stop-color="#FFFFFF"/>
+        <stop offset="56%" stop-color="#F8FAFC"/>
+        <stop offset="100%" stop-color="#CDD8E6"/>
+      </radialGradient>
+
+      <!-- Soft drop shadow so the hat rests naturally on the white bar -->
+      <filter id="holiday-hat-shadow" x="-15%" y="-15%" width="135%" height="145%">
+        <feOffset dx="0" dy="4" in="SourceAlpha" result="off"/>
+        <feGaussianBlur stdDeviation="4" in="off" result="blur"/>
+        <feColorMatrix in="blur" type="matrix" values="0 0 0 0 0.03  0 0 0 0 0.05  0 0 0 0 0.12  0 0 0 0.40 0" result="shadow"/>
+        <feMerge>
+          <feMergeNode in="shadow"/>
+          <feMergeNode in="SourceGraphic"/>
+        </feMerge>
+      </filter>
+
+      <!-- Crisp 6-pointed snowflake symbol (local radius ~10) -->
+      <g id="holiday-flake" stroke="#F8FAFC" stroke-linecap="round" fill="none">
+        <path d="M0 -10V10 M-8.66 -5L8.66 5 M-8.66 5L8.66 -5" stroke-width="1.5"/>
+        <path d="M-2.2 -7L0 -4.8L2.2 -7 M-2.2 7L0 4.8L2.2 7
+                 M-7.1 -1.6L-4.2 -2.4L-5.0 -5.3 M7.1 1.6L4.2 2.4L5.0 5.3
+                 M-5.0 5.3L-4.2 2.4L-7.1 1.6 M5.0 -5.3L4.2 -2.4L7.1 -1.6" stroke-width="1.15"/>
+      </g>
+    </defs>
+
+    <!-- Faint snowflakes and snow dots scattered over the right-half grid (all well inside 80px safe area) -->
+    <g id="holiday-snow">
+      <!-- 6-pointed snowflakes -->
+      <use href="#holiday-flake" transform="translate(746, 134) scale(0.92) rotate(12)" opacity="0.33"/>
+      <use href="#holiday-flake" transform="translate(1134, 128) scale(1.04) rotate(24)" opacity="0.36"/>
+      <use href="#holiday-flake" transform="translate(1148, 344) scale(0.88) rotate(8)" opacity="0.30"/>
+      <use href="#holiday-flake" transform="translate(1078, 474) scale(0.98) rotate(19)" opacity="0.33"/>
+      <use href="#holiday-flake" transform="translate(744, 384) scale(0.80) rotate(5)" opacity="0.27"/>
+
+      <!-- Small soft snow dots -->
+      <circle cx="808" cy="278" r="2.5" fill="#F8FAFC" opacity="0.28"/>
+      <circle cx="1038" cy="112" r="2.3" fill="#F8FAFC" opacity="0.30"/>
+      <circle cx="1116" cy="410" r="2.4" fill="#F8FAFC" opacity="0.26"/>
+      <circle cx="946" cy="508" r="2.6" fill="#F8FAFC" opacity="0.25"/>
+    </g>
+
+    <!-- Santa hat tilted onto the top-left white bar (bar top edge: x=857..1023, y=172.5) -->
+    <g id="holiday-santa-hat" filter="url(#holiday-hat-shadow)">
+      <!-- Subtle contact shadow cast by the fur cuff onto the white bar -->
+      <path d="M852 195 C888 197, 940 190, 982 180 L980 186 C938 197, 888 205, 850 203 Z"
+            fill="#0F172A" fill-opacity="0.16"/>
+
+      <!-- Seamless red conical crown folding gracefully left into the drooping tail -->
+      <path d="M965 164
+               C943 132, 919 93, 884 90
+               C844 87, 813 114, 801 159
+               L817 163
+               C824 137, 840 122, 862 118
+               C855 136, 850 158, 848 184
+               Z"
+            fill="url(#holiday-hat-red)"/>
+
+      <!-- Soft fold shadow cast where the drooping tail creases against the cone -->
+      <path d="M848 184 C850 158, 855 136, 862 118 C871 114, 881 110, 890 107 C873 121, 863 147, 861 182 Z"
+            fill="url(#holiday-hat-fold)"/>
+      <!-- Subtle darker underside along the inner curve of the drooping tail -->
+      <path d="M817 163 C824 137, 840 122, 862 118 C841 116, 822 132, 812 162 Z"
+            fill="#8A141E" fill-opacity="0.24"/>
+      <!-- Soft cloth highlight along the sunlit right slope of the cone -->
+      <path d="M951 154 C936 128, 915 100, 886 96"
+            stroke="#FF9DA5" stroke-opacity="0.24" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+
+      <!-- Fluffy #F8FAFC fur trim cuff hugging the top-left corner of the white bar -->
+      <path d="M837 191
+               C835 182, 843 174, 855 174
+               C866 168, 882 167, 894 170
+               C906 163, 923 161, 936 164
+               C949 157, 966 156, 976 161
+               C985 164, 987 174, 981 180
+               C973 187, 958 188, 945 185
+               C933 192, 916 193, 902 190
+               C889 197, 872 199, 859 196
+               C847 202, 838 199, 837 191 Z"
+            fill="url(#holiday-fur)" stroke="#CBD5E1" stroke-opacity="0.52" stroke-width="1"/>
+
+      <!-- Fluffy #F8FAFC pompom at the drooping left tip -->
+      <circle cx="804" cy="168" r="15" fill="url(#holiday-pompom)" stroke="#CBD5E1" stroke-opacity="0.48" stroke-width="1"/>
+      <circle cx="799" cy="163" r="4.8" fill="#FFFFFF" fill-opacity="0.72"/>
+    </g>
+  </g>
+</svg>
