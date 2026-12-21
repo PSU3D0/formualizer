@@ -152,7 +152,7 @@
   </g>
 
   <g id="holiday">
-    <!-- Seasonal holiday overlay: Santa hat on top-left white bar + faint snow over grid -->
+    <!-- Seasonal holiday overlay: Santa hats on the top-left white bar of both logo marks + faint snow over grid -->
     <defs>
       <!-- Santa hat red cone gradient (holiday red #D62F3A with subtle 3D volume shading) -->
       <linearGradient id="holiday-hat-red" x1="820" y1="88" x2="958" y2="178" gradientUnits="userSpaceOnUse">
@@ -259,5 +259,9 @@
       <circle cx="804" cy="168" r="15" fill="url(#holiday-pompom)" stroke="#CBD5E1" stroke-opacity="0.48" stroke-width="1"/>
       <circle cx="799" cy="163" r="4.8" fill="#FFFFFF" fill-opacity="0.72"/>
     </g>
+
+    <!-- The same hat at 0.2x on the small logo next to the wordmark, worn on the tile's top-left corner above its white bar
+         (rendered bounds about x=87..126, y=125..148: clear of the 80px margin and the wordmark at x=176) -->
+    <use href="#holiday-santa-hat" transform="translate(-70.4, 108.2) scale(0.2)"/>
   </g>
 </svg>
