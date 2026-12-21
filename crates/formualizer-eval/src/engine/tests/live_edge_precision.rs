@@ -346,12 +346,21 @@ fn sum_over_rect_keeps_whole_rect_edges() {
 }
 
 #[test]
-fn index_unbounded_column_selection_measured() {
+fn index_unbounded_column_selection_reads_only_the_selected_cell() {
+    // INDEX over a whole column reads only the selected cell, so, like `INDEX(Q1:Q100,24)` above,
+    // the chain is acyclic. (Before 2026-12-21 the whole column was read and C9 was circular.)
     let mut engine = build_guarded_chain("=INDEX(Q:Q,24)");
     engine.evaluate_all().expect("evaluate");
+
+    let c9 = engine.get_cell_value("Sheet1", 9, 3);
+    let c9_is_zero = matches!(c9, Some(LiteralValue::Number(0.0) | LiteralValue::Int(0)));
+    let circ_count = (1..=100)
+        .flat_map(|row| (1..=17).map(move |col| (row, col)))
+        .filter(|&(row, col)| is_circ(&engine, row, col))
+        .count();
     assert!(
-        is_circ(&engine, 9, 3),
-        "unbounded INDEX retains whole-column live edges while resolving bounds"
+        c9_is_zero && circ_count == 0,
+        "C9 expected numeric zero, got {c9:?}; expected zero Circ cells, got {circ_count}"
     );
 }
 
