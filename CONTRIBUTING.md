@@ -20,21 +20,21 @@ keep those sections free of sub-headings, and keep their ids. -->
 
 ### Rust workspace
 
-Build, format and lint the workspace as CI does:
+Format the code, then run the checks CI runs (`.github/workflows/ci.yml`):
 
 ```bash
-cargo build --workspace
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude formualizer-bench-core --exclude formualizer-python --exclude formualizer-wasm --all-targets --all-features -- -D warnings
+cargo test --workspace --exclude formualizer-bench-core --exclude formualizer-python --exclude formualizer-wasm --all-features
 ```
 
-Prefer focused crate tests while iterating, and run the whole workspace before
-opening a pull request (environment permitting):
+The Python and WASM binding crates are checked by their own steps below. While
+iterating, prefer focused crate tests:
 
 ```bash
 cargo test -p formualizer-eval
 cargo test -p formualizer-workbook
-cargo test --workspace
 ```
 
 ### Python bindings
@@ -62,6 +62,10 @@ pnpm install --frozen-lockfile
 npm test
 ```
 
+On native Windows, `npm test` stops at its first conformance script, which
+cannot launch the TypeScript compiler there; run the full suite on Linux, macOS
+or WSL.
+
 ### Docs site
 
 The site at [formualizer.dev](https://formualizer.dev) lives in `docs-site/`:
@@ -73,11 +77,19 @@ pnpm dev
 ```
 
 After any docs edit, refresh the generated pages and the content date manifest
-from the repository root, and include the generated files in the same change:
+from the repository root. Run the refresh on Linux, as CI does: on other
+platforms some financial example results differ in their last digits and their
+pages are rewritten. Run it from an untagged commit: when `HEAD` is a release
+tag, commit your edit first, or the refresh marks the reference as released and
+rewrites every function page.
 
 ```bash
 cargo run -p xtask -- ref --apply --allow-dirty
 ```
+
+Check the result with `git diff --stat`: a docs-only edit changes only the
+entries of the edited files in `docs-site/src/generated/content-dates.json`.
+Include the generated files in the same change.
 
 ## Pull request guidelines
 
