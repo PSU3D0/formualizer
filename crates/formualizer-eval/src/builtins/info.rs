@@ -53,6 +53,18 @@ fn type_test<'b>(
     }))
 }
 
+fn is_numeric_value(value: &LiteralValue) -> bool {
+    matches!(
+        value,
+        LiteralValue::Int(_)
+            | LiteralValue::Number(_)
+            | LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_)
+    )
+}
+
 #[derive(Debug)]
 pub struct IsNumberFn;
 /// Returns TRUE when the value is numeric.
@@ -114,6 +126,75 @@ impl Function for IsNumberFn {
     fn arg_schema(&self) -> &'static [ArgSchema] {
         &ARG_ANY_ONE[..]
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        if let [argument] = args
+            && let Ok(
+                CalcValue::Scalar(LiteralValue::Array(mut rows))
+                | CalcValue::AnnotatedScalar(LiteralValue::Array(mut rows), _),
+            ) = argument.value()
+        {
+            let cols = rows.first().map_or(0, Vec::len);
+            if rows.len().saturating_mul(cols) > 1
+                && rows
+                    .iter()
+                    .flat_map(|row| row.iter().take(cols))
+                    .all(|value| !matches!(value, LiteralValue::Array(_)))
+            {
+                if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+                    rows.len(),
+                    cols,
+                    ctx.materialized_array_cells(),
+                ) {
+                    return Ok(scalar(LiteralValue::Error(error)));
+                }
+                // Match the generic lift's shape and operation-error handling.
+                // A computed array needs only one pass over its cells.
+                let mut poll = super::utils::WorkPoll::new(ctx.cancellation_token());
+                for row in &mut rows {
+                    row.resize(cols, LiteralValue::Empty);
+                    for value in row {
+                        poll.tick_and_poll()?;
+                        if let LiteralValue::Error(error) = value {
+                            if error.kind == ExcelErrorKind::Cancelled {
+                                return Err(error.clone());
+                            }
+                            if !crate::traits::is_spreadsheet_error(error) {
+                                continue;
+                            }
+                        }
+                        *value = LiteralValue::Boolean(is_numeric_value(value));
+                    }
+                }
+                return Ok(CalcValue::Range(
+                    crate::engine::range_view::RangeView::from_owned_rows(rows, ctx.date_system()),
+                ));
+            }
+        }
+
+        use crate::args::{ValidationOptions, validate_and_prepare_inline};
+        let schema = self.arg_schema();
+        if let Some(result) =
+            crate::lift::lift_scalar_arguments(self, self.caps(), args, schema, ctx)
+        {
+            return result;
+        }
+        if let Err(error) = validate_and_prepare_inline(
+            args,
+            schema,
+            ValidationOptions {
+                warn_only: false,
+                min_args: self.min_args(),
+            },
+        ) {
+            return Ok(scalar(LiteralValue::Error(error)));
+        }
+        self.eval(args, ctx)
+            .map(|value| self.apply_format_propagation(value))
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -124,17 +205,7 @@ impl Function for IsNumberFn {
                 ExcelError::new_value(),
             )));
         }
-        type_test(&args[0], |v| {
-            matches!(
-                v,
-                LiteralValue::Int(_)
-                    | LiteralValue::Number(_)
-                    | LiteralValue::Date(_)
-                    | LiteralValue::DateTime(_)
-                    | LiteralValue::Time(_)
-                    | LiteralValue::Duration(_)
-            )
-        })
+        type_test(&args[0], is_numeric_value)
     }
 }
 
@@ -1545,31 +1616,35 @@ impl Function for IsOddFn {
 
 #[derive(Debug)]
 pub struct ErrorTypeFn;
-fn error_type_code(kind: ExcelErrorKind) -> i64 {
+/// Excel's ERROR.TYPE code for `kind`, or `None` when Excel has none.
+fn error_type_code(kind: ExcelErrorKind) -> Option<i64> {
     match kind {
-        ExcelErrorKind::Null => 1,
-        ExcelErrorKind::Div => 2,
-        ExcelErrorKind::Value => 3,
-        ExcelErrorKind::Ref => 4,
-        ExcelErrorKind::Name => 5,
-        ExcelErrorKind::Num => 6,
-        ExcelErrorKind::Na => 7,
-        ExcelErrorKind::Error => 8,
-        ExcelErrorKind::NImpl => 9,
-        ExcelErrorKind::Spill => 10,
-        ExcelErrorKind::Calc => 11,
-        ExcelErrorKind::Circ => 12,
-        ExcelErrorKind::Cancelled => 13,
-        _ => 8,
+        ExcelErrorKind::Null => Some(1),
+        ExcelErrorKind::Div => Some(2),
+        ExcelErrorKind::Value => Some(3),
+        ExcelErrorKind::Ref => Some(4),
+        ExcelErrorKind::Name => Some(5),
+        ExcelErrorKind::Num => Some(6),
+        ExcelErrorKind::Na => Some(7),
+        // Holds #GETTING_DATA (Excel's 8) and every other error literal with no kind
+        // of its own; the sources cannot be told apart.
+        ExcelErrorKind::Error => Some(8),
+        ExcelErrorKind::Spill => Some(9),
+        ExcelErrorKind::Calc => Some(14),
+        // Formualizer-only kinds have no Excel code: #N/A, as Excel does for "anything else".
+        // Cancelled never gets here: value_for_error_inspection propagates it.
+        ExcelErrorKind::NImpl | ExcelErrorKind::Circ | ExcelErrorKind::Cancelled => None,
+        _ => None, // ExcelErrorKind is #[non_exhaustive]
     }
 }
 
 /// Returns the numeric code for a specific error value.
 ///
 /// # Remarks
-/// - Standard mappings include: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7.
-/// - Non-error inputs return `#N/A`.
-/// - Additional internal error kinds may map to extended non-standard codes.
+/// - Codes follow Excel: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7, `#SPILL!`=9, `#CALC!`=14.
+/// - `#GETTING_DATA`, and any other unrecognised error value (shown as `#ERROR!`), returns 8.
+/// - Formualizer's own `#N/IMPL!` and `#CIRC!`, which Excel has no code for, return `#N/A`, as do non-error inputs.
+/// - Operation failures (cancellation, resource limits) propagate instead of returning a code.
 ///
 /// # Examples
 ///
@@ -1583,6 +1658,12 @@ fn error_type_code(kind: ExcelErrorKind) -> i64 {
 /// title: "Non-error input returns N/A"
 /// formula: '=ERROR.TYPE(10)'
 /// expected: "#N/A"
+/// ```
+///
+/// ```yaml,sandbox
+/// title: "Empty FILTER result is #CALC!"
+/// formula: '=ERROR.TYPE(FILTER({1;2},{FALSE;FALSE}))'
+/// expected: 14
 /// ```
 ///
 /// ```yaml,docs
@@ -1627,10 +1708,12 @@ impl Function for ErrorTypeFn {
         }
         let v = args[0].value_for_error_inspection()?;
         match v {
-            LiteralValue::Error(e) => {
-                let code = error_type_code(e.kind);
-                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(code)))
-            }
+            LiteralValue::Error(e) => Ok(crate::traits::CalcValue::Scalar(
+                match error_type_code(e.kind) {
+                    Some(code) => LiteralValue::Int(code),
+                    None => LiteralValue::Error(ExcelError::new_na()),
+                },
+            )),
             _ => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
             ))),
@@ -2161,19 +2244,19 @@ mod tests {
     #[test]
     fn error_type_known_mappings_are_stable() {
         let cases = [
-            (ExcelErrorKind::Null, 1),
-            (ExcelErrorKind::Div, 2),
-            (ExcelErrorKind::Value, 3),
-            (ExcelErrorKind::Ref, 4),
-            (ExcelErrorKind::Name, 5),
-            (ExcelErrorKind::Num, 6),
-            (ExcelErrorKind::Na, 7),
-            (ExcelErrorKind::Error, 8),
-            (ExcelErrorKind::NImpl, 9),
-            (ExcelErrorKind::Spill, 10),
-            (ExcelErrorKind::Calc, 11),
-            (ExcelErrorKind::Circ, 12),
-            (ExcelErrorKind::Cancelled, 13),
+            (ExcelErrorKind::Null, Some(1)),
+            (ExcelErrorKind::Div, Some(2)),
+            (ExcelErrorKind::Value, Some(3)),
+            (ExcelErrorKind::Ref, Some(4)),
+            (ExcelErrorKind::Name, Some(5)),
+            (ExcelErrorKind::Num, Some(6)),
+            (ExcelErrorKind::Na, Some(7)),
+            (ExcelErrorKind::Error, Some(8)),
+            (ExcelErrorKind::Spill, Some(9)),
+            (ExcelErrorKind::Calc, Some(14)),
+            (ExcelErrorKind::NImpl, None),
+            (ExcelErrorKind::Circ, None),
+            (ExcelErrorKind::Cancelled, None),
         ];
         for (kind, expected) in cases {
             assert_eq!(error_type_code(kind), expected, "{kind:?}");

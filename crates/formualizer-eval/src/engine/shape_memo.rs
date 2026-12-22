@@ -58,7 +58,9 @@
 //!   and is also charged its retained bytes
 //!   ([`Specialization::retained_bytes`]) against [`MAX_STORED_BYTES`]; one
 //!   over [`MAX_SPECIALIZATION_BYTES`] is not retained and its shape takes the
-//!   per-cell path on that sheet. First-sighting hashes add about 1 MiB. Past
+//!   per-cell path on that sheet. A direct-mapped table stores at most
+//!   `TEMPLATE_SLOTS * MAX_SHAPE_REFS` compact refs for shared templates.
+//!   First-sighting hashes add about 1 MiB. Past
 //!   any bound, new shapes take the per-cell path; the memo is dropped with
 //!   its pipeline.
 
@@ -177,6 +179,8 @@ pub(crate) struct ShapeMemo {
     stored_bytes: usize,
     /// Memo attempts (probed or skipped) since the last specialization hit.
     since_hit: u64,
+    /// Bounded direct-mapped cache for interleaved shared formula runs.
+    template_slots: Vec<Option<TemplateSlot>>,
     pub(crate) tokens: Vec<u64>,
     pub(crate) refs: Vec<CompactRefType>,
     /// Test hook: replace every bucket hash with this value (simulates
@@ -189,6 +193,15 @@ pub(crate) struct ShapeMemo {
     /// Test instrumentation: key walks performed.
     #[cfg(test)]
     pub(crate) key_walks: u64,
+}
+
+const TEMPLATE_SLOTS: usize = 128;
+
+struct TemplateSlot {
+    template: AstNodeId,
+    anchor: CellRef,
+    shape: u32,
+    refs: std::sync::Arc<[CompactRefType]>,
 }
 
 #[cfg(test)]
@@ -213,6 +226,7 @@ impl Default for ShapeMemo {
             stored_tokens: 0,
             stored_bytes: 0,
             since_hit: 0,
+            template_slots: Vec::new(),
             tokens: Vec::new(),
             refs: Vec::new(),
             #[cfg(test)]
@@ -236,9 +250,36 @@ pub(crate) enum ShapeLookup {
 }
 
 impl ShapeMemo {
+    pub(crate) fn template(
+        &self,
+        template: AstNodeId,
+        anchor: CellRef,
+    ) -> Option<(u32, std::sync::Arc<[CompactRefType]>)> {
+        let slot = self
+            .template_slots
+            .get(template.as_u32() as usize % TEMPLATE_SLOTS)?
+            .as_ref()?;
+        (slot.template == template && slot.anchor == anchor)
+            .then(|| (slot.shape, slot.refs.clone()))
+    }
+
+    pub(crate) fn remember_template(&mut self, template: AstNodeId, anchor: CellRef, shape: u32) {
+        debug_assert!(self.refs.len() <= MAX_SHAPE_REFS);
+        if self.template_slots.is_empty() {
+            self.template_slots.resize_with(TEMPLATE_SLOTS, || None);
+        }
+        self.template_slots[template.as_u32() as usize % TEMPLATE_SLOTS] = Some(TemplateSlot {
+            template,
+            anchor,
+            shape,
+            refs: self.refs.as_slice().into(),
+        });
+    }
+
     /// Clear every entry if the validity token changed since the memo was filled.
     pub(crate) fn revalidate(&mut self, validity: MemoValidity) {
         if self.validity != Some(validity) {
+            self.template_slots.clear();
             self.seen.clear();
             self.buckets.clear();
             self.shapes.clear();
@@ -623,6 +664,26 @@ fn walk(
             let Some(args) = data_store.get_args(id) else {
                 return false;
             };
+            // A copied mixed-anchor reference can grow or shrink. The
+            // first member might need no extra target dependency while a
+            // later one does. A projected visit itself is never memoized.
+            if args.len() == 3
+                && crate::engine::refs::projects_criteria(
+                    data_store.resolve_ast_string(name_id),
+                    args.len(),
+                )
+                && [args[0], args[2]].into_iter().any(|arg| {
+                    let Some(AstNodeData::Reference { ref_type, .. }) = data_store.get_node(arg)
+                    else {
+                        return false;
+                    };
+                    matches!(data_store.compact_ref(*ref_type), CompactRefType::Range {
+                        start_row_abs,start_col_abs,end_row_abs,end_col_abs,..
+                    } if start_row_abs!=end_row_abs || start_col_abs!=end_col_abs)
+                })
+            {
+                return false;
+            }
             if !emit(
                 tokens,
                 [T_FUNCTION, u64::from(name_id.as_u32()), args.len() as u64],

@@ -1,6 +1,6 @@
 [package]
 name = "formualizer-eval"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 description = "High-performance Arrow-backed Excel formula engine with dependency graph and incremental recalculation"
 homepage.workspace = true
@@ -29,8 +29,6 @@ formualizer-macros  = { workspace = true }
 formualizer-common = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 rustc-hash = { workspace = true }
-# Unicode simple case folding, the equality Arrow `ilike` (through `regex`) gives text criteria.
-regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-case"] }
 # default-features = false: SmallRng + seeded PRNG only; no OsRng / getrandom at runtime.
 rand = { version = "0.9.5", default-features = false, features = ["small_rng"] }
 rayon = "1.8"
@@ -53,6 +51,10 @@ arrow-cast = "60.2.0"
 arrow-string = "60.2.0"
 unicode-normalization = "0.1.24"
 regex = "1"
+# The engine behind `regex`, used directly where a search must be costed before
+# it runs (`meta::Regex::memory_usage`). These features are a subset of the ones
+# `regex`'s default features enable, so no extra code is built.
+regex-automata = { version = "0.4.12", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "unicode"] }
 
 [dependencies.tracing]
 version = "0.1"

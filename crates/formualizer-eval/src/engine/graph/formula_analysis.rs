@@ -497,8 +497,15 @@ impl DependencyGraph {
                 {
                     return true;
                 }
-                args.iter().any(|arg| self.is_ast_dynamic(arg))
+                crate::engine::refs::dynamic_projection(name, args)
+                    || args.iter().any(|arg| self.is_ast_dynamic(arg))
             }
+            // Static edges cover only the operands. Record the rectangle
+            // actually read after the range operator resolves both ends.
+            ASTNodeType::BinaryOp {
+                op: formualizer_parse::BinaryOperator::Range,
+                ..
+            } => true,
             ASTNodeType::BinaryOp { left, right, .. } => {
                 self.is_ast_dynamic(left) || self.is_ast_dynamic(right)
             }

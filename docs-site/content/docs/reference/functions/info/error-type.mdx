@@ -6,7 +6,7 @@ description: "Returns the numeric code for a specific error value. =ERROR.TYPE(e
 
 Returns the numeric code for a specific error value.
 
-The Formualizer engine in this repository at 0.17.1 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
 ## Syntax
 
@@ -23,12 +23,13 @@ The Formualizer engine in this repository at 0.17.1 plus unreleased changes comp
 Number
 
 ## Remarks
- - Standard mappings include: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7.
- - Additional internal error kinds may map to extended non-standard codes.
+ - Codes follow Excel: `#NULL!`=1, `#DIV/0!`=2, `#VALUE!`=3, `#REF!`=4, `#NAME?`=5, `#NUM!`=6, `#N/A`=7, `#SPILL!`=9, `#CALC!`=14.
+ - `#GETTING_DATA`, and any other unrecognised error value (shown as `#ERROR!`), returns 8.
+ - Operation failures (cancellation, resource limits) propagate instead of returning a code.
 
 ## Error cases
 
- - Non-error inputs return `#N/A`.
+ - Formualizer's own `#N/IMPL!` and `#CIRC!`, which Excel has no code for, return `#N/A`, as do non-error inputs.
 
 ## Examples
 
@@ -65,6 +66,13 @@ Number
   formula={"=ERROR.TYPE(10)"}
   grid={{}}
   expected={"#N/A"}
+/>
+
+<FunctionExample
+  title={"Empty FILTER result is #CALC!"}
+  formula={"=ERROR.TYPE(FILTER({1;2},{FALSE;FALSE}))"}
+  grid={{}}
+  expected={"14"}
 />
 
 ## Related functions

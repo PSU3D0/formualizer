@@ -5,14 +5,16 @@
 //! (invariant locale, ignoring case), which agrees with Excel on everything
 //! in the probe, and Excel itself was not probed.
 //!
-//! Exact lookups do not use this order: they compare lowercased text.
+//! Exact lookups do not use this order: they compare narrow-folded text.
 //!
 //! The order is not Excel's for every character. Kana and some symbols and
 //! letters still differ. For example, `ª`, `µ` and `²` come after `z`
 //! here, so `ª > æ`, but Excel says `ª < æ`.
 
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::{
     canonical_combining_class, decompose_canonical, is_combining_mark,
 };
@@ -1889,6 +1891,319 @@ mod tests {
             });
             prop_assert_eq!(again.allocs, 0);
             prop_assert_eq!(&key[..], &TextSortKey::new(texts.last().unwrap()).0[..]);
+        }
+    }
+}
+
+fn equivalent_mark(ch: char) -> char {
+    match ch as u32 {
+        0x30e
+        | 0x312
+        | 0x315
+        | 0x31a
+        | 0x33d..=0x33f
+        | 0x346
+        | 0x34a..=0x34c
+        | 0x350..=0x352
+        | 0x357
+        | 0x35b
+        | 0x35d..=0x35e => '\u{30d}',
+        0x317..=0x319
+        | 0x31c..=0x320
+        | 0x329..=0x32c
+        | 0x32f
+        | 0x333
+        | 0x33a..=0x33c
+        | 0x347..=0x349
+        | 0x34d..=0x34e
+        | 0x353..=0x356
+        | 0x359..=0x35a
+        | 0x35c
+        | 0x35f
+        | 0x362 => '\u{316}',
+        0x337 => '\u{336}',
+        _ => ch,
+    }
+}
+
+/// Count non-ASCII input characters folded on this thread.
+#[cfg(test)]
+pub(crate) mod fold_test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FOLDS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn inc() {
+        FOLDS.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn reset() {
+        FOLDS.with(|c| c.set(0));
+    }
+    pub(crate) fn folds() -> usize {
+        FOLDS.with(Cell::get)
+    }
+}
+
+/// ASCII without DEL, which the wide comparison ignores: such text needs no normalization.
+pub(crate) fn plain_ascii(s: &str) -> bool {
+    s.is_ascii() && !s.contains('\u{7f}')
+}
+
+/// Code points Excel's `=` ignores entirely (zero-width and joiner characters, soft hyphen, BOM, DEL).
+fn is_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{007F}'
+    )
+}
+
+/// The "wide" equality key for COUNTIF criteria (observed in Excel for Mac 16.115):
+/// ignorable code points are dropped, text is NFKD-normalized (multi-character compatibility forms such as
+/// ligatures, `™` or `㎏` and canonical equivalents included), lowercased, then `ß` -> `ss` and `ς` -> `σ`.
+pub(crate) fn wide_key(text: &str) -> String {
+    if plain_ascii(text) {
+        return text.to_ascii_lowercase();
+    }
+    #[cfg(test)]
+    for _ in text.chars().filter(|ch| !ch.is_ascii()) {
+        fold_test_hooks::inc();
+    }
+    let mut key = String::with_capacity(text.len());
+    for c in text
+        .chars()
+        .filter(|&c| !is_ignorable(c))
+        // Order marks before grouping them. A representative can have a
+        // different combining class, so normalizing again would reorder it.
+        .nfkd()
+        .flat_map(char::to_lowercase)
+    {
+        match c {
+            'ß' => key.push_str("ss"),
+            'ς' => key.push('σ'),
+            _ => key.push(equivalent_mark(c)),
+        }
+    }
+    key
+}
+
+/// One code point of the "narrow" comparison used by exact MATCH/VLOOKUP/HLOOKUP and SEARCH: ASCII and BMP
+/// code points only, mapped to a single code point by compatibility (`²` -> `2`, `Ａ` -> `A`, no-break space ->
+/// space) and then simple lowercase (`ς` -> `σ`). Expansions to several code points (`ﬁ`, `™`, `㎏`), canonical
+/// composition, ignorable code points, `ß` vs `ss` and astral code points are *not* folded. Always one char out
+/// per char in, so positions are preserved.
+pub(crate) fn narrow_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    #[cfg(test)]
+    fold_test_hooks::inc();
+    if c.len_utf16() != 1 {
+        return c;
+    }
+    let mut compat = std::iter::once(c).nfkc();
+    let c = match (compat.next(), compat.next()) {
+        (Some(m), None) if m.len_utf16() == 1 => m,
+        _ => c,
+    };
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some('ς'), None) => 'σ',
+        (Some(l), None) => equivalent_mark(l),
+        _ => c, // `İ` lowercases to two code points: left alone
+    }
+}
+
+// Narrow comparison orders adjacent combining marks without composing them
+// with their base. Keep the original string unless a run is out of order.
+fn ordered_marks(text: &str) -> Cow<'_, str> {
+    let mut previous = 0;
+    for ch in text.chars() {
+        let class = canonical_combining_class(ch);
+        if class != 0 && class < previous {
+            let mut chars: Vec<_> = text.chars().collect();
+            for marks in chars.split_mut(|&c| canonical_combining_class(c) == 0) {
+                marks.sort_by_key(|&c| canonical_combining_class(c));
+            }
+            return Cow::Owned(chars.into_iter().collect());
+        }
+        previous = class;
+    }
+    Cow::Borrowed(text)
+}
+
+/// The narrow key for an entire lookup value.
+pub(crate) fn narrow_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    ordered_marks(text).chars().map(narrow_char).collect()
+}
+
+/// SEARCH can address a single mark by its original position. Only a
+/// sequence of marks in the needle calls for canonical ordering.
+pub(crate) fn narrow_search_text(text: &str, needle: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut previous_mark = false;
+    for ch in needle.chars() {
+        let mark = canonical_combining_class(ch) != 0;
+        if previous_mark && mark {
+            return narrow_key(text);
+        }
+        previous_mark = mark;
+    }
+    text.chars().map(narrow_char).collect()
+}
+
+/// Fold a wildcard pattern without introducing new wildcard syntax. For
+/// example, fullwidth ＊ matches a literal asterisk, including after an
+/// existing escape. Only an original ASCII tilde starts an escape.
+pub(crate) fn narrow_pattern(pattern: &str) -> String {
+    if pattern.is_ascii() {
+        return pattern.to_ascii_lowercase();
+    }
+    let mut result = String::with_capacity(pattern.len());
+    let mut escaped = false;
+    for ch in ordered_marks(pattern).chars() {
+        let folded = narrow_char(ch);
+        if !escaped && ch != folded && matches!(folded, '*' | '?' | '~') {
+            result.push('~');
+        }
+        result.push(folded);
+        escaped = !escaped && ch == '~';
+    }
+    result
+}
+
+/// Criteria equality: the wide comparison, separate from operator sort equality.
+pub(crate) fn wide_equal(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    if plain_ascii(a) && plain_ascii(b) {
+        return a.eq_ignore_ascii_case(b);
+    }
+    wide_key(a) == wide_key(b)
+}
+
+/// `wide_equal(a, b)` with `a`'s wide key already built, for one `a` against many `b`.
+pub(crate) fn equal_to_key(a: &str, a_key: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    if plain_ascii(a) && plain_ascii(b) {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a_key == wide_key(b)
+}
+
+/// `wide_equal(a, b)` with both wide keys already built.
+pub(crate) fn equal_keyed(a: &str, a_key: &str, b: &str, b_key: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    if plain_ascii(a) && plain_ascii(b) {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a_key == b_key
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    /// (a, b, COUNTIF equality, exact MATCH/VLOOKUP/SEARCH), observed in Excel for Mac 16.115 (en_DE).
+    const CASES: &[(&str, &str, bool, bool)] = &[
+        ("ä", "Ä", true, true),
+        ("ß", "SS", true, false),
+        ("ß", "ss", true, false),
+        ("ß", "ẞ", true, true),
+        ("ss", "ß", true, false),
+        ("ı", "I", false, false),
+        ("İ", "i", false, false),
+        ("\u{212A}", "k", true, true), // kelvin sign
+        ("ſ", "s", true, true),
+        ("ς", "Σ", true, true),
+        ("ς", "σ", true, true),
+        ("ǆ", "ǅ", true, true),
+        ("\u{2126}", "ω", true, true), // ohm sign
+        ("\u{00B5}", "μ", true, true), // micro sign
+        ("а", "a", false, false),      // cyrillic a
+        ("ⅰ", "I", true, true),
+        ("²", "2", true, true),
+        ("¹", "1", true, true),
+        ("₂", "2", true, true),
+        ("①", "1", true, true),
+        ("½", "1/2", false, false),
+        ("Ａ", "A", true, true),
+        ("１", "1", true, true),
+        ("\u{3000}", " ", true, true),
+        ("\u{00A0}", " ", true, true),
+        ("\u{2009}", " ", true, true),
+        ("\u{202F}", " ", true, true),
+        ("ﬁ", "fi", true, false),
+        ("™", "TM", true, false),
+        ("…", "...", true, false),
+        ("㎏", "kg", true, false),
+        ("㎡", "m²", true, false),
+        ("№", "No", true, false),
+        ("㈱", "(株)", true, false),
+        ("ℌ", "H", true, true),
+        ("ℓ", "l", true, true),
+        ("ｱ", "ア", true, true),
+        ("ｶﾞ", "ガ", true, false),
+        ("：", ":", true, true),
+        ("m²", "M2", true, true),
+        ("é", "e\u{0301}", true, false), // NFC vs NFD
+        ("한", "\u{1112}\u{1161}\u{11AB}", true, false),
+        ("e\u{0301}", "e\u{0300}", false, false),
+        ("e\u{30d}", "e\u{30e}", true, true),
+        ("a\u{316}", "a\u{32c}", true, true),
+        ("x\u{336}", "x\u{337}", true, true),
+        ("a\u{30d}", "a\u{316}", false, false),
+        ("a\u{305}\u{35c}", "a\u{305}\u{316}", false, false),
+        ("a\u{301}\u{35c}", "a\u{301}\u{316}", false, false),
+        ("a\u{315}\u{301}", "a\u{301}\u{30d}", true, true),
+        ("a\u{305}\u{316}", "a\u{316}\u{305}", true, true),
+        ("ab", "a\u{200B}b", true, false),
+        ("ab", "a\u{00AD}b", true, false),
+        ("ab", "a\u{200D}b", true, false),
+        ("ab", "a\u{FEFF}b", true, false),
+        ("ab", "a\u{007F}b", true, false),
+        ("𝐀", "A", true, false), // astral: only the wide comparison folds it
+        ("𝟏", "1", true, false),
+        ("e", "é", false, false),
+        ("ae", "æ", false, false),
+        ("o", "ø", false, false),
+        ("a b", "a\tb", false, false),
+        ("a b", "a  b", false, false),
+        ("a-b", "a\u{2013}b", false, false),
+        ("a-b", "a\u{2212}b", false, false),
+        ("a'b", "a\u{2019}b", false, false),
+        ("a.b", "a\u{00B7}b", false, false),
+        ("ab", "ab ", false, false),
+        ("＊", "*", true, true),
+        ("？", "?", true, true),
+        ("～", "~", true, true),
+    ];
+
+    #[test]
+    fn wide_criteria_comparison_matches_excel() {
+        for &(a, b, wide, _) in CASES {
+            assert_eq!(wide_equal(a, b), wide, "criteria {a:?} vs {b:?}");
+            assert_eq!(wide_equal(b, a), wide, "criteria {b:?} vs {a:?}");
+        }
+    }
+
+    #[test]
+    fn narrow_comparison_matches_excel() {
+        for &(a, b, wide, narrow) in CASES {
+            assert_eq!(
+                narrow_key(a) == narrow_key(b),
+                narrow,
+                "narrow {a:?} vs {b:?} (wide {wide})"
+            );
         }
     }
 }

@@ -3890,9 +3890,14 @@ fn beta_i(x: f64, a: f64, b: f64) -> f64 {
 /// Continued-fraction evaluation of `I_x(a, b)` for `0 < x < 1`, `a, b > 0`,
 /// without the symmetry flip (see `beta_i`).
 fn beta_i_continued_fraction(x: f64, a: f64, b: f64) -> f64 {
+    beta_i_continued_fraction_y(x, 1.0 - x, a, b)
+}
+
+/// `beta_i_continued_fraction` with `1 - x` given as `y`.
+fn beta_i_continued_fraction_y(x: f64, y: f64, a: f64, b: f64) -> f64 {
     // Compute the prefactor: x^a * (1-x)^b / (a * B(a,b))
     let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
-    let ln_prefactor = a * x.ln() + b * (1.0 - x).ln() - ln_beta - a.ln();
+    let ln_prefactor = a * x.ln() + b * y.ln() - ln_beta - a.ln();
     let prefactor = ln_prefactor.exp();
 
     // Evaluate the continued fraction using modified Lentz algorithm
@@ -3952,36 +3957,74 @@ fn beta_i_continued_fraction(x: f64, a: f64, b: f64) -> f64 {
     prefactor * h
 }
 
-/// Helper: T distribution CDF
+/// Helper: T distribution CDF.
+///
+/// `P(|T| > |t|)` is `I_x(df/2, 1/2)` with `x = df / (df + t^2)`, and
+/// `P(|T| < |t|)` is `I_y(1/2, df/2)` with `y = t^2 / (df + t^2)`. Each is
+/// evaluated directly, never as one minus the other: near `t = 0` the first
+/// rounds to 1 (so `T.DIST(1E-8,4,TRUE)` came out as exactly 0.5), and in
+/// the tails one minus the CDF keeps no digits below `1E-16`. The upper tail
+/// `P(T > t)` is `t_cdf(-t, df)`, with full relative precision.
 fn t_cdf(t: f64, df: f64) -> f64 {
-    let x = df / (df + t * t);
-    0.5 * (1.0 + t.signum() * (1.0 - beta_i(x, df / 2.0, 0.5)))
+    if t.is_nan() {
+        return f64::NAN;
+    }
+    let (a, b) = (df / 2.0, 0.5);
+    let t2 = t * t;
+    let x = df / (df + t2);
+    let y = t2 / (df + t2);
+    if x <= (a + 1.0) / (a + b + 2.0) {
+        // far from the center: the tail beyond |t|
+        let tail = 0.5 * beta_i_continued_fraction_xy(x, y, a, b);
+        if t < 0.0 { tail } else { 1.0 - tail }
+    } else {
+        // near the center: the mass between 0 and |t|
+        let center = 0.5 * (1.0 - beta_i_continued_fraction_xy(x, y, a, b));
+        if t < 0.0 { 0.5 - center } else { 0.5 + center }
+    }
 }
 
-/// Helper: T distribution inverse CDF using Newton-Raphson
+/// `I_x(a, b)`, with `1 - x` passed in as `y` so it keeps its precision when
+/// `x` is close to 1. For `x` above the continued fraction's convergence
+/// point it is `1 - I_y(b, a)`.
+fn beta_i_continued_fraction_xy(x: f64, y: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if y <= 0.0 {
+        return 1.0;
+    }
+    if x > (a + 1.0) / (a + b + 2.0) {
+        return 1.0 - beta_i_continued_fraction_y(y, x, b, a);
+    }
+    beta_i_continued_fraction_y(x, y, a, b)
+}
+
+/// `T.INV`: the `t` with `P(T <= t) = p`.
 fn t_inv(p: f64, df: f64) -> Option<f64> {
     if p <= 0.0 || p >= 1.0 {
         return None;
     }
-
-    // Initial guess using normal approximation
-    let mut t = std_norm_inv(p)?;
-
-    // Newton-Raphson iteration
-    for _ in 0..50 {
-        let cdf = t_cdf(t, df);
-        let pdf = t_pdf(t, df);
-        if pdf.abs() < 1e-30 {
-            break;
-        }
-        let delta = (cdf - p) / pdf;
-        t -= delta;
-        if delta.abs() < 1e-12 {
-            break;
-        }
+    if p < 0.5 {
+        t_inv_upper(p, df).map(|t| -t)
+    } else {
+        t_inv_upper(1.0 - p, df)
     }
+}
 
-    Some(t)
+/// The `t >= 0` with `P(T > t) = q`, for `0 < q <= 0.5`. Solving for the
+/// tail itself keeps a small `q` (`T.INV.2T(1E-12,4)`, `T.INV(1E-30,5)`)
+/// from being lost in `1 - q`.
+fn t_inv_upper(q: f64, df: f64) -> Option<f64> {
+    if !(q > 0.0 && q <= 0.5) {
+        return None;
+    }
+    if q == 0.5 {
+        return Some(0.0);
+    }
+    // -P(T > t) = -t_cdf(-t) increases with t, and its derivative is the pdf
+    let start = std_norm_inv(1.0 - q).unwrap_or(1.0).max(1.0);
+    solve_increasing_cdf(-q, |t| -t_cdf(-t, df), |t| t_pdf(t, df), 0.0, None, start)
 }
 
 /// Helper: T distribution PDF
@@ -6782,7 +6825,7 @@ impl Function for ConfidenceTFn {
         let df = size - 1.0;
 
         // t_crit = T.INV(1 - alpha/2, df)
-        let t_crit = match t_inv(1.0 - alpha / 2.0, df) {
+        let t_crit = match t_inv_upper(alpha / 2.0, df) {
             Some(t) => t,
             None => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -7600,8 +7643,8 @@ impl Function for TDist2TFn {
             )));
         }
 
-        // Two-tailed: P(|T| > x) = 2 * (1 - t_cdf(x, df))
-        let p = 2.0 * (1.0 - t_cdf(x, df));
+        // Two-tailed: P(|T| > x) = 2 * P(T < -x)
+        let p = 2.0 * t_cdf(-x, df);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(p)))
     }
 }
@@ -7679,8 +7722,8 @@ impl Function for TInv2TFn {
         // For two-tailed: we want t such that P(|T| > t) = p
         // P(|T| > t) = 2 * (1 - F(t)) where F is CDF
         // So 1 - F(t) = p/2, meaning F(t) = 1 - p/2
-        // Thus t = t_inv(1 - p/2, df)
-        match t_inv(1.0 - p / 2.0, df) {
+        // Thus t is where the upper tail is p/2
+        match t_inv_upper(p / 2.0, df) {
             Some(result) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
                 result,
             ))),
@@ -7868,9 +7911,9 @@ impl Function for TTestFn {
         // Calculate p-value based on tails
         let t_abs = t_stat.abs();
         let p = if tails == 1 {
-            1.0 - t_cdf(t_abs, df)
+            t_cdf(-t_abs, df)
         } else {
-            2.0 * (1.0 - t_cdf(t_abs, df))
+            2.0 * t_cdf(-t_abs, df)
         };
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(p)))
@@ -8870,7 +8913,7 @@ impl Function for TDistRtFn {
                 ExcelError::new_num(),
             )));
         }
-        let result = 1.0 - t_cdf(x, df);
+        let result = t_cdf(-x, df);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
         )))
@@ -9589,7 +9632,19 @@ impl Function for GammaFn {
                 ExcelError::new_num(),
             )));
         }
-        let result = ln_gamma(x).exp();
+        let result = if x < 0.0 {
+            // Reflect about the nearest integer so sin(πx) stays accurate
+            // near poles. Γ(1 − x) can overflow even for a normal result.
+            let pi = std::f64::consts::PI;
+            let nearest = x.round();
+            let sine = (pi * (x - nearest)).sin();
+            let signed_sine = if nearest % 2.0 == 0.0 { sine } else { -sine };
+            (pi.ln() - sine.abs().ln() - ln_gamma(1.0 - x))
+                .exp()
+                .copysign(signed_sine)
+        } else {
+            ln_gamma(x).exp()
+        };
         if result.is_infinite() || result.is_nan() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -11495,5 +11550,82 @@ mod tests_extreme_magnitudes {
             "=NORM.INV(0.99,1E308,1.5E308)",
             "=STANDARDIZE(1E308,-1E308,1E-10)",
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests_t_distribution_tails {
+    //! Student's t results near `t = 0` and far in the tails, where one minus
+    //! the CDF has no digits left. References are 40-digit mpmath values.
+    use crate::test_workbook::TestWorkbook;
+    use formualizer_common::LiteralValue;
+
+    fn eval(formula: &str) -> LiteralValue {
+        crate::builtins::load_builtins();
+        let ast = formualizer_parse::parser::parse(formula).unwrap();
+        match TestWorkbook::new().interpreter().evaluate_ast(&ast) {
+            Ok(value) => value.into_literal(),
+            Err(error) => LiteralValue::Error(error),
+        }
+    }
+
+    #[track_caller]
+    fn assert_close(cases: &[(&str, f64)], tolerance: f64) {
+        for &(formula, expected) in cases {
+            let LiteralValue::Number(got) = eval(formula) else {
+                panic!("{formula}: expected {expected:e}, got {:?}", eval(formula));
+            };
+            let error = ((got - expected) / expected).abs();
+            assert!(error <= tolerance, "{formula}: {got:e} != {expected:e}");
+        }
+    }
+
+    #[test]
+    fn t_dist_near_zero() {
+        assert_close(
+            &[
+                ("=T.DIST(1E-8,4,TRUE)", 0.50000000375),
+                ("=T.DIST(-1E-8,4,TRUE)", 0.49999999625),
+                ("=T.DIST.RT(1E-8,4)", 0.49999999625),
+                ("=T.DIST.2T(1E-8,4)", 0.9999999925),
+                ("=TDIST(1E-8,4,1)", 0.49999999625),
+                ("=TDIST(1E-8,4,2)", 0.9999999925),
+                ("=T.DIST(0,4,TRUE)", 0.5),
+                ("=T.DIST(2.5,10,TRUE)", 0.984_276_577_881_695_6),
+            ],
+            1e-14,
+        );
+    }
+
+    #[test]
+    fn t_dist_far_tails() {
+        assert_close(
+            &[
+                ("=T.DIST(-40,3,TRUE)", 1.719_034_039_457_926_4e-5),
+                ("=T.DIST(-1000,5,TRUE)", 9.490_065_565_989_857e-15),
+                ("=T.DIST.RT(1000,5)", 9.490_065_565_989_857e-15),
+                ("=T.DIST.2T(1000,5)", 1.898_013_113_197_971_4e-14),
+            ],
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn t_inv_far_tails() {
+        assert_close(
+            &[
+                ("=T.INV(1E-30,5)", -1_568_392.559_097_971_5),
+                ("=T.INV(1E-10,3)", -2_225.769_284_683_093),
+                ("=T.INV(0.975,10)", 2.228_138_851_986_275),
+                ("=T.INV.2T(1E-12,4)", 1_565.083_515_167_86),
+                ("=TINV(1E-12,4)", 1_565.083_515_167_86),
+                ("=T.INV.2T(0.1,1)", 6.313_751_514_675_043),
+                ("=T.INV.2T(0.05,10)", 2.228_138_851_986_275),
+            ],
+            1e-12,
+        );
+        // the TINV example in the function reference; beta_i's continued
+        // fraction stops at a relative change of 1e-14
+        assert_close(&[("=TINV(0.75,10)", 0.327_558_264_952_591_3)], 1e-14);
     }
 }

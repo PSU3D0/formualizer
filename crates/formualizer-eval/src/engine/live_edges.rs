@@ -138,6 +138,44 @@ impl SheetRectIndex {
             }
         }
     }
+
+    fn intersects_rect(&self, sr: u32, sc: u32, er: u32, ec: u32) -> bool {
+        let c_lo = self.col_keys.partition_point(|&c| c < sc);
+        let c_hi = self.col_keys.partition_point(|&c| c <= ec);
+        let num_cols = c_hi - c_lo;
+        if num_cols == 0 {
+            return false;
+        }
+        let r_lo = self.row_keys.partition_point(|&r| r < sr);
+        let r_hi = self.row_keys.partition_point(|&r| r <= er);
+        let num_rows = r_hi - r_lo;
+        if num_rows == 0 {
+            return false;
+        }
+
+        if num_cols <= num_rows {
+            for ci in c_lo..c_hi {
+                let start_off = self.col_offsets[ci] as usize;
+                let end_off = self.col_offsets[ci + 1] as usize;
+                let entries = &self.col_entries[start_off..end_off];
+                let start = entries.partition_point(|&(r, _)| r < sr);
+                if entries.get(start).is_some_and(|&(r, _)| r <= er) {
+                    return true;
+                }
+            }
+        } else {
+            for ri in r_lo..r_hi {
+                let start_off = self.row_offsets[ri] as usize;
+                let end_off = self.row_offsets[ri + 1] as usize;
+                let entries = &self.row_entries[start_off..end_off];
+                let start = entries.partition_point(|&(c, _)| c < sc);
+                if entries.get(start).is_some_and(|&(c, _)| c <= ec) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 struct RectIndex {
@@ -496,6 +534,39 @@ impl LiveEdgeCollector {
         });
     }
 
+    /// Returns `true` if any cell member of this SCC falls inside the 0-based
+    /// inclusive rectangle `(sheet_id, sr..=er, sc..=ec)`.
+    ///
+    /// Used by [`SccRecordingContext`] (via
+    /// [`Engine::build_lookup_index_with_scc`]) to bypass the lookup-index
+    /// cache for views that cover SCC members whose overlay values can change
+    /// across settle passes without bumping `data_snapshot_id`.
+    pub(crate) fn intersects_rect(
+        &self,
+        sheet_id: SheetId,
+        sr: u32,
+        sc: u32,
+        er: u32,
+        ec: u32,
+    ) -> bool {
+        if er < sr || ec < sc || self.members.is_empty() {
+            return false;
+        }
+        if self.members.len() <= RECT_INDEX_THRESHOLD {
+            return self.members.iter().any(|m| {
+                m.sheet_id == sheet_id && m.row >= sr && m.row <= er && m.col >= sc && m.col <= ec
+            });
+        }
+
+        let rect_index = self
+            .rect_index
+            .get_or_init(|| RectIndex::build(&self.members));
+        let Some(sheet_idx) = rect_index.sheet(sheet_id) else {
+            return false;
+        };
+        sheet_idx.intersects_rect(sr, sc, er, ec)
+    }
+
     /// Record a read of a named entity by folded name key (e.g. a formula
     /// referencing a named-formula SCC member).
     pub fn record_name(&self, folded_name: &str) {
@@ -614,6 +685,10 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
         None
     }
 
+    fn scc_members(&self) -> Option<&LiveEdgeCollector> {
+        None
+    }
+
     /// Record a read of a named entity, folding the raw reference text with
     /// the engine's name-folding rule so it matches collector name keys.
     fn record_name(&self, raw_name: &str) {
@@ -627,8 +702,12 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
             return;
         }
         if let Some(sid) = self.engine.sheet_id(sheet_name) {
-            self.collector.record_scalar(sid, row - 1, col - 1);
+            self.record_bound_cell(sid, row, col);
         }
+    }
+
+    fn record_bound_cell(&self, sheet: SheetId, row: u32, col: u32) {
+        self.collector.record_scalar(sheet, row - 1, col - 1);
     }
 
     /// Record the resolved rect of a `RangeView`. View bounds are absolute,
@@ -643,10 +722,52 @@ impl<'a, R: EvaluationContext, S: ReadSink> RecordingContext<'a, R, S> {
                 sid,
                 view.start_row() as u32,
                 view.start_col() as u32,
-                view.end_row() as u32,
-                view.end_col() as u32,
+                (view.end_row() as u32).min(formualizer_common::PackedSheetCell::MAX_ROW0),
+                (view.end_col() as u32).min(formualizer_common::PackedSheetCell::MAX_COL0),
             );
         }
+    }
+}
+
+/// Crate-private SCC evaluation context used by `Engine::evaluate_scc_unit`.
+///
+/// Shares the exact two-pointer layout and read-recording delegation of
+/// [`RecordingContext`], while passing its [`LiveEdgeCollector`] to
+/// [`Engine::build_lookup_index_with_scc`] so lookup views intersecting SCC
+/// members skip the lookup-index cache without changing the public
+/// [`ReadSink`] or [`RecordingContext`] API or size.
+pub(in crate::engine) struct SccRecordingContext<'a, R: EvaluationContext> {
+    engine: &'a Engine<R>,
+    collector: &'a LiveEdgeCollector,
+}
+
+impl<'a, R: EvaluationContext> SccRecordingContext<'a, R> {
+    pub(in crate::engine) fn new(engine: &'a Engine<R>, collector: &'a LiveEdgeCollector) -> Self {
+        Self { engine, collector }
+    }
+
+    fn trial(&self) -> Option<&DataTableTrial<'_>> {
+        None
+    }
+
+    fn scc_members(&self) -> Option<&LiveEdgeCollector> {
+        Some(self.collector)
+    }
+
+    fn record_name(&self, raw_name: &str) {
+        RecordingContext::new(self.engine, self.collector).record_name(raw_name);
+    }
+
+    fn record_cell_1based(&self, sheet_name: &str, row: u32, col: u32) {
+        RecordingContext::new(self.engine, self.collector).record_cell_1based(sheet_name, row, col);
+    }
+
+    fn record_bound_cell(&self, sheet: SheetId, row: u32, col: u32) {
+        RecordingContext::new(self.engine, self.collector).record_bound_cell(sheet, row, col);
+    }
+
+    fn record_view(&self, view: &RangeView<'_>) {
+        RecordingContext::new(self.engine, self.collector).record_view(view);
     }
 }
 
@@ -665,8 +786,13 @@ impl<'a, R: EvaluationContext> TrialContext<'a, R> {
         Some(self.trial)
     }
 
+    fn scc_members(&self) -> Option<&LiveEdgeCollector> {
+        None
+    }
+
     fn record_name(&self, _name: &str) {}
     fn record_cell_1based(&self, _sheet: &str, _row: u32, _col: u32) {}
+    fn record_bound_cell(&self, _sheet: SheetId, _row: u32, _col: u32) {}
     fn record_view(&self, _view: &RangeView<'_>) {}
 }
 
@@ -784,6 +910,10 @@ macro_rules! impl_read_context {
         }
 
         impl<'a, R: EvaluationContext, $($extra)*> EvaluationContext for $context {
+            fn is_fixed_array_formula(&self, cell: crate::CellRef) -> bool {
+                self.engine.is_fixed_array_formula(cell)
+            }
+
             fn evaluate_what_if_table(
                 &self,
                 current_sheet: &str,
@@ -823,6 +953,14 @@ macro_rules! impl_read_context {
             }
 
             /* ── intercept-and-record ── */
+
+            fn needs_projection_matches(&self) -> bool {
+                self.scc_members().is_some()
+            }
+
+            fn record_projected_view(&self, view: &RangeView<'_>) {
+                self.record_view(view);
+            }
 
             fn resolve_range_view<'c>(
                 &'c self,
@@ -892,6 +1030,34 @@ macro_rules! impl_read_context {
                 self.record_cell_1based(sheet.unwrap_or(current_sheet), row, col);
                 self.engine
                     .resolve_cell_reference_value_formatted(sheet, row, col, current_sheet)
+            }
+
+            fn resolve_bound_cell_reference_value(
+                &self,
+                sheet: SheetId,
+                row: u32,
+                col: u32,
+            ) -> Option<(LiteralValue, Option<crate::format::FormatId>)> {
+                if self.trial().is_some() {
+                    return None;
+                }
+                let value = self.engine.read_bound_cell_formatted(sheet, row, col)?;
+                self.record_bound_cell(sheet, row, col);
+                Some(value)
+            }
+
+            fn resolve_bound_cell_literal(
+                &self,
+                sheet: SheetId,
+                row: u32,
+                col: u32,
+            ) -> Option<LiteralValue> {
+                if self.trial().is_some() {
+                    return None;
+                }
+                let value = self.engine.read_bound_cell_literal(sheet, row, col)?;
+                self.record_bound_cell(sheet, row, col);
+                Some(value)
             }
 
             fn resolve_cell_format(
@@ -1038,7 +1204,10 @@ macro_rules! impl_read_context {
             ) -> Option<std::sync::Arc<crate::engine::lookup_index_cache::LookupIndex>> {
                 self.trial()
                     .is_none()
-                    .then(|| self.engine.build_lookup_index(view, axis))
+                    .then(|| {
+                        self.engine
+                            .build_lookup_index_with_scc(view, axis, self.scc_members())
+                    })
                     .flatten()
             }
             fn build_criteria_mask(
@@ -1071,6 +1240,7 @@ macro_rules! impl_read_context {
 }
 
 impl_read_context!(RecordingContext<'a, R, S>, S: ReadSink);
+impl_read_context!(SccRecordingContext<'a, R>,);
 impl_read_context!(TrialContext<'a, R>,);
 
 #[cfg(test)]
@@ -1093,5 +1263,163 @@ mod unit_tests {
         collector.record_rect(0, 0, 0, 5, 0);
         assert!(collector.rect_index.get().is_some());
         assert_eq!(collector.take_edges().len(), 6);
+    }
+
+    #[test]
+    fn intersects_rect_covers_small_and_indexed_collectors() {
+        // Small SCC (linear scan path, <= RECT_INDEX_THRESHOLD).
+        let small = LiveEdgeCollector::new(&[
+            CellRef::new(0, Coord::new(9, 0, true, true)),
+            CellRef::new(1, Coord::new(3, 5, true, true)),
+        ]);
+        assert!(small.intersects_rect(0, 9, 0, 9, 0));
+        assert!(small.intersects_rect(0, 0, 0, 9, 0));
+        assert!(small.intersects_rect(0, 9, 0, 72, 0));
+        assert!(!small.intersects_rect(0, 10, 0, 73, 0));
+        assert!(!small.intersects_rect(0, 0, 1, 73, 5));
+        assert!(!small.intersects_rect(0, 3, 5, 3, 5));
+        assert!(small.intersects_rect(1, 3, 5, 3, 5));
+        assert!(!small.intersects_rect(0, 10, 0, 9, 0)); // inverted
+
+        // Large SCC (RectIndex CSR path, > RECT_INDEX_THRESHOLD) covering both
+        // `num_cols <= num_rows` and `num_cols > num_rows` query branches.
+        let mut cells: Vec<CellRef> = (0..(RECT_INDEX_THRESHOLD as u32 + 4))
+            .map(|i| CellRef::new(0, Coord::new(i * 2, i * 2, true, true)))
+            .collect();
+        cells.push(CellRef::new(2, Coord::new(10, 20, true, true)));
+        let large = LiveEdgeCollector::new(&cells);
+        assert!(large.intersects_rect(0, 4, 4, 4, 4));
+        // Tall narrow rect (few cols hit, many rows hit -> col-axis scan).
+        assert!(large.intersects_rect(0, 0, 6, 40, 6));
+        assert!(!large.intersects_rect(0, 0, 7, 40, 7));
+        // Wide short rect (many cols hit, few rows hit -> row-axis scan).
+        assert!(large.intersects_rect(0, 6, 0, 6, 40));
+        assert!(!large.intersects_rect(0, 7, 0, 7, 40));
+        // Cross-sheet isolation.
+        assert!(!large.intersects_rect(1, 0, 0, 100, 100));
+        assert!(large.intersects_rect(2, 10, 20, 10, 20));
+        assert!(!large.intersects_rect(2, 10, 21, 10, 30));
+        assert!(large.rect_index.get().is_some());
+
+        // Empty collector never intersects.
+        let empty = LiveEdgeCollector::new(&[]);
+        assert!(!empty.intersects_rect(0, 0, 0, 100, 100));
+    }
+
+    #[test]
+    fn scc_lookup_index_guard_skips_overlapping_views_and_preserves_disjoint_and_read_log() {
+        use crate::engine::EvalConfig;
+        use crate::engine::lookup_index_cache::LookupAxis;
+        use crate::test_workbook::TestWorkbook;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        for r in 1..=80u32 {
+            engine
+                .set_cell_value("Sheet1", r, 1, LiteralValue::Number(f64::from(r)))
+                .unwrap();
+            engine
+                .set_cell_value("Sheet1", r, 4, LiteralValue::Number(f64::from(r) * 10.0))
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+
+        let ref_a10_a73 = ReferenceType::range(None, Some(10), Some(1), Some(73), Some(1));
+        let ref_a1_a64 = ReferenceType::range(None, Some(1), Some(1), Some(64), Some(1));
+        let ref_a11_a74 = ReferenceType::range(None, Some(11), Some(1), Some(74), Some(1));
+        let ref_d10_d73 = ReferenceType::range(None, Some(10), Some(4), Some(73), Some(4));
+
+        let view_a10_a73 = engine.resolve_range_view(&ref_a10_a73, "Sheet1").unwrap();
+        let view_a1_a64 = engine.resolve_range_view(&ref_a1_a64, "Sheet1").unwrap();
+        let view_a11_a74 = engine.resolve_range_view(&ref_a11_a74, "Sheet1").unwrap();
+        let view_d10_d73 = engine.resolve_range_view(&ref_d10_d73, "Sheet1").unwrap();
+        let sub_a10_a73 = view_a10_a73.sub_view(0, 0, 64, 1);
+
+        // Pre-warm `A10:A73` in the engine cache (4th call builds).
+        for _ in 0..3 {
+            assert!(
+                engine
+                    .build_lookup_index(&view_a10_a73, LookupAxis::ColumnInView(0))
+                    .is_none()
+            );
+        }
+        assert!(
+            engine
+                .build_lookup_index(&view_a10_a73, LookupAxis::ColumnInView(0))
+                .is_some()
+        );
+        let before = engine.last_lookup_index_cache_report();
+        assert_eq!(before.builds, 1);
+        assert_eq!(before.hits, 0);
+
+        let sid = engine.sheet_id("Sheet1").unwrap();
+        let a10 = CellRef::new(sid, Coord::from_excel(10, 1, true, true));
+        let collector = LiveEdgeCollector::new(&[a10]);
+        assert_eq!(
+            std::mem::size_of::<SccRecordingContext<'_, TestWorkbook>>(),
+            2 * std::mem::size_of::<usize>(),
+            "SccRecordingContext must stay two borrowed pointers"
+        );
+        let scc_ctx = SccRecordingContext::new(&engine, &collector);
+
+        // Intersecting views (pre-warmed exact view, sub-view, overlapping view)
+        // must neither hit nor build while in an SCC context.
+        assert!(
+            scc_ctx
+                .build_lookup_index(&view_a10_a73, LookupAxis::ColumnInView(0))
+                .is_none()
+        );
+        assert!(
+            scc_ctx
+                .build_lookup_index(&sub_a10_a73, LookupAxis::ColumnInView(0))
+                .is_none()
+        );
+        for _ in 0..5 {
+            assert!(
+                scc_ctx
+                    .build_lookup_index(&view_a1_a64, LookupAxis::ColumnInView(0))
+                    .is_none()
+            );
+        }
+        let after_guarded = engine.last_lookup_index_cache_report();
+        assert_eq!(after_guarded.builds, 1, "no build on intersecting view");
+        assert_eq!(
+            after_guarded.hits, 0,
+            "no hit on pre-warmed intersecting view"
+        );
+
+        // Disjoint views (adjacent `A11:A74` and separate column `D10:D73`)
+        // still warm and hit inside the same SCC context.
+        for view in [&view_a11_a74, &view_d10_d73] {
+            for _ in 0..3 {
+                assert!(
+                    scc_ctx
+                        .build_lookup_index(view, LookupAxis::ColumnInView(0))
+                        .is_none()
+                );
+            }
+            assert!(
+                scc_ctx
+                    .build_lookup_index(view, LookupAxis::ColumnInView(0))
+                    .is_some()
+            );
+            assert!(
+                scc_ctx
+                    .build_lookup_index(view, LookupAxis::ColumnInView(0))
+                    .is_some()
+            );
+        }
+        let after_disjoint = engine.last_lookup_index_cache_report();
+        assert_eq!(after_disjoint.builds, 3);
+        assert_eq!(after_disjoint.hits, 2);
+
+        // Freshness `ReadLog` context keeps using the cache for `A10:A73`.
+        let log = ReadLog::default();
+        let freshness_ctx = RecordingContext::new(&engine, &log);
+        assert!(
+            freshness_ctx
+                .build_lookup_index(&view_a10_a73, LookupAxis::ColumnInView(0))
+                .is_some()
+        );
+        assert_eq!(engine.last_lookup_index_cache_report().hits, 3);
     }
 }

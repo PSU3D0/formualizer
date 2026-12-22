@@ -944,14 +944,10 @@ impl LookupIndex {
     /// Whether the cell at `idx`, found under `needle`'s key in the exact
     /// table, is an exact match for it.
     ///
-    /// Text is decided by the key alone. The table keys text by the fold
-    /// exact matching compares (`PreparedLookupMatcher`: the whole string
-    /// lowercased), so a cell under the needle's key equals it. Checking it
-    /// again with the ordering comparison is wrong, not just redundant: that
-    /// comparison folds one character at a time, as sorting needs, and the
-    /// two folds differ where lowercasing depends on position. `ΑΣ` is `ας`
-    /// as a whole string and `ασ` by character, so `MATCH("ας", ..)` found
-    /// the cell `ΑΣ` by a scan and lost it once the index was built (#715).
+    /// Text is decided by the narrow exact-match key alone, shared with
+    /// `PreparedLookupMatcher`. The ordering comparison has different
+    /// equivalences (for example it expands ligatures), so it must not
+    /// recheck a text hit under the exact-match key.
     #[inline]
     fn exact_candidate_matches(&self, needle: &LiteralValue, idx: usize) -> bool {
         let candidate = &self.cell_values[idx];
@@ -1626,6 +1622,11 @@ mod tests {
             "é",
             "e\u{301}",
             "É",
+            "è",
+            "＊",
+            "*",
+            "？",
+            "?",
             "it's",
             "its",
             "IT'S",
@@ -2073,6 +2074,55 @@ mod tests {
             .unwrap(),
             Some(5)
         );
+    }
+
+    #[test]
+    fn approximate_text_lookups_use_sort_order_while_exact_lookups_keep_narrow_keys() {
+        use crate::builtins::lookup::lookup_utils::approximate_search_in_view;
+
+        let axis = LookupAxis::ColumnInView(0);
+        let system = DateSystem::Excel1900;
+        let check = |needle: &str, mode, values: [&str; 3], expected| {
+            let needle = LiteralValue::Text(needle.into());
+            let view = RangeView::from_owned_rows(
+                values
+                    .into_iter()
+                    .map(|s| vec![LiteralValue::Text(s.into())])
+                    .collect(),
+                system,
+            );
+            let build = || {
+                let BuildOutcome::Built(index) = LookupIndex::build(&view, axis, system).unwrap()
+                else {
+                    panic!("expected built index");
+                };
+                index
+            };
+            let indexed = build();
+            let base = build();
+            let cache = LookupIndexCache::new(base.bytes);
+            let fallback = cache.insert_if_room(key(0), base).unwrap();
+            let streamed = approximate_search_in_view(&view, axis, &needle, mode, system).unwrap();
+            assert_eq!(streamed, expected, "{values:?}, mode {mode}");
+            for index in [&indexed, fallback.as_ref()] {
+                assert_eq!(
+                    index.find_approximate(&needle, mode),
+                    expected,
+                    "{values:?}, mode {mode}"
+                );
+                assert_eq!(index.find_first_exact(&needle), None);
+            }
+            assert!(indexed.approx_text.get().unwrap().is_some());
+            assert!(fallback.approx_text.get().unwrap().is_none());
+        };
+        for (spelling, needle) in [("ﬁx", "fix"), ("ß", "ss"), ("e\u{301}", "é")] {
+            check(needle, 1, [spelling, spelling, "z"], Some(1));
+            check(needle, -1, ["z", spelling, spelling], Some(1));
+            check(needle, 1, ["z", spelling, spelling], None);
+            check(needle, -1, [spelling, spelling, "z"], None);
+        }
+        check("a1", 1, ["a?", "a~*", "a²"], Some(1));
+        check("è", 1, ["e", "é", "ê"], Some(1));
     }
 
     #[test]

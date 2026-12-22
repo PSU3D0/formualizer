@@ -255,6 +255,29 @@ struct CanonicalBuiltin {
 }
 
 impl CanonicalBuiltin {
+    fn schema(
+        &self,
+        impl_info: &ImplInfo,
+        runtime: Option<&RuntimeFunctionMeta>,
+    ) -> DocsSchemaEntry {
+        DocsSchemaEntry {
+            type_name: self.type_name.clone(),
+            function_name: self.function_name.clone(),
+            min_args: runtime.map(|meta| meta.min_args).or(impl_info.min_args),
+            max_args: runtime
+                .and_then(|meta| meta.max_args)
+                .or(impl_info.max_args),
+            variadic: runtime.map(|meta| meta.variadic).or(impl_info.variadic),
+            arg_schema: runtime
+                .map(|meta| meta.arg_schema.clone())
+                .or_else(|| impl_info.arg_schema.clone()),
+            signature: runtime.map(|meta| meta.signature.clone()),
+            caps: runtime
+                .map(|meta| meta.caps.clone())
+                .unwrap_or_else(|| impl_info.caps.clone()),
+        }
+    }
+
     fn matches_file_filter(&self, filter: Option<&GlobSet>) -> bool {
         filter.is_none_or(|filter| {
             self.registration_sites
@@ -274,6 +297,53 @@ struct BuiltinInventory {
 }
 
 impl BuiltinInventory {
+    // A filter may match any registration site. Resolve the implementation
+    // against the canonical site, retaining missing impls for the audit.
+    fn matching(
+        &self,
+        paths: &[String],
+        functions: &[String],
+    ) -> Result<impl Iterator<Item = (&CanonicalBuiltin, Option<&ImplInfo>)>> {
+        let files = build_glob_filter(paths)?;
+        let names = build_function_filter(functions);
+        Ok(self
+            .canonical_functions
+            .iter()
+            .filter(move |builtin| {
+                builtin.matches_file_filter(files.as_ref())
+                    && names
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(&builtin.function_name.to_uppercase()))
+            })
+            .map(|builtin| {
+                let info = select_impl_for_registration(
+                    &self.impls_by_type,
+                    &builtin.type_name,
+                    &builtin.registration_file,
+                );
+                (builtin, info)
+            }))
+    }
+
+    fn doc_text(&self, builtin: &CanonicalBuiltin, info: Option<&ImplInfo>) -> String {
+        let struct_doc = self
+            .struct_docs_by_type
+            .get(&builtin.type_name)
+            .and_then(|docs| {
+                docs.iter()
+                    .find(|(file, _)| file == &builtin.registration_file)
+                    .or_else(|| docs.first())
+            })
+            .map(|(_, doc)| doc.trim())
+            .unwrap_or_default();
+        let impl_doc = info.map(|info| info.doc_text.trim()).unwrap_or_default();
+        [struct_doc, impl_doc]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     fn discover(dir: &Path) -> Result<Self> {
         let builtins_files = collect_builtin_files(dir)?;
         let source_file_count = builtins_files.len();
@@ -359,7 +429,7 @@ fn normalize_registration_sites(
     for site in registration_sites {
         let function_name =
             select_impl_for_registration(impls_by_type, &site.type_name, &site.registration_file)
-                .and_then(|info| info.function_name)
+                .and_then(|info| info.function_name.clone())
                 .unwrap_or_else(|| site.type_name.clone());
         grouped
             .entry(function_name.trim().to_uppercase())
@@ -392,7 +462,7 @@ fn normalize_registration_sites(
                 &primary.type_name,
                 &primary.registration_file,
             )
-            .and_then(|info| info.function_name)
+            .and_then(|info| info.function_name.clone())
             .unwrap_or(canonical_name);
 
             CanonicalBuiltin {
@@ -438,40 +508,14 @@ fn run_docs_audit(args: DocsAuditArgs) -> Result<()> {
 }
 
 fn run_docs_audit_with_inventory(args: DocsAuditArgs, inventory: &BuiltinInventory) -> Result<()> {
-    let file_filter = build_glob_filter(&args.paths)?;
-    let function_filter = build_function_filter(&args.functions);
     let explicitly_filtered = filters_requested(&args.paths, &args.functions);
     let mut findings = Vec::new();
 
-    for builtin in &inventory.canonical_functions {
-        if !builtin.matches_file_filter(file_filter.as_ref()) {
-            continue;
-        }
-
+    for (builtin, impl_info) in inventory.matching(&args.paths, &args.functions)? {
         let reg_file = &builtin.registration_file;
         let type_name = &builtin.type_name;
-        let impl_info = select_impl_for_registration(&inventory.impls_by_type, type_name, reg_file);
         let function_name = builtin.function_name.clone();
-
-        if let Some(filter) = &function_filter
-            && !filter.contains(&function_name.to_uppercase())
-        {
-            continue;
-        }
-
-        let struct_doc =
-            select_struct_doc_for_registration(&inventory.struct_docs_by_type, type_name, reg_file)
-                .unwrap_or_default();
-        let impl_doc = impl_info
-            .as_ref()
-            .map(|info| info.doc_text.clone())
-            .unwrap_or_default();
-        let doc_text = [struct_doc.trim(), impl_doc.trim()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let doc_text = inventory.doc_text(builtin, impl_info);
 
         let fenced_blocks = parse_fenced_blocks(&doc_text);
         let rust_blocks = count_fenced_blocks_by_lang(&fenced_blocks, &["rust", "rs"]);
@@ -483,7 +527,6 @@ fn run_docs_audit_with_inventory(args: DocsAuditArgs, inventory: &BuiltinInvento
         }
 
         if impl_info
-            .as_ref()
             .and_then(|info| info.function_name.as_ref())
             .is_none()
         {
@@ -509,7 +552,7 @@ fn run_docs_audit_with_inventory(args: DocsAuditArgs, inventory: &BuiltinInvento
             type_name: type_name.clone(),
             category,
             registration_file: reg_file.clone(),
-            impl_file: impl_info.as_ref().map(|info| info.file.clone()),
+            impl_file: impl_info.map(|info| info.file.clone()),
             issues,
             rust_example_blocks: rust_blocks,
             formula_example_blocks: formula_blocks,
@@ -574,54 +617,17 @@ fn run_docs_schema_with_inventory(
     inventory: &BuiltinInventory,
     runtime_meta: &BTreeMap<String, RuntimeFunctionMeta>,
 ) -> Result<()> {
-    let file_filter = build_glob_filter(&args.paths)?;
-    let function_filter = build_function_filter(&args.functions);
     let explicitly_filtered = filters_requested(&args.paths, &args.functions);
 
     let mut entries_by_file: BTreeMap<String, Vec<DocsSchemaEntry>> = BTreeMap::new();
 
-    for builtin in &inventory.canonical_functions {
-        if !builtin.matches_file_filter(file_filter.as_ref()) {
-            continue;
-        }
-
-        let registration_file = &builtin.registration_file;
-        let type_name = &builtin.type_name;
-        let Some(impl_info) =
-            select_impl_for_registration(&inventory.impls_by_type, type_name, registration_file)
-        else {
-            continue;
-        };
-
-        let function_name = builtin.function_name.clone();
-
-        if let Some(filter) = &function_filter
-            && !filter.contains(&function_name.to_uppercase())
-        {
-            continue;
-        }
-
-        let runtime = runtime_meta.get(&function_name.to_uppercase());
-
+    for (builtin, info) in inventory.matching(&args.paths, &args.functions)? {
+        let Some(info) = info else { continue };
+        let runtime = runtime_meta.get(&builtin.function_name.to_uppercase());
         entries_by_file
-            .entry(impl_info.file.clone())
+            .entry(info.file.clone())
             .or_default()
-            .push(DocsSchemaEntry {
-                type_name: type_name.clone(),
-                function_name: function_name.clone(),
-                min_args: runtime.map(|meta| meta.min_args).or(impl_info.min_args),
-                max_args: runtime
-                    .and_then(|meta| meta.max_args)
-                    .or(impl_info.max_args),
-                variadic: runtime.map(|meta| meta.variadic).or(impl_info.variadic),
-                arg_schema: runtime
-                    .map(|meta| meta.arg_schema.clone())
-                    .or(impl_info.arg_schema.clone()),
-                signature: runtime.map(|meta| meta.signature.clone()),
-                caps: runtime
-                    .map(|meta| meta.caps.clone())
-                    .unwrap_or_else(|| impl_info.caps.clone()),
-            });
+            .push(builtin.schema(info, runtime));
     }
 
     let matched_entries = entries_by_file.values().map(Vec::len).sum::<usize>();
@@ -930,48 +936,19 @@ fn collect_function_ref_entries(
     functions: &[String],
     runtime_meta: &BTreeMap<String, RuntimeFunctionMeta>,
 ) -> Result<Vec<FunctionRefEntry>> {
-    let file_filter = build_glob_filter(paths)?;
-    let function_filter = build_function_filter(functions);
     let mut entries = Vec::new();
 
-    for builtin in &inventory.canonical_functions {
-        if !builtin.matches_file_filter(file_filter.as_ref()) {
-            continue;
-        }
-
+    for (builtin, info) in inventory.matching(paths, functions)? {
+        let Some(impl_info) = info else { continue };
         let registration_file = &builtin.registration_file;
-        let type_name = &builtin.type_name;
-        let Some(impl_info) =
-            select_impl_for_registration(&inventory.impls_by_type, type_name, registration_file)
-        else {
-            continue;
-        };
-
-        let function_name = builtin.function_name.clone();
-
-        if let Some(filter) = &function_filter
-            && !filter.contains(&function_name.to_uppercase())
-        {
-            continue;
-        }
-
-        let struct_doc = select_struct_doc_for_registration(
-            &inventory.struct_docs_by_type,
-            type_name,
-            registration_file,
-        )
-        .unwrap_or_default();
-        let combined_doc = [struct_doc.trim(), impl_info.doc_text.trim()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let runtime = runtime_meta.get(&builtin.function_name.to_uppercase());
+        let schema = builtin.schema(impl_info, runtime);
+        let combined_doc = inventory.doc_text(builtin, info);
+        let function_name = schema.function_name;
 
         let category = derive_category(registration_file);
         let category_slug = slugify_for_docs(&category);
         let function_slug = sanitize_function_slug(slugify_for_docs(&function_name));
-        let runtime = runtime_meta.get(&function_name.to_uppercase());
 
         let parsed_doc = parse_docstring_for_ref(&combined_doc, &function_name);
 
@@ -980,22 +957,16 @@ fn collect_function_ref_entries(
             function_slug,
             category,
             category_slug,
-            type_name: type_name.clone(),
+            type_name: schema.type_name,
             registration_file: registration_file.clone(),
             impl_file: impl_info.file.clone(),
-            min_args: runtime.map(|meta| meta.min_args).or(impl_info.min_args),
-            max_args: runtime
-                .and_then(|meta| meta.max_args)
-                .or(impl_info.max_args),
-            variadic: runtime.map(|meta| meta.variadic).or(impl_info.variadic),
-            signature: runtime.map(|meta| meta.signature.clone()),
-            arg_schema: runtime
-                .map(|meta| meta.arg_schema.clone())
-                .or(impl_info.arg_schema.clone()),
+            min_args: schema.min_args,
+            max_args: schema.max_args,
+            variadic: schema.variadic,
+            signature: schema.signature,
+            arg_schema: schema.arg_schema,
             args: runtime.map(|meta| meta.args.clone()).unwrap_or_default(),
-            caps: runtime
-                .map(|meta| meta.caps.clone())
-                .unwrap_or_else(|| impl_info.caps.clone()),
+            caps: schema.caps,
             aliases: runtime.map(|meta| meta.aliases.clone()).unwrap_or_default(),
             repeat: None,
             short_summary: parsed_doc.short_summary,
@@ -2555,29 +2526,16 @@ fn unwrap_expr(expr: &Expr) -> &Expr {
     }
 }
 
-fn select_impl_for_registration(
-    impls_by_type: &BTreeMap<String, Vec<ImplInfo>>,
+fn select_impl_for_registration<'a>(
+    impls_by_type: &'a BTreeMap<String, Vec<ImplInfo>>,
     type_name: &str,
     registration_file: &str,
-) -> Option<ImplInfo> {
+) -> Option<&'a ImplInfo> {
     let impls = impls_by_type.get(type_name)?;
     impls
         .iter()
         .find(|impl_info| impl_info.file == registration_file)
         .or_else(|| impls.first())
-        .cloned()
-}
-
-fn select_struct_doc_for_registration(
-    struct_docs_by_type: &BTreeMap<String, Vec<(String, String)>>,
-    type_name: &str,
-    registration_file: &str,
-) -> Option<String> {
-    let docs = struct_docs_by_type.get(type_name)?;
-    docs.iter()
-        .find(|(file, _)| file == registration_file)
-        .map(|(_, doc)| doc.clone())
-        .or_else(|| docs.first().map(|(_, doc)| doc.clone()))
 }
 
 #[derive(Debug, Clone)]
@@ -3189,6 +3147,21 @@ fn register() {
         assert_eq!(duplicate.function_name, "ALPHA");
         assert!(duplicate.registration_file.ends_with("a.rs"));
         assert_eq!(duplicate.registration_sites.len(), 2);
+
+        let paths = ["**/b.rs".to_owned()];
+        let functions = [" alpha ".to_owned()];
+        let mut matches = inventory.matching(&paths, &functions).unwrap();
+        let (builtin, info) = matches.next().unwrap();
+        assert_eq!(builtin.function_name, "ALPHA");
+        assert!(info.unwrap().file.ends_with("a.rs"));
+        assert!(matches.next().is_none());
+        assert_eq!(
+            inventory
+                .matching(&paths, &["BETA".to_owned()])
+                .unwrap()
+                .count(),
+            0
+        );
 
         let diagnostics = inventory_summary_lines(&inventory).join("\n");
         let a_site = temp.path().join("a.rs").display().to_string();

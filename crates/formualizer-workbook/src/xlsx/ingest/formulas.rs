@@ -349,25 +349,64 @@ pub(in crate::xlsx) fn stage_records_produced<
                 .append(record.as_borrowed())
                 .map_err(|error| IoError::XlsxRead(engine_error(error)))?;
         } else if let Some(replay) = replay.as_mut() {
+            // A proven anchor can instantiate an explicit follower directly;
+            // pending, refused and out-of-range placements use ordinary replay.
+            if let OwnedSpoolFormulaRecord::SharedDescendant { shared_index, .. } = &record
+                && !(FILTER && refused.contains(&(coord0.row, coord0.col)))
+                && let Some(formula) = engine.stage_certified_shared_descendant(
+                    &mut staging.grouper,
+                    *shared_index as u64,
+                    coord0,
+                )
+            {
+                staging.formulas.push(formula);
+                staging.observed += 1;
+                staging.handed_to_engine += 1;
+                count += 1;
+                return Ok(());
+            }
+            let anchor = match &record {
+                OwnedSpoolFormulaRecord::SharedAnchor {
+                    sequence,
+                    shared_index,
+                    declared_range,
+                    ..
+                } => Some((*sequence, *shared_index as u64, *declared_range)),
+                _ => None,
+            };
             replay
                 .emit_record(
                     record,
                     sheet,
                     |_, _| true,
-                    |_, coord, text, shared| {
+                    |sequence, coord, text, shared| {
                         checkpoint(cancel).map_err(engine_error)?;
+                        let refused = FILTER && refused.contains(&(coord.row, coord.col));
+                        let before = staging.handed_to_engine;
                         staging.stage(
                             engine,
                             sheet,
                             (coord.row, coord.col),
-                            if FILTER && refused.contains(&(coord.row, coord.col)) {
-                                "#REF!"
-                            } else {
-                                text
-                            },
+                            if refused { "#REF!" } else { text },
                             shared,
                             false,
-                        )
+                        )?;
+                        if let Some((_, id, range)) = anchor.filter(|a| a.0 == sequence) {
+                            let normalized: Cow<'_, str> = if text.starts_with('=') {
+                                text.into()
+                            } else {
+                                format!("={text}").into()
+                            };
+                            engine.certify_shared_source_anchor(
+                                &mut staging.grouper,
+                                id,
+                                coord,
+                                range.filter(|_| !refused && before != staging.handed_to_engine),
+                                &normalized,
+                                || crate::xlsx::types::shared_formula_reference_spans(&normalized),
+                            );
+                        }
+                        Ok(())
                     },
                 )
                 .map_err(IoError::XlsxRead)?;

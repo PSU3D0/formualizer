@@ -2,7 +2,7 @@
 
 use formualizer_wasm::{
     FormulaDialect, Parser, Reference, SheetPortSession, Tokenizer, Workbook,
-    list_builtin_functions, parse, recalculate_xlsx_bytes, tokenize,
+    list_builtin_functions, parse, recalculate_xlsx_bytes, repair_formula, tokenize,
 };
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use std::io::{Cursor, Read, Write};
@@ -29,6 +29,23 @@ fn js_get_bool(obj: &js_sys::Object, key: &str) -> bool {
 
 fn set_prop(obj: &Object, key: &str, value: JsValue) {
     Reflect::set(obj, &JsValue::from_str(key), &value).unwrap();
+}
+
+#[wasm_bindgen_test]
+fn search_start_cannot_wrap_to_the_first_position() {
+    let wb = Workbook::new(None).unwrap();
+    let sheet = wb.sheet("Search".to_string()).unwrap();
+    for (index, name) in ["SEARCH", "SEARCHB"].iter().enumerate() {
+        let row = index as u32 + 1;
+        sheet
+            .set_formula(row, 1, format!(r#"{name}("a","a",4294967297)"#))
+            .unwrap();
+        assert_eq!(
+            sheet.evaluate_cell(row, 1).unwrap().as_string().as_deref(),
+            Some("#VALUE!"),
+            "{name}"
+        );
+    }
 }
 
 #[wasm_bindgen_test]
@@ -337,6 +354,134 @@ fn test_tokenize() {
     assert!(tokenizer.length() > 0);
     let rendered = tokenizer.render();
     assert_eq!(rendered, "=A1+B2");
+}
+
+fn diagnostics_of(tokenizer: &Tokenizer) -> Vec<(usize, usize, String)> {
+    let diagnostics: js_sys::Array = tokenizer.diagnostics().unwrap().unchecked_into();
+    diagnostics
+        .iter()
+        .map(|d| {
+            let d: Object = d.unchecked_into();
+            (
+                js_get_f64(&d, "start") as usize,
+                js_get_f64(&d, "end") as usize,
+                js_get_string(&d, "recovery"),
+            )
+        })
+        .collect()
+}
+
+#[wasm_bindgen_test]
+fn test_best_effort_tokenizer_reports_diagnostics() {
+    let tokenizer = Tokenizer::best_effort("=SUM(Sheet2!A:A", None);
+    let tokens: js_sys::Array = tokenizer.tokens().unwrap().unchecked_into();
+    let values: Vec<String> = tokens
+        .iter()
+        .map(|t| js_get_string(&t.unchecked_into(), "value"))
+        .collect();
+    assert_eq!(values, ["SUM(", "Sheet2!A:A"]);
+    assert_eq!(
+        diagnostics_of(&tokenizer),
+        [(1, 5, "unmatched_opener".to_string())]
+    );
+
+    let tokenizer = Tokenizer::best_effort("=\"abc", None);
+    assert_eq!(
+        diagnostics_of(&tokenizer),
+        [(1, 5, "unterminated_string".to_string())]
+    );
+
+    // `Ü` and `ï` are two bytes each: offsets are UTF-8 bytes.
+    let tokenizer = Tokenizer::best_effort("='Ünïcode'!A1+(", None);
+    assert_eq!(
+        diagnostics_of(&tokenizer),
+        [(16, 17, "unmatched_opener".to_string())]
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_best_effort_tokenizer_matches_strict_on_valid_formulas() {
+    for formula in ["=SUM(A1:B2)", "=IF(A1>0,\"y\",\"n\")", "='My Sheet'!A1+1"] {
+        let strict = Tokenizer::new(formula, None).unwrap();
+        let best = Tokenizer::best_effort(formula, None);
+        assert_eq!(
+            js_sys::JSON::stringify(&strict.tokens().unwrap()).unwrap(),
+            js_sys::JSON::stringify(&best.tokens().unwrap()).unwrap(),
+            "{formula}"
+        );
+        assert!(diagnostics_of(&best).is_empty(), "{formula}");
+        assert!(diagnostics_of(&strict).is_empty(), "{formula}");
+    }
+}
+
+fn repair_of(formula: &str) -> Object {
+    repair_formula(formula, None).unwrap().unchecked_into()
+}
+
+#[wasm_bindgen_test]
+fn test_repair_formula_raw_byte_limit() {
+    for dialect in [FormulaDialect::Excel, FormulaDialect::OpenFormula] {
+        for space in [" ", "\u{2003}"] {
+            let at_cap = format!("={}", space.repeat(65_535 / space.len()));
+            assert_eq!(at_cap.len(), 65_536);
+            let result: Object = repair_formula(&at_cap, Some(dialect))
+                .unwrap()
+                .unchecked_into();
+            let parses = parse(&at_cap, Some(dialect)).is_ok();
+            assert_eq!(parses, space == "\u{2003}");
+            if parses {
+                assert_eq!(js_get_string(&result, "kind"), "valid");
+            } else {
+                assert_eq!(js_get_string(&result, "kind"), "unrepairable");
+                assert_eq!(js_get_string(&result, "reason"), "empty");
+                assert!(js_get(&result, "span").is_null());
+            }
+            let over = format!("{at_cap} ");
+            let result: Object = repair_formula(&over, Some(dialect))
+                .unwrap()
+                .unchecked_into();
+            assert_eq!(js_get_string(&result, "kind"), "unrepairable");
+            assert_eq!(js_get_string(&result, "reason"), "limit_exceeded");
+            assert!(js_get(&result, "span").is_null());
+            let best = Tokenizer::best_effort(&over, Some(dialect));
+            assert_eq!(
+                diagnostics_of(&best),
+                [(0, 0, "resource_limit_exceeded".into())]
+            );
+            assert!(Tokenizer::new(&over, Some(dialect)).is_err());
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_repair_formula_outcomes() {
+    assert_eq!(js_get_string(&repair_of("SUM(1)"), "kind"), "not_formula");
+    assert_eq!(js_get_string(&repair_of("=LEN(\"(\")"), "kind"), "valid");
+
+    let repaired = repair_of("=CONCAT(\"a\",\"b");
+    assert_eq!(js_get_string(&repaired, "kind"), "repaired");
+    assert_eq!(js_get_string(&repaired, "formula"), "=CONCAT(\"a\",\"b\")");
+    assert_eq!(js_get_string(&repaired, "appended"), "\")");
+
+    let refused = repair_of("='Ünïcode'!A1+");
+    assert_eq!(js_get_string(&refused, "kind"), "unrepairable");
+    assert_eq!(js_get_string(&refused, "reason"), "trailing_operator");
+    let span: js_sys::Array = js_get(&refused, "span").unchecked_into();
+    assert_eq!(
+        (span.get(0).as_f64(), span.get(1).as_f64()),
+        (Some(15.0), Some(16.0))
+    );
+    assert!(!js_get_string(&refused, "message").is_empty());
+
+    let empty = repair_of("=");
+    assert_eq!(js_get_string(&empty, "reason"), "empty");
+    assert!(js_get(&empty, "span").is_null());
+
+    let open_formula = repair_formula("=SUM(1;2", Some(FormulaDialect::OpenFormula)).unwrap();
+    assert_eq!(
+        js_get_string(&open_formula.unchecked_into(), "formula"),
+        "=SUM(1;2)"
+    );
 }
 
 #[wasm_bindgen_test]
@@ -1139,7 +1284,7 @@ fn test_list_builtin_functions_matches_the_rust_catalog() {
     let list: js_sys::Array = list_builtin_functions().unwrap().dyn_into().unwrap();
     let rust = formualizer::eval::builtins::catalog();
     assert_eq!(list.length() as usize, rust.len());
-    assert_eq!(list.length(), 434);
+    assert_eq!(list.length(), 435);
 
     let entries = list
         .iter()
@@ -2413,7 +2558,7 @@ fn test_issue_626_error_objects_date_neg_zero_and_invalid_values() {
         sheet.get_value(1, 1).unwrap().as_string().unwrap(),
         "#CIRC!"
     );
-    assert_eq!(sheet.get_value(1, 2).unwrap().as_f64().unwrap(), 12.0);
+    assert_eq!(sheet.get_value(1, 2).unwrap().as_string().unwrap(), "#N/A");
 
     // 2. inspectCell-style error object { kind: "error", code: "#N/A" } via setValue
     let trace_err = Object::new();

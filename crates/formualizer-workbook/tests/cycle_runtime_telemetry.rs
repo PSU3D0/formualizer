@@ -157,3 +157,236 @@ fn issue_570_workbook_calculates_under_the_default_config() {
     assert_eq!(t.static_sccs, 2, "{t:?}");
     assert_eq!(t.phantom_sccs, 2, "{t:?}");
 }
+
+#[cfg(feature = "xlsx-recalc")]
+mod xlsx_eager_lookup_and_geometry_cycles {
+    use super::*;
+    use formualizer_common::ExcelErrorKind;
+    use formualizer_workbook::{CalamineAdapter, LoadStrategy, SpreadsheetReader};
+
+    fn build_xlsx_bytes(populate: impl FnOnce(&mut umya_spreadsheet::Spreadsheet)) -> Vec<u8> {
+        let mut book = umya_spreadsheet::new_file();
+        populate(&mut book);
+        let mut buf = Vec::new();
+        umya_spreadsheet::writer::xlsx::write_writer(&book, &mut buf).expect("write xlsx bytes");
+        buf
+    }
+
+    fn load_xlsx_eager_runtime(bytes: Vec<u8>) -> Workbook {
+        let adapter = CalamineAdapter::open_bytes(bytes).expect("open synthetic xlsx bytes");
+        Workbook::from_reader(adapter, LoadStrategy::EagerAll, runtime_config())
+            .expect("load synthetic xlsx with EagerAll")
+    }
+
+    fn is_circ(wb: &Workbook, sheet: &str, row: u32, col: u32) -> bool {
+        matches!(
+            wb.get_value(sheet, row, col),
+            Some(LiteralValue::Error(err)) if err.kind == ExcelErrorKind::Circ
+        )
+    }
+
+    /// Original synthetic HLOOKUP phantom-cycle fixture and its transposed
+    /// VLOOKUP counterpart loaded from synthetic XLSX bytes via
+    /// `CalamineAdapter` + `Workbook::from_reader(..., LoadStrategy::EagerAll, ...)`
+    /// (the eager XLSX load path), covering both approximate (omitted
+    /// 4th argument) and exact (`FALSE`) match modes.
+    #[test]
+    fn xlsx_eager_lookup_phantom_cycles_resolve_without_circ() {
+        for (mode, suffix) in [("approx", ""), ("exact", ",FALSE")] {
+            // HLOOKUP fixture:
+            //   B1:D1 = 1, 2, 3
+            //   B2:D2 = IFERROR(HLOOKUP(X1-1,$B$1:$D$3,3[suffix]),0)+10
+            //   B3:D3 = X2*2
+            let h_bytes = build_xlsx_bytes(|book| {
+                let sh = book
+                    .get_sheet_by_name_mut("Sheet1")
+                    .expect("default Sheet1");
+                for (col, key) in [(2u32, 1.0), (3, 2.0), (4, 3.0)] {
+                    sh.get_cell_mut((col, 1)).set_value_number(key);
+                }
+                for (col, letter) in [(2u32, "B"), (3, "C"), (4, "D")] {
+                    sh.get_cell_mut((col, 2)).set_formula(format!(
+                        "IFERROR(HLOOKUP({letter}1-1,$B$1:$D$3,3{suffix}),0)+10"
+                    ));
+                    sh.get_cell_mut((col, 3))
+                        .set_formula(format!("{letter}2*2"));
+                }
+            });
+
+            let mut h_wb = load_xlsx_eager_runtime(h_bytes);
+            let h_res = h_wb.evaluate_all().expect("evaluate HLOOKUP xlsx");
+            assert_eq!(h_res.cycle_errors, 0, "HLOOKUP {mode}: unexpected cycle");
+            for (col, want_r2, want_r3) in [(2, 10.0, 20.0), (3, 30.0, 60.0), (4, 70.0, 140.0)] {
+                assert_eq!(
+                    num(&h_wb, "Sheet1", 2, col),
+                    want_r2,
+                    "HLOOKUP {mode} r2c{col}"
+                );
+                assert_eq!(
+                    num(&h_wb, "Sheet1", 3, col),
+                    want_r3,
+                    "HLOOKUP {mode} r3c{col}"
+                );
+            }
+            let ht = h_wb.engine().last_cycle_telemetry();
+            assert_eq!(ht.static_sccs, 1, "HLOOKUP {mode}: {ht:?}");
+            assert_eq!(ht.phantom_sccs, 1, "HLOOKUP {mode}: {ht:?}");
+            assert_eq!(ht.live_cycles_witnessed, 0, "HLOOKUP {mode}: {ht:?}");
+            assert_eq!(ht.circ_cells_stamped, 0, "HLOOKUP {mode}: {ht:?}");
+
+            // Transposed VLOOKUP counterpart:
+            //   A2:A4 = 1, 2, 3
+            //   B2:B4 = IFERROR(VLOOKUP(AX-1,$A$2:$C$4,3[suffix]),0)+10
+            //   C2:C4 = BX*2
+            let v_bytes = build_xlsx_bytes(|book| {
+                let sh = book
+                    .get_sheet_by_name_mut("Sheet1")
+                    .expect("default Sheet1");
+                for (row, key) in [(2u32, 1.0), (3, 2.0), (4, 3.0)] {
+                    sh.get_cell_mut((1, row)).set_value_number(key);
+                    sh.get_cell_mut((2, row)).set_formula(format!(
+                        "IFERROR(VLOOKUP(A{row}-1,$A$2:$C$4,3{suffix}),0)+10"
+                    ));
+                    sh.get_cell_mut((3, row)).set_formula(format!("B{row}*2"));
+                }
+            });
+
+            let mut v_wb = load_xlsx_eager_runtime(v_bytes);
+            let v_res = v_wb.evaluate_all().expect("evaluate VLOOKUP xlsx");
+            assert_eq!(v_res.cycle_errors, 0, "VLOOKUP {mode}: unexpected cycle");
+            for (row, want_c2, want_c3) in [(2, 10.0, 20.0), (3, 30.0, 60.0), (4, 70.0, 140.0)] {
+                assert_eq!(
+                    num(&v_wb, "Sheet1", row, 2),
+                    want_c2,
+                    "VLOOKUP {mode} r{row}c2"
+                );
+                assert_eq!(
+                    num(&v_wb, "Sheet1", row, 3),
+                    want_c3,
+                    "VLOOKUP {mode} r{row}c3"
+                );
+            }
+            let vt = v_wb.engine().last_cycle_telemetry();
+            assert_eq!(vt.static_sccs, 1, "VLOOKUP {mode}: {vt:?}");
+            assert_eq!(vt.phantom_sccs, 1, "VLOOKUP {mode}: {vt:?}");
+            assert_eq!(vt.live_cycles_witnessed, 0, "VLOOKUP {mode}: {vt:?}");
+            assert_eq!(vt.circ_cells_stamped, 0, "VLOOKUP {mode}: {vt:?}");
+        }
+    }
+
+    /// Whole-row (`D37 = ROWS(1:37)`) and whole-column (`C5 = COLUMNS(A:C)`)
+    /// fixed-geometry cells loaded from synthetic XLSX bytes via
+    /// `CalamineAdapter` + `EagerAll` must evaluate to their exact dimensions
+    /// without `#CIRC!`.
+    #[test]
+    fn xlsx_eager_whole_row_and_column_geometry_resolve_without_circ() {
+        let bytes = build_xlsx_bytes(|book| {
+            let s1 = book
+                .get_sheet_by_name_mut("Sheet1")
+                .expect("default Sheet1");
+            s1.get_cell_mut((4, 37)).set_formula("ROWS(1:37)");
+
+            let s2 = book.new_sheet("Sheet2").expect("create Sheet2");
+            s2.get_cell_mut((3, 5)).set_formula("COLUMNS(A:C)");
+        });
+
+        let mut wb = load_xlsx_eager_runtime(bytes);
+        let res = wb.evaluate_all().expect("evaluate geometry xlsx");
+        assert_eq!(
+            res.cycle_errors, 0,
+            "geometry formulas must not stamp #CIRC"
+        );
+        assert_eq!(num(&wb, "Sheet1", 37, 4), 37.0);
+        assert_eq!(num(&wb, "Sheet2", 5, 3), 3.0);
+
+        let t = wb.engine().last_cycle_telemetry();
+        assert_eq!(t.static_sccs, 2, "{t:?}");
+        assert_eq!(t.phantom_sccs, 2, "{t:?}");
+        assert_eq!(t.live_cycles_witnessed, 0, "{t:?}");
+        assert_eq!(t.circ_cells_stamped, 0, "{t:?}");
+    }
+
+    /// Control: a true cycle through a lookup's matched result cell loaded from
+    /// synthetic XLSX bytes via `CalamineAdapter` + `EagerAll` must still stamp
+    /// `#CIRC!` under `CyclePolicy::Error` and keep non-cyclic siblings exact.
+    #[test]
+    fn xlsx_eager_lookup_true_cycle_control_stamps_circ() {
+        // HLOOKUP true cycle: B2 matches key 1 -> reads B3 = B2*2 (live cycle
+        // B2 <-> B3); E2 matches key 2 -> reads C3 = 100 (stays exact 110).
+        // Keep the non-cyclic sibling outside `$B$1:$D$3` so this control is
+        // independent of Part A narrowing.
+        let h_bytes = build_xlsx_bytes(|book| {
+            let sh = book
+                .get_sheet_by_name_mut("Sheet1")
+                .expect("default Sheet1");
+            sh.get_cell_mut((2, 1)).set_value_number(1.0);
+            sh.get_cell_mut((3, 1)).set_value_number(2.0);
+            sh.get_cell_mut((4, 1)).set_value_number(3.0);
+            sh.get_cell_mut((2, 2))
+                .set_formula("HLOOKUP(1,$B$1:$D$3,3,FALSE)+10");
+            sh.get_cell_mut((2, 3)).set_formula("B2*2");
+            sh.get_cell_mut((5, 2))
+                .set_formula("HLOOKUP(2,$B$1:$D$3,3,FALSE)+10");
+            sh.get_cell_mut((3, 3)).set_value_number(100.0);
+            sh.get_cell_mut((4, 3)).set_value_number(200.0);
+        });
+
+        let mut h_wb = load_xlsx_eager_runtime(h_bytes);
+        let h_res = h_wb.evaluate_all().expect("evaluate HLOOKUP true cycle");
+        assert_eq!(
+            h_res.cycle_errors, 1,
+            "HLOOKUP true cycle must report 1 error"
+        );
+        assert!(is_circ(&h_wb, "Sheet1", 2, 2), "B2 must be #CIRC!");
+        assert!(is_circ(&h_wb, "Sheet1", 3, 2), "B3 must be #CIRC!");
+        assert_eq!(
+            num(&h_wb, "Sheet1", 2, 5),
+            110.0,
+            "non-cyclic E2 must stay 110"
+        );
+        let ht = h_wb.engine().last_cycle_telemetry();
+        assert_eq!(ht.static_sccs, 1, "HLOOKUP true cycle: {ht:?}");
+        assert_eq!(ht.phantom_sccs, 0, "HLOOKUP true cycle: {ht:?}");
+        assert_eq!(ht.live_cycles_witnessed, 1, "HLOOKUP true cycle: {ht:?}");
+        assert_eq!(ht.circ_cells_stamped, 2, "HLOOKUP true cycle: {ht:?}");
+
+        // Transposed VLOOKUP true cycle: B2 matches key 1 -> reads C2 = B2*2
+        // (live cycle B2 <-> C2); B5 matches key 2 -> reads C3 = 100 (110).
+        // Keep the non-cyclic sibling outside `$A$2:$C$4` so this control is
+        // independent of Part A narrowing.
+        let v_bytes = build_xlsx_bytes(|book| {
+            let sh = book
+                .get_sheet_by_name_mut("Sheet1")
+                .expect("default Sheet1");
+            sh.get_cell_mut((1, 2)).set_value_number(1.0);
+            sh.get_cell_mut((1, 3)).set_value_number(2.0);
+            sh.get_cell_mut((1, 4)).set_value_number(3.0);
+            sh.get_cell_mut((2, 2))
+                .set_formula("VLOOKUP(1,$A$2:$C$4,3,FALSE)+10");
+            sh.get_cell_mut((3, 2)).set_formula("B2*2");
+            sh.get_cell_mut((2, 5))
+                .set_formula("VLOOKUP(2,$A$2:$C$4,3,FALSE)+10");
+            sh.get_cell_mut((3, 3)).set_value_number(100.0);
+            sh.get_cell_mut((3, 4)).set_value_number(200.0);
+        });
+
+        let mut v_wb = load_xlsx_eager_runtime(v_bytes);
+        let v_res = v_wb.evaluate_all().expect("evaluate VLOOKUP true cycle");
+        assert_eq!(
+            v_res.cycle_errors, 1,
+            "VLOOKUP true cycle must report 1 error"
+        );
+        assert!(is_circ(&v_wb, "Sheet1", 2, 2), "B2 must be #CIRC!");
+        assert!(is_circ(&v_wb, "Sheet1", 2, 3), "C2 must be #CIRC!");
+        assert_eq!(
+            num(&v_wb, "Sheet1", 5, 2),
+            110.0,
+            "non-cyclic B5 must stay 110"
+        );
+        let vt = v_wb.engine().last_cycle_telemetry();
+        assert_eq!(vt.static_sccs, 1, "VLOOKUP true cycle: {vt:?}");
+        assert_eq!(vt.phantom_sccs, 0, "VLOOKUP true cycle: {vt:?}");
+        assert_eq!(vt.live_cycles_witnessed, 1, "VLOOKUP true cycle: {vt:?}");
+        assert_eq!(vt.circ_cells_stamped, 2, "VLOOKUP true cycle: {vt:?}");
+    }
+}

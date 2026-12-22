@@ -9,9 +9,11 @@ mod address;
 mod array_shape;
 mod choose;
 pub(crate) mod core;
+pub(crate) use core::exact_position_in_view;
 mod dynamic;
 mod legacy; // classic LOOKUP function (vector & array forms)
 pub(crate) mod lookup_utils; // shared helper utilities for lookup family
+mod next_match; // XLOOKUP / XMATCH match modes -1 and 1
 mod reference_info; // modern lookup & dynamic array subset (XLOOKUP, FILTER, UNIQUE)
 mod stack; // stacking & concatenation functions (HSTACK, VSTACK)
 
@@ -27,10 +29,7 @@ pub fn register_builtins() {
     use crate::function_registry::register_builtin;
     use std::sync::Arc;
 
-    // Classic lookup functions (from parent lookup.rs)
-    register_builtin(Arc::new(core::MatchFn));
-    register_builtin(Arc::new(core::VLookupFn));
-    register_builtin(Arc::new(core::HLookupFn));
+    core::register_builtins();
 
     // Legacy LOOKUP (vector & array forms)
     register_builtin(Arc::new(legacy::LookupFn));

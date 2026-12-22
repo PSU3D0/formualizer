@@ -6,6 +6,51 @@ use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[test]
+fn constructors_preserve_pool_selection_and_stored_config() {
+    use crate::engine::FormulaPlaneMode;
+
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    for enable_parallel in [false, true] {
+        let config = EvalConfig {
+            enable_parallel,
+            max_threads: Some(1),
+            formula_plane_mode: FormulaPlaneMode::Shadow,
+            ..Default::default()
+        };
+        let owned = Engine::new(TestWorkbook::new(), config.clone());
+        let shared = Engine::with_thread_pool(TestWorkbook::new(), config, pool.clone());
+        assert_eq!(
+            owned.thread_pool().map(|p| p.current_num_threads()),
+            enable_parallel.then_some(1)
+        );
+        assert!(Arc::ptr_eq(shared.thread_pool().unwrap(), &pool));
+        assert_eq!(owned.config.formula_plane_mode, FormulaPlaneMode::Off);
+        assert_eq!(shared.config.formula_plane_mode, FormulaPlaneMode::Shadow);
+
+        for mut engine in [owned, shared] {
+            engine
+                .set_cell_formula(
+                    "Sheet1",
+                    1,
+                    1,
+                    formualizer_parse::parser::parse("=2+3").unwrap(),
+                )
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 1, 1),
+                Some(LiteralValue::Number(5.0))
+            );
+        }
+    }
+}
+
 /// Helper to create a cell reference AST node
 fn ref_ast(row: u32, col: u32) -> ASTNode {
     ASTNode {
@@ -640,6 +685,54 @@ fn test_parallel_with_cancellation_timing() {
         }
         Err(err) => {
             assert_eq!(err.kind, ExcelErrorKind::Cancelled);
+        }
+    }
+}
+
+#[test]
+fn parallel_point_families_and_range_reductions_agree_after_an_edit() {
+    use formualizer_parse::parser::parse;
+
+    // Several chunks of one family plus a partial chunk and a range reader
+    // of the same inputs. Keep timing and worker assignment out of the oracle.
+    for threads in [1, 4] {
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig {
+                enable_parallel: true,
+                max_threads: Some(threads),
+                ..Default::default()
+            },
+        );
+        for row in 1..=257 {
+            engine
+                .set_cell_value("Sheet1", row, 1, LiteralValue::Int(row as i64))
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", row, 2, parse(format!("=A{row}*2")).unwrap())
+                .unwrap();
+            engine
+                .set_cell_formula("Sheet1", row, 3, parse(format!("=B{row}+1")).unwrap())
+                .unwrap();
+        }
+        engine
+            .set_cell_formula("Sheet1", 1, 4, parse("=SUM(A1:A257)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 4, parse("=SUM(C1:C257)").unwrap())
+            .unwrap();
+        for first in [1, 10] {
+            engine
+                .set_cell_value("Sheet1", 1, 1, LiteralValue::Int(first))
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let sum = 257 * 258 / 2 + first - 1;
+            for (row, value) in [(1, sum), (2, 2 * sum + 257)] {
+                assert_eq!(
+                    engine.get_cell_value("Sheet1", row, 4),
+                    Some(LiteralValue::Number(value as f64))
+                );
+            }
         }
     }
 }

@@ -11,7 +11,8 @@
     "WRAPCOLS",
     "WRAPROWS",
     "AREAS",
-    "SINGLE"
+    "SINGLE",
+    "REGEXEXTRACT"
   ],
   "mismatches": [
     {
@@ -223,6 +224,13 @@
       "grid": {},
       "native": "0.0575622012804956",
       "wasm": "0.0575628142273999"
+    },
+    {
+      "name": "ERROR.TYPE",
+      "formula": "=ERROR.TYPE(FILTER({1;2},{FALSE;FALSE}))",
+      "grid": {},
+      "native": "14",
+      "wasm": "11"
     },
     {
       "name": "FORMULATEXT",
@@ -541,6 +549,13 @@
       "wasm": "#NAME?"
     },
     {
+      "name": "XMATCH",
+      "formula": "=XMATCH(\"Bz\",{\"Ana\";\"Bo\";\"Cy\"},-1)",
+      "grid": {},
+      "native": "2",
+      "wasm": "#N/A"
+    },
+    {
       "name": "AGGREGATE",
       "formula": "=AGGREGATE(14,6,A1:A4,2)",
       "grid": {
@@ -693,6 +708,34 @@
       "grid": {},
       "native": "ＡBＣ",
       "wasm": "ABC"
+    },
+    {
+      "name": "REGEXEXTRACT",
+      "formula": "=REGEXEXTRACT(\"Order 42 of 100\",\"[0-9]+\")",
+      "grid": {},
+      "native": "42",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "REGEXEXTRACT",
+      "formula": "=REGEXEXTRACT(\"Order 42 of 100\",\"[0-9]+\",1)",
+      "grid": {},
+      "native": "{\"42\", \"100\"}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "REGEXEXTRACT",
+      "formula": "=REGEXEXTRACT(\"ID:abc\",\"id:([a-z]+)\",2,1)",
+      "grid": {},
+      "native": "abc",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "REGEXEXTRACT",
+      "formula": "=REGEXEXTRACT(\"Order 42\",\"[A-Z]{5}\")",
+      "grid": {},
+      "native": "#N/A",
+      "wasm": "#NAME?"
     },
     {
       "name": "TEXTAFTER",

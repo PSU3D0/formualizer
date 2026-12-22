@@ -136,8 +136,9 @@ fn view_bounds(
 /// Fully bounded ranges use their declared bounds directly. Unbounded
 /// whole-column/whole-row (or open-ended) ranges are clamped to the used
 /// region via `ctx.resolve_range_view`, mirroring how MATCH/VLOOKUP resolve
-/// the same references. A defined name resolves through the same call and
-/// takes the sheet and bounds of the region it names. An empty resolved view
+/// the same references. A defined name or a structured table reference
+/// resolves through the same call and takes the sheet and bounds of the
+/// region it names. An empty resolved view
 /// yields `#REF!`.
 ///
 /// `Ok(None)` means the reference is a defined name that does not name a
@@ -170,7 +171,9 @@ fn resolve_reference_bounds<'b>(
         ReferenceType::Cell {
             sheet, row, col, ..
         } => Ok(Some((sheet.clone(), *row, *col, *row, *col))),
-        ReferenceType::NamedRange(_) => {
+        // A structured reference selects a rectangle of its table's sheet
+        // (`INDEX(Sales[Price],2)`, `OFFSET(Sales[Qty],1,0)`).
+        ReferenceType::NamedRange(_) | ReferenceType::Table(_) => {
             let rv = ctx.resolve_range_view(base, ctx.current_sheet())?;
             if !rv.is_sheet_backed() {
                 return Ok(None);
@@ -273,38 +276,51 @@ impl IndexFn {
         }
     }
 
-    pub(crate) fn precise_single_cell_selection<'a, 'b>(
-        args: &[ArgumentHandle<'a, 'b>],
+    #[cfg(test)]
+    pub(crate) fn precise_single_cell_selection(
+        args: &[ArgumentHandle<'_, '_>],
         rows: u32,
         cols: u32,
     ) -> bool {
+        Self::precise_offsets(args, rows, cols).is_some()
+    }
+
+    /// The zero-based offsets of a valid single-cell selection. Preserve the
+    /// distinction between a written zero (a whole axis) and an omitted axis.
+    fn precise_offsets(
+        args: &[ArgumentHandle<'_, '_>],
+        rows: u32,
+        cols: u32,
+    ) -> Option<(u32, u32)> {
         if !(2..=3).contains(&args.len()) {
-            return false;
+            return None;
         }
-        let Ok(Some(position)) = Self::index_argument(&args[1]) else {
-            return false;
-        };
-        if args.len() == 3 {
-            let Ok(Some(column)) = Self::index_argument(&args[2]) else {
-                return false;
-            };
+        let position = Self::index_argument(&args[1]).ok()??;
+        let (row, col) = if let Some(column) = args.get(2) {
+            let col = Self::index_argument(column).ok()??;
             if args[1].is_omitted() {
-                column > 0 && rows == 1 && u32::try_from(column).is_ok_and(|col| col <= cols)
-            } else if args[2].is_omitted() {
-                position > 0 && cols == 1 && u32::try_from(position).is_ok_and(|row| row <= rows)
+                if rows != 1 {
+                    return None;
+                }
+                (1, col)
+            } else if column.is_omitted() {
+                if cols != 1 {
+                    return None;
+                }
+                (position, 1)
             } else {
-                position > 0
-                    && column > 0
-                    && u32::try_from(position).is_ok_and(|row| row <= rows)
-                    && u32::try_from(column).is_ok_and(|col| col <= cols)
+                (position, col)
             }
         } else if rows == 1 {
-            position > 0 && u32::try_from(position).is_ok_and(|col| col <= cols)
+            (1, position)
         } else if cols == 1 {
-            position > 0 && u32::try_from(position).is_ok_and(|row| row <= rows)
+            (position, 1)
         } else {
-            false
-        }
+            return None;
+        };
+        let row = u32::try_from(row).ok()?.checked_sub(1)?;
+        let col = u32::try_from(col).ok()?.checked_sub(1)?;
+        (row < rows && col < cols).then_some((row, col))
     }
 
     fn reference_from_base<'a, 'b>(
@@ -427,14 +443,20 @@ impl IndexFn {
             return None;
         };
         let (rows, cols) = Self::bounded_dimensions(&base)?;
-        if !Self::precise_single_cell_selection(args, rows, cols) {
-            return None;
-        }
-        let Some(Ok(reference @ ReferenceType::Cell { .. })) =
-            Self::reference_from_base(args, ctx, base)
-        else {
-            return None;
+        let (row_offset, col_offset) = Self::precise_offsets(args, rows, cols)?;
+        let (sheet, row, col) = match base {
+            ReferenceType::Cell {
+                sheet, row, col, ..
+            } => (sheet, row, col),
+            ReferenceType::Range {
+                sheet,
+                start_row: Some(row),
+                start_col: Some(col),
+                ..
+            } => (sheet, row, col),
+            _ => return None,
         };
+        let reference = ReferenceType::cell(sheet, row + row_offset, col + col_offset);
         let value = Self::materialize_reference(ctx, &reference).ok()?;
         Some(function.apply_format_propagation(value))
     }

@@ -10,13 +10,14 @@ use sheetport_spec::{
     Constraints, Direction, Manifest, Port, RecordSchema, Schema, Shape, TableSchema, Units,
     ValueType,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Bound manifest along with per-port selector metadata.
 #[derive(Debug, Clone)]
 pub struct ManifestBindings {
     manifest: Manifest,
     bindings: Vec<PortBinding>,
+    scalar_passthrough: BTreeSet<usize>,
 }
 
 impl ManifestBindings {
@@ -28,7 +29,42 @@ impl ManifestBindings {
         for (idx, port) in manifest.ports.iter().enumerate() {
             bindings.push(PortBinding::bind(idx, port)?);
         }
-        Ok(Self { manifest, bindings })
+        Ok(Self {
+            manifest,
+            bindings,
+            scalar_passthrough: BTreeSet::new(),
+        })
+    }
+
+    /// Preserve native scalar values for this port on reads and writes.
+    ///
+    /// By default the runtime checks the declared type and converts temporal
+    /// values on read. Opting in skips those two steps for this port only.
+    /// Requiredness, defaults and constraints still apply. Arrays and pending
+    /// values are rejected. This setting lives on the bindings and is never
+    /// serialized into the manifest.
+    ///
+    /// Pass the result to [`crate::SheetPort::from_bindings`] or
+    /// [`crate::SheetPortSession::from_parts`].
+    pub fn with_scalar_passthrough(mut self, id: &str) -> Result<Self, SheetPortError> {
+        let Some(binding) = self.get(id) else {
+            return Err(SheetPortError::InvariantViolation {
+                port: id.to_owned(),
+                message: "unknown port".into(),
+            });
+        };
+        if !matches!(binding.kind, BoundPort::Scalar(_)) {
+            return Err(SheetPortError::InvariantViolation {
+                port: id.to_owned(),
+                message: "passthrough requires a scalar port".into(),
+            });
+        }
+        self.scalar_passthrough.insert(binding.index);
+        Ok(self)
+    }
+
+    pub(crate) fn passes_scalar(&self, binding: &PortBinding) -> bool {
+        self.scalar_passthrough.contains(&binding.index)
     }
 
     /// Access the original manifest.

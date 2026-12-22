@@ -28,11 +28,11 @@ documentation = "https://docs.rs/formualizer"
 
 [workspace.dependencies]
 
-formualizer-common = { version = "4.4.1", path = "crates/formualizer-common" }
-formualizer-macros = { version = "0.17.1", path = "crates/formualizer-macros" }
-formualizer-parse = { version = "4.4.1", path = "crates/formualizer-parse" }
-formualizer-eval = { version = "0.17.1", path = "crates/formualizer-eval" }
-formualizer-workbook = { version = "0.17.1", path = "crates/formualizer-workbook" }
+formualizer-common = { version = "4.5.0", path = "crates/formualizer-common" }
+formualizer-macros = { version = "0.18.0", path = "crates/formualizer-macros" }
+formualizer-parse = { version = "4.5.0", path = "crates/formualizer-parse" }
+formualizer-eval = { version = "0.18.0", path = "crates/formualizer-eval" }
+formualizer-workbook = { version = "0.18.0", path = "crates/formualizer-workbook" }
 
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 serde = "1.0.228"
@@ -75,4 +75,6 @@ codegen-units = 1
 lto = true
 
 [patch.crates-io]
-umya-spreadsheet = { git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "4b64d65daf19bba79800951cd38920d7eb95320c" }
+# Keep both optional adapter APIs on their existing releases with zip 9.
+umya-spreadsheet = { git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "9d0a9cc740e1c0c2da1f75d016533eb6e6edb3c2" }
+umya-spreadsheet3 = { package = "umya-spreadsheet", git = "https://github.com/PSU3D0/umya-spreadsheet.git", rev = "133f12bf584adfe1743988e9854d90385b091b7d" }

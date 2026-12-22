@@ -2255,7 +2255,8 @@ fn xirr_solve(
 /// - Output is an annualized rate.
 /// - Cash-flow sign convention requires at least one negative and one positive value.
 /// - `guess` defaults to `0.1` and can materially affect convergence.
-/// - Non-numeric entries in value/date arrays are ignored; callable inputs return `#CALC!`.
+/// - Text entries in value/date arrays are ignored. An error in either array or range returns `#VALUE!`.
+/// - Callable inputs return `#CALC!`.
 /// - Returns `#NUM!` for mismatched lengths, insufficient valid points, missing sign change, derivative failure, or non-convergence.
 ///
 /// # Examples
@@ -2324,7 +2325,12 @@ impl Function for XirrFn {
         let val = args[0].value()?;
         match val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+                LiteralValue::Error(e) => {
+                    if !crate::traits::is_spreadsheet_error(&e) {
+                        return Err(e);
+                    }
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
+                }
                 LiteralValue::Array(rows) => {
                     extend_cash_flows(
                         &rows,
@@ -2358,7 +2364,12 @@ impl Function for XirrFn {
         let date_val = args[1].value()?;
         match date_val {
             CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+                LiteralValue::Error(e) => {
+                    if !crate::traits::is_spreadsheet_error(&e) {
+                        return Err(e);
+                    }
+                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
+                }
                 LiteralValue::Array(rows) => {
                     extend_cash_flows(
                         &rows,

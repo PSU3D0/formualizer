@@ -8,6 +8,7 @@ mod criteria_mask_cache_tests;
 pub(in crate::engine) mod data_table;
 mod exact;
 mod family;
+pub(super) mod guarded;
 mod kernels;
 mod lift;
 mod memo;
@@ -21,7 +22,7 @@ use crate::engine::eval_delta::{
 use crate::engine::graph::editor::change_log::MutationCapture;
 use crate::engine::graph::prepared_legacy_graph::PreparedLegacyGraphPlan;
 use crate::engine::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
-use crate::engine::live_edges::{LiveEdgeCollector, RecordingContext};
+use crate::engine::live_edges::{LiveEdgeCollector, SccRecordingContext};
 use crate::engine::live_graph::analyze_live_graph;
 use crate::engine::lookup_index_cache::{
     BuildOutcome, LookupAxis, LookupIndex, LookupIndexCache, LookupIndexCacheReport,
@@ -110,7 +111,7 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             // Previously consumed coordinates are already excluded from residual
             // authority. Edits/deletion must not invalidate untouched fragments.
             return;
@@ -119,17 +120,7 @@ impl StagedSheet {
             && package.families.is_empty()
             && package.partitioned_families.is_empty()
         {
-            if let Some((row0, col0)) = row.checked_sub(1).zip(col.checked_sub(1))
-                && package
-                    .source_coordinates
-                    .binary_search(&crate::engine::SourceCoord {
-                        row: row0,
-                        col: col0,
-                    })
-                    .is_ok()
-            {
-                package.suppressed.insert((row, col));
-            }
+            package.suppressed.insert((row, col));
             return;
         }
         let family = package
@@ -154,7 +145,11 @@ impl StagedSheet {
         let Some(package) = self.deferred_package.as_mut() else {
             return;
         };
-        if self.entries.is_empty() {
+        if !self
+            .entries
+            .iter()
+            .any(|(row, col, _)| package.may_have_formula(*row, *col))
+        {
             return;
         }
 
@@ -172,9 +167,11 @@ impl StagedSheet {
 
         let Ok(records) = replayed else {
             Self::invalidate_all_deferred_families(package);
-            package
-                .suppressed
-                .extend(self.entries.iter().map(|(row, col, _)| (*row, *col)));
+            for &(row, col, _) in &self.entries {
+                if package.may_have_formula(row, col) {
+                    package.suppressed.insert((row, col));
+                }
+            }
             return;
         };
         let mut owners = FxHashMap::default();
@@ -184,6 +181,9 @@ impl StagedSheet {
                 .or_insert(record.partition_owner.or(record.family));
         }
         for (row, col, _) in &self.entries {
+            if !package.may_have_formula(*row, *col) {
+                continue;
+            }
             if let Some(family) = owners.get(&(*row, *col)).copied().flatten() {
                 package.invalidated.insert(family);
             } else {
@@ -245,7 +245,7 @@ impl StagedSheet {
             return Some(text.to_string());
         }
         let package = self.deferred_package.as_ref()?;
-        if package.is_suppressed(row, col) {
+        if package.is_suppressed(row, col) || !package.may_have_formula(row, col) {
             return None;
         }
         package
@@ -325,10 +325,7 @@ impl StagedSheet {
         self.deferred_package
             .as_ref()
             .map_or(self.entries.len(), |package| {
-                (if package.source_geometry_complete
-                    && (package.coordinates_cover_families
-                        || (package.families.is_empty() && package.partitioned_families.is_empty()))
-                {
+                (if package.has_exact_coordinates() {
                     package.source_coordinates.len()
                 } else {
                     usize::try_from(package.report.source_formula_records_spooled)
@@ -1252,6 +1249,8 @@ pub struct Engine<R> {
     #[cfg(test)]
     invariant_bound_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
+    broadcast_roots_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
     lifted_members_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     chained_members_for_test: std::sync::atomic::AtomicU64,
@@ -1334,10 +1333,9 @@ pub struct Engine<R> {
     /// Lock-free mirror of the active request's deadline and work budget, polled
     /// by functions through the request-scoped [`CancelToken`](crate::engine::CancelToken).
     ///
-    /// `None` until the request has a deadline or a work budget to mirror
-    /// (see `sync_request_limits`). Most requests never do: with neither set
-    /// there is nothing for a function to run into, functions poll the
-    /// caller's token directly, and the request pays nothing for the mirror.
+    /// Token-only requests also use this to report refused indivisible
+    /// steps without cancelling the caller's token. Unlimited requests
+    /// with no token still allocate nothing.
     pub(in crate::engine) request_limits: Option<Arc<crate::engine::cancel::RequestLimits>>,
 
     /// Engine-level action depth.
@@ -1446,6 +1444,8 @@ pub struct Engine<R> {
     iterative_state_values: FxHashMap<VertexId, LiteralValue>,
     source_iteration_seeds: FxHashMap<CellRef, f64>,
     source_iteration_zero_seed: bool,
+    /// Saved numeric selectors for the first dynamic scheduling probe after import.
+    pub(super) source_probe_hints: FxHashMap<(SheetId, u32, u32), f64>,
 
     /// Global function-registry semantic epoch last observed.
     function_semantic_epoch_seen: u64,
@@ -1605,6 +1605,31 @@ where
         self.engine
     }
 
+    // Capture the installed formula as the old graph state for rollback
+    // and undo. Unrelated staged cells must stay lazy, even in strict mode.
+    fn prepare_staged_write(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> Result<(), crate::engine::EditorError> {
+        if self
+            .engine
+            .get_staged_formula_text(sheet, row, col)
+            .is_some()
+        {
+            self.engine.prepare_graph_for_targets(
+                &[crate::engine::EvaluationTarget::Cell {
+                    sheet: sheet.into(),
+                    row,
+                    col,
+                }],
+                Default::default(),
+            )?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn set_cell_value(
         &mut self,
@@ -1629,6 +1654,7 @@ where
                 self.skipped_literal = true;
                 return Ok(());
             }
+            self.prepare_staged_write(sheet, row, col)?;
             let old_value = self.engine.read_cell_value(sheet, row, col);
             let mut old_formula = self.engine.read_cell_formula_ast(sheet, row, col);
             let Some(capture_ptr) = self.capture else {
@@ -1748,6 +1774,7 @@ where
             .rearm_xlsx_data_table_writeback(sheet, row, col, &mut ast);
         if self.capture.is_some() {
             let addr = self.try_addr_for(sheet, row, col)?;
+            self.prepare_staged_write(sheet, row, col)?;
             let old_value = self.engine.read_cell_value(sheet, row, col);
             let mut old_formula = self.engine.read_cell_formula_ast(sheet, row, col);
             let Some(capture_ptr) = self.capture else {
@@ -2514,6 +2541,13 @@ pub struct CycleTelemetry {
     pub live_cycles_witnessed: usize,
     /// Cells stamped `#CIRC!` by Runtime SCC tasks.
     pub circ_cells_stamped: usize,
+    /// Members evaluated on the first sweep of each Runtime SCC task.
+    /// Excludes members stamped or otherwise skipped before evaluation.
+    #[cfg(any(test, feature = "benchmark_internal"))]
+    pub members_evaluated: usize,
+    /// Member evaluations across all sweeps of Runtime SCC tasks.
+    #[cfg(any(test, feature = "benchmark_internal"))]
+    pub member_evaluations: usize,
     /// Evaluation sweeps over (subsets of) SCC members, totalled across tasks
     /// (pass 1 included).
     pub settle_passes_total: usize,
@@ -2565,10 +2599,18 @@ struct ScheduleBuildMeta {
 #[derive(Debug, Clone, Default)]
 pub struct RecalcReuseProbe {
     pub schedule_requests: usize,
+    /// Candidate count in the first schedule request since reset.
+    pub first_scheduled_vertices: usize,
     pub schedule_cache_hits: usize,
     pub schedule_cache_misses: usize,
     pub schedule_cache_ineligible: usize,
     pub schedule_builds: usize,
+    /// Imported fixed-array numeric selectors available at first planning.
+    pub loaded_offset_selectors: usize,
+    /// Additional ordering edges found using those selectors.
+    pub loaded_offset_edges: usize,
+    /// Trial schedules discarded because a guessed reader entered an SCC.
+    pub loaded_offset_cycle_fallbacks: usize,
     /// Program 3 plan reuse: misses served by restricting the base schedule.
     pub schedule_base_restrictions: usize,
     pub schedule_shared_handles: usize,
@@ -2855,6 +2897,8 @@ pub(crate) mod criteria_mask_test_hooks {
         static MASK_CALLS_ROWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         static TEXT_SEGMENTS_TOTAL: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEGMENTS_ALL_NULL: Cell<usize> = const { Cell::new(0) };
+        #[cfg(test)]
+        pub(super) static CANCEL_AFTER_WILDCARD_CHUNK: Cell<Option<crate::engine::CancelToken>> = const { Cell::new(None) };
     }
 
     pub(crate) fn take_mask_work() -> (usize, usize) {
@@ -2946,8 +2990,9 @@ fn fill_numeric_equality_nulls(
     ne: bool,
 ) -> Option<arrow_array::BooleanArray> {
     use arrow_array::Array as _;
-    let texts = view.slice_lowered_text(row_start, row_len);
-    let text = texts.get(col_in_view).and_then(|t| t.as_ref());
+    // Parse the source spelling. Lookup folding would turn e.g. “²” into “2”.
+    let text = view.slice_text(row_start, row_len, false);
+    let text = text.get(col_in_view)?.as_ref();
     match text {
         None => {
             if !ne {
@@ -2989,9 +3034,8 @@ fn fill_numeric_equality_nulls(
 
 /// A criterion's text as an Arrow LIKE pattern. Arrow LIKE uses backslash
 /// escapes, and `%`, `_` and `\` are literal in Excel, so they are escaped;
-/// with `wildcards`, Excel's `*` and `?` become `%` and `_`. Every criteria
-/// kernel that compares text with `ilike`/`nilike` builds its pattern here.
-fn like_pattern(text: &str, wildcards: bool) -> String {
+/// Excel's `*` and `?` become `%` and `_`.
+fn like_pattern(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -2999,8 +3043,8 @@ fn like_pattern(text: &str, wildcards: bool) -> String {
                 pattern.push('\\');
                 pattern.push(ch);
             }
-            '*' if wildcards => pattern.push('%'),
-            '?' if wildcards => pattern.push('_'),
+            '*' => pattern.push('%'),
+            '?' => pattern.push('_'),
             _ => pattern.push(ch),
         }
     }
@@ -3030,7 +3074,7 @@ fn compute_criteria_mask(
     use arrow_array::{
         Array as _, ArrayRef, BooleanArray, Float64Array, StringArray, builder::BooleanBuilder,
     };
-    use arrow_string::like::{ilike, nilike};
+    use arrow_string::like::like;
 
     // Helper: apply a numeric predicate to a single Float64Array chunk using
     // Excel's 15-significant-digit decimal-rounded comparator (-0.0 == +0.0).
@@ -3103,22 +3147,30 @@ fn compute_criteria_mask(
         }
     }
 
-    // The Arrow ilike kernel uses simple Unicode case folding. Equality
-    // with sharp S also equates it with SS, so use the shared matcher for
-    // those criteria and columns. Wildcards keep character-based matching.
-    if let crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Text(target))
-    | crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Text(target)) = pred
-        && (target.contains(['ß', 'ẞ'])
-            || (crate::builtins::utils::text_equality_key(target).contains("SS")
-                && view.lowered_text_slices().any(|slice| {
-                    slice.is_ok_and(|(_, _, cols)| {
-                        cols.get(col_in_view).is_some_and(|text| {
-                            text.iter().flatten().any(|text| text.contains('ß'))
-                        })
-                    })
-                })))
+    // A wildcard `?` is one UTF-16 unit in Excel but one code point in
+    // Arrow LIKE. Use the scalar matcher for those criteria over astral text.
+    if let crate::args::CriteriaPredicate::TextLike {
+        pattern,
+        case_insensitive: true,
+    } = pred
+        && pattern.contains('?')
     {
-        return None;
+        for slice in view.lowered_text_slices() {
+            // A cancelled iterator keeps reporting its stop. Propagate it instead of
+            // treating it as a chunk without astral text and asking for another.
+            let (_, _, cols) = slice.ok()?;
+            if cols.get(col_in_view).is_some_and(|text| {
+                text.iter()
+                    .flatten()
+                    .any(|text| text.chars().any(|c| c.len_utf16() == 2))
+            }) {
+                return None;
+            }
+            #[cfg(test)]
+            if let Some(token) = criteria_mask_test_hooks::CANCEL_AFTER_WILDCARD_CHUNK.take() {
+                token.cancel();
+            }
+        }
     }
 
     // Wildcards and numeric text equality can match non-text cells. The lowered
@@ -3142,17 +3194,19 @@ fn compute_criteria_mask(
             }
         }
         let date_text = || {
-            view.lowered_text_slices().any(|slice| {
+            view.text_slices().any(|slice| {
                 slice.is_ok_and(|(_, _, cols)| {
-                    cols.get(col_in_view).is_some_and(|text| {
-                        text.iter().flatten().any(|t| {
-                            crate::builtins::utils::criteria_date_text_serial(
-                                t,
-                                view.sheet().date_system,
-                            )
-                            .is_some()
+                    cols.get(col_in_view)
+                        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+                        .is_some_and(|text| {
+                            text.iter().flatten().any(|t| {
+                                crate::builtins::utils::criteria_date_text_serial(
+                                    t,
+                                    view.sheet().date_system,
+                                )
+                                .is_some()
+                            })
                         })
-                    })
                 })
             })
         };
@@ -3179,14 +3233,7 @@ fn compute_criteria_mask(
         }
     }
 
-    // Keep spreadsheet tilde escapes in the shared scalar matcher.
-    if matches!(pred, crate::args::CriteriaPredicate::TextLike { pattern, .. }
-        if pattern.contains('~'))
-    {
-        return None;
-    }
-
-    // TEXT PATH: build masks per row-chunk using lowered text slices.
+    // Build masks per row chunk. Only wildcard criteria use the narrow key.
     // This avoids concatenating full-string columns just to compute a boolean mask.
     // `"="` / `"<>"`: truly blank cells only (empty text is not blank).
     if matches!(
@@ -3220,30 +3267,29 @@ fn compute_criteria_mask(
         };
     }
 
-    let (text_kind, text_pat, empty_special) = match pred {
-        crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Text(t)) => {
-            (0u8, like_pattern(&t.to_lowercase(), false), t.is_empty())
-        }
-        crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Text(t)) => {
-            (1u8, like_pattern(&t.to_lowercase(), false), false)
-        }
+    let (operand, ne, wildcard) = match pred {
+        crate::args::CriteriaPredicate::Eq(LiteralValue::Text(t)) => (t, false, false),
+        crate::args::CriteriaPredicate::Ne(LiteralValue::Text(t)) => (t, true, false),
         crate::args::CriteriaPredicate::TextLike {
             pattern,
-            case_insensitive,
-        } => {
-            let p = if *case_insensitive {
-                pattern.to_lowercase()
-            } else {
-                pattern.clone()
-            };
-            (2u8, like_pattern(&p, true), false)
-        }
+            case_insensitive: true,
+        } => (pattern, false, true),
         _ => return None,
     };
-
-    let text_pat_is_empty = text_pat.is_empty();
-    let ne_matches_blank = text_kind == 1 && !text_pat_is_empty;
-    let pat = StringArray::new_scalar(text_pat);
+    let empty_special = !wildcard && operand.is_empty();
+    let ne_matches_blank = ne && !empty_special;
+    let key = (!wildcard).then(|| crate::text_collation::wide_key(operand));
+    let pat = if wildcard {
+        let pattern = crate::text_collation::narrow_pattern(operand);
+        // Keep tilde escapes in the shared scalar matcher. Folding a
+        // literal compatibility symbol can introduce an escape too.
+        if pattern.contains('~') {
+            return None;
+        }
+        Some(StringArray::new_scalar(like_pattern(&pattern)))
+    } else {
+        None
+    };
     let mut bool_parts: Vec<BooleanArray> = Vec::new();
 
     let mut tag_slices = view.type_tags_slices();
@@ -3255,13 +3301,13 @@ fn compute_criteria_mask(
         #[cfg(test)]
         criteria_mask_test_hooks::inc_total();
 
-        let slices = view.slice_lowered_text(cs.row_start, cs.row_len);
+        let slices = view.slice_text(cs.row_start, cs.row_len, wildcard);
         if col_in_view >= slices.len() {
             return None;
         }
 
         let seg_opt = slices[col_in_view].as_ref().map(|a| a.as_ref());
-        if empty_special || (text_kind == 1 && text_pat_is_empty) {
+        if empty_special {
             let (tag_start, tag_len, tags) = tag_slices.next()?.ok()?;
             if tag_start != cs.row_start || tag_len != cs.row_len {
                 return None;
@@ -3276,7 +3322,7 @@ fn compute_criteria_mask(
                 let blank = tags.value(i) == crate::arrow_store::TypeTag::Empty as u8
                     || (tags.value(i) == crate::arrow_store::TypeTag::Text as u8
                         && strings.is_some_and(|s| s.is_valid(i) && s.value(i).is_empty()));
-                bb.append_value(if text_kind == 0 { blank } else { !blank });
+                bb.append_value(blank != ne);
             }
             #[cfg(test)]
             if seg_opt.is_none() {
@@ -3290,13 +3336,12 @@ fn compute_criteria_mask(
             None => {
                 #[cfg(test)]
                 criteria_mask_test_hooks::inc_all_null();
-                if (text_kind == 0 && empty_special) || ne_matches_blank {
-                    // Eq("") treats nulls (Empty) as equal.
+                if ne_matches_blank {
                     let mut bb = BooleanBuilder::with_capacity(cs.row_len);
                     bb.append_n(cs.row_len, true);
                     bool_parts.push(bb.finish());
                 } else {
-                    // For non-empty patterns, ilike/nilike return null on null inputs.
+                    // A nonempty literal or wildcard cannot match a null.
                     bool_parts.push(BooleanArray::new_null(cs.row_len));
                 }
                 continue;
@@ -3304,20 +3349,19 @@ fn compute_criteria_mask(
         };
 
         let seg_sa = seg.as_any().downcast_ref::<StringArray>()?;
-        let mut m = match text_kind {
-            0 => ilike(seg_sa, &pat).ok()?,
-            1 => nilike(seg_sa, &pat).ok()?,
-            2 => ilike(seg_sa, &pat).ok()?,
-            _ => return None,
+        let mut m = if let Some(pattern) = &pat {
+            // Both the pattern and the lane are already narrow-folded.
+            // ILIKE would fold them again, including astral case pairs.
+            like(seg_sa, pattern).ok()?
+        } else {
+            let key = key.as_ref()?;
+            BooleanArray::from_unary(seg_sa, |value| {
+                crate::text_collation::equal_to_key(operand, key, value) != ne
+            })
         };
 
-        // Only fold blank/Empty (null) cells into the mask when the segment
-        // actually contains any. The null-fill loop + or_kleene are pure
-        // overhead on blank-free chunks, so a `<>text` (or `=""`) aggregation
-        // over a column with no blanks stays fully vectorized on the ilike/
-        // nilike result.
-        if ((text_kind == 0 && empty_special) || ne_matches_blank) && seg_sa.null_count() > 0 {
-            // Treat nulls as equal to empty string
+        // A nonempty inequality also matches null cells.
+        if ne_matches_blank && seg_sa.null_count() > 0 {
             let mut bb = BooleanBuilder::with_capacity(seg_sa.len());
             for i in 0..seg_sa.len() {
                 bb.append_value(seg_sa.is_null(i));
@@ -3445,7 +3489,6 @@ where
     /// rejects these at build; this re-validates configs assembled via
     /// struct literals.
     pub fn new(resolver: R, config: EvalConfig) -> Self {
-        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
         // Under the unified authority the FormulaPlane mode is accepted and
         // ignored (design §10). Normalizing the stored mode keeps external
         // readers of `config` (loaders choosing a span-preparation route) on
@@ -3458,6 +3501,28 @@ where
         } else {
             config
         };
+        Self::build(resolver, config, None)
+    }
+
+    /// Create an Engine with a custom thread pool (for shared thread pool scenarios)
+    ///
+    /// # Panics
+    /// Panics when `config.cycle` is invalid, exactly like [`Engine::new`].
+    pub fn with_thread_pool(
+        resolver: R,
+        config: EvalConfig,
+        thread_pool: Arc<rayon::ThreadPool>,
+    ) -> Self {
+        // Preserve the caller's stored mode on this entry point.
+        Self::build(resolver, config, Some(thread_pool))
+    }
+
+    fn build(
+        resolver: R,
+        config: EvalConfig,
+        supplied_pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> Self {
+        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
         if let Err(msg) = config.cycle.validate() {
             panic!("invalid CycleConfig: {msg}");
         }
@@ -3485,23 +3550,17 @@ where
             }
         });
 
-        // Initialize thread pool based on config
-        let thread_pool = if config.enable_parallel {
+        let thread_pool = supplied_pool.or_else(|| {
+            if !config.enable_parallel {
+                return None;
+            }
             let mut builder = ThreadPoolBuilder::new();
             if let Some(max_threads) = config.max_threads {
                 builder = builder.num_threads(max_threads);
             }
-
-            match builder.build() {
-                Ok(pool) => Some(Arc::new(pool)),
-                Err(_) => {
-                    // Fall back to sequential evaluation if thread pool creation fails
-                    None
-                }
-            }
-        } else {
-            None
-        };
+            // Fall back to sequential evaluation if pool creation fails.
+            builder.build().ok().map(Arc::new)
+        });
 
         // C1a retained/cache budgets are observational; cache defaults stay explicit.
         let lookup_cache_max_bytes = config.lookup_index_cache_max_bytes;
@@ -3547,204 +3606,7 @@ where
             #[cfg(test)]
             invariant_bound_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            lifted_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            chained_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            lane_clean_reads_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            aggregate_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            growing_sum_rows_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
-            compressed_at_build: None,
-            #[cfg(test)]
-            computed_overlay_set_explicit_entry_operations_for_test: 0,
-            #[cfg(test)]
-            computed_overlay_stale_clear_range_effects_for_test: 0,
-            #[cfg(test)]
-            computed_overlay_stale_clear_offset_attempts_for_test: 0,
-            #[cfg(test)]
-            computed_format_vector_allocations_for_test: std::sync::atomic::AtomicU64::new(0),
-            has_edited: false,
-            overlay_compactions: 0,
-            computed_overlay_bytes_estimate: 0,
-            computed_overlay_mirroring_disabled: false,
-            force_materialize_range_views: false,
-            what_if_tables: false,
-            row_bounds_cache: std::sync::RwLock::new(None),
-            used_axis_bounds_cache: std::sync::RwLock::new(None),
-            lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
-            source_cache: Arc::new(std::sync::RwLock::new(SourceCache::default())),
-            source_formula_token: Arc::new(()),
-            source_family_mode: crate::engine::SourceFamilyMode::from_env(),
-            source_family_counters: crate::engine::SourceFamilyCounters::default(),
-            recalc_plan_token: Arc::new(()),
-            staged_formulas: StagedFormulaMap::default(),
-            staged_formula_index: StagedFormulaIndex::default(),
-            blocked_pending_spills: Vec::new(),
-            spill_blocker_waiters: SpillBlockerWaiters::default(),
-            row_visibility: FxHashMap::default(),
-            row_visibility_mask_cache: std::sync::RwLock::new(FxHashMap::default()),
-            formula_parse_diagnostics: Vec::new(),
-            last_formula_ingest_report: None,
-            formula_ingest_report_total: FormulaIngestReport::default(),
-            active_cancel_flag: None,
-            active_evaluation_deadline: None,
-            request_limits: None,
-            action_depth: 0,
-            last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
-            virtual_dep_fallback_activations: 0,
-            last_cycle_telemetry: CycleTelemetry::default(),
-            next_evaluation_resource_request_id: 1,
-            poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
-            panic_internal_once: false,
-            #[cfg(test)]
-            panic_kernel_after_member: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            evaluation_resource_request_depth: 0,
-            active_evaluation_resource_request: None,
-            last_evaluation_resource_request: None,
-            evaluation_resource_baseline: EvaluationResourceBaselineStats::default(),
-            evaluation_resource_request_started_at: None,
-            evaluation_resource_budgets: resolved_resources.budgets,
-            evaluation_resource_config_diagnostic: resolved_resources.diagnostic,
-            active_resource_ledger: None,
-            source_cache_footprints: Vec::new(),
-            source_cache_accounted: 0,
-            pending_iterative_redirty: Vec::new(),
-            snapshot_evaluation_active: false,
-            snapshot_volatile_redirty_pending: false,
-            snapshot_iterative_redirty_pending: Vec::new(),
-            retained_scc_members: FxHashMap::default(),
-            next_retained_scc_id: 0,
-            retained_scc_config_fingerprint: 0,
-            retained_scc_function_epoch_seen: 0,
-            retained_scc_provider_revision_seen: None,
-            retained_scc_dirty_at_begin: Vec::new(),
-            iterative_state_values: FxHashMap::default(),
-            source_iteration_seeds: FxHashMap::default(),
-            source_iteration_zero_seed: false,
-            function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
-            function_provider_revision_seen,
-            #[cfg(feature = "tracing")]
-            trace_evaluation_counters: TraceEvaluationCounters::default(),
-            #[cfg(test)]
-            evaluation_request_begin_count_for_test: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            before_prepared_span_commit_hook: None,
-            #[cfg(test)]
-            before_target_preparation_commit_hook: None,
-            #[cfg(test)]
-            before_target_planning_snapshot_hook: None,
-            #[cfg(test)]
-            inject_target_semantic_stale_once_for_test: false,
-            #[cfg(test)]
-            force_virtual_dep_changes_remaining_for_test: 0,
-            freshness: Default::default(),
-            #[cfg(test)]
-            fail_evaluation_commit_preflight_once_for_test: false,
-            #[cfg(test)]
-            target_preparation_fault_for_test: None,
-            #[cfg(test)]
-            force_non_cycle_schedule_fallback_for_test: false,
-            #[cfg(test)]
-            before_legacy_fallback_final_provider_sample_hook: None,
-            #[cfg(test)]
-            after_eager_proposal_commit_hook: None,
-        };
-        // Phase 1 (ticket 610): Arrow-truth is the only supported mode.
-        engine.config.arrow_storage_enabled = true;
-        engine.config.delta_overlay_enabled = true;
-        engine.config.write_formula_overlay_enabled = true;
-        let default_sheet = engine.graph.default_sheet_name().to_string();
-        engine.ensure_arrow_sheet(&default_sheet);
-        engine
-    }
-
-    /// Create an Engine with a custom thread pool (for shared thread pool scenarios)
-    ///
-    /// # Panics
-    /// Panics when `config.cycle` is invalid, exactly like [`Engine::new`].
-    pub fn with_thread_pool(
-        resolver: R,
-        config: EvalConfig,
-        thread_pool: Arc<rayon::ThreadPool>,
-    ) -> Self {
-        let resolver = crate::guarded_resolver::GuardedResolver::new(resolver);
-        if let Err(msg) = config.cycle.validate() {
-            panic!("invalid CycleConfig: {msg}");
-        }
-        crate::builtins::load_builtins();
-        let resolved_resources = crate::engine::resource_ledger::resolve_evaluation_budgets(
-            &config.evaluation_budgets,
-            config.max_vertices,
-            config.max_memory_mb,
-            config.max_eval_time,
-        );
-        let clock = config.deterministic_mode.build_clock().unwrap_or_else(|_| {
-            #[cfg(feature = "system-clock")]
-            {
-                Arc::new(crate::timezone::SystemClock::new(
-                    crate::timezone::TimeZoneSpec::default(),
-                ))
-            }
-            #[cfg(not(feature = "system-clock"))]
-            {
-                Arc::new(crate::timezone::FixedClock::new(
-                    chrono::DateTime::UNIX_EPOCH,
-                    crate::timezone::TimeZoneSpec::Utc,
-                ))
-            }
-        });
-        // C1a retained/cache budgets are observational; cache defaults stay explicit.
-        let lookup_cache_max_bytes = config.lookup_index_cache_max_bytes;
-        let function_provider_revision_seen = resolver.planning_semantic_revision();
-        let mut engine = Self {
-            workbook_path: None,
-            criteria_mask_cache: Default::default(),
-            graph: DependencyGraph::new_with_config(config.clone()),
-            resolver,
-            resolved_functions: Default::default(),
-            operation_diagnostic_collector: None,
-            resolved_sheet_names: FxHashMap::default(),
-            resolution_sheet_revision: None,
-            resolution_arrow_sheet_names: Vec::new(),
-            resolved_arrow_sheets: Vec::new(),
-            arrow_sheet_index: std::sync::OnceLock::new(),
-            config,
-            workbook_load_limits: crate::engine::WorkbookLoadLimits::default(),
-            clock: crate::timezone::SnapshotClock::new(clock),
-            thread_pool: Some(thread_pool),
-            recalc_epoch: 0,
-            resumable: None,
-            resumable_call: false,
-            recalc_options: None,
-            #[cfg(test)]
-            resumable_stop_after_units_for_test: None,
-            snapshot_id: std::sync::atomic::AtomicU64::new(1),
-            source_mutation_generation: 0,
-            topology_epoch: 0,
-            cached_static_schedule: None,
-            recent_schedules: Vec::new(),
-            base_schedule: None,
-            #[cfg(any(test, feature = "benchmark_internal"))]
-            recalc_reuse_probe: std::sync::Mutex::new(RecalcReuseProbe::default()),
-            spill_mgr: ShimSpillManager::default(),
-            arrow_sheets: SheetStore::default(),
-            format_registry: crate::format::FormatRegistry::default(),
-            derived_formats: Default::default(),
-            #[cfg(test)]
-            derived_format_operations_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            family_members_for_test: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            invariant_bound_members_for_test: std::sync::atomic::AtomicU64::new(0),
+            broadcast_roots_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             lifted_members_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -3829,6 +3691,7 @@ where
             iterative_state_values: FxHashMap::default(),
             source_iteration_seeds: FxHashMap::default(),
             source_iteration_zero_seed: false,
+            source_probe_hints: FxHashMap::default(),
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
             #[cfg(feature = "tracing")]
@@ -4313,11 +4176,9 @@ where
         let Some(ledger) = self.active_resource_ledger.as_mut() else {
             return Ok(());
         };
-        // Nothing to mirror until the request has a deadline or a work budget
-        // (the composed-request deadline can arrive after the request began).
-        // Without a mirror no function holds a request-scoped token, so there
-        // is no in-function work to account and no trip to report either.
+        // A token alone requires a place to report an oversized step.
         if self.request_limits.is_none()
+            && self.active_cancel_flag.is_none()
             && self.active_evaluation_deadline.is_none()
             && !ledger.limits_time_or_work()
         {
@@ -4589,6 +4450,9 @@ where
     }
 
     fn refresh_resolution_snapshots(&mut self) {
+        // Resuming after an edit can replace arena IDs or override a builtin.
+        // Guard literals and the optimized function selection belong to the old snapshot.
+        self.freshness.guard_plans = Default::default();
         if self.resolver.callbacks.failed() {
             self.resolved_functions = Default::default();
         }
@@ -4945,6 +4809,15 @@ where
         view: &RangeView<'_>,
         axis: LookupAxis,
     ) -> Option<Arc<LookupIndex>> {
+        self.build_lookup_index_with_scc(view, axis, None)
+    }
+
+    pub(crate) fn build_lookup_index_with_scc(
+        &self,
+        view: &RangeView<'_>,
+        axis: LookupAxis,
+        scc: Option<&LiveEdgeCollector>,
+    ) -> Option<Arc<LookupIndex>> {
         if view.tail().is_some() {
             return None;
         }
@@ -4975,12 +4848,27 @@ where
         }
 
         let sheet_id = self.graph.sheet_id(view.sheet_name())?;
+        let start_row = u32::try_from(view.start_row()).ok()?;
+        let start_col = u32::try_from(view.start_col()).ok()?;
+        let end_row = u32::try_from(view.end_row()).ok()?;
+        let end_col = u32::try_from(view.end_col()).ok()?;
+        // During `evaluate_scc_unit`, members commit write-through to the
+        // overlay without bumping `data_snapshot_id`. Skip both cache lookup
+        // and index build when the view intersects any cell member of the
+        // active SCC so mid-settle values are never frozen or reused across
+        // settle passes. Disjoint static axes and freshness `ReadLog` runs
+        // (`scc == None`) keep using the cache.
+        if let Some(scc) = scc
+            && scc.intersects_rect(sheet_id, start_row, start_col, end_row, end_col)
+        {
+            return None;
+        }
         let key = LookupIndexKey {
             sheet_id,
-            start_row: u32::try_from(view.start_row()).ok()?,
-            start_col: u32::try_from(view.start_col()).ok()?,
-            end_row: u32::try_from(view.end_row()).ok()?,
-            end_col: u32::try_from(view.end_col()).ok()?,
+            start_row,
+            start_col,
+            end_row,
+            end_col,
             axis,
             snapshot_id: self.data_snapshot_id(),
         };
@@ -6001,7 +5889,31 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn set_first_load_assume_new(&mut self, enabled: bool) {
         self.assert_not_poisoned();
+        if !enabled
+            && self.graph.first_load_assume_new()
+            && self.graph.formula_vertex_count() >= 16384
+            && self.config.enable_parallel
+            && self.evaluation_resource_budgets == Default::default()
+            && let Some(pool) = &self.thread_pool
+        {
+            pool.install(|| self.graph.set_first_load_assume_new(false));
+            return;
+        }
         self.graph.set_first_load_assume_new(enabled);
+    }
+
+    /// Make freshly imported anchors addressable for array declarations.
+    /// On a fresh eager load all formulas are already dirty, so keep the load
+    /// scope open until the declarations finish. Existing and deferred graphs
+    /// need the normal synchronization before their declarations can proceed.
+    #[doc(hidden)]
+    pub fn prepare_loaded_array_declarations(&mut self) {
+        self.assert_not_poisoned();
+        if self.graph.authority_load_skips_closures() && !self.has_staged_formulas() {
+            self.graph.flush_load_packed_mappings();
+        } else {
+            self.graph.set_first_load_assume_new(false);
+        }
     }
 
     pub fn first_load_assume_new(&self) -> bool {
@@ -6704,7 +6616,7 @@ where
             let batch = undo.undo(&mut self.graph, log)?;
             for item in batch.iter().rev() {
                 self.apply_inverse_row_visibility_event(&item.event);
-                self.apply_inverse_staged_formula_event(&item.event);
+                self.apply_inverse_staged_formula_event(&item.event)?;
             }
             if !batch.is_empty() {
                 let events = batch
@@ -7273,6 +7185,7 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn mark_data_edited(&mut self) {
         self.assert_not_poisoned();
+        self.source_probe_hints.clear();
         self.lookup_index_cache.clear();
         self.snapshot_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7285,6 +7198,7 @@ where
     /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn mark_topology_edited(&mut self) {
         self.assert_not_poisoned();
+        self.source_probe_hints.clear();
         self.arrow_sheet_index.take();
         self.lookup_index_cache.clear();
         self.snapshot_id
@@ -8000,11 +7914,7 @@ where
             .get(sheet)
             .and_then(|s| s.deferred_package.as_ref())
             .unwrap();
-        if !package.source_geometry_complete
-            || ((!package.families.is_empty() || !package.partitioned_families.is_empty())
-                && !package.coordinates_cover_families)
-            || package.reconciliation_replay.is_some()
-        {
+        if !package.has_exact_coordinates() || package.reconciliation_replay.is_some() {
             return Ok(None);
         }
         let selected_points: BTreeSet<_> = coordinates
@@ -11389,11 +11299,15 @@ where
                                 )
                             })
                     }));
+                // Every point suppression in an exact source is a real
+                // producer. A write to a non-formula cell cannot consume one.
+                debug_assert!(source.has_exact_coordinates());
+                debug_assert!(points.iter().all(|&(r, c)| source.may_have_formula(r, c)));
                 source.suppressed.extend(points.iter().copied());
                 source.source_accounted = true;
                 self.staged_formula_index
                     .consume_package_points(&package.sheet, points);
-                if source.suppressed.len() >= source.source_coordinates.len() {
+                if source.suppressed.len() == source.source_coordinates.len() {
                     staged.deferred_package = None;
                     self.staged_formula_index.set_package(&package.sheet, None);
                 }
@@ -12484,29 +12398,54 @@ where
         }
     }
 
-    fn apply_inverse_staged_formula_event(&mut self, event: &crate::engine::ChangeEvent) {
+    fn apply_inverse_staged_formula_event(
+        &mut self,
+        event: &crate::engine::ChangeEvent,
+    ) -> Result<(), crate::engine::EditorError> {
         if let crate::engine::ChangeEvent::StagedFormulaCellChanged {
             sheet,
             row,
             col,
             old,
-            ..
+            new,
         } = event
         {
+            // Building the graph consumes the pending text without adding an
+            // edit. Undo must remove the installed formula in that case before
+            // restoring any earlier text. A removal event, in contrast, may
+            // accompany a graph write whose inverse already restored the cell.
+            if new.is_some()
+                && self.get_staged_formula_text(sheet, *row, *col).is_none()
+                && self.read_cell_formula_ast(sheet, *row, *col).is_some()
+            {
+                self.set_cell_value(sheet, *row, *col, LiteralValue::Empty)
+                    .map_err(crate::engine::EditorError::Excel)?;
+            }
             self.apply_staged_formula_cell(sheet, *row, *col, old.as_deref());
         }
+        Ok(())
     }
 
     fn apply_forward_staged_formula_event(&mut self, event: &crate::engine::ChangeEvent) {
-        if let crate::engine::ChangeEvent::StagedFormulaCellChanged {
-            sheet,
-            row,
-            col,
-            new,
-            ..
-        } = event
-        {
-            self.apply_staged_formula_cell(sheet, *row, *col, new.as_deref());
+        match event {
+            ChangeEvent::StagedFormulaCellChanged {
+                sheet,
+                row,
+                col,
+                new,
+                ..
+            } => {
+                self.apply_staged_formula_cell(sheet, *row, *col, new.as_deref());
+            }
+            // An earlier redo may have restored text without an intervening
+            // evaluation. The replayed graph write supersedes that text.
+            ChangeEvent::SetValue { addr, .. } | ChangeEvent::SetFormula { addr, .. }
+                if self.has_staged_formulas() =>
+            {
+                let sheet = self.graph.sheet_name(addr.sheet_id).to_owned();
+                self.clear_staged_formula_text(&sheet, addr.coord.row() + 1, addr.coord.col() + 1);
+            }
+            _ => {}
         }
     }
 
@@ -14946,6 +14885,16 @@ where
             }
         }
         self.flush_computed_write_plan(plan);
+        if claims.len() >= 1024 && self.freshness_armed() {
+            let observed = &mut self.graph.authority_host_mut().observed;
+            if claims.len() > observed.capacity() - observed.len() {
+                let new_readers = claims
+                    .values()
+                    .filter(|claim| claim.winning && !observed.contains_key(&claim.result.vertex()))
+                    .count();
+                observed.reserve(new_readers);
+            }
+        }
         for claim in claims.into_values() {
             if claim.winning {
                 self.freshness_record_installed(&claim.result, true);
@@ -15423,7 +15372,7 @@ where
         })
     }
 
-    /// Set a cell value
+    /// Set a cell value, replacing any staged formula at that address.
     pub fn set_cell_value(
         &mut self,
         sheet: &str,
@@ -15459,6 +15408,21 @@ where
             self.clear_spill_projection_and_mirror(anchor, None);
         }
         self.graph.set_cell_value(sheet, row, col, value.clone())?;
+        // A staged producer has no graph vertex yet. Retire its source
+        // only after the graph accepts the edit, or target preparation can
+        // overwrite the value later. Skip unrelated package coordinates.
+        if !self.staged_formulas.is_empty() {
+            let name = self.graph.sheet_name(sheet_id);
+            if self.staged_formulas.get(name).is_some_and(|staged| {
+                staged.index.contains_key(&(row, col))
+                    || staged.deferred_package.as_ref().is_some_and(|package| {
+                        !package.is_suppressed(row, col) && package.may_have_formula(row, col)
+                    })
+            }) {
+                let name = name.to_owned();
+                self.clear_staged_formula_text(&name, row, col);
+            }
+        }
         self.source_iteration_seeds.remove(&cell_ref);
         if value != LiteralValue::Empty {
             for table in self.graph.empty_tables_at(cell_ref) {
@@ -16045,11 +16009,27 @@ where
         Ok(())
     }
 
+    /// Supply import caches for speculative OFFSET scheduling only. The
+    /// coordinates are one-based. Actual formula reads always use grid values.
+    #[doc(hidden)]
+    pub fn seed_loaded_offset_selectors(
+        &mut self,
+        selectors: impl IntoIterator<Item = (SheetId, u32, u32, f64)>,
+    ) {
+        self.source_probe_hints
+            .extend(
+                selectors
+                    .into_iter()
+                    .filter_map(|(sheet, row, col, value)| {
+                        (value.is_finite() && value != 0.0).then_some(((sheet, row, col), value))
+                    }),
+            );
+    }
+
     /// Declare a legacy array formula with a fixed output rectangle after
     /// ingestion and before evaluation. Coordinates are one-based. Replacement,
     /// removal or movement of the formula clears the declaration.
-    /// Single-cell declarations do not register a spill anchor. Requires
-    /// `EvalConfig::family_execution = false` to bypass family memoization.
+    /// Single-cell declarations do not register a spill anchor.
     pub fn declare_fixed_array_formula(
         &mut self,
         sheet: &str,
@@ -16059,10 +16039,6 @@ where
         cols: u32,
     ) -> Result<(), ExcelError> {
         self.ensure_not_poisoned()?;
-        if self.config.family_execution {
-            return Err(ExcelError::new(ExcelErrorKind::Ref)
-                .with_message("Fixed arrays require family_execution = false"));
-        }
         if row == 0
             || col == 0
             || rows == 0
@@ -16361,6 +16337,53 @@ where
         }
     }
 
+    pub(super) fn read_bound_cell_formatted(
+        &self,
+        sheet_id: SheetId,
+        row: u32,
+        col: u32,
+    ) -> Option<(LiteralValue, Option<crate::format::FormatId>)> {
+        let sheet = self.bound_cell_sheet(sheet_id, row, col)?;
+        Some(self.read_cell_formatted_in(sheet_id, sheet, row, col))
+    }
+
+    pub(super) fn read_bound_cell_literal(
+        &self,
+        sheet_id: SheetId,
+        row: u32,
+        col: u32,
+    ) -> Option<LiteralValue> {
+        let sheet = self.bound_cell_sheet(sheet_id, row, col)?;
+        Some(sheet.map_or(LiteralValue::Empty, |sheet| {
+            sheet.get_cell_value((row - 1) as usize, (col - 1) as usize)
+        }))
+    }
+
+    // The outer option distinguishes an unbound address from a sheet that
+    // exists in the graph and has not acquired Arrow storage yet.
+    fn bound_cell_sheet(
+        &self,
+        sheet_id: SheetId,
+        row: u32,
+        col: u32,
+    ) -> Option<Option<&crate::arrow_store::ArrowSheet>> {
+        let name = self.graph.sheet_name(sheet_id);
+        if row == 0 || col == 0 || name.is_empty() {
+            return None;
+        }
+        Some(
+            self.resolved_arrow_sheets
+                .get(usize::from(sheet_id))
+                .copied()
+                .flatten()
+                .and_then(|index| self.arrow_sheets.sheets.get(index))
+                // Public dependency probes can run outside a request and before
+                // the sheet snapshot has been refreshed.
+                .filter(|sheet| sheet.name.as_ref() == name)
+                .or_else(|| self.arrow_sheets.sheet(name)),
+        )
+    }
+
     /// Unified internal read API for a range of cell values (Arrow-truth).
     pub(crate) fn read_range_values(
         &self,
@@ -16381,6 +16404,20 @@ where
         let er0 = er.saturating_sub(1) as usize;
         let ec0 = ec.saturating_sub(1) as usize;
         asheet.range_view(sr0, sc0, er0, ec0)
+    }
+
+    /// Whether this cell has an admitted formula, including a shared formula member.
+    #[doc(hidden)]
+    pub fn cell_has_formula(&self, sheet: &str, row: u32, col: u32) -> bool {
+        let (Some(sheet_id), Ok(coord)) = (
+            self.graph.sheet_id(sheet),
+            Coord::try_from_excel(row, col, true, true),
+        ) else {
+            return false;
+        };
+        self.graph
+            .get_vertex_for_cell(&CellRef::new(sheet_id, coord))
+            .is_some_and(|v| self.graph.vertex_has_formula(v))
     }
 
     /// Get formula AST (if any) and current stored value for a cell
@@ -18695,7 +18732,11 @@ where
     ) -> Result<EvaluationScheduleBuildOutput, ExcelError> {
         #[cfg(any(test, feature = "benchmark_internal"))]
         {
-            self.recalc_reuse_probe.get_mut().unwrap().schedule_requests += 1;
+            let probe = self.recalc_reuse_probe.get_mut().unwrap();
+            if probe.schedule_requests == 0 {
+                probe.first_scheduled_vertices = to_evaluate.len();
+            }
+            probe.schedule_requests += 1;
         }
         // Fold pending edge deltas once per schedule build so traversal uses
         // the zero-allocation CSR slices (#125).
@@ -18998,8 +19039,13 @@ where
             return;
         }
         let pool = self.thread_pool.clone();
-        let (_, garbage) = self.graph.compress_family_formulas(pool.as_deref());
+        let (compressed, garbage) = self.graph.compress_family_formulas(pool.as_deref());
         self.graph.virtualize_family_members();
+        if compressed != 0 {
+            // Compaction rebuilt the arena after the request captured its
+            // function and sheet bindings. Refresh them before discovery.
+            self.refresh_resolution_snapshots();
+        }
         // Freeing the dropped members' reference texts (one allocation each)
         // is most of compaction; with a pool it happens off the critical
         // path.
@@ -19017,6 +19063,7 @@ where
         self.maybe_compress_formulas();
         let mut ledger = self.active_resource_ledger.take();
         let result = self.create_evaluation_schedule_uncached(to_evaluate, ledger.as_mut());
+        self.source_probe_hints = FxHashMap::default();
         self.active_resource_ledger = ledger;
         result
     }
@@ -19024,13 +19071,14 @@ where
     fn create_evaluation_schedule_uncached(
         &self,
         to_evaluate: &[VertexId],
-        #[allow(unused_variables)] ledger: Option<&mut ResourceLedger>,
+        mut planning_ledger: Option<&mut ResourceLedger>,
     ) -> Result<ScheduleBuildOutput, ExcelError> {
+        let ledger = planning_ledger.as_deref_mut();
         #[cfg(any(test, feature = "benchmark_internal"))]
         {
             self.recalc_reuse_probe.lock().unwrap().schedule_builds += 1;
         }
-        let builder = VirtualDepBuilder::new(self);
+        let builder = VirtualDepBuilder::for_schedule(self, to_evaluate);
         #[allow(unused_mut)]
         let (mut vdeps, augmented, builder_elapsed_ms, vdeps_edges) =
             if self.config.enable_virtual_dep_telemetry {
@@ -19060,12 +19108,58 @@ where
 
         let schedule = self.create_authority_schedule(&final_evaluate, &vdeps, ledger)?;
 
+        let mut schedule = schedule;
+        let source_edges = builder.into_source_edges();
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        {
+            let mut probe = self.recalc_reuse_probe.lock().unwrap();
+            probe.loaded_offset_selectors += self.source_probe_hints.len();
+            probe.loaded_offset_edges += source_edges.len();
+        }
+        if use_virtual && !source_edges.is_empty() && !schedule.cycles.is_empty() {
+            let members: FxHashMap<_, _> = schedule
+                .cycles
+                .iter()
+                .enumerate()
+                .flat_map(|(i, cycle)| cycle.iter().map(move |&v| (v, i)))
+                .collect();
+            let cyclic_edges: Vec<_> = source_edges
+                .into_iter()
+                .filter(|(reader, target)| {
+                    members
+                        .get(reader)
+                        .is_some_and(|i| members.get(target) == Some(i))
+                })
+                .collect();
+            if !cyclic_edges.is_empty() {
+                // A stale import cache must never introduce a circular verdict
+                // or change iteration membership. Revert to ordinary discovery.
+                #[cfg(any(test, feature = "benchmark_internal"))]
+                {
+                    self.recalc_reuse_probe
+                        .lock()
+                        .unwrap()
+                        .loaded_offset_cycle_fallbacks += 1;
+                }
+                drop(schedule);
+                for (reader, target) in cyclic_edges {
+                    if let Some(deps) = vdeps.get_mut(&reader) {
+                        deps.retain(|&v| v != target);
+                    }
+                }
+                vdeps.retain(|_, deps| !deps.is_empty());
+                self.freshness_merge_hints(to_evaluate, &mut vdeps);
+                self.freshness_extent_hints(to_evaluate, &mut vdeps);
+                schedule =
+                    self.create_authority_schedule(&final_evaluate, &vdeps, planning_ledger)?;
+            }
+        }
         let meta = ScheduleBuildMeta {
             candidate_vertices: to_evaluate.len(),
             vdeps_vertices: vdeps.len(),
             vdeps_edges,
             builder_elapsed_ms,
-            used_virtual_schedule: use_virtual,
+            used_virtual_schedule: !vdeps.is_empty(),
             schedule_cache_hit: false,
             schedule_cache_eligible: false,
         };
@@ -20160,6 +20254,14 @@ where
 
     /// Evaluate a single vertex without mutating the graph (for parallel evaluation)
     fn evaluate_vertex_immutable(&self, vertex_id: VertexId) -> Result<LiteralValue, ExcelError> {
+        self.evaluate_vertex_immutable_in_batch(vertex_id, None)
+    }
+
+    fn evaluate_vertex_immutable_in_batch(
+        &self,
+        vertex_id: VertexId,
+        batch: Option<&mut guarded::GuardBatch>,
+    ) -> Result<LiteralValue, ExcelError> {
         let _callbacks = crate::external_callbacks::enter_if_missing(&self.resolver.callbacks);
         // Check if vertex exists
         if !self.graph.vertex_exists(vertex_id) {
@@ -20343,6 +20445,21 @@ where
             .graph
             .get_cell_ref(vertex_id)
             .expect("cell ref for vertex");
+        if let Some(batch) = batch
+            && self.config.family_execution
+            && self.freshness_armed()
+            && self.graph.is_dynamic(vertex_id)
+            && self.operation_diagnostic_collector.is_none()
+            && !self.resolver.callbacks.failed()
+            && let Some((value, reads)) = batch.evaluate(self, view, sheet_id)
+            && !self.resolver.callbacks.failed()
+        {
+            self.freshness_record_reads(vertex_id, reads);
+            self.record_derived_format_at(cell_ref, None);
+            return Ok(
+                self.materialize_formula_result(vertex_id, crate::traits::CalcValue::Scalar(value))
+            );
+        }
         if let Some(result) =
             self.freshness_evaluate_recorded(vertex_id, sheet_name, cell_ref, view)
         {
@@ -20356,7 +20473,7 @@ where
             .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
             .map(|cv| {
                 let format = cv.format_id();
-                self.record_derived_format(vertex_id, format);
+                self.record_derived_format_at(cell_ref, format);
                 self.materialize_formula_result(vertex_id, cv)
             })
             .or_else(|error| self.fit_formula_error(vertex_id, error))
@@ -20996,6 +21113,24 @@ impl<R> crate::traits::Resolver for Engine<R> where R: EvaluationContext {}
 
 // The Engine provides functions by delegating to its internal resolver.
 impl<R: EvaluationContext> crate::interpreter::ArenaCellResolver for Engine<R> {
+    fn cached_vector_mask(
+        &self,
+        view: &RangeView<'_>,
+        pred: crate::interpreter::VectorPredicate<'_>,
+        build: &mut dyn FnMut() -> Option<Arc<arrow_array::BooleanArray>>,
+    ) -> Option<Arc<arrow_array::BooleanArray>> {
+        self.criteria_mask_cache.vector(
+            view,
+            pred,
+            (
+                self.recalc_epoch,
+                self.topology_epoch,
+                self.graph.topology_revision(),
+            ),
+            build,
+        )
+    }
+
     fn three_dimensional_areas(
         &self,
         reference: &ReferenceType,
@@ -21043,12 +21178,16 @@ impl<R: EvaluationContext> crate::interpreter::ArenaCellResolver for Engine<R> {
                 crate::interpreter::shift_axis_for_offset(value, delta, absolute).map(Some)
             }
         };
-        let sr = axis(*start_row, 0, row_delta, *start_row_abs)?;
-        let sc = axis(*start_col, 0, col_delta, *start_col_abs)?;
-        let er = axis(*end_row, u32::MAX, row_delta, *end_row_abs)?;
-        let ec = axis(*end_col, u32::MAX, col_delta, *end_col_abs)?;
-        if sr.zip(er).is_some_and(|(s, e)| s > e) || sc.zip(ec).is_some_and(|(s, e)| s > e) {
-            return Err(ExcelError::new(ExcelErrorKind::Ref));
+        let mut sr = axis(*start_row, 0, row_delta, *start_row_abs)?;
+        let mut sc = axis(*start_col, 0, col_delta, *start_col_abs)?;
+        let mut er = axis(*end_row, u32::MAX, row_delta, *end_row_abs)?;
+        let mut ec = axis(*end_col, u32::MAX, col_delta, *end_col_abs)?;
+        // A relative endpoint may cross an absolute endpoint when a formula is copied.
+        if sr.zip(er).is_some_and(|(s, e)| s > e) {
+            std::mem::swap(&mut sr, &mut er);
+        }
+        if sc.zip(ec).is_some_and(|(s, e)| s > e) {
+            std::mem::swap(&mut sc, &mut ec);
         }
         self.resolve_range_coordinates(sheet_id, sr, sc, er, ec)
     }
@@ -21246,6 +21385,15 @@ impl<R> crate::traits::EvaluationContext for Engine<R>
 where
     R: EvaluationContext,
 {
+    fn is_fixed_array_formula(&self, cell: CellRef) -> bool {
+        self.graph
+            .get_vertex_id_for_address(&cell)
+            .is_some_and(|vertex| {
+                self.graph.fixed_single_arrays.contains(&vertex)
+                    || self.graph.fixed_array_shapes.contains_key(&vertex)
+            })
+    }
+
     fn named_reference(&self, name: &str, current_sheet: &str) -> Option<ReferenceType> {
         use crate::engine::named_range::NamedDefinition;
         let sheet = self.graph.sheet_id(current_sheet)?;
@@ -21325,7 +21473,11 @@ where
     fn cancellation_token(&self) -> Option<crate::engine::CancelToken> {
         // With a deadline or work budget in force, functions get a token that
         // also reports those, so every poll site honours all three stops.
-        if let Some(limits) = self.request_limits.as_ref().filter(|limits| limits.armed()) {
+        if let Some(limits) = self
+            .request_limits
+            .as_ref()
+            .filter(|limits| limits.armed() || self.active_cancel_flag.is_some())
+        {
             return Some(crate::engine::CancelToken::request_scoped(
                 self.active_cancel_flag.as_ref(),
                 Arc::clone(limits),
@@ -22179,6 +22331,15 @@ where
         }
     }
 
+    fn resolve_bound_cell_literal(
+        &self,
+        sheet: SheetId,
+        row: u32,
+        col: u32,
+    ) -> Option<LiteralValue> {
+        self.read_bound_cell_literal(sheet, row, col)
+    }
+
     fn resolve_cell_reference_value(
         &self,
         sheet: Option<&str>,
@@ -22467,6 +22628,7 @@ where
         struct SccMember {
             vertex: VertexId,
             cell: Option<CellRef>,
+            formula: Option<crate::engine::graph::FormulaView>,
         }
 
         let task_start = crate::instant::FzInstant::now();
@@ -22506,18 +22668,21 @@ where
             members.push(SccMember {
                 vertex: *v,
                 cell: Some(*c),
+                formula: self.graph.formula_view(*v),
             });
         }
         for (v, _) in &name_members {
             members.push(SccMember {
                 vertex: *v,
                 cell: None,
+                formula: None,
             });
         }
         for v in &other_members {
             members.push(SccMember {
                 vertex: *v,
                 cell: None,
+                formula: None,
             });
         }
         let n = members.len();
@@ -22677,6 +22842,9 @@ where
         // Whether each member's committed value changed in the most recent pass.
         let mut changed = vec![false; n];
 
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        let mut member_evaluations = 0;
+
         // Evaluate-and-commit one member; records its live out-edges and
         // returns whether its edge set and spill identity changed, respectively.
         macro_rules! run_member {
@@ -22688,9 +22856,14 @@ where
                 } else {
                     collector.clear_current();
                 }
+                #[cfg(any(test, feature = "benchmark_internal"))]
+                {
+                    member_evaluations += 1;
+                }
                 let value = {
-                    let ctx = RecordingContext::new(&*self, &collector);
-                    match self.evaluate_vertex_recorded(m.vertex, &ctx, &collector) {
+                    let ctx = SccRecordingContext::new(&*self, &collector);
+                    match self.evaluate_vertex_recorded(m.vertex, m.cell, m.formula, &ctx, &collector)
+                    {
                         Ok(v) => v,
                         Err(e) => LiteralValue::Error(e),
                     }
@@ -22824,6 +22997,8 @@ where
                 p += 1;
             }
         }
+        #[cfg(any(test, feature = "benchmark_internal"))]
+        let members_evaluated = member_evaluations;
 
         // ── 4. Settle loop (design doc §3 step 4; RFC #113 policy arm).
         //
@@ -23031,15 +23206,18 @@ where
             // Acyclic: find stale readers — members whose live read of `to`
             // happened before `to`'s value changed in the pass that just ran.
             stale.clear();
-            for i in 0..n {
+            // Collect directly in dependency order. For a sparse settle
+            // frontier this avoids building an inverse order for every member
+            // and sorting the selected readers on each pass.
+            for &member in &analysis.topo {
+                let i = member as usize;
                 if excluded[i] {
                     continue;
                 }
-                let is_stale = out_edges[i].iter().any(|&t| {
+                if out_edges[i].iter().any(|&t| {
                     let t = t as usize;
                     changed[t] && (pos[i] < 0 || (pos[t] >= 0 && pos[i] < pos[t]))
-                });
-                if is_stale {
+                }) {
                     stale.push(i);
                 }
             }
@@ -23068,8 +23246,6 @@ where
             // so a live cycle (re)appearing afterwards never compares values
             // across mixed pass kinds.
             has_prev_pass = false;
-            let topo_pos = analysis.topo_positions();
-            stale.sort_unstable_by_key(|&i| topo_pos[i]);
             pos.fill(-1);
             changed.fill(false);
             passes += 1;
@@ -23182,6 +23358,11 @@ where
             }
             t.live_cycles_witnessed += witnessed_cycles;
             t.circ_cells_stamped += stamped;
+            #[cfg(any(test, feature = "benchmark_internal"))]
+            {
+                t.members_evaluated += members_evaluated;
+                t.member_evaluations += member_evaluations;
+            }
             t.settle_passes_total += passes;
             t.max_passes_single_scc = t.max_passes_single_scc.max(passes);
             if iterating {
@@ -23202,7 +23383,7 @@ where
     }
 
     /// Recorded sibling of [`Self::evaluate_vertex_immutable`]: evaluates one
-    /// SCC member's AST via an [`Interpreter`] over a [`RecordingContext`] so
+    /// SCC member's AST via an [`Interpreter`] over an [`SccRecordingContext`] so
     /// reads that actually occur are captured as live edges. Value semantics
     /// must match `evaluate_vertex_immutable` exactly (including the missing-
     /// AST `Number(0.0)` quirk, G14); named Cell/Range/Literal definitions
@@ -23211,9 +23392,29 @@ where
     fn evaluate_vertex_recorded(
         &self,
         vertex_id: VertexId,
-        ctx: &RecordingContext<'_, R>,
+        cell: Option<CellRef>,
+        formula: Option<crate::engine::graph::FormulaView>,
+        ctx: &SccRecordingContext<'_, R>,
         collector: &LiveEdgeCollector,
     ) -> Result<LiteralValue, ExcelError> {
+        // A cell's expression and address stay fixed during an SCC task. Its
+        // values and recorded reads still come from the current pass.
+        if let Some(cell_ref) = cell {
+            let Some(view) = formula else {
+                return Ok(LiteralValue::Number(0.0)); // G14 quirk
+            };
+            let sheet_name = self.graph.sheet_name(cell_ref.sheet_id);
+            let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
+                .with_resolved_functions(&self.resolved_functions);
+            return interpreter
+                .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
+                .map(|cv| {
+                    let format = cv.format_id();
+                    self.record_derived_format_at(cell_ref, format);
+                    self.materialize_formula_result(vertex_id, cv)
+                })
+                .or_else(|error| self.fit_formula_error(vertex_id, error));
+        }
         if !self.graph.vertex_exists(vertex_id) {
             return Err(ExcelError::new(formualizer_common::ExcelErrorKind::Ref)
                 .with_message(format!("Vertex not found: {vertex_id:?}")));
@@ -23223,26 +23424,6 @@ where
         let sheet_id = self.graph.get_vertex_sheet_id(vertex_id);
 
         match kind {
-            VertexKind::FormulaScalar | VertexKind::FormulaArray => {
-                let Some(view) = self.graph.formula_view(vertex_id) else {
-                    return Ok(LiteralValue::Number(0.0)); // G14 quirk
-                };
-                let sheet_name = self.graph.sheet_name(sheet_id);
-                let cell_ref = self
-                    .graph
-                    .get_cell_ref(vertex_id)
-                    .expect("cell ref for vertex");
-                let interpreter = Interpreter::new_with_cell(ctx, sheet_name, cell_ref)
-                    .with_resolved_functions(&self.resolved_functions);
-                interpreter
-                    .evaluate_formula_view(view, self.graph.data_store(), self.graph.sheet_reg())
-                    .map(|cv| {
-                        let format = cv.format_id();
-                        self.record_derived_format(vertex_id, format);
-                        self.materialize_formula_result(vertex_id, cv)
-                    })
-                    .or_else(|error| self.fit_formula_error(vertex_id, error))
-            }
             VertexKind::NamedScalar | VertexKind::NamedArray => {
                 let named_range = self.graph.named_range_by_vertex(vertex_id).ok_or_else(|| {
                     ExcelError::new(ExcelErrorKind::Name)
@@ -24875,8 +25056,8 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
 
-            let results =
-                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, min_chunk));
+            let results = thread_pool
+                .install(|| self.evaluate_units_parallel(layer, units, None, Some(min_chunk)));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).
@@ -24931,7 +25112,7 @@ where
             }
             let mut computed_writes = ComputedWriteBuffer::default();
             let results =
-                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, 8));
+                thread_pool.install(|| self.evaluate_units_parallel(layer, units, None, None));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).
@@ -24992,7 +25173,7 @@ where
             let mut computed_writes = ComputedWriteBuffer::default();
 
             let results = thread_pool
-                .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), 8));
+                .install(|| self.evaluate_units_parallel(layer, units, Some(cancel_flag), None));
 
             // Post-work boundary: a group evaluated across a live
             // cancellation is not committed (it stays dirty).

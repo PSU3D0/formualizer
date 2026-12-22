@@ -378,6 +378,59 @@ fn xlookup_reverse_last_match() {
 }
 
 #[test]
+fn xlookup_over_a_reference_returns_the_matched_cells_as_a_reference() {
+    let mut engine = engine_with_config(EvalConfig::default());
+    // T!A1:A3 keys 1..3; T!B1:B3 a number, a text and a number; T!C1:C3
+    // their tenfold.
+    for row in 1..=3u32 {
+        number(&mut engine, "T", row, 1, row as f64);
+        number(&mut engine, "T", row, 3, row as f64 * 10.0);
+    }
+    number(&mut engine, "T", 1, 2, 5.0);
+    text(&mut engine, "T", 2, 2, "txt");
+    number(&mut engine, "T", 3, 2, 7.0);
+    let formulas = [
+        // a referenced text cell is skipped by SUM; a direct text is #VALUE!
+        "=SUM(XLOOKUP(2,T!A1:A3,T!B1:B3),1)",
+        "=SUM(XLOOKUP(3,T!A1:A3,T!B1:C3))",
+        "=ROW(XLOOKUP(3,T!A1:A3,T!B1:B3))",
+        "=COLUMN(XLOOKUP(5,T!A1:C1,T!A2:C2))",
+        "=ISREF(XLOOKUP(1,T!A1:A3,T!B1:B3))",
+        "=SUM(T!C1:XLOOKUP(2,T!A1:A3,T!C1:C3))",
+        // no match: if_not_found or #N/A, as values
+        "=XLOOKUP(9,T!A1:A3,T!B1:B3,\"none\")",
+        "=SUM(XLOOKUP(9,T!A1:A3,T!B1:B3))",
+        // an array return_array stays a value
+        "=SUM(XLOOKUP(2,T!A1:A3,{\"a\";\"b\";\"c\"}),1)",
+        "=XLOOKUP(2,T!A1:A3,T!B1:B3)",
+    ];
+    for (i, f) in formulas.iter().enumerate() {
+        formula(&mut engine, "Out", i as u32 + 1, 1, f);
+    }
+    engine.evaluate_all().unwrap();
+    let got: Vec<_> = (1..=formulas.len() as u32)
+        .map(|r| engine.get_cell_value("Out", r, 1))
+        .collect();
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let e = |kind| Some(LiteralValue::Error(ExcelError::new(kind)));
+    assert_eq!(
+        got,
+        vec![
+            n(1.0),
+            n(37.0),
+            n(3.0),
+            n(2.0),
+            Some(LiteralValue::Boolean(true)),
+            n(30.0),
+            Some(LiteralValue::Text("none".into())),
+            e(ExcelErrorKind::Na),
+            e(ExcelErrorKind::Value),
+            Some(LiteralValue::Text("txt".into())),
+        ]
+    );
+}
+
+#[test]
 fn match_first_match_with_duplicates() {
     single_formula_parity(
         |engine| {
@@ -1005,6 +1058,8 @@ fn blank_zero_lookup_matrix_engine(
     let mut engine = engine_with_config(EvalConfig {
         formula_plane_mode: FormulaPlaneMode::Off,
         lookup_index_cache_max_bytes: cache_max_bytes,
+        // Keep the lift under test. Run memo hits would bypass the lookup index.
+        family_kernels: false,
         max_threads,
         ..EvalConfig::default()
     });
@@ -1431,9 +1486,12 @@ fn assert_blank_zero_lookup_matrix_cold_and_warm(max_threads: Option<usize>) {
             assert_eq!(first.misses, 160, "threads {max_threads:?}: {first:?}");
             assert_eq!(first.skipped_cap, 160, "threads {max_threads:?}: {first:?}");
         } else {
-            assert_eq!(first.builds, 8, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.hits, 128, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.entries_count, 8, "threads {max_threads:?}: {first:?}");
+            // Bounded VLOOKUP/HLOOKUP search only their 1D key axis, so they
+            // share the 4 lookup-index entries with MATCH/XMATCH/XLOOKUP
+            // instead of building 4 duplicate 2D table entries.
+            assert_eq!(first.builds, 4, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.hits, 144, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.entries_count, 4, "threads {max_threads:?}: {first:?}");
         }
 
         mark_all_formulas_dirty_without_edit(&mut engine);
@@ -1814,7 +1872,8 @@ fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
         n(20.0),
         n(40.0),
         n(20.0),
-        Some(LiteralValue::Text("none".into())),
+        // Excel's narrow fold equates final and medial sigma.
+        n(2.0),
     ];
     let (uncached, report) = run(0);
     assert_eq!(report.builds, 0, "{report:?}");
@@ -2510,4 +2569,56 @@ fn issue_414_deleted_volatile_vertex_restores_has_volatile_in_range_and_caching(
     let report = engine.last_lookup_index_cache_report();
     assert_eq!(report.builds, 1, "{report:?}");
     assert_eq!(report.skipped_volatile, 0, "{report:?}");
+}
+
+#[test]
+fn xlookup_endpoint_tracks_interior_edits() {
+    for targeted in [false, true] {
+        let mut e = engine_with_config(EvalConfig::default());
+        for r in 2..=4 {
+            for (c, scale) in [(1, 1.), (2, 10.), (3, 100.)] {
+                number(&mut e, "Sheet1", r, c, f64::from(r) * scale);
+            }
+        }
+        formula(&mut e, "Sheet1", 4, 6, "=SUM(B2:XLOOKUP(4,A2:A4,C2:C4))");
+        e.evaluate_all().unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(990.))
+        );
+        number(&mut e, "Sheet1", 3, 2, 77.);
+        if targeted {
+            e.evaluate_targets(&[crate::engine::EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 4,
+                col: 6,
+            }])
+            .unwrap();
+        } else {
+            e.evaluate_all().unwrap();
+        }
+        assert_eq!(
+            e.get_cell_value("Sheet1", 4, 6),
+            Some(LiteralValue::Number(1037.))
+        );
+    }
+}
+
+#[test]
+fn xlookup_rejects_extra_arguments_in_reference_and_value_positions() {
+    let mut e = engine_with_config(EvalConfig::default());
+    number(&mut e, "Sheet1", 2, 2, 20.);
+    number(&mut e, "Sheet1", 3, 2, 30.);
+    for (row, f) in [
+        (1, "=XLOOKUP(2,{1;2},B2:B3,,0,1,7)"),
+        (2, "=SUM(XLOOKUP(2,{1;2},B2:B3,,0,1,7))"),
+    ] {
+        formula(&mut e, "Sheet1", row, 6, f);
+    }
+    e.evaluate_all().unwrap();
+    for row in 1..=2 {
+        assert!(
+            matches!(e.get_cell_value("Sheet1",row,6),Some(LiteralValue::Error(e)) if e.kind==ExcelErrorKind::Value)
+        );
+    }
 }

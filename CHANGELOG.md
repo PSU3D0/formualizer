@@ -4,23 +4,77 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-17
+
+Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
+
+The Rust product crates, Python package, JavaScript library and CLI move to 0.18.0. The parser and common SDK move to 4.5.0. `sheetport-spec` stays at 0.3.4.
+
+### Upgrading
+
+- Check text columns used for approximate lookups. Excel’s ordering puts `a_1` before `a1`. A column sorted by code point can now return `#N/A` in approximate `MATCH`, `VLOOKUP` and `HLOOKUP`. A text key such as `"10"` now matches only text cells in those searches. (#837)
+- Check formulas that count supplementary Unicode characters. `LEN` and `SEARCH` count each character once. The cell text limit still uses UTF-16 units. (#783, #789)
+
+### Added
+
+- Added `REGEXEXTRACT` for the first match, all matches or capture groups. Each search is charged before matching. A caller cancellation token limits each individual search to 32,768 work units, including when a deadline or work budget also applies. (#704)
+- Added a builtin signature catalog for editor completions through Rust’s `formualizer_eval::builtins::catalog()` and JavaScript’s `listBuiltinFunctions()`. (#774)
+- Added the optional `mimalloc` feature for CLI builds. It can increase peak memory on large workbooks and remains off by default. (#788, #814)
+
+### Performance
+
+- Reduced repeated work in growing `SUM` ranges, arithmetic columns, dependency chains and what-if tables. Reused parsed templates for recurring formulas and skipped unnecessary name checks when loading XLSX files. (#810)
+- Shared dependency tracking for wide ranges, improved cancellation during planning and avoided redundant spill recalculation. (#784, #787, #815)
+- Accelerated reverse `XLOOKUP` and `XMATCH` over numeric columns, reduced copying for sparse edits and batched shared formula loading. (#786, #798, #805, #808)
+
 ### Correctness
 
-- **A formula that holds no reference into a linked workbook is no longer refused because a sheet-local name of the same spelling reads one.** With a workbook-level `CurrentCase` and a linked `CurrentCase` local to another sheet, `=SUM(OFFSET(A1,,,,CurrentCase))` on a sheet that sees only the workbook-level name now loads and recalculates (it was `#REF!` on load and refused by `formualizer recalc`). The same formula on the sheet whose own `CurrentCase` reads the link, or a formula that also reads a link, stays refused. (#697)
-
+- Fixed `GAMMA` for negative non-integers, including arguments near poles. (#857)
+- Fixed `TEXT` to render underscore spacing in numeric formats and preserve accounting sections. (#858)
+- Fixed direct engine writes and clears being overwritten by a staged formula at the same address. (#859)
+- Fixed stale `SUMIF` and `AVERAGEIF` results after edits beyond the written sum or average range, including names and computed endpoints. (#859)
+- Fixed false circular references when a loaded `SUMIF` or `AVERAGEIF` extends beyond its written target and the criterion excludes the formula’s own cell. (#864)
+- Fixed false cycles in bounded `VLOOKUP` and `HLOOKUP` tables and shape-only `ROWS` and `COLUMNS` references. (#852)
+- Fixed `ERROR.TYPE` to return 9 for `#SPILL!`, 14 for `#CALC!` and `#N/A` for engine-specific `#CIRC!` and `#N/IMPL!` errors. (#849)
+- Fixed approximate `XMATCH` and `XLOOKUP` across numbers, text, booleans, errors and blanks. Linear scans support unsorted data. Binary modes use the declared range and require sorted input for reliable results. Omitted lookup values match blanks, including the unused ends of whole rows and columns. (#839, #848)
+- Fixed `UNICHAR` to return `#N/A` for surrogate code points. Zero and values above `0x10FFFF` still return `#VALUE!`. (#847)
+- Fixed precision near zero and in the tails of the Student’s t distribution, including inverse and two-tailed functions. (#846)
+- Fixed point edits to unrelated cells discarding deferred shared formulas. Evaluating a subset of formulas could otherwise lose later results or panic. (#854)
+- Fixed false external-link refusals when a workbook name shares its spelling with a linked name local to another sheet. Formulas that actually read the linked name remain blocked. (#697, #773)
 - Fixed `LEN` to count Unicode code points. In a non-DBCS locale, `LENB`, `MIDB`, `REPLACEB`, `FINDB` and `SEARCHB` count UTF-16 units. Splitting a surrogate pair yields U+FFFD. The cell text limit remains 32,767 UTF-16 units. (#724, #783)
 - Fixed `IRR` and `MIRR` to skip blanks, text and logical entries while retaining zero cash flows and propagating errors. (#793)
-- **Text comparisons, sorting, criteria ranges, and approximate text lookups now use an invariant approximation of Excel's text order (validated on Windows / en-GB).** Operators (`<`, `<=`, `>`, `>=`, `=`, `<>`), `SORT`, `SORTBY`, criteria `<`/`>` (`COUNTIF`, `SUMIF`, `MAXIFS`, `DCOUNTA`, ...), `LOOKUP`, and approximate `MATCH`/`VLOOKUP`/`HLOOKUP` (over both arrays and ranges) now share one Excel sort key covering punctuation/symbol/digit/letter order, case insensitivity, accent tie-breaks, special-letter expansions (`ß` = `ss`, `æ` = `ae`, `œ` = `oe`, `þ` = `th`, `ĳ` = `ij`, `ﬁ` = `fi`, `ﬂ` = `fl`), ignored soft hyphens / `U+FEFF`, and hyphen/apostrophe/dash tie-breaks. Cached approximate text projections (`ApproxTextProjection`) reserve their requested backing capacity against the lookup-index cache budget before allocating or growing so requested backing capacity never exceeds the budget, and fall back to a streaming scan over budget; allocator-internal overlap during the final shrink (`into_boxed_slice`), any extra capacity the allocator returns (charged right after), and one key scratch per builder are not covered, and what is kept after the build is charged exactly. Criteria `=`/`<>`, `UNIQUE`, `SWITCH`, and exact lookups intentionally retain their existing equality rules. **Behaviour change:** text columns sorted by code point rather than Excel's order (for example `"a1"` before `"a_1"`) now trigger the `#283` unsorted-data guard and return `#N/A` in approximate `MATCH`/`VLOOKUP`/`HLOOKUP`, while columns sorted in Excel's order now work; numeric-looking text needles in approximate `MATCH`/`VLOOKUP`/`HLOOKUP` now compare against text cells only and no longer coerce to numbers (for example `MATCH("10", {5, 15}, 1)` and `VLOOKUP("60", {0,"a";50,"b"}, 2, TRUE)` return `#N/A`, and the cyclic array `{"10","1-0","2","10"}` returns `#N/A` in both arrays and ranges); spilled `SORT`/`SORTBY` output, criteria `<`/`>` counts, `=`/`<>` on texts with expansions or soft hyphens, and approximate lookup results change across Rust, Python, and WASM bindings with no public API change. (#592)
+- Aligned operators, sorting, ordered criteria and approximate text lookups with an invariant approximation of Excel’s Windows en-GB sort order. This covers punctuation, accents, expansions such as `ß` and `ss`, and ignored characters such as soft hyphens. Approximate text indexes fall back to streaming when the lookup cache budget would be exceeded. (#592, #837)
 - Fixed bulk workbook loading of self-referencing array anchors and one-cell array handling in cyclic formulas. Blocked spills now stay local to the cell. (#816, #819)
 - Fixed shape checks for computed criteria ranges and preserved left-hand scalar errors in binary operators. (#817, #818)
 - Fixed named-range address lookup to respect the workbook’s case policy and structured row references to use the formula’s row across sheets. (#822, #831)
 - Fixed logical text handling in `TEXTJOIN` and `IFS`, and corrected `EOMONTH` at the start of the 1900 date system. (#825, #829, #830)
 - Fixed `ROWS` and `COLUMNS` to propagate scalar errors while measuring arrays containing errors. (#832)
 - Fixed `UNIQUE` to compare text case-insensitively and numbers by value, return `#CALC!` for an empty result, and account for normalized text keys. (#833)
+- Fixed range parsing around parentheses and mixed-quote sheet spans. Recalculation now tracks edits inside a range formed from two reference expressions, including when a formula changes the endpoints. (#823, #824)
+- Enabled XLOOKUP to return references from bounded worksheet ranges and INDEX and OFFSET to select cells from structured references. (#834, #835)
+- Fixed actions and consecutive redos that overwrite staged formulas, leaving unrelated formula text unprepared. (#821)
+- Fixed repeated formulas to preserve spreadsheet errors and text comparisons in IF guards, including edits to OFFSET targets. (#785)
+- Fixed shared XLSX formulas that shifted sheet names or scientific notation when filled down. Adjacent legacy arrays retain their own extents. (#786)
+- Applied compatibility folding to criteria equality and single-character folding to exact lookups and `SEARCH`. For example, `"Ａ"="A"` is false while `COUNTIF({"Ａ"},"A")` is 1. `UPPER` and `LOWER` preserve fullwidth and mathematical digits. (#789)
+- Fixed `LET` and helper functions to evaluate bindings once and supported callable `LAMBDA` arguments. (#797)
+- Preserved sheet-name casing and updated sheet-qualified defined names when renaming or copying sheets. Accepted mixed and absolute AutoFilter references. (#772, #796, #809)
+- Corrected Excel serial 60 in date parsing, day counts and financial functions. Improved overflow handling in `PRICE`, `HARMEAN`, `BETA.DIST`, `BETA.INV` and related functions. (#799, #800, #803, #804, #806)
+- Rejected stray closing brackets and empty qualifiers while allowing exclamation marks in structured references. (#779, #790)
 
 ### API
 
+- Added opt-in Rust diagnostics with typed error kinds while preserving existing parser and tokenizer error layouts. Added append-only formula repair in Rust and WebAssembly, plus best-effort tokenization and diagnostics in JavaScript. (#780, #781, #782, #855)
 - Added per-read temporal conversion options and a storage-level engine accessor that reads dates and times as serial numbers without changing the workbook’s configured read policy. (#827)
+- Added `ManifestBindings::with_scalar_passthrough` to preserve native scalar values on selected SheetPort ports. The manifest format and default type checks are unchanged. (#826)
+- Added `IngestBuilder::with_row_hint` and `CalamineAdapter::with_dynamic_array_anchors` for workbook import. (#786)
+
+### Dependencies
+
+- Updated optional XLSX readers to use ZIP 9 and refreshed the benchmark archive dependencies. (#811, #850)
+
+### Contributors
+
+Thanks to @Figedi, @HawkForge, @MohamedSadat, @gezerui888, @juchom, @laotoutou, @tommy230 and @yousefmansy1 for their contributions.
 
 ## [0.17.1] - 2026-12-09
 
