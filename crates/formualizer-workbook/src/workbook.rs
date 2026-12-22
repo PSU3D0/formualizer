@@ -3285,6 +3285,8 @@ impl Workbook {
                 }
             })
         };
+        let skip_unchanged = self.engine.config.skip_unchanged_literal_writes;
+        let seq_before = self.log.next_seq();
         let outcome = if self.enable_changelog {
             self.engine
                 .action_with_logger(&mut self.log, name, run)
@@ -3313,7 +3315,10 @@ impl Workbook {
         }
         let (out, journal) = outcome.map_err(editor_error)?;
         match journal {
+            None if skip_unchanged && self.log.next_seq() == seq_before => {}
             None => self.on_forward_logged_mutation(),
+            Some(journal)
+                if skip_unchanged && journal.graph.is_empty() && journal.arrow.is_empty() => {}
             Some(journal) => {
                 self.clear_logged_history_if_non_empty();
                 // An edit of a source-preserving workbook is never undone
@@ -3617,6 +3622,15 @@ impl Workbook {
         if !self.refused_external_formulas.is_empty() {
             self.refused_external_formulas
                 .remove(&(sheet.to_string(), row, col));
+        }
+        // Opt-in: re-sending a value the cell already holds is a no-op end to
+        // end. Nothing is journalled, no dependent is dirtied and history is kept.
+        // See `Engine::is_unchanged_literal_write` for the exact conditions.
+        if self
+            .engine
+            .is_unchanged_literal_write(sheet, row, col, &value)
+        {
+            return Ok(());
         }
         self.ensure_arrow_sheet_capacity(sheet, row as usize, col as usize);
         let staged_before = self
@@ -4094,6 +4108,22 @@ impl Workbook {
                 }
             }
         }
+        let mut cells = cells;
+        if self.engine.config.skip_unchanged_literal_writes {
+            // Value-only cells that already hold their value contribute no
+            // graph edit, no journal entry and no dirty mark.
+            cells.retain(|&(r, c), d| match d {
+                crate::traits::CellData {
+                    value: Some(v),
+                    formula: None,
+                    style: None,
+                } => !self.engine.is_unchanged_literal_write(sheet, r, c, v),
+                _ => true,
+            });
+            if cells.is_empty() {
+                return Ok(());
+            }
+        }
         if self.enable_changelog {
             let sheet_id = self
                 .engine
@@ -4350,6 +4380,29 @@ impl Workbook {
                 history_cleared: false,
             })
         } else {
+            let skip_unchanged = self.engine.config.skip_unchanged_literal_writes;
+            if skip_unchanged
+                && rows[..=last_row_idx].iter().enumerate().all(|(ri, rvals)| {
+                    rvals.iter().enumerate().all(|(ci, v)| {
+                        self.engine.is_unchanged_literal_write(
+                            sheet,
+                            start_row + ri as u32,
+                            start_col + ci as u32,
+                            &v.clone().finite_or_num_error(),
+                        )
+                    })
+                })
+            {
+                // Every cell already holds its value: nothing to write, and
+                // history is left intact.
+                return Ok(crate::WriteRangeReport {
+                    start_row: start_row + first_row_idx as u32,
+                    start_col,
+                    end_row,
+                    end_col,
+                    history_cleared: false,
+                });
+            }
             let mut report = self
                 .engine
                 .set_region_values(sheet, start_row, start_col, rows)
@@ -4419,6 +4472,12 @@ impl Workbook {
             let r = start_row + ri as u32;
             for (ci, v) in rvals.iter().enumerate() {
                 let c = start_col + ci as u32;
+                let v = v.clone().finite_or_num_error();
+                // Cells that already hold this value contribute no graph
+                // edit, no journal entry and no dirty mark.
+                if self.engine.is_unchanged_literal_write(sheet, r, c, &v) {
+                    continue;
+                }
                 let cell = formualizer_eval::reference::CellRef::new(
                     sheet_id,
                     formualizer_eval::reference::Coord::from_excel(r, c, true, true),
@@ -4426,18 +4485,14 @@ impl Workbook {
                 let old_value = self.engine.get_cell_value(sheet, r, c);
                 let old_formula = self.engine.get_cell(sheet, r, c).and_then(|(ast, _)| ast);
                 let staged_before = self.staged_formula_cell(sheet, r, c);
-                items.push((
-                    r,
-                    c,
-                    v.clone().finite_or_num_error(),
-                    cell,
-                    old_value,
-                    old_formula,
-                    staged_before,
-                ));
+                items.push((r, c, v, cell, old_value, old_formula, staged_before));
             }
         }
 
+        if items.is_empty() && self.engine.config.skip_unchanged_literal_writes {
+            // Every cell already held its value.
+            return Ok(());
+        }
         if !items.is_empty() {
             self.on_forward_logged_mutation();
         }

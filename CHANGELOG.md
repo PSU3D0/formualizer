@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `EvalConfig::skip_unchanged_literal_writes`, off by default. When it is on, rewriting a cell with the plain literal it already holds recalculates nothing, logs nothing and keeps undo and redo history. Replacing a registered function still refreshes its callers, including those that reach it through a defined name. (#828)
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
