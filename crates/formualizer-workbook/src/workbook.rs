@@ -3285,6 +3285,7 @@ impl Workbook {
                 }
             })
         };
+        let skip_unchanged = self.engine.config.skip_unchanged_literal_writes;
         let seq_before = self.log.next_seq();
         let outcome = if self.enable_changelog {
             self.engine
@@ -3314,9 +3315,10 @@ impl Workbook {
         }
         let (out, journal) = outcome.map_err(editor_error)?;
         match journal {
-            None if self.log.next_seq() == seq_before => {}
+            None if skip_unchanged && self.log.next_seq() == seq_before => {}
             None => self.on_forward_logged_mutation(),
-            Some(journal) if journal.graph.is_empty() && journal.arrow.is_empty() => {}
+            Some(journal)
+                if skip_unchanged && journal.graph.is_empty() && journal.arrow.is_empty() => {}
             Some(journal) => {
                 self.clear_logged_history_if_non_empty();
                 // An edit of a source-preserving workbook is never undone
@@ -3621,8 +3623,8 @@ impl Workbook {
             self.refused_external_formulas
                 .remove(&(sheet.to_string(), row, col));
         }
-        // Re-sending a value the cell already holds is a no-op end to end:
-        // nothing is journalled, no dependent is dirtied and history is kept.
+        // Opt-in: re-sending a value the cell already holds is a no-op end to
+        // end. Nothing is journalled, no dependent is dirtied and history is kept.
         // See `Engine::is_unchanged_literal_write` for the exact conditions.
         if self
             .engine
@@ -4106,19 +4108,21 @@ impl Workbook {
                 }
             }
         }
-        // Value-only cells that already hold their value contribute no graph
-        // edit, no journal entry and no dirty mark.
         let mut cells = cells;
-        cells.retain(|&(r, c), d| match d {
-            crate::traits::CellData {
-                value: Some(v),
-                formula: None,
-                style: None,
-            } => !self.engine.is_unchanged_literal_write(sheet, r, c, v),
-            _ => true,
-        });
-        if cells.is_empty() {
-            return Ok(());
+        if self.engine.config.skip_unchanged_literal_writes {
+            // Value-only cells that already hold their value contribute no
+            // graph edit, no journal entry and no dirty mark.
+            cells.retain(|&(r, c), d| match d {
+                crate::traits::CellData {
+                    value: Some(v),
+                    formula: None,
+                    style: None,
+                } => !self.engine.is_unchanged_literal_write(sheet, r, c, v),
+                _ => true,
+            });
+            if cells.is_empty() {
+                return Ok(());
+            }
         }
         if self.enable_changelog {
             let sheet_id = self
@@ -4376,16 +4380,19 @@ impl Workbook {
                 history_cleared: false,
             })
         } else {
-            if rows[..=last_row_idx].iter().enumerate().all(|(ri, rvals)| {
-                rvals.iter().enumerate().all(|(ci, v)| {
-                    self.engine.is_unchanged_literal_write(
-                        sheet,
-                        start_row + ri as u32,
-                        start_col + ci as u32,
-                        &v.clone().finite_or_num_error(),
-                    )
+            let skip_unchanged = self.engine.config.skip_unchanged_literal_writes;
+            if skip_unchanged
+                && rows[..=last_row_idx].iter().enumerate().all(|(ri, rvals)| {
+                    rvals.iter().enumerate().all(|(ci, v)| {
+                        self.engine.is_unchanged_literal_write(
+                            sheet,
+                            start_row + ri as u32,
+                            start_col + ci as u32,
+                            &v.clone().finite_or_num_error(),
+                        )
+                    })
                 })
-            }) {
+            {
                 // Every cell already holds its value: nothing to write, and
                 // history is left intact.
                 return Ok(crate::WriteRangeReport {
@@ -4482,12 +4489,14 @@ impl Workbook {
             }
         }
 
-        if items.is_empty() {
+        if items.is_empty() && self.engine.config.skip_unchanged_literal_writes {
             // Every cell already held its value.
             return Ok(());
         }
-        self.on_forward_logged_mutation();
-        let own_compound = self.log.compound_depth() == 0;
+        if !items.is_empty() {
+            self.on_forward_logged_mutation();
+        }
+        let own_compound = !items.is_empty() && self.log.compound_depth() == 0;
         if own_compound {
             self.begin_action("batch: set values".to_string());
         }

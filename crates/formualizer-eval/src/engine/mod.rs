@@ -1050,6 +1050,16 @@ pub struct EvalConfig {
 
     /// How floating-point reductions are ordered (see [`NumericProfile`]).
     pub numeric_profile: NumericProfile,
+
+    /// Drop a write of the plain literal a cell already holds: nothing is
+    /// recalculated or logged, and undo and redo history is kept. Off by
+    /// default, so a rewrite refreshes the cell's dependents and is logged.
+    ///
+    /// Leave it off when a rewrite must rerun a custom function whose result
+    /// changes between calls. Replacing a registered function still refreshes
+    /// its callers. Function providers that report no semantic revision never
+    /// skip a write.
+    pub skip_unchanged_literal_writes: bool,
 }
 
 impl Default for EvalConfig {
@@ -1117,6 +1127,7 @@ impl Default for EvalConfig {
             family_lift: true,
             formula_compression: true,
             numeric_profile: NumericProfile::ExcelCompatible,
+            skip_unchanged_literal_writes: false,
         }
     }
 }

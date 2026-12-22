@@ -1,5 +1,5 @@
-//! Rewriting a cell with the literal it already holds must not dirty the cell's
-//! dependents. See `Engine::is_unchanged_literal_write`.
+//! With `EvalConfig::skip_unchanged_literal_writes`, rewriting a cell with the
+//! literal it already holds must not dirty the cell's dependents. See `Engine::is_unchanged_literal_write`.
 
 use crate::engine::{Engine, EvalConfig};
 use crate::function::Function;
@@ -37,6 +37,7 @@ fn engine_with_counter() -> (Engine<TestWorkbook>, Arc<AtomicUsize>) {
     }));
     let config = EvalConfig {
         enable_parallel: false,
+        skip_unchanged_literal_writes: true,
         ..Default::default()
     };
     (Engine::new(workbook, config), calls)
@@ -234,7 +235,7 @@ fn spilled_values_are_not_unchanged_literals() {
 
 #[test]
 fn the_other_signed_zero_is_a_change() {
-    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    let (mut engine, _calls) = engine_with_counter();
     engine
         .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(0.0))
         .unwrap();
@@ -248,4 +249,58 @@ fn the_other_signed_zero_is_a_change() {
         Some(LiteralValue::Number(n)) => assert!(n == 0.0 && n.is_sign_negative()),
         other => panic!("{other:?}"),
     }
+}
+
+/// The option is off by default, and a provider that cannot report function
+/// changes never skips.
+#[test]
+fn skipping_needs_the_option_and_a_provider_revision() {
+    let three = LiteralValue::Number(3.0);
+    let on = EvalConfig {
+        skip_unchanged_literal_writes: true,
+        ..Default::default()
+    };
+    for (workbook, config, skips) in [
+        (TestWorkbook::new(), EvalConfig::default(), false),
+        (TestWorkbook::new(), on.clone(), true),
+        (TestWorkbook::new().without_planning_revision(), on, false),
+    ] {
+        let mut engine = Engine::new(workbook, config);
+        engine
+            .set_cell_value("Sheet1", 1, 1, three.clone())
+            .unwrap();
+        assert_eq!(
+            engine.is_unchanged_literal_write("Sheet1", 1, 1, &three),
+            skips
+        );
+    }
+}
+
+/// Turning the option on after a function change still refreshes its callers.
+#[test]
+fn enabling_later_sees_earlier_function_changes() {
+    let workbook = TestWorkbook::new();
+    let revision = workbook.planning_revision_handle();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut engine = Engine::new(
+        workbook.with_function(Arc::new(CountingPassthrough {
+            calls: Arc::clone(&calls),
+        })),
+        EvalConfig::default(),
+    );
+    engine
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(3.0))
+        .unwrap();
+    set_formula(&mut engine, 1, 2, "=MYFN(A1)");
+    engine.evaluate_all().unwrap();
+    revision.fetch_add(1, Ordering::SeqCst);
+    engine.evaluate_all().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    engine.config.skip_unchanged_literal_writes = true;
+    engine
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(3.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

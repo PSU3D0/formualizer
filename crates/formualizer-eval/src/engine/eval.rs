@@ -1451,6 +1451,11 @@ pub struct Engine<R> {
     function_semantic_epoch_seen: u64,
     /// Runtime-provider semantic revision last observed.
     function_provider_revision_seen: Option<u64>,
+    /// Registry epoch and provider revision whose changed functions have
+    /// already dirtied their callers. Advances only while
+    /// `EvalConfig::skip_unchanged_literal_writes` is on, so turning it on
+    /// later still sees every earlier change.
+    function_callers_dirtied_at: (u64, Option<u64>),
 
     #[cfg(feature = "tracing")]
     trace_evaluation_counters: TraceEvaluationCounters,
@@ -3694,6 +3699,10 @@ where
             source_probe_hints: FxHashMap::default(),
             function_semantic_epoch_seen: crate::function_registry::semantic_epoch(),
             function_provider_revision_seen,
+            function_callers_dirtied_at: (
+                crate::function_registry::semantic_epoch(),
+                function_provider_revision_seen,
+            ),
             #[cfg(feature = "tracing")]
             trace_evaluation_counters: TraceEvaluationCounters::default(),
             #[cfg(test)]
@@ -12672,7 +12681,54 @@ where
         Some(mask)
     }
 
+    /// Dirty every formula and defined name that calls a function changed
+    /// since the last call. An unchanged write no longer does so for the cells
+    /// that read it, so stale results must be found from the change itself.
+    /// Names propagate to their readers, including through other names.
+    fn dirty_changed_function_callers(&mut self) {
+        let (epoch_seen, provider_seen) = self.function_callers_dirtied_at;
+        let provider_revision = self.resolver.planning_semantic_revision();
+        let provider_changed = provider_revision != provider_seen;
+        if !provider_changed && crate::function_registry::semantic_epoch() == epoch_seen {
+            return;
+        }
+        let changes = crate::function_registry::semantic_changes_since(epoch_seen);
+        let global_changed = changes.epoch != epoch_seen;
+        let changed: BTreeSet<(String, String)> = changes.keys.into_iter().collect();
+        let calls_changed = |ast: &ASTNode| {
+            (global_changed
+                && (!changes.complete || Self::ast_uses_changed_function(ast, &changed)))
+                || (provider_changed && Self::ast_contains_function(ast))
+        };
+        let names = self
+            .graph
+            .named_ranges_iter()
+            .map(|(_, named)| named)
+            .chain(self.graph.sheet_named_ranges_iter().map(|(_, named)| named))
+            .filter(|named| {
+                matches!(&named.definition, NamedDefinition::Formula { ast, .. } if calls_changed(ast))
+            })
+            .map(|named| named.vertex);
+        let affected: Vec<VertexId> = self
+            .graph
+            .vertices_with_formulas()
+            .filter(|&vertex| {
+                self.graph
+                    .get_formula(vertex)
+                    .is_some_and(|ast| calls_changed(&ast))
+            })
+            .chain(names)
+            .collect();
+        if !affected.is_empty() {
+            self.graph.mark_dirty_many(&affected);
+        }
+        self.function_callers_dirtied_at = (changes.epoch, provider_revision);
+    }
+
     fn observe_function_semantic_epoch(&mut self) -> Result<bool, ExcelError> {
+        if self.config.skip_unchanged_literal_writes {
+            self.dirty_changed_function_callers();
+        }
         // Every cell write lands here. Compare the epoch counters before
         // collecting change keys, which walks and clones the registry's
         // retained change log.
@@ -12691,25 +12747,7 @@ where
         }
 
         let changed = !changes.keys.is_empty();
-        if global_changed && (changed || !changes.complete) || provider_changed {
-            // A resolution snapshot can advance after evaluating just one
-            // input. Invalidate callers before consuming the revision so
-            // untouched rows cannot keep results from the old implementation.
-            let keys = changes.keys.into_iter().collect();
-            let affected: Vec<_> = self
-                .graph
-                .vertices_with_formulas()
-                .filter(|&vertex| {
-                    self.graph.get_formula(vertex).is_some_and(|ast| {
-                        (global_changed
-                            && (!changes.complete || Self::ast_uses_changed_function(&ast, &keys)))
-                            || (provider_changed && Self::ast_contains_function(&ast))
-                    })
-                })
-                .collect();
-            if !affected.is_empty() {
-                self.graph.mark_dirty_many(&affected);
-            }
+        if global_changed && changed || provider_changed {
             self.cached_static_schedule = None;
             self.recent_schedules.clear();
             self.base_schedule = None;
@@ -15442,9 +15480,10 @@ where
         Ok(())
     }
 
-    /// True when writing `value` into `(sheet, row, col)` cannot change anything
-    /// the engine or its consumers observe, so the write can be dropped instead
-    /// of dirtying every dependent of the cell.
+    /// True when `value` is the literal `(sheet, row, col)` already holds and
+    /// the write can be dropped instead of dirtying every dependent.
+    ///
+    /// Always false unless [`EvalConfig::skip_unchanged_literal_writes`] is on.
     ///
     /// Callers that reach this are re-sending an input they already sent, which
     /// is the common case for a SheetPort session or a host `set_value` loop
@@ -15479,19 +15518,23 @@ where
     ///   format the write would have dropped.
     /// * Any NaN on either side is treated as unequal, because `NaN != NaN`
     ///   cannot prove the stored payload is unchanged.
+    /// * A function provider that reports no semantic revision can hide a
+    ///   replaced function, so it never skips. Otherwise pending function
+    ///   changes dirty their callers here, before the write is dropped.
     pub fn is_unchanged_literal_write(
-        &self,
+        &mut self,
         sheet: &str,
         row: u32,
         col: u32,
         value: &LiteralValue,
     ) -> bool {
-        // Compare with the last resolution snapshot, not the epoch seen
-        // by the last write. Every input in a refresh batch must dirty its
-        // dependents when function implementations have changed.
-        if self.resolved_functions.registry_changed(&self.resolver) {
+        if !self.config.skip_unchanged_literal_writes
+            || self.ensure_not_poisoned().is_err()
+            || self.resolver.planning_semantic_revision().is_none()
+        {
             return false;
         }
+        self.dirty_changed_function_callers();
         if matches!(
             value,
             LiteralValue::Empty

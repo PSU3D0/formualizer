@@ -1585,7 +1585,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::insert_columns(&mut self, &str
 pub fn formualizer_eval::engine::eval::Engine<R>::insert_rows(&mut self, &str, u32, u32) -> core::result::Result<formualizer_eval::engine::graph::editor::vertex_editor::ShiftSummary, formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::invalidate_source(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::is_row_hidden(&self, &str, u32, core::option::Option<formualizer_eval::engine::row_visibility::RowVisibilitySource>) -> core::option::Option<bool>
-pub fn formualizer_eval::engine::eval::Engine<R>::is_unchanged_literal_write(&self, &str, u32, u32, &formualizer_common::value::LiteralValue) -> bool
+pub fn formualizer_eval::engine::eval::Engine<R>::is_unchanged_literal_write(&mut self, &str, u32, u32, &formualizer_common::value::LiteralValue) -> bool
 pub fn formualizer_eval::engine::eval::Engine<R>::last_cycle_telemetry(&self) -> &formualizer_eval::engine::eval::CycleTelemetry
 pub fn formualizer_eval::engine::eval::Engine<R>::last_evaluation_resource_request_stats(&self) -> core::option::Option<&formualizer_eval::engine::resource_observability::EvaluationResourceRequestStats>
 pub fn formualizer_eval::engine::eval::Engine<R>::last_formula_ingest_report(&self) -> core::option::Option<&formualizer_eval::engine::formula_ingest::FormulaIngestReport>
@@ -6681,7 +6681,7 @@ pub fn formualizer_eval::engine::eval::Engine<R>::insert_columns(&mut self, &str
 pub fn formualizer_eval::engine::eval::Engine<R>::insert_rows(&mut self, &str, u32, u32) -> core::result::Result<formualizer_eval::engine::graph::editor::vertex_editor::ShiftSummary, formualizer_eval::engine::graph::editor::vertex_editor::EditorError>
 pub fn formualizer_eval::engine::eval::Engine<R>::invalidate_source(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_eval::engine::eval::Engine<R>::is_row_hidden(&self, &str, u32, core::option::Option<formualizer_eval::engine::row_visibility::RowVisibilitySource>) -> core::option::Option<bool>
-pub fn formualizer_eval::engine::eval::Engine<R>::is_unchanged_literal_write(&self, &str, u32, u32, &formualizer_common::value::LiteralValue) -> bool
+pub fn formualizer_eval::engine::eval::Engine<R>::is_unchanged_literal_write(&mut self, &str, u32, u32, &formualizer_common::value::LiteralValue) -> bool
 pub fn formualizer_eval::engine::eval::Engine<R>::last_cycle_telemetry(&self) -> &formualizer_eval::engine::eval::CycleTelemetry
 pub fn formualizer_eval::engine::eval::Engine<R>::last_evaluation_resource_request_stats(&self) -> core::option::Option<&formualizer_eval::engine::resource_observability::EvaluationResourceRequestStats>
 pub fn formualizer_eval::engine::eval::Engine<R>::last_formula_ingest_report(&self) -> core::option::Option<&formualizer_eval::engine::formula_ingest::FormulaIngestReport>
@@ -6929,6 +6929,7 @@ pub formualizer_eval::engine::EvalConfig::pk_visit_budget: usize
 pub formualizer_eval::engine::EvalConfig::preparation_policy: formualizer_eval::engine::PreparationPolicy
 pub formualizer_eval::engine::EvalConfig::range_expansion_limit: usize
 pub formualizer_eval::engine::EvalConfig::sheet_index_mode: formualizer_eval::engine::SheetIndexMode
+pub formualizer_eval::engine::EvalConfig::skip_unchanged_literal_writes: bool
 pub formualizer_eval::engine::EvalConfig::spill: formualizer_eval::engine::SpillConfig
 pub formualizer_eval::engine::EvalConfig::stripe_height: u32
 pub formualizer_eval::engine::EvalConfig::stripe_width: u32

@@ -1,5 +1,5 @@
-//! Re-sending an input a cell already holds must be a no-op end to end:
-//! nothing is journalled, no dependent is dirtied, and undo history is
+//! With `EvalConfig::skip_unchanged_literal_writes`, re-sending an input a cell
+//! already holds is a no-op end to end: nothing is journalled, no dependent is dirtied, and undo history is
 //! unaffected. See `Engine::is_unchanged_literal_write`.
 
 use formualizer_common::ExcelError;
@@ -12,6 +12,7 @@ const SHEET: &str = "Sheet1";
 fn workbook(changelog: bool) -> (Workbook, Arc<AtomicUsize>) {
     let mut config = WorkbookConfig::ephemeral();
     config.enable_changelog = changelog;
+    config.eval.skip_unchanged_literal_writes = true;
     let mut wb = Workbook::new_with_config(config);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -244,7 +245,7 @@ fn only_plain_scalar_literals_are_skipped() {
 
 #[test]
 fn registered_function_refreshes_on_same_input() {
-    let mut wb = Workbook::new_with_config(WorkbookConfig::ephemeral());
+    let (mut wb, _) = workbook(false);
     wb.set_value(SHEET, 1, 1, LiteralValue::Number(4.)).unwrap();
     wb.set_formula(SHEET, 1, 2, "=FRESH_FN(A1)").unwrap();
     wb.evaluate_all().unwrap();
@@ -290,5 +291,70 @@ fn identical_resend_preserves_redo_and_audit_log() {
             wb.redo().unwrap();
             assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(2.)));
         }
+    }
+}
+
+/// By default a rewrite reruns a stateful callback and is an edit in history.
+#[test]
+fn default_rewrites_refresh_dependents_and_are_logged() {
+    for logged in [false, true] {
+        let config = WorkbookConfig::ephemeral().with_changelog(logged);
+        let mut wb = Workbook::new_with_config(config);
+        let calls = AtomicUsize::new(0);
+        wb.register_custom_function(
+            "READ_STATE",
+            CustomFnOptions {
+                deterministic: false,
+                ..Default::default()
+            },
+            Arc::new(move |_: &[LiteralValue]| {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(LiteralValue::Number(call as f64))
+            }),
+        )
+        .unwrap();
+        wb.set_value(SHEET, 1, 1, LiteralValue::Number(4.)).unwrap();
+        wb.set_formula(SHEET, 1, 2, "=READ_STATE(A1)").unwrap();
+        wb.evaluate_all().unwrap();
+
+        let resends: [fn(&mut Workbook); 3] = [
+            |wb| wb.set_value(SHEET, 1, 1, LiteralValue::Number(4.)).unwrap(),
+            |wb| {
+                wb.set_values(SHEET, 1, 1, &[vec![LiteralValue::Number(4.)]])
+                    .unwrap();
+            },
+            |wb| {
+                wb.action("resend", |a| {
+                    a.set_value(SHEET, 1, 1, LiteralValue::Number(4.))
+                })
+                .unwrap()
+            },
+        ];
+        for (i, resend) in resends.into_iter().enumerate() {
+            let len = wb.changelog().len();
+            resend(&mut wb);
+            assert_eq!(wb.changelog().len() > len, logged);
+            let (_, delta) = wb.evaluate_all_with_delta().unwrap();
+            assert!(!delta.is_empty());
+            assert_eq!(
+                wb.get_value(SHEET, 1, 2),
+                Some(LiteralValue::Number(i as f64 + 2.))
+            );
+        }
+
+        // A rewrite is an edit, so it drops redo.
+        for n in [1., 2.] {
+            wb.action("change", |a| {
+                a.set_value(SHEET, 1, 1, LiteralValue::Number(n))
+            })
+            .unwrap();
+        }
+        wb.undo().unwrap();
+        wb.action("resend", |a| {
+            a.set_value(SHEET, 1, 1, LiteralValue::Number(1.))
+        })
+        .unwrap();
+        wb.redo().unwrap();
+        assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(1.)));
     }
 }
