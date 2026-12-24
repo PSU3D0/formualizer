@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `DATEVALUE`, `VALUE` and arithmetic on date text return `#VALUE!` for a date before 1900-01-01 (1904-01-01 in the 1904 system) instead of a zero or negative serial. Date functions reading such text return `#VALUE!` instead of `#NUM!`. (#760)
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
