@@ -502,11 +502,17 @@ pub fn parse_excel_datetime_text_to_serial_for(system: DateSystem, input: &str) 
 /// Parse a date with an optional time, excluding time-only inputs such as
 /// "12:00". DATEVALUE needs the date portion of this same serial.
 pub fn parse_excel_date_or_datetime_serial_for(system: DateSystem, input: &str) -> Option<f64> {
+    // Dates before the system's first day (1900-01-01 or 1904-01-01) are not dates.
+    let first = if system == DateSystem::Excel1900 {
+        1.0
+    } else {
+        0.0
+    };
     if let Some(datetime) = parse_excel_datetime_text(input) {
-        return Some(datetime_to_serial_for(system, &datetime));
+        return Some(datetime_to_serial_for(system, &datetime)).filter(|serial| *serial >= first);
     }
     if let Some(date) = parse_excel_date_text(input) {
-        return Some(date_to_serial_for(system, &date));
+        return Some(date_to_serial_for(system, &date)).filter(|serial| *serial >= first);
     }
     if system != DateSystem::Excel1900 {
         return None;
@@ -1090,6 +1096,29 @@ mod tests {
             );
         }
         assert_eq!(parse_excel_date_text("2/29/1900"), None);
+    }
+
+    #[test]
+    fn date_text_before_the_first_day_of_the_date_system_is_rejected() {
+        use DateSystem::{Excel1900, Excel1904};
+        for (system, text) in [
+            (Excel1900, "1/1/1800"),
+            (Excel1900, "1899-12-31"),
+            (Excel1900, "1899-12-31 12:00"),
+            (Excel1904, "1900-01-01"),
+            (Excel1904, "1903-12-31 12:00"),
+        ] {
+            assert_eq!(parse_excel_datetime_text_to_serial_for(system, text), None);
+        }
+        for (system, text, serial) in [
+            (Excel1900, "1900-01-01", 1.0),
+            (Excel1904, "1904-01-01", 0.0),
+        ] {
+            assert_eq!(
+                parse_excel_datetime_text_to_serial_for(system, text),
+                Some(serial)
+            );
+        }
     }
 
     #[test]
