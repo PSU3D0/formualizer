@@ -10,7 +10,7 @@ use formualizer_workbook::{
     CalamineAdapter, LiteralValue, LoadStrategy, SpreadsheetReader, Workbook, WorkbookConfig,
     XlsxRecalculateOptions, recalculate_xlsx_bytes,
 };
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use zip::ZipWriter;
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -170,6 +170,65 @@ fn recalculation_over_stored_empty_text_with_correct_caches_is_a_byte_noop() {
     let out = recalculate_xlsx_bytes(&input, XlsxRecalculateOptions::default()).unwrap();
     assert_eq!(out.cache_cells_changed, 0);
     assert_eq!(out.bytes, input);
+}
+
+/// A writer that fills an inline-string placeholder with a number may set
+/// `t="n"` (or drop `t`) and add `<v>` but leave the old `<is>` behind. The
+/// cell type selects the payload, so A1 and B1 are 1234.5. E1 is a formula
+/// whose cache carries the same stale `<is>`.
+fn stale_inline_workbook() -> Vec<u8> {
+    let stale = "<is><t>{{PLACEHOLDER}}</t></is>";
+    package(
+        &format!(
+            "<row r=\"1\"><c r=\"A1\" t=\"n\"><v>1234.5</v>{stale}</c><c r=\"B1\"><v>1234.5</v>{stale}</c>\
+             <c r=\"C1\"><f>A1*2</f></c><c r=\"D1\"><f>B1*2</f></c>\
+             <c r=\"E1\"><f>A1+B1</f><v>0</v>{stale}</c></row>"
+        ),
+        &[],
+    )
+}
+
+#[test]
+fn a_typed_value_outlives_a_stale_inline_string_on_recalculation() {
+    let out = recalculate_xlsx_bytes(&stale_inline_workbook(), XlsxRecalculateOptions::default())
+        .unwrap();
+    assert_eq!(out.cache_cells_changed, 3);
+    let mut sheet = String::new();
+    zip::ZipArchive::new(Cursor::new(&out.bytes))
+        .unwrap()
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut sheet)
+        .unwrap();
+    // The literals are left as they were; the rewritten E1 cache drops the
+    // stale inline string.
+    let stale = "<is><t>{{PLACEHOLDER}}</t></is>";
+    let row = format!(
+        "<row r=\"1\"><c r=\"A1\" t=\"n\"><v>1234.5</v>{stale}</c><c r=\"B1\"><v>1234.5</v>{stale}</c>\
+         <c r=\"C1\"><f>A1*2</f><v>2469</v></c><c r=\"D1\"><f>B1*2</f><v>2469</v></c>\
+         <c r=\"E1\"><f>A1+B1</f><v>2469</v></c></row>"
+    );
+    assert!(sheet.contains(&row), "{sheet}");
+}
+
+#[test]
+fn a_typed_value_outlives_a_stale_inline_string_on_calamine_load() {
+    let adapter = CalamineAdapter::open_bytes(stale_inline_workbook()).unwrap();
+    let mut wb =
+        Workbook::from_reader(adapter, LoadStrategy::EagerAll, WorkbookConfig::ephemeral())
+            .unwrap();
+    for c in 1..=2 {
+        assert_eq!(
+            wb.get_value("Sheet1", 1, c),
+            Some(LiteralValue::Number(1234.5))
+        );
+    }
+    for c in 3..=5 {
+        assert_eq!(
+            wb.evaluate_cell("Sheet1", 1, c).unwrap(),
+            LiteralValue::Number(2469.0)
+        );
+    }
 }
 
 /// Serials with sub-second parts under date and time formats, plus the same
