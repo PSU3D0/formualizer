@@ -282,7 +282,7 @@ impl Function for XLookupFn {
             // caller's fallback would evaluate every argument again.
             None => self
                 .dispatch(args, ctx)
-                .map(crate::numeric_cmp::canonicalize_zero_result)
+                .map(crate::numeric_cmp::canonicalize_result)
                 .map(FunctionResolution::Value),
         }
     }

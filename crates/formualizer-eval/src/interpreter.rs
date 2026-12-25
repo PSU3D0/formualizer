@@ -1417,7 +1417,14 @@ impl<'a> Interpreter<'a> {
         } else {
             fun.dispatch(args, ctx)
         }
-        .map(crate::numeric_cmp::canonicalize_zero_result)
+        .map(|value| {
+            // A provider's own function keeps the number it returns.
+            if fun.is_sealed_builtin() {
+                crate::numeric_cmp::canonicalize_result(value)
+            } else {
+                crate::numeric_cmp::canonicalize_zero_result(value)
+            }
+        })
     }
 
     /// Evaluate an AST node in a reference context and return a ReferenceType.
@@ -3032,7 +3039,7 @@ impl<'a> Interpreter<'a> {
                                 || self.arena_if_value(args, data_store, sheet_registry),
                                 crate::operation_diagnostics::is_unimplemented,
                             )
-                            .map(crate::numeric_cmp::canonicalize_zero_result);
+                            .map(crate::numeric_cmp::canonicalize_result);
                     }
                     if matches!(name, "IFERROR" | "IFNA")
                         && args.len() == 2
@@ -3075,7 +3082,7 @@ impl<'a> Interpreter<'a> {
                                 },
                                 crate::operation_diagnostics::is_unimplemented,
                             )
-                            .map(crate::numeric_cmp::canonicalize_zero_result);
+                            .map(crate::numeric_cmp::canonicalize_result);
                     }
                     // AND and OR consume every argument once in written order.
                     // Stream those reads through the normal logical reducer so
@@ -3159,14 +3166,14 @@ impl<'a> Interpreter<'a> {
                     {
                         return value
                             .map(crate::traits::CalcValue::Scalar)
-                            .map(crate::numeric_cmp::canonicalize_zero_result);
+                            .map(crate::numeric_cmp::canonicalize_result);
                     }
                     if matches!(name, "SMALL" | "LARGE")
                         && fun.is_sealed_builtin()
                         && let Some(value) =
                             self.filtered_coordinate_rank(name, args, data_store, sheet_registry)
                     {
-                        return Ok(crate::numeric_cmp::canonicalize_zero_result(
+                        return Ok(crate::numeric_cmp::canonicalize_result(
                             crate::traits::CalcValue::Scalar(value),
                         ));
                     }
