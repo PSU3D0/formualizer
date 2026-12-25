@@ -196,6 +196,19 @@ fn new_ordinary_spill_plan_binds_the_anchor() {
 }
 
 #[test]
+fn new_binding_refuses_to_replace_an_unrelated_metadata_member() {
+    let mut p = new_vertical();
+    p.insert("xl/metadata.xml".into(), "<metadata/>".into());
+    let source = pack(&p);
+    let options = XlsxRecalculateOptions::default();
+    admit_source(&source, &options).expect("an unreferenced member is admitted");
+    refused(
+        recalculate_xlsx_bytes(&source, options),
+        "unrelated sheet metadata part",
+    );
+}
+
+#[test]
 fn cancellation_after_evaluation_publishes_nothing() {
     let source = pack(&producer());
     let token = CancelToken::new();
