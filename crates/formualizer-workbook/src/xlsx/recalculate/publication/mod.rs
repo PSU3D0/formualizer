@@ -284,6 +284,9 @@ fn publish_spill_caches(
         checkpoint(&options.cancel)?;
         let edits = &mut publication.edits;
         if part.added {
+            if archive.file_names().any(|name| name == part.part) {
+                return Err(unsupported("unrelated sheet metadata part", part.part));
+            }
             expand(expanded, 0, part.bytes.len(), options)?;
             for (name, data) in [
                 (
