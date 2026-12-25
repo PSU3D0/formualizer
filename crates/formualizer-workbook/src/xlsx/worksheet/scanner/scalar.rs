@@ -178,7 +178,8 @@ impl<'a> ScalarCell<'a> {
         inline: emission::DisplayString<'v>,
     ) -> emission::Value<'v> {
         use emission::Value;
-        if self.inline.is_some() {
+        // A `<v>` survives an `<is>` only when `t` does not select the inline string.
+        if self.inline.is_some() && self.value.is_none() {
             return Value::Text(Cow::Owned(inline.finish()));
         }
         let Some(v) = &self.value else {

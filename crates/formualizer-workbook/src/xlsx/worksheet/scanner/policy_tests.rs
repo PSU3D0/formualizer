@@ -216,6 +216,46 @@ fn publication_only_refusals_are_not_loading_admission() {
 }
 
 #[test]
+fn cell_type_selects_between_a_value_and_a_stale_inline_string() {
+    const VALUE: &str = "number:40934a0000000000";
+    let stale = "<is><t>old</t></is>";
+    for (body, expected) in [
+        (
+            format!("<c r=\"A1\" t=\"n\"><v>1234.5</v>{stale}</c>"),
+            VALUE,
+        ),
+        (format!("<c r=\"A1\"><v>1234.5</v>{stale}</c>"), VALUE),
+        (
+            format!("<c r=\"A1\" t=\"b\"><v>1</v>{stale}</c>"),
+            "Boolean(true)",
+        ),
+        // With no `<v>`, the inline string is still the only payload.
+        (format!("<c r=\"A1\">{stale}</c>"), "Text(\"old\")"),
+    ] {
+        let bytes = sheet(&format!("<row r=\"1\">{body}</row>"));
+        for policy in [ReadPolicy::Strict, ReadPolicy::Compatible] {
+            let (Scanned::Done(_), result) = collect(&bytes, policy).unwrap() else {
+                panic!("{policy:?} must scan {body}")
+            };
+            assert_eq!(
+                result.values.last().unwrap().2,
+                expected,
+                "{policy:?} {body}"
+            );
+        }
+    }
+    // `t="inlineStr"` keeps selecting the inline string; strict still
+    // refuses the cell as ambiguous.
+    let bytes =
+        sheet("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><v>1</v><is><t>b</t></is></c></row>");
+    assert!(collect(&bytes, ReadPolicy::Strict).is_err());
+    let (Scanned::Done(_), result) = collect(&bytes, ReadPolicy::Compatible).unwrap() else {
+        panic!("compatible must scan an inline string")
+    };
+    assert_eq!(result.values, [(1, 1, "Text(\"b\")".to_owned())]);
+}
+
+#[test]
 fn compatibility_keeps_xml_grid_budget_and_cancellation_safety() {
     for bytes in [
         b"<!DOCTYPE worksheet><worksheet/>".as_slice(),
