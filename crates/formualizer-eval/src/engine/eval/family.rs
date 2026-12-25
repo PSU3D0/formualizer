@@ -186,7 +186,7 @@ where
         // nothing; expensive members pass 1.
         let run_chunk = ((total / tasks) as u32).clamp(min_chunk.max(1), 256);
         // A split run's chunks share one memo (see `memo.rs`).
-        let mut memos: Vec<super::memo::SharedMemo> = Vec::new();
+        let mut memos: Vec<super::memo::SplitMemo> = Vec::new();
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
         for &unit in units {
             match unit {
@@ -195,9 +195,8 @@ where
                 LayerUnit::Run(run)
                     if run.len > run_chunk && !self.is_growing_sum_run(layer, run) =>
                 {
-                    let mut memo = super::memo::SharedMemo::default();
-                    memo.run_len = run.len;
-                    memos.push(memo);
+                    let chunks = run.len.div_ceil(run_chunk);
+                    memos.push(super::memo::SplitMemo::new(run.len, chunks));
                     let memo = Some(memos.len() - 1);
                     let mut k = 0;
                     while k < run.len {
@@ -242,7 +241,13 @@ where
                             Other(smallvec::smallvec![(vertex, value)])
                         }
                         LayerUnit::Run(_) => {
-                            self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k]))?
+                            let evaluate = |memo: Option<&_>| {
+                                self.evaluate_unit_immutable_memo(layer, unit, memo)
+                            };
+                            match memo {
+                                Some(k) => memos[k].with_chunk(evaluate)?,
+                                None => evaluate(None)?,
+                            }
                         }
                     };
                     out.push(result);
@@ -390,7 +395,9 @@ where
             crate::function::catch_function_panic(criteria_name, || match &criteria_plan {
                 Some(plan) => {
                     let run_len = shared_memo.map_or(run.len, |shared| shared.run_len);
-                    let build = || self.build_criteria_index(plan, ds, sheet_name, run_len);
+                    let resolve = |arg| self.run_column(run, anchor, arg);
+                    let build =
+                        || self.build_criteria_index(plan, ds, sheet_name, run_len, &resolve);
                     match shared_memo {
                         Some(shared) => shared.criteria.get_or_init(build).as_ref(),
                         None => local_index.get_or_init(build).as_ref(),
@@ -420,6 +427,32 @@ where
         } else {
             Vec::new()
         };
+        // Criteria calls inside a larger formula (`SUMIFS(..)/B5`) take the
+        // same kind of index when a member's walk reaches them.
+        let local_nested = std::sync::OnceLock::new();
+        let nested_criteria: &[super::criteria::NestedCriteria] = if criteria_plan.is_none()
+            && self.config.family_kernels
+            && (members.len() > 1 || shared_memo.is_some())
+            && !members.iter().any(|&v| self.graph.is_volatile(v))
+        {
+            shared_memo
+                .map_or(&local_nested, |shared| &shared.nested_criteria)
+                .get_or_init(|| {
+                    self.plan_nested_criteria(ds, template, &invariant_nodes, run.sheet)
+                })
+        } else {
+            &[]
+        };
+        let nested_calls = super::criteria::NestedCriteriaCalls {
+            engine: self,
+            calls: nested_criteria,
+            sheet: sheet_name,
+            run_len: shared_memo.map_or(run.len, |shared| shared.run_len),
+        };
+        let indexed_calls: Option<&dyn crate::interpreter::IndexedCalls> =
+            (!nested_criteria.is_empty()).then_some(&nested_calls);
+        static NO_SLOTS: std::sync::LazyLock<FxHashMap<AstNodeId, LiteralSlotId>> =
+            std::sync::LazyLock::new(FxHashMap::default);
         let mut local_invariant: Option<crate::interpreter::InvariantValues> = None;
         for (i, &v) in members.iter().enumerate() {
             let row = run.row0 + i as u32;
@@ -472,18 +505,23 @@ where
                         literal_slots_by_node: map,
                         literal_values: &bound,
                         invariant_values: None,
+                        indexed_calls,
                     })
                 }
-                (false, _) if invariant_values.is_some_and(|m| !m.is_empty()) => {
+                (false, _)
+                    if indexed_calls.is_some()
+                        || invariant_values.is_some_and(|values| !values.is_empty()) =>
+                {
                     #[cfg(test)]
-                    self.invariant_bound_members_for_test
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    static NO_SLOTS: std::sync::LazyLock<FxHashMap<AstNodeId, LiteralSlotId>> =
-                        std::sync::LazyLock::new(FxHashMap::default);
+                    if invariant_values.is_some_and(|values| !values.is_empty()) {
+                        self.invariant_bound_members_for_test
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     interpreter.with_parameter_bindings(InterpreterParameterBindings {
                         literal_slots_by_node: &NO_SLOTS,
                         literal_values: &[],
                         invariant_values,
+                        indexed_calls,
                     })
                 }
                 _ => interpreter,
@@ -497,6 +535,11 @@ where
                 .map(|c| c.scope(crate::operation_diagnostics::Mode::Speculative));
             let criteria_value = crate::function::catch_function_panic(criteria_name, || {
                 match (&criteria_plan, criteria_index) {
+                    (Some(plan), Some(_))
+                        if super::computed_columns::is_other_column(plan, ds, &interpreter) =>
+                    {
+                        None
+                    }
                     (Some(plan), Some(index)) => self.criteria_member(
                         plan,
                         index,
@@ -1242,6 +1285,12 @@ where
     /// Members evaluated through the criteria kernel so far.
     pub(crate) fn criteria_kernel_members_for_test(&self) -> u64 {
         self.criteria_kernel_members_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Criteria aggregate calls inside larger formulas bound from an index.
+    pub(crate) fn criteria_bound_calls_for_test(&self) -> u64 {
+        self.criteria_bound_calls_for_test
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

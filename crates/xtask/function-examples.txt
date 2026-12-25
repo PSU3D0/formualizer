@@ -920,7 +920,7 @@ error | =<FUNCTION>(DATE(2024,1,1),DATE(2024,4,1),0) | A zero purchase price can
 XIRR:
 grid {"A1":-100,"A2":60,"A3":55,"B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}
 ordinary | =<FUNCTION>(A1:A3,B1:B3) | Find the rate for cash flows at irregular dates.
-expected-equal | =<FUNCTION>(A1:A3,B1:B3,0.15) | Choose a different initial guess for the numerical solver.
+alternate | =<FUNCTION>(A1:A3,B1:B3,0.15) | Choose a different initial guess; the result differs in the eighth digit, as in Excel.
 boundary | =<FUNCTION>(A1:A2,B1:B2) | Use the minimum schedule of one outflow and one inflow.
 error | =<FUNCTION>(A1:A3,B1:B2) | The cash flow and date ranges must have the same length.
 
@@ -929,7 +929,7 @@ grid {"A1":-100,"A2":60,"A3":55,"B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B
 ordinary | =<FUNCTION>(0.05,A1:A3,B1:B3) | Discount the cash flows according to their actual dates.
 alternate | =<FUNCTION>(0.05,A1:A2,B1:B2) | Recalculate the value with the final cash flow removed.
 boundary | =<FUNCTION>(0.000001,A1:A3,B1:B3) | Use a small positive discount rate for a value close to the sum of the cash flows.
-error | =<FUNCTION>(0,A1:A3,B1:B3) | A zero discount rate is outside the function's domain.
+error | =<FUNCTION>(-1,A1:A3,B1:B3) | A discount rate of -100% is outside the function's domain.
 error | =<FUNCTION>(0.05,A1:A3,B1:B2) | Every cash flow needs a date in the corresponding position.
 
 YIELD:

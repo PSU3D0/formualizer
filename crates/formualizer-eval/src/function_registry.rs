@@ -170,6 +170,23 @@ impl BuiltinLoadState {
 
 static BUILTIN_LOAD: BuiltinLoadState = BuiltinLoadState::new(0);
 
+/// Held for the whole of a `load_builtins` pass, so no thread reads a registry
+/// that holds only some of the builtins.
+static BUILTIN_LOAD_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn builtin_load_pass_lock() -> std::sync::MutexGuard<'static, ()> {
+    BUILTIN_LOAD_PASS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Block until no thread is inside a `load_builtins` pass. A caller that decides
+/// from the registry's contents whether builtins are loaded calls this first:
+/// during a pass the registry is non-empty but incomplete.
+pub fn wait_for_builtin_load_pass() {
+    drop(builtin_load_pass_lock());
+}
+
 /// Per-thread registration call counts, used as untimed cost evidence by
 /// tests and probes. Not part of the product API.
 #[cfg(any(test, feature = "test-support"))]

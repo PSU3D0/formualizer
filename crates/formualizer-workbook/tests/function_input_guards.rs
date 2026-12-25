@@ -204,7 +204,11 @@ fn release_wrapping_arithmetic_returns_excel_values() {
     assert_error("=DATE(2147483647,1,1)", ExcelErrorKind::Num);
     assert_error("=DATE(2000,2147483647,1)", ExcelErrorKind::Num);
     assert_error("=SORT({1;2},-1E300)", ExcelErrorKind::Value);
-    assert_error("=TAKE({1;2;3},-1E300)", ExcelErrorKind::Value);
+    // Excel clamps a TAKE count to the array: the whole array, and 1 in the first cell.
+    assert_eq!(number("=TAKE({1;2;3},-1E300)"), 1.0);
+    assert_eq!(number("=SUM(TAKE({1;2;3},1E300))"), 6.0);
+    assert_eq!(number("=SUM(TAKE({1;2;3},-9223372036854775807))"), 6.0);
+    assert_error("=DROP({1;2;3},1E300)", ExcelErrorKind::Calc);
     assert_error("=MULTINOMIAL(9E18,9E18)", ExcelErrorKind::Num);
 }
 

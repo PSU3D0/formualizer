@@ -31,9 +31,9 @@ const SEARCH_PRODUCT_PER_WORK_UNIT: u64 = 4096;
 const SEARCH_PICOS_PER_PRODUCT: u64 = if cfg!(debug_assertions) { 4_000 } else { 250 };
 
 /// The cost of searching with one compiled pattern.
-struct SearchCost {
-    token: Option<CancelToken>,
-    program_bytes: u64,
+pub(crate) struct SearchCost {
+    pub(crate) token: Option<CancelToken>,
+    pub(crate) program_bytes: u64,
 }
 
 impl SearchCost {
@@ -41,7 +41,7 @@ impl SearchCost {
     /// with up to `passes` passes over them. A request whose work budget the
     /// search would spend, or whose deadline the search could run past, is
     /// stopped here instead of after the search.
-    fn charge(&self, haystack_bytes: usize, passes: u64) -> Result<(), ExcelError> {
+    pub(crate) fn charge(&self, haystack_bytes: usize, passes: u64) -> Result<(), ExcelError> {
         let product = self
             .program_bytes
             .saturating_mul(haystack_bytes as u64 + 1)
@@ -53,7 +53,7 @@ impl SearchCost {
     }
 }
 
-fn build_regex(pattern: &str, case_insensitive: bool) -> Option<meta::Regex> {
+pub(crate) fn build_regex(pattern: &str, case_insensitive: bool) -> Option<meta::Regex> {
     meta::Builder::new()
         .configure(
             meta::Config::new()

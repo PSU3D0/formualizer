@@ -33,16 +33,19 @@ Can return a reference when evaluated in a reference context.
  - Indexing is 1-based for both `row_num` and `column_num`.
  - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
    position along that 1D vector.
- - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
  - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
    An area number outside the union returns `#REF!`.
  - A `row_num` or `column_num` of `0` selects the entire column or row respectively
    (both `0` selects the whole range), matching Excel.
+ - A row or column argument that is a range or an array of several values gives an array of the same
+   shape, one cell for each position, as in Excel 365 (a position of 0 inside such an array is `#VALUE!`).
  - Index arguments coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
    parsed; other text returns `#VALUE!`.
 
 ## Error cases
 
+ - For a rectangular 2D range of cells, an omitted `column_num` returns `#REF!`, as in Excel.
+   For a 2D array it returns the whole row.
  - Negative or out-of-bounds indexes return `#REF!`. Excel returns `#VALUE!` for a negative
    index; this implementation does not match that yet.
 
@@ -106,7 +109,7 @@ Can return a reference when evaluated in a reference context.
 ## FAQ
 
 ### How does INDEX behave when column_num is omitted?
-For single-row or single-column inputs, row_num selects the position along that vector; for 2D inputs, omitted column_num defaults to the first column.
+For single-row or single-column inputs, row_num selects the position along that vector; for a 2D range of cells, an omitted column_num returns #REF!.
 
 ### Which errors indicate bad indexes?
 Text that is not a number returns #VALUE! (a blank index is 0, TRUE is 1, numeric text is parsed). A 0 row_num/column_num selects an entire column/row (Excel behavior); negative or out-of-bounds indexes return #REF!.

@@ -1,0 +1,2370 @@
+[
+  {
+    "formula": "=NOT(A1)",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A6)",
+    "rows": [
+      [
+        true
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A7)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A8)",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A9)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A10)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(0)",
+    "rows": [
+      [
+        true
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(-1)",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(0.0001)",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(\"TRUE\")",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(\"false\")",
+    "rows": [
+      [
+        true
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(\"abc\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(\"\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(TRUE)",
+    "rows": [
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(1/0)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A1:A3)",
+    "rows": [
+      [
+        false
+      ],
+      [
+        false
+      ],
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT(A6:A8)",
+    "rows": [
+      [
+        true
+      ],
+      [
+        -2146826273.0
+      ],
+      [
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=NOT({1,0,2})",
+    "rows": [
+      [
+        false,
+        true,
+        false
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A5)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A9)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A8)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A7)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"3\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(TRUE)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A9)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A8)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(1,A7)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"x\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT()",
+    "rejected": true
+  },
+  {
+    "formula": "=PRODUCT(A10)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A6:A6,2)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(1E200,1E200)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(0,A10)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT({1,2,3})",
+    "rows": [
+      [
+        6.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A5,2)",
+    "rows": [
+      [
+        240.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(,2)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"\",2)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(B1:B3,A1)",
+    "rows": [
+      [
+        6000.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"1e2\")",
+    "rows": [
+      [
+        100.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\" 5 \")",
+    "rows": [
+      [
+        5.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"5%\")",
+    "rows": [
+      [
+        0.05
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A6,A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1,A6,A7)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(1E-200,1E-200)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(-1E200,1E200)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A2,TRUE)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:A2,\"TRUE\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(1/0)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(\"\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT({1,\"x\",3})",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT({1,TRUE,3})",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT({#N/A,1})",
+    "rows": [
+      [
+        -2146826246.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(B1:B10)",
+    "rows": [
+      [
+        36288000000000000.0
+      ]
+    ]
+  },
+  {
+    "formula": "=PRODUCT(A1:C10)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1,15)",
+    "rows": [
+      [
+        45306.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,13,1)",
+    "rows": [
+      [
+        45658.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,0,1)",
+    "rows": [
+      [
+        45261.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,-1,1)",
+    "rows": [
+      [
+        45231.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1,0)",
+    "rows": [
+      [
+        45291.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1,-5)",
+    "rows": [
+      [
+        45286.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1899,12,31)",
+    "rows": [
+      [
+        693962.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,29)",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,3,1)",
+    "rows": [
+      [
+        61.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(0,1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(-1,1,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(10000,1,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(9999,12,31)",
+    "rows": [
+      [
+        2958465.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(9999,12,32)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024.9,1.9,1.9)",
+    "rows": [
+      [
+        45292.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(\"2024\",\"1\",\"15\")",
+    "rows": [
+      [
+        45306.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(A6,1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(A7,1,1)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(A8,1,1)",
+    "rows": [
+      [
+        367.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(A10,1,1)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1,A9)",
+    "rows": [
+      [
+        45294.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1899,1,1)",
+    "rows": [
+      [
+        693598.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,0)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,-1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,0,0)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,60)",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,61)",
+    "rows": [
+      [
+        61.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1,1E10)",
+    "rows": [
+      [
+        78058.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1E10,1,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1E10,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,-1E10,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1899,1,1)",
+    "rows": [
+      [
+        693598.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1950,1,1)",
+    "rows": [
+      [
+        18264.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,13,1)",
+    "rows": [
+      [
+        367.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,366)",
+    "rows": [
+      [
+        366.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1899,13,1)",
+    "rows": [
+      [
+        693963.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1,1,1)",
+    "rows": [
+      [
+        367.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(100,1,1)",
+    "rows": [
+      [
+        36526.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1899,12,32)",
+    "rows": [
+      [
+        693963.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,-11,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,-12,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,1)",
+    "rejected": true
+  },
+  {
+    "formula": "=DATE({2024,2025},1,1)",
+    "rows": [
+      [
+        45292.0,
+        45658.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,{1;2},1)",
+    "rows": [
+      [
+        45292.0
+      ],
+      [
+        45323.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,TRUE,1)",
+    "rows": [
+      [
+        45292.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,\"x\",1)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,A6,A6)",
+    "rows": [
+      [
+        45260.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024.999999999,1,1)",
+    "rows": [
+      [
+        45658.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(-0.5,1,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1.5,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,28.9)",
+    "rows": [
+      [
+        59.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,29.9)",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,3,0)",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,30)",
+    "rows": [
+      [
+        61.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,-0.5)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(0.5,1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,0.5)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(32767,12,31)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(65535,1,1)",
+    "rows": [
+      [
+        -2146826252.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(2024,12.9999,1)",
+    "rows": [
+      [
+        45627.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,29)+0",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,1,60)*1",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,3,0)+0",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,29)-DATE(1900,2,28)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DAY(DATE(1900,2,29))",
+    "rows": [
+      [
+        29.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MONTH(DATE(1900,2,29))",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=DATE(1900,2,29)=60",
+    "rows": [
+      [
+        true
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A1:A10)",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A7)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A10)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA()",
+    "rejected": true
+  },
+  {
+    "formula": "=COUNTA(1,\"\",A6)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(\"\")",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A1:B10,C1)",
+    "rows": [
+      [
+        20.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(1/0)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA({1,2,\"\"})",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A:A)",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A1:C10)",
+    "rows": [
+      [
+        28.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(TRUE,FALSE)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(A9:A10,A6)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(NA())",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA(B1:B3,B1:B3)",
+    "rows": [
+      [
+        6.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTA({})",
+    "rejected": true
+  },
+  {
+    "formula": "=IFS(TRUE,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(FALSE,1)",
+    "rows": [
+      [
+        -2146826246.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A1>0,\"p\",TRUE,\"q\")",
+    "rows": [
+      [
+        {
+          "t": "p"
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A6,1,TRUE,2)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A7,1)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(\"TRUE\",1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(0,1,1,2)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A10,1)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE,A10)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(FALSE,1,FALSE,2,TRUE,3)",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE)",
+    "rejected": true
+  },
+  {
+    "formula": "=IFS(TRUE,1,FALSE)",
+    "rejected": true
+  },
+  {
+    "formula": "=IFS(A1:A3>1,\"y\",TRUE,\"n\")",
+    "rows": [
+      [
+        {
+          "t": "n"
+        }
+      ],
+      [
+        {
+          "t": "y"
+        }
+      ],
+      [
+        {
+          "t": "y"
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A9,1)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A8,\"t\")",
+    "rows": [
+      [
+        {
+          "t": "t"
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(\"\",1)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(-1,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(0.0001,1)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A1:A5>2,B1:B5)",
+    "rows": [
+      [
+        -2146826246.0
+      ],
+      [
+        -2146826246.0
+      ],
+      [
+        30.0
+      ],
+      [
+        40.0
+      ],
+      [
+        50.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A1:A5>2,B1:B5,TRUE,0)",
+    "rows": [
+      [
+        0.0
+      ],
+      [
+        0.0
+      ],
+      [
+        30.0
+      ],
+      [
+        40.0
+      ],
+      [
+        50.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A1:A3>1,B1:B3,A1:A3<=1,C1:C3)",
+    "rows": [
+      [
+        {
+          "t": "a"
+        }
+      ],
+      [
+        20.0
+      ],
+      [
+        30.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE,A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE,\"\")",
+    "rows": [
+      [
+        {
+          "t": ""
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE,A6:A7)",
+    "rows": [
+      [
+        0.0
+      ],
+      [
+        {
+          "t": "x"
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A6:A7,1)",
+    "rows": [
+      [
+        -2146826246.0
+      ],
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(FALSE,1,TRUE,A1:A3)",
+    "rows": [
+      [
+        1.0
+      ],
+      [
+        2.0
+      ],
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS({TRUE,FALSE},1,TRUE,2)",
+    "rows": [
+      [
+        1.0,
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(TRUE,1/0)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(FALSE,1/0,TRUE,3)",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(\"false\",1,TRUE,2)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(\"x\",1,TRUE,2)",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=IFS(A1=1,\"one\",A1=2,\"two\",TRUE,\"many\")",
+    "rows": [
+      [
+        {
+          "t": "one"
+        }
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">2\")",
+    "rows": [
+      [
+        12.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,3)",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"3\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">2\",B1:B10)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"a*\",B1:B10)",
+    "rows": [
+      [
+        170.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"?\",B1:B10)",
+    "rows": [
+      [
+        290.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"~?\",B1:B10)",
+    "rows": [
+      [
+        90.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"~*\",B1:B10)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"A\",B1:B10)",
+    "rows": [
+      [
+        50.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"=a\",B1:B10)",
+    "rows": [
+      [
+        50.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,A7)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"\",B1:B10)",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"<>\",B1:B10)",
+    "rows": [
+      [
+        490.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"<>3\",B1:B10)",
+    "rows": [
+      [
+        520.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,TRUE,B1:B10)",
+    "rows": [
+      [
+        80.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">=3\",B1:B10)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"<=2\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"x\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"X\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"#DIV/0!\",B1:B10)",
+    "rows": [
+      [
+        100.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A:A,\">2\")",
+    "rows": [
+      [
+        12.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A5,\">2\",A1:A10)",
+    "rows": [
+      [
+        12.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">0\",A1:A10)",
+    "rows": [
+      [
+        15.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,1,C1:C10)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">=1\",B1:B5)",
+    "rows": [
+      [
+        150.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:C10,\">50\")",
+    "rows": [
+      [
+        400.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"<>\"&A1)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">\"&A3,B1:B10)",
+    "rows": [
+      [
+        90.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"<\"&A8)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"<>*\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"*\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"*a*\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"a?\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\"<b\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(C1:C10,\">=b\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"=3\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"==\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"> 2\")",
+    "rows": [
+      [
+        12.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\"1e0\")",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\" 3\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,0)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\">2\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,3)",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"3\")",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"\")",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"<>\")",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"<>3\")",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,TRUE)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"A\")",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"~*\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"a*\")",
+    "rows": [
+      [
+        4.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"?\")",
+    "rows": [
+      [
+        6.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"*\")",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"=3\")",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,A7)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"x\")",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"#DIV/0!\")",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\">=3\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A:A,\">2\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:C10,\"a\")",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,0)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\"<>\"&A1)",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(C1:C10,\"<>\")",
+    "rows": [
+      [
+        9.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,1/0)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,NA())",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,\">2\")",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,\">2\",C1:C10,\"<>\")",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(A1:A10,B1:B10,\">0\")",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,\">=1\",C1:C10,\"a*\")",
+    "rows": [
+      [
+        100.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,\"\",C1:C10,\"\")",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A9,\">2\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,3,A1:A10,3)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A1:A10,1,B1:B10,\">5\")",
+    "rows": [
+      [
+        10.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B5,A1:A5,\"<3\")",
+    "rows": [
+      [
+        30.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIFS(B1:B10,A:A,\">2\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,\">2\",A1:A10,\"<5\")",
+    "rows": [
+      [
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,\">2\",B1:B10,\"<=50\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,\"\",B1:B10,60)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,A6)",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,\">9\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A10,TRUE,B1:B10,80)",
+    "rows": [
+      [
+        1.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(C1:C10,\"a*\",A1:A10,\">0\")",
+    "rows": [
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIFS(A1:A9,\">2\",B1:B10,\"<=50\")",
+    "rows": [
+      [
+        -2146826273.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A10,\">2\")",
+    "rows": [
+      [
+        4.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A5,\">9\")",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A10,\">2\",B1:B10)",
+    "rows": [
+      [
+        40.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A10,\"x\")",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A10,A6)",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(C1:C10,\"a*\",B1:B10)",
+    "rows": [
+      [
+        42.5
+      ]
+    ]
+  },
+  {
+    "formula": "=AVERAGEIF(A1:A5,\">0\",B1:B3)",
+    "rows": [
+      [
+        30.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MAXIFS(B1:B10,A1:A10,\">2\")",
+    "rows": [
+      [
+        50.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MAXIFS(B1:B10,A1:A10,\">9\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MAXIFS(A1:A10,B1:B10,\">0\")",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MAXIFS(B1:B10,C1:C10,\"a*\")",
+    "rows": [
+      [
+        70.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MAXIFS(B1:B10,A1:A10,\"\")",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MINIFS(B1:B10,A1:A10,\">2\")",
+    "rows": [
+      [
+        30.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MINIFS(B1:B10,A1:A10,\">9\")",
+    "rows": [
+      [
+        0.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MINIFS(A1:A10,B1:B10,\">0\")",
+    "rows": [
+      [
+        -2146826281.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MINIFS(B1:B10,C1:C10,\"a*\")",
+    "rows": [
+      [
+        10.0
+      ]
+    ]
+  },
+  {
+    "formula": "=MINIFS(B1:B10,A1:A10,\"\")",
+    "rows": [
+      [
+        60.0
+      ]
+    ]
+  },
+  {
+    "formula": "=1+SUMIF(A1:A10,\">2\",B1:B10)",
+    "rows": [
+      [
+        121.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">2\",B1:B10)*2",
+    "rows": [
+      [
+        240.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,\">=3\")/COUNTIF(A1:A10,\"<=5\")",
+    "rows": [
+      [
+        0.6
+      ]
+    ]
+  },
+  {
+    "formula": "=IF(COUNTIF(A1:A10,\">2\")>2,SUMIF(A1:A10,\">2\",B1:B10),0)",
+    "rows": [
+      [
+        120.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,\">2\",B1:B10)+SUMIF(A1:A10,\"<=2\",B1:B10)",
+    "rows": [
+      [
+        150.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUM(SUMIF(A1:A10,{\"1\",\"3\"},B1:B10))",
+    "rows": [
+      [
+        130.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,{\">2\";\"<2\"},B1:B10)",
+    "rows": [
+      [
+        120.0
+      ],
+      [
+        10.0
+      ]
+    ]
+  },
+  {
+    "formula": "=COUNTIF(A1:A10,{1,2,3})",
+    "rows": [
+      [
+        1.0,
+        1.0,
+        2.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMIF(A1:A10,A1:A3)",
+    "rows": [
+      [
+        1.0
+      ],
+      [
+        2.0
+      ],
+      [
+        3.0
+      ]
+    ]
+  },
+  {
+    "formula": "=SUMPRODUCT(SUMIF(A1:A10,A1:A3,B1:B10))",
+    "rows": [
+      [
+        150.0
+      ]
+    ]
+  }
+]

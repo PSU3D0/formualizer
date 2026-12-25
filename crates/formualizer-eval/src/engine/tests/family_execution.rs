@@ -1022,6 +1022,91 @@ fn check_typed_with_names(formulas: Vec<(u32, String)>, names: &[(&str, &str)], 
 /// and after edits to facts and criteria, sequential and parallel.
 #[test]
 fn family_criteria_kernel_matches_per_cell() {
+    check_criteria_formulas(
+        &[
+            "=COUNTIFS(Facts!$A$1:$A$90,A{r},Facts!$B$1:$B$90,B{r})",
+            "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r},Facts!$B$1:$B$90,B{r})",
+            "=AVERAGEIFS(Facts!$B$1:$B$90,Facts!$A$1:$A$90,A{r})",
+            "=SUMIF(Facts!$B$1:$B$90,B{r})",
+            "=SUMIF(Facts!$A$1:$A$90,A{r},Facts!$C$1:$C$90)",
+            "=COUNTIF(Facts!$B$1:$B$90,B{r})",
+            "=AVERAGEIF(Facts!$C$1:$C$90,\">\"&B{r})",
+            "=SUMIFS(Facts!$B$1:$B$90,Facts!$C$1:$C$90,\">\"&(ROW()/5),Facts!$A$1:$A$90,\"<>west\")",
+            "=COUNTIFS(Facts!$C$1:$C$90,\"<\"&ROW(),Facts!$C$1:$C$90,\">=\"&(ROW()/3))",
+        ],
+        Engine::criteria_kernel_members_for_test,
+    );
+}
+
+/// A conditional sum inside a larger formula takes the same index: the walk
+/// gets its value bound. Each formula is checked on its own, so that one
+/// that never binds a call fails.
+#[test]
+fn family_nested_criteria_calls_match_per_cell() {
+    for formula in [
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r})/C{r}",
+        "=-SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r},Facts!$B$1:$B$90,B{r})",
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r})-SUMIF(Facts!$B$1:$B$90,B{r})*2",
+        "=IF(C{r}>3,SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r}),0)",
+        "=IFERROR(SUMIFS(Facts!$B$1:$B$90,Facts!$A$1:$A$90,A{r})/COUNTIF(Facts!$B$1:$B$90,B{r}),-1)",
+        "=ROUND(AVERAGEIFS(Facts!$B$1:$B$90,Facts!$A$1:$A$90,A{r}),2)+ROW()",
+        "=SUM(SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r}),C{r})",
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r})*SUM(Facts!$C$1:$C$90)+C{r}",
+        // The members' literals differ.
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r},Facts!$C$1:$C$90,\">{r}\")+{r}",
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r},Facts!$A$1:$A$90,\"<>\"&Pick)+C{r}",
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$C$1:$C$90,\">=\"&(EOMONTH(C{r},0)-31))+C{r}",
+        // Members whose criteria admit the same classes share one reduction.
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$C$1:$C$90,\">\"&(C{r}-100))+C{r}",
+        "=AVERAGEIFS(Facts!$C$1:$C$90,Facts!$C$1:$C$90,\"<>\"&(C{r}-100))+C{r}",
+        "=COUNTIFS(Facts!$C$1:$C$90,\">\"&(C{r}-100))*2+C{r}",
+    ] {
+        check_criteria_formulas(&[formula], Engine::criteria_bound_calls_for_test);
+    }
+}
+
+/// Calls the index must leave to the walk: their criterion is an array, or
+/// a name that the formula itself defines. A call in a branch that is not
+/// taken is not evaluated at all.
+#[test]
+fn family_nested_criteria_calls_decline() {
+    for formula in [
+        "=SUM(SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,{\"north\",\"west\"}))+C{r}",
+        "=SUM(SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r}:B{r}))+C{r}",
+        "=SUMPRODUCT(SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r}:B{r}&\"\"))+C{r}",
+        "=LET(Pick,A{r},SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,Pick)+C{r})",
+        "=SUMIFS(Facts!$C$1:$C$90,Facts!$C$1:$C$90,\">\"&RAND())*0+C{r}",
+        "=IF(C{r}>99,SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r}),C{r})",
+        // `COUNTIF` of an equality is answered from the range's sorted counts, which is faster than the index
+        // (measured: 5 ms against 11 ms for 1,000 formulas over 100,000 rows).
+        "=COUNTIF(Facts!$A$1:$A$90,A{r})*2+C{r}",
+    ] {
+        let calls = criteria_formulas_agree(&[formula]);
+        assert_eq!(calls.1, 0, "{formula}");
+    }
+}
+
+fn check_criteria_formulas(formulas: &[&str], taken: fn(&Engine<TestWorkbook>) -> u64) {
+    for (parallel, taken) in criteria_formula_runs(formulas, taken) {
+        assert!(
+            taken > 0,
+            "no member took the criteria index (parallel={parallel}) {formulas:?}"
+        );
+    }
+}
+
+fn criteria_formulas_agree(formulas: &[&str]) -> (usize, u64) {
+    let runs = criteria_formula_runs(formulas, Engine::criteria_bound_calls_for_test);
+    (runs.len(), runs.iter().map(|&(_, calls)| calls).sum())
+}
+
+/// Checks `formulas` against the per-cell oracle, bounded and over whole
+/// columns, sequential and parallel. Returns `taken` for each optimized run.
+fn criteria_formula_runs(
+    formulas: &[&str],
+    taken: fn(&Engine<TestWorkbook>) -> u64,
+) -> Vec<(bool, u64)> {
+    let mut runs = Vec::new();
     const FACTS: u32 = 90;
     const REPORT: u32 = 40;
     let fact = |r: u32, c: u32| -> LiteralValue {
@@ -1080,17 +1165,6 @@ fn family_criteria_kernel_matches_per_cell() {
         };
         (region, amount)
     };
-    let formulas: [&str; 9] = [
-        "=COUNTIFS(Facts!$A$1:$A$90,A{r},Facts!$B$1:$B$90,B{r})",
-        "=SUMIFS(Facts!$C$1:$C$90,Facts!$A$1:$A$90,A{r},Facts!$B$1:$B$90,B{r})",
-        "=AVERAGEIFS(Facts!$B$1:$B$90,Facts!$A$1:$A$90,A{r})",
-        "=SUMIF(Facts!$B$1:$B$90,B{r})",
-        "=SUMIF(Facts!$A$1:$A$90,A{r},Facts!$C$1:$C$90)",
-        "=COUNTIF(Facts!$B$1:$B$90,B{r})",
-        "=AVERAGEIF(Facts!$C$1:$C$90,\">\"&B{r})",
-        "=SUMIFS(Facts!$B$1:$B$90,Facts!$C$1:$C$90,\">\"&(ROW()/5),Facts!$A$1:$A$90,\"<>west\")",
-        "=COUNTIFS(Facts!$C$1:$C$90,\"<\"&ROW(),Facts!$C$1:$C$90,\">=\"&(ROW()/3))",
-    ];
     // The same formulas over whole and open-ended columns (views of the
     // used extent).
     let whole: Vec<String> = formulas
@@ -1123,11 +1197,23 @@ fn family_criteria_kernel_matches_per_cell() {
                 }
                 ab.finish().unwrap();
             }
+            let report = e.sheet_id("Report").unwrap();
+            e.define_name(
+                "Pick",
+                crate::engine::named_range::NamedDefinition::Cell(crate::reference::CellRef::new(
+                    report,
+                    crate::reference::Coord::from_excel(2, 1, true, true),
+                )),
+                crate::engine::named_range::NameScope::Workbook,
+            )
+            .unwrap();
             let mut cells = Vec::new();
             for r in 1..=REPORT {
                 let (a, b) = crit(r);
                 e.set_cell_value("Report", r, 1, a).unwrap();
                 e.set_cell_value("Report", r, 2, b).unwrap();
+                e.set_cell_value("Report", r, 3, LiteralValue::Number(f64::from(r % 6)))
+                    .unwrap();
                 for (k, f) in formulas.iter().enumerate() {
                     let c = 4 + k as u32;
                     e.set_cell_formula(
@@ -1162,7 +1248,7 @@ fn family_criteria_kernel_matches_per_cell() {
                 e.evaluate_all().unwrap();
                 out.push(snapshot(&e));
             }
-            (out, e.criteria_kernel_members_for_test())
+            (out, taken(&e))
         };
         for parallel in [false, true] {
             let base = EvalConfig {
@@ -1175,13 +1261,11 @@ fn family_criteria_kernel_matches_per_cell() {
             });
             let kernel = run(base);
             assert_eq!(oracle.1, 0);
-            assert!(
-                kernel.1 > 0,
-                "no member took the criteria kernel (parallel={parallel}) {formulas:?}"
-            );
             assert_eq!(kernel.0, oracle.0, "parallel={parallel} {formulas:?}");
+            runs.push((parallel, kernel.1));
         }
     }
+    runs
 }
 
 #[test]

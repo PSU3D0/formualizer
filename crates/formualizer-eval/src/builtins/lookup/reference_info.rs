@@ -18,6 +18,18 @@ use formualizer_parse::parser::ReferenceType;
 
 fn value_dimensions(arg: &ArgumentHandle<'_, '_>) -> Result<(usize, usize), ExcelError> {
     let value = arg.value()?;
+    // A view of several cells has its dimensions without being copied (`ROWS(TAKE(A:A,n))`
+    // reads no cell). A view too large to copy is the error a copy reports, as before.
+    if let crate::traits::CalcValue::Range(view) = &value
+        && view.dims() != (1, 1)
+    {
+        return match (view.materialization_error(), view.dims()) {
+            (Some(error), _) => Err(error),
+            // A copy with no row has no first row to count columns in.
+            (None, (0, _)) => Ok((0, 0)),
+            (None, dimensions) => Ok(dimensions),
+        };
+    }
     let one_cell_array =
         matches!(&value, crate::traits::CalcValue::Range(view) if view.dims() == (1, 1));
     // Keep the existing array materialization limits.

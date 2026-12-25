@@ -32,8 +32,12 @@ use formualizer_parse::parser::parse;
 /// 60-digit truth is 308.18713720258222141746583200819242..., whose
 /// correctly-rounded double is this literal.
 const XNPV_EXPECTED: f64 = 308.187_137_202_582_2;
-/// XIRR of the same fixture (root of XNPV to ~6e-15).
+/// XIRR of the same fixture: the root of XNPV to ~6e-15 with `--cfg precise_xirr`; Excel's own result (measured in
+/// Excel 16.0, about 6e-9 from the root) otherwise.
+#[cfg(precise_xirr)]
 const XIRR_EXPECTED: f64 = 0.6197585938091048;
+#[cfg(not(precise_xirr))]
+const XIRR_EXPECTED: f64 = 0.6197585880756379;
 
 fn fixture_with_config(config: EvalConfig) -> Engine<TestWorkbook> {
     let mut engine = Engine::new(TestWorkbook::new(), config);

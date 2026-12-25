@@ -80,7 +80,7 @@ fn sumif_horizontal_numeric_criteria_preserve_expansion_and_order() {
     for (col, formula, expected) in [
         (1, "=SUMIF(A1:H1,1,A2)", 5.0),
         (2, "=SUMIF(A1:H1,\">0\",A2)", 0.0),
-        (3, "=SUMIF(A1:H1,\"<>1\",A2)", 200.0),
+        (3, "=SUMIF(A1:H1,\"<>1\",A2)", 205.0),
         (4, "=SUMIFS(A2:H2,A1:H1,\">0\",A1:H1,\"<=1\")", 0.0),
     ] {
         engine

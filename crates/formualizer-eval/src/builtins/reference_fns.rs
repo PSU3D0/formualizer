@@ -189,6 +189,16 @@ fn resolve_reference_bounds<'b>(
 #[derive(Debug)]
 struct AreasFn;
 
+/// [formualizer-docgen:schema:start]
+/// Name: AREAS
+/// Type: AreasFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: AREAS(arg1: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
 impl Function for AreasFn {
     fn name(&self) -> &'static str {
         "AREAS"
@@ -257,6 +267,161 @@ impl IndexFn {
             .checked_sub(1)
             .and_then(|index| usize::try_from(index).ok())
             .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
+    }
+
+    /// The cells of a row or column position argument that holds several values (a range, or an
+    /// array), or `None` for a scalar position.
+    fn position_cells<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Option<Vec<Vec<LiteralValue>>> {
+        if arg.is_omitted() {
+            return None;
+        }
+        let rows: Vec<Vec<LiteralValue>> = match arg.value().ok()? {
+            crate::traits::CalcValue::Range(view) => {
+                let (height, width) = view.dims();
+                if height * width <= 1 || view.materialization_error().is_some() {
+                    return None;
+                }
+                (0..height)
+                    .map(|row| {
+                        (0..width)
+                            .map(|column| view.get_cell(row, column))
+                            .collect()
+                    })
+                    .collect()
+            }
+            crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => rows,
+            _ => return None,
+        };
+        let cells: usize = rows.iter().map(Vec::len).sum();
+        (cells > 1).then_some(rows)
+    }
+
+    /// `INDEX(range, positions)` and `INDEX(range, rows, columns)` with an array of positions give
+    /// an array, one cell for each position, as in Excel 365. Row and column positions broadcast
+    /// against each other. In an element, a negative position is `#VALUE!`, a position past the
+    /// base is `#REF!`, a 0 gives the first cell of the row or column, and a table with only one
+    /// position is `#REF!`.
+    fn eval_array_positions<'a, 'b>(
+        args: &[ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<crate::traits::CalcValue<'b>, ExcelError>> {
+        if !(2..=3).contains(&args.len()) {
+            return None;
+        }
+        let row_cells = Self::position_cells(&args[1]);
+        let column_cells = args.get(2).and_then(Self::position_cells);
+        if row_cells.is_none() && column_cells.is_none() {
+            return None;
+        }
+        let as_error = |error: ExcelError| {
+            Some(Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                error,
+            ))))
+        };
+        let view = match args[0].range_view_or_scalar_with_sheet_bounds() {
+            Ok(view) => view,
+            Err(error) => return as_error(error),
+        };
+        let (height, width) = view.dims();
+        let scalar_position = |arg: &ArgumentHandle<'a, 'b>| -> Result<i64, ExcelError> {
+            if arg.is_omitted() {
+                Ok(0)
+            } else {
+                position_argument(&arg.value()?.into_literal())
+            }
+        };
+        // Both position arguments broadcast against each other as in Excel: a dimension of 1 (or a
+        // scalar) stretches, any other mismatch gives #N/A in the cells that have no partner.
+        let dimensions = |cells: Option<&Vec<Vec<LiteralValue>>>| -> (usize, usize) {
+            cells.map_or((1, 1), |rows| {
+                (rows.len(), rows.first().map_or(0, Vec::len))
+            })
+        };
+        let (rows, columns) = (row_cells.as_ref(), column_cells.as_ref());
+        let (row_shape, column_shape) = (dimensions(rows), dimensions(columns));
+        let out_height = row_shape.0.max(column_shape.0);
+        let out_width = row_shape.1.max(column_shape.1);
+        if let Some(error) = crate::builtins::utils::materialized_shape_too_large(
+            (out_height, out_width),
+            ctx.materialized_array_cells(),
+        ) {
+            return as_error(error);
+        }
+        let row_scalar = if rows.is_none() {
+            match scalar_position(&args[1]) {
+                Ok(value) => Some(value),
+                Err(error) => return as_error(error),
+            }
+        } else {
+            None
+        };
+        let column_scalar = if args.len() == 3 && columns.is_none() {
+            match scalar_position(&args[2]) {
+                Ok(value) => Some(value),
+                Err(error) => return as_error(error),
+            }
+        } else {
+            None
+        };
+        let pick = |cells: &Vec<Vec<LiteralValue>>, shape: (usize, usize), i: usize, j: usize| {
+            let row = if shape.0 == 1 { 0 } else { i };
+            let column = if shape.1 == 1 { 0 } else { j };
+            cells
+                .get(row)
+                .and_then(|cells_row| cells_row.get(column))
+                .cloned()
+        };
+        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(out_height);
+        for i in 0..out_height {
+            let mut out_row = Vec::with_capacity(out_width);
+            for j in 0..out_width {
+                let element = (|| -> Result<LiteralValue, ExcelError> {
+                    let first = match (rows, row_scalar) {
+                        (Some(cells), _) => match pick(cells, row_shape, i, j) {
+                            Some(cell) => position_argument(&cell)?,
+                            None => return Err(ExcelError::new(ExcelErrorKind::Na)),
+                        },
+                        (None, Some(value)) => value,
+                        (None, None) => 0,
+                    };
+                    let (row, column) = if args.len() == 3 {
+                        let second = match (columns, column_scalar) {
+                            (Some(cells), _) => match pick(cells, column_shape, i, j) {
+                                Some(cell) => position_argument(&cell)?,
+                                None => return Err(ExcelError::new(ExcelErrorKind::Na)),
+                            },
+                            (None, Some(value)) => value,
+                            (None, None) => 0,
+                        };
+                        (first, second)
+                    } else if height == 1 {
+                        (1, first)
+                    } else if width == 1 {
+                        (first, 1)
+                    } else {
+                        // A table needs both positions.
+                        return Err(ExcelError::new(ExcelErrorKind::Ref));
+                    };
+                    if row < 0 || column < 0 {
+                        return Err(ExcelError::new_value());
+                    }
+                    // A 0 inside an array selects a whole row or column, whose first cell
+                    // is the element, as in Excel.
+                    let (row, column) = (row.max(1), column.max(1));
+                    let (Some(r), Some(c)) =
+                        (position_within(row, height), position_within(column, width))
+                    else {
+                        return Err(ExcelError::new(ExcelErrorKind::Ref));
+                    };
+                    Ok(view.get_cell(r - 1, c - 1))
+                })();
+                out_row.push(element.unwrap_or_else(LiteralValue::Error));
+            }
+            out.push(out_row);
+        }
+        Some(Ok(crate::traits::CalcValue::Range(
+            crate::engine::range_view::RangeView::from_owned_rows(out, ctx.date_system()),
+        )))
     }
 
     fn bounded_dimensions(base: &ReferenceType) -> Option<(u32, u32)> {
@@ -354,7 +519,9 @@ impl IndexFn {
         let (row, col) = match explicit_col {
             Some(col) => (position, col),
             None if sr == er => (1, position),
-            None => (position, 1),
+            None if sc == ec => (position, 1),
+            // Excel needs both positions for a table of cells.
+            None => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
         };
         if row < 0 || col < 0 {
             return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
@@ -442,6 +609,9 @@ impl IndexFn {
         let Ok(FunctionResolution::Reference(base)) = argument.resolve_reference_or_value() else {
             return None;
         };
+        // A whole column or row has its sheet bounds, so `INDEX(H:H,n)` reads only the cell
+        // it selects, as `reference_from_base` does, and not the used region of the axis.
+        let base = crate::reference::bounded_whole_axis(&base, None).unwrap_or(base);
         let (rows, cols) = Self::bounded_dimensions(&base)?;
         let (row_offset, col_offset) = Self::precise_offsets(args, rows, cols)?;
         let (sheet, row, col) = match base {
@@ -492,13 +662,16 @@ impl IndexFn {
 /// - Indexing is 1-based for both `row_num` and `column_num`.
 /// - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
 ///   position along that 1D vector.
-/// - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
+/// - For a rectangular 2D range of cells, an omitted `column_num` returns `#REF!`, as in Excel.
+///   For a 2D array it returns the whole row.
 /// - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
 ///   An area number outside the union returns `#REF!`.
 /// - A `row_num` or `column_num` of `0` selects the entire column or row respectively
 ///   (both `0` selects the whole range), matching Excel.
 /// - Negative or out-of-bounds indexes return `#REF!`. Excel returns `#VALUE!` for a negative
 ///   index; this implementation does not match that yet.
+/// - A row or column argument that is a range or an array of several values gives an array of the same
+///   shape, one cell for each position, as in Excel 365 (a position of 0 inside such an array is `#VALUE!`).
 /// - Index arguments coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
 ///   parsed; other text returns `#VALUE!`.
 ///
@@ -533,7 +706,7 @@ impl IndexFn {
 ///   - OFFSET
 /// faq:
 ///   - q: "How does INDEX behave when column_num is omitted?"
-///     a: "For single-row or single-column inputs, row_num selects the position along that vector; for 2D inputs, omitted column_num defaults to the first column."
+///     a: "For single-row or single-column inputs, row_num selects the position along that vector; for a 2D range of cells, an omitted column_num returns #REF!."
 ///   - q: "Which errors indicate bad indexes?"
 ///     a: "Text that is not a number returns #VALUE! (a blank index is 0, TRUE is 1, numeric text is parsed). A 0 row_num/column_num selects an entire column/row (Excel behavior); negative or out-of-bounds indexes return #REF!."
 /// ```
@@ -541,10 +714,10 @@ impl IndexFn {
 /// Name: INDEX
 /// Type: IndexFn
 /// Min args: 2
-/// Max args: 3
+/// Max args: 4
 /// Variadic: false
-/// Signature: INDEX(arg1: any@range, arg2: number@scalar, arg3?: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Signature: INDEX(arg1: any@range, arg2: number@scalar, arg3?: number@scalar, arg4?: number@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE, RETURNS_REFERENCE
 /// [formualizer-docgen:schema:end]
 impl Function for IndexFn {
@@ -570,6 +743,9 @@ impl Function for IndexFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.first().is_some_and(|arg| arg.has_reference_operator()) || args.len() == 4 {
             return self.eval(args, ctx);
+        }
+        if let Some(result) = Self::eval_array_positions(args, ctx) {
+            return result.map(|value| self.apply_format_propagation(value));
         }
         if let Some(value) = Self::precise_dispatch(self, args, ctx) {
             return Ok(value);
@@ -625,6 +801,9 @@ impl Function for IndexFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if let Some(result) = Self::eval_array_positions(args, ctx) {
+            return result;
+        }
         // First try to handle as a reference
         if let Some(result) = self.eval_reference(args, ctx) {
             match result {
@@ -680,13 +859,15 @@ impl Function for IndexFn {
             let ncols = table.iter().map(|r| r.len()).max().unwrap_or(0);
             let single_row = nrows == 1;
 
-            // Map (index, optional column) to (row, col) exactly like eval_reference:
+            // Map (index, optional column) to (row, col):
             // for a single-row input the lone index selects the column, otherwise it
-            // selects the row and the column defaults to 1.
+            // selects the row.
             let (row, col) = match explicit_col {
                 Some(c) => (index, c),
                 None if single_row => (1, index),
-                None => (index, 1),
+                None if ncols == 1 => (index, 1),
+                // Excel gives the whole row of a two-dimensional array.
+                None => (index, 0),
             };
 
             // Negative indices are #REF!. A 0 selects the entire row (column_num == 0)
@@ -1787,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn index_rectangular_reference_defaults_omitted_col_to_first_column() {
+    fn index_rectangular_reference_without_column_is_ref() {
         let wb = TestWorkbook::new()
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(10))
             .with_cell_a1("Sheet1", "A2", LiteralValue::Int(20))
@@ -1795,7 +1976,7 @@ mod tests {
             .with_function(std::sync::Arc::new(IndexFn));
 
         let value = evaluate_formula("=INDEX(A1:B2,2)", &wb).unwrap();
-        assert_eq!(value, LiteralValue::Number(20.0));
+        assert!(matches!(value, LiteralValue::Error(error) if error.kind == ExcelErrorKind::Ref));
     }
 
     #[test]

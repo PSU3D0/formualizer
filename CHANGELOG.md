@@ -4,6 +4,34 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`XNPV` accepts an array of rates.** An array of rates, a constant or the result of a formula, gives an array of the same shape with one result for each rate; each rate is checked like a single rate, so an invalid element is an error in that element. A reference to several cells as the rate stays `#VALUE!`, as in Excel. The work of a rate grid is charged to the work-unit budget and honors cancellation.
+
+### Performance
+
+- **A LAMBDA call builds one environment frame and the closure plans its body once.** `SCAN`, `REDUCE`, `MAP`, `BYROW`, `BYCOL` and `MAKEARRAY` called the body through a frame per parameter and planned the body again on every call. A frame now holds all of a call's parameters, names are upper-cased once when the LAMBDA is created, and the plan is kept by the closure. `SCAN` and `REDUCE` over 100,000 numbers with `LAMBDA(a,x,a+x)` run about 2x faster; results are unchanged.
+- **`SUMIF`, `SUMIFS`, `COUNTIF`, `COUNTIFS`, `AVERAGEIF` and `AVERAGEIFS` inside a larger formula share one index down a column of repeated formulas.** A call such as `=SUMIFS(..)/B5` used to read the whole range in every formula. Formulas whose criteria admit the same rows now share one reduction, and `COUNTIF` of an equality keeps using the range's sorted counts.
+- **`SUMIFS`, `COUNTIFS` and `AVERAGEIFS` filled down a column share one index when a range is `INDEX(columns,0,position)`.** Previously every formula of the form `SUMIFS(INDEX(Data!$A:$XFD,0,MATCH(D$1,Data!$1:$1,0)),INDEX(Data!$A:$XFD,0,2),$A5)` tested every row again. The column is now found once for the run, and the index serves it as it serves `Data!$F:$F`. The position must be one value for the entire run, the row a written `0`, and `columns` either whole columns or a range with both rows written; any other `INDEX`, and a run of fewer than 4 formulas (200 where every criterion is a comparison such as `">"&$B5`), is evaluated as before. `SUMIF` and `AVERAGEIF` with two arguments use the index as well. Results are unchanged.
+- **The shared index of a filled column is freed when the last of its formulas has been calculated.** Previously a calculation on several threads held the indexes of all columns until its end. The peak for 100 columns of conditional sums over 200,000 rows on 20 threads is now 230 MB, where it was 773 MB.
+- **`IFS` is evaluated as a chain of `IF`s,** so the fast paths of `IF` and the column lift apply to it.
+- **`NOT`, `PRODUCT`, `DATE`, `PMT` and `COUNTA` have kernels for a single cell in a column of repeated formulas.**
+- **`XMATCH` in its exact modes uses the lookup index.**
+- **A conditional sum keeps the criteria fast path when the summed range holds errors.**
+- **`XNPV` and `XIRR` discount with `exp` and `ln`, and `XIRR` brackets its root lazily.** The gain grows with the number of cash flows: 1.3 to 4.5 times faster at 144 flows. Results are unchanged.
+
+### Correctness
+
+- **`@` over a call that returns a range takes the cell in the row of each formula.** Previously `MATCH(@INDEX($A$1:$A$40,0),$A$1:$A$40,0)` inside a longer formula filled down was evaluated once for the entire column, and most rows received the result of another row.
+- **`IFS` with more than 127 pairs (254 arguments), Excel's limit, is `#VALUE!`.** The call is refused whatever its conditions say, as `NPV` over 255 arguments is. Before, `IFS` as a function evaluated its pairs by nested calls, one per pair, with no limit, so a very long call could overflow the stack and end the process. Calls of 127 pairs or fewer are unchanged.
+- **`XIRR`, `XNPV`, `PMT`, `PRODUCT`, `DATE`, `IFS`, `INDEX`, `XMATCH` and `COUNTIF` match Excel in cases they did not.** `XIRR` stops where Excel's search stops (its default result equals Excel's on every case measured) and handles guesses near -100%; `XNPV` reads a rate given as text, returns an error among the cash flows as it is, and gives `#NUM!` for text, blanks and logical values among them; `PMT` near -100% keeps its digits; `DATE` rounds and treats a NaN day as Excel does; `XMATCH` binary exact mode, regex mode and array modes follow Excel; `IFS` over ranges and blanks in arrays follow Excel; `COUNTIF(range,"<>n")` over text follows Excel. About 1,200 cases were measured in Excel; they are in the test data.
+- **`XIRR` can be built to solve to a `1e-12` tolerance** with `RUSTFLAGS="--cfg precise_xirr"`. The default matches Excel's `1e-8` stopping rule.
+- **A call waits for a builtin load pass before it reads the registry.**
+- **The CLI closes its input file before `recalc` replaces it,** as Windows requires.
+- **Text files are checked out with LF on every platform** (`.gitattributes`), so golden files and generated reference pages compare byte for byte.
+- **`TAKE` and `DROP` on a whole-column reference, and `TAKE` counts past the array, match Excel.** `ROWS(TAKE(A:A,20))` is 20 and `SUM(DROP(A:A,5))` reads the rows down to the last sheet row, as Excel does; before, a whole column counted only its used rows. A `TAKE` row or column count larger than the array returns the whole array, where it was `#VALUE!`. `TAKE` and `DROP` of a reference return a view of the rows they keep without copying them, so `SUM(DROP(A:A,1))` reads only the used rows, and a formula in the column's own range that takes the rows above it (`=SUM(TAKE(H:H,9))` in `H10`) is no longer reported as circular.
+- **`INDEX` with a range or array of row or column positions returns an array.** `SUM(INDEX(B1:B10,C1:C3))` is 60 and `INDEX(A1:B10,{1;2},{1,2})` spills 2 by 2; before, both were `#VALUE!`. Row and column positions broadcast as in Excel, a position past the base is `#REF!` in its element, and a 0 gives the first cell of its row or column.
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.

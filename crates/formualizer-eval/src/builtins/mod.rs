@@ -26,6 +26,11 @@ pub fn load_builtins() {
     if crate::function_registry::builtins_loaded() {
         return;
     }
+    let _serial = crate::function_registry::builtin_load_pass_lock();
+    // Another thread may have finished a pass while this one waited for the lock.
+    if crate::function_registry::builtins_loaded() {
+        return;
+    }
     let pass = crate::function_registry::begin_builtin_load_pass();
     register_all_builtins();
     crate::function_registry::finish_builtin_load_pass(pass);

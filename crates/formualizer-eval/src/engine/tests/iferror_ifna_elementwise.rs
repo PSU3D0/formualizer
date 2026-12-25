@@ -424,17 +424,16 @@ fn clean_sheet_range_is_returned_as_the_same_borrowed_view() {
             other => panic!("{formula} must return the original range, got {other:?}"),
         }
     }
-    // A clean view larger than the materialization cap is still passed
-    // through: the cap applies only when a new array is built.
+    // Blanks become 0, which needs a new array, so the cap applies to a range
+    // with blanks. It is an error rather than a result that skips them.
     match interp
         .evaluate_ast(&parse("=IFERROR(A1:XFD1025,COUNTING())").unwrap())
         .unwrap()
     {
-        CalcValue::Range(view) => {
-            assert!(view.is_sheet_backed());
-            assert_eq!(view.dims(), (1025, 16_384));
+        CalcValue::Scalar(LiteralValue::Error(error)) => {
+            assert_eq!(error.kind, ExcelErrorKind::Num);
         }
-        other => panic!("clean oversized range must pass through, got {other:?}"),
+        other => panic!("oversized range with blanks must be #NUM!, got {other:?}"),
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

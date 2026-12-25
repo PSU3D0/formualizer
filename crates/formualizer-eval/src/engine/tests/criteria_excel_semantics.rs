@@ -7,8 +7,8 @@
 //! - `""` matches blank cells and empty text, `"="` only blank cells, `"<>"`
 //!   every cell that is not blank;
 //! - numeric comparisons match numbers only (not blanks, text or booleans),
-//!   `<>n` matches every other cell, and `=n` matches numeric text and date
-//!   text by value;
+//!   `<>n` matches every cell but the numbers equal to n (text included, as measured
+//!   in Excel 16.0), and `=n` matches numeric text and date text by value;
 //! - text comparisons (`">b"`) and wildcards after `=`/`<>` (`"=a*"`,
 //!   `"<>a*"`) apply to text.
 
@@ -88,8 +88,8 @@ const CASES: &[(&str, u32)] = &[
     // Numeric comparisons: numbers only.
     ("\"<6\"", 1 + 16),
     ("\">=0\"", 1 + 16),
-    // <>5: everything but the number 5 and the text "5".
-    ("\"<>5\"", 255 - 1 - 4),
+    // <>5: everything but the number 5; the text "5" is not equal to a number here (measured).
+    ("\"<>5\"", 255 - 1),
     ("\"<>0\"", 255 - 16),
     // Wildcards: text only (the number 5 and TRUE never match).
     ("\"*\"", 4 + 8 + 32 + 128),
@@ -257,9 +257,7 @@ fn family_kernel_agrees_on_blank_and_wildcard_criteria() {
                 "=" => matches!(v, Empty),
                 "<>" => !matches!(v, Empty),
                 "????" => matches!(v, Text(s) if s.chars().count() == 4),
-                "<>2025" => {
-                    !matches!(v, Number(x) if *x == 2025.0) && !matches!(v, Text(s) if s == "2025")
-                }
+                "<>2025" => !matches!(v, Number(x) if *x == 2025.0),
                 _ => unreachable!(),
             },
             _ => false,
@@ -757,7 +755,8 @@ mod date_text_cells {
         }
         let numeric = LiteralValue::Text("36459".into());
         assert!(criteria_match(&P::Eq(serial.clone()), &numeric));
-        assert!(!criteria_match(&P::Ne(serial), &numeric));
+        // `<>n` still counts numeric text: a number is not equal to text (measured in Excel 16.0).
+        assert!(criteria_match(&P::Ne(serial), &numeric));
         // A bare numeric criterion (`"36459"`) is text equality, and matches
         // date text by serial too; `<>` keeps it.
         let bare = LiteralValue::Text("36459".into());
@@ -843,11 +842,11 @@ mod date_text_cells {
         let matching = expect((1..=ROWS).filter(|r| r % 6 != 4).collect());
         let mut lifted = false;
         for numeric_text in [true, false] {
-            // `<>` is not the complement of `=`: it excludes the number and the
-            // numeric text only, and still counts date text (Excel 2609, #576).
+            // `<>` is not the complement of `=`: it excludes the number only, and still counts
+            // numeric text and date text (measured in Excel 16.0; Excel 2609, #576 for date text).
             let not_equal = expect(
                 (1..=ROWS)
-                    .filter(|r| !(numeric_text && (r % 6 == 2 || r % 6 == 3)))
+                    .filter(|r| !(numeric_text && r % 6 == 2))
                     .collect(),
             );
             for (criterion, expected) in [

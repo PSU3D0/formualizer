@@ -35,6 +35,11 @@
 //! a lane layout the mask path would read differently, a criterion whose
 //! evaluation fails, and `COUNTIF` whose criterion matches an empty cell
 //! (it counts logical cells past the data).
+//!
+//! A call inside a larger formula (`SUMIFS(..)/B5`) is indexed the same way
+//! when each criterion is one value. The walk of a member that reaches the
+//! call takes its value from the index, which the first such member builds.
+//! A call that declines is walked.
 
 use super::*;
 use crate::args::CriteriaPredicate as P;
@@ -59,7 +64,171 @@ pub(super) struct CriteriaPlan {
     criteria: smallvec::SmallVec<[(AstNodeId, AstNodeId); 4]>,
 }
 
+/// A criteria call inside a run's template, with its index (built by the
+/// first member whose evaluation reaches the call).
+pub(super) struct NestedCriteria {
+    node: AstNodeId,
+    plan: CriteriaPlan,
+    index: std::sync::OnceLock<Option<CriteriaIndex>>,
+}
+
+/// A run's [`NestedCriteria`] for the interpreter of its members.
+pub(super) struct NestedCriteriaCalls<'e, R> {
+    pub(super) engine: &'e Engine<R>,
+    pub(super) calls: &'e [NestedCriteria],
+    pub(super) sheet: &'e str,
+    pub(super) run_len: u32,
+}
+
+impl<R> crate::interpreter::IndexedCalls for NestedCriteriaCalls<'_, R>
+where
+    R: EvaluationContext,
+{
+    fn value(
+        &self,
+        node: AstNodeId,
+        interpreter: &crate::interpreter::Interpreter<'_>,
+        row_delta: i64,
+        col_delta: i64,
+    ) -> Result<Option<LiteralValue>, ExcelError> {
+        let Some(call) = self.calls.iter().find(|call| call.node == node) else {
+            return Ok(None);
+        };
+        let ds = self.engine.graph.data_store();
+        if computed_columns::is_other_column(&call.plan, ds, interpreter) {
+            return Ok(None);
+        }
+        let collector = self.engine.operation_diagnostic_collector.as_ref();
+        let probe = collector.map(|c| c.scope(crate::operation_diagnostics::Mode::Speculative));
+        let value = crate::function::catch_function_panic("CRITERIA", || {
+            let index = call
+                .index
+                .get_or_init(|| {
+                    let resolve = |arg| {
+                        let reg = self.engine.graph.sheet_reg();
+                        computed_columns::resolve(ds, reg, interpreter, arg, (row_delta, col_delta))
+                    };
+                    self.engine.build_criteria_index(
+                        &call.plan,
+                        ds,
+                        self.sheet,
+                        self.run_len,
+                        &resolve,
+                    )
+                })
+                .as_ref()?;
+            self.engine.criteria_member(
+                &call.plan,
+                index,
+                interpreter,
+                ds,
+                self.sheet,
+                row_delta,
+                col_delta,
+            )
+        });
+        let unavailable = probe.as_ref().is_some_and(|p| p.encountered());
+        drop(probe);
+        let Some(value) = value?.filter(|_| !unavailable) else {
+            return Ok(None);
+        };
+        // Debug builds: the index gives the walk's value.
+        #[cfg(debug_assertions)]
+        {
+            let _silence =
+                collector.map(|c| c.scope(crate::operation_diagnostics::Mode::Suppressed));
+            let walked = interpreter
+                .without_indexed_calls()
+                .evaluate_arena_ast_with_offset(
+                    node,
+                    row_delta,
+                    col_delta,
+                    ds,
+                    self.engine.graph.sheet_reg(),
+                )
+                .map(|cv| (cv.format_id(), cv.into_literal()));
+            let same = match &walked {
+                Ok((format, walked)) => {
+                    super::family::same_value(walked, &value) && format.is_none()
+                }
+                Err(error) => {
+                    matches!(&value, LiteralValue::Error(e) if e.kind == error.kind)
+                }
+            };
+            assert!(
+                same,
+                "criteria index differs from the walk: {value:?} vs {walked:?}"
+            );
+        }
+        #[cfg(test)]
+        self.engine
+            .criteria_bound_calls_for_test
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(value))
+    }
+}
+
+/// Whether criterion `id` is one value wherever it is evaluated: cells,
+/// literals and names of those (`names`), through sealed pure functions.
+/// A range or an array gives one result per element in an array formula.
+fn one_value(
+    functions: &crate::interpreter::ResolvedFunctions,
+    ds: &DataStore,
+    id: AstNodeId,
+    names: &dyn Fn(&str) -> bool,
+) -> bool {
+    use crate::function::FnCaps;
+    use formualizer_parse::parser::{BinaryOperator, UnaryOperator};
+    match ds.get_node(id) {
+        Some(AstNodeData::Literal(value)) => {
+            !matches!(ds.retrieve_value(*value), LiteralValue::Array(_))
+        }
+        Some(AstNodeData::Reference { ref_type, .. }) => match ds.compact_ref(*ref_type) {
+            CompactRefType::Cell { .. } => true,
+            CompactRefType::NamedRange(name) => names(ds.resolve_ast_string(*name)),
+            _ => false,
+        },
+        Some(AstNodeData::UnaryOp { operator, expr_id }) => {
+            matches!(
+                operator,
+                UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Percent
+            ) && one_value(functions, ds, *expr_id, names)
+        }
+        Some(AstNodeData::BinaryOp {
+            operator,
+            left_id,
+            right_id,
+        }) => {
+            !matches!(
+                operator,
+                BinaryOperator::Range | BinaryOperator::Union | BinaryOperator::Intersection
+            ) && one_value(functions, ds, *left_id, names)
+                && one_value(functions, ds, *right_id, names)
+        }
+        Some(AstNodeData::Function { name_id, .. }) => {
+            functions
+                .get_for_optimized_call(*name_id, true)
+                .is_some_and(|fun| {
+                    let caps =
+                        crate::external_callbacks::metadata(fun, FnCaps::empty, || fun.caps());
+                    caps.contains(FnCaps::PURE)
+                        && !caps.intersects(
+                            FnCaps::VOLATILE
+                                | FnCaps::DYNAMIC_DEPENDENCY
+                                | FnCaps::LOCAL_ENVIRONMENT
+                                | FnCaps::MAY_SPILL,
+                        )
+                })
+                && ds.get_args(id).is_some_and(|args| {
+                    args.iter().all(|&arg| one_value(functions, ds, arg, names))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn column_height(ds: &DataStore, arg: AstNodeId) -> Option<u32> {
+    let arg = computed_columns::written_columns(ds, arg);
     let AstNodeData::Reference {
         ref_type: CompactRefType::Range {
             start_row, end_row, ..
@@ -103,6 +272,15 @@ fn invariant_column(ds: &DataStore, arg: AstNodeId) -> bool {
 }
 
 impl CriteriaPlan {
+    pub(super) fn ranges(&self) -> impl Iterator<Item = AstNodeId> + '_ {
+        let criteria = self.criteria.iter().map(|&(range, _)| range);
+        criteria.chain(self.target)
+    }
+
+    pub(super) fn criteria(&self) -> impl Iterator<Item = AstNodeId> + '_ {
+        self.criteria.iter().map(|&(_, criterion)| criterion)
+    }
+
     /// Diagnostic fallback may repeat only pure criterion expressions.
     pub(super) fn diagnostic_replay_safe(
         &self,
@@ -113,6 +291,52 @@ impl CriteriaPlan {
             .iter()
             .all(|&(_, arg)| super::memo::MemoPlan::pure_key_arg(functions, ds, arg))
     }
+
+    /// The criteria calls strictly inside `template`, other than those in
+    /// `bound` (one value for the run), each once.
+    fn nested(
+        functions: &crate::interpreter::ResolvedFunctions,
+        evidence: bool,
+        ds: &DataStore,
+        template: AstNodeId,
+        bound: &[AstNodeId],
+        names: &dyn Fn(&str) -> bool,
+    ) -> Vec<(AstNodeId, Self)> {
+        let mut found: Vec<(AstNodeId, Self)> = Vec::new();
+        let mut pending = vec![template];
+        while let Some(id) = pending.pop() {
+            match ds.get_node(id) {
+                Some(AstNodeData::Function { .. }) => {
+                    if bound.contains(&id) || found.iter().any(|&(node, _)| node == id) {
+                        continue;
+                    }
+                    let plan = (id != template)
+                        .then(|| Self::plan(functions, evidence, ds, id))
+                        .flatten()
+                        .filter(|plan| {
+                            plan.criteria
+                                .iter()
+                                .all(|&(_, arg)| one_value(functions, ds, arg, names))
+                                && (!evidence || plan.diagnostic_replay_safe(functions, ds))
+                        });
+                    if let Some(plan) = plan {
+                        found.push((id, plan));
+                    } else if !super::lift::binds_local_names(functions, ds, id)
+                        && let Some(args) = ds.get_args(id)
+                    {
+                        pending.extend(args.iter().copied());
+                    }
+                }
+                Some(AstNodeData::UnaryOp { expr_id, .. }) => pending.push(*expr_id),
+                Some(AstNodeData::BinaryOp {
+                    left_id, right_id, ..
+                }) => pending.extend([*left_id, *right_id]),
+                _ => {}
+            }
+        }
+        found
+    }
+
     pub(super) fn plan(
         functions: &crate::interpreter::ResolvedFunctions,
         evidence: bool,
@@ -152,6 +376,10 @@ impl CriteriaPlan {
                 (Some(args[0]), &args[1..])
             }
             _ => return None,
+        };
+        let invariant_column = |ds, arg| {
+            invariant_column(ds, arg)
+                || (!evidence && computed_columns::is_computed_column(functions, ds, arg))
         };
         let mut criteria: smallvec::SmallVec<[(AstNodeId, AstNodeId); 4]> =
             smallvec::SmallVec::new();
@@ -233,7 +461,7 @@ impl<K> Classes<K> {
 /// One criteria column's classes, each kind built on first use (a
 /// column read only by text criteria never indexes its numbers).
 struct ColumnIndex {
-    range: AstNodeId,
+    range: computed_columns::ColumnRange,
     numbers: std::sync::OnceLock<Option<Classes<f64>>>,
     texts: std::sync::OnceLock<Option<Classes<String>>>,
     /// Whether any text in the column reads as a number (`"5"`), on first
@@ -255,7 +483,7 @@ impl ColumnIndex {
         rows: usize,
     ) -> Option<&Classes<f64>> {
         self.numbers
-            .get_or_init(|| index_numbers(&engine.criteria_view(ds, self.range, sheet)?, rows))
+            .get_or_init(|| index_numbers(&self.range.view(engine, ds, sheet)?, rows))
             .as_ref()
     }
 
@@ -267,7 +495,7 @@ impl ColumnIndex {
         rows: usize,
     ) -> Option<&Classes<String>> {
         self.texts
-            .get_or_init(|| index_texts(&engine.criteria_view(ds, self.range, sheet)?, rows))
+            .get_or_init(|| index_texts(&self.range.view(engine, ds, sheet)?, rows))
             .as_ref()
     }
 
@@ -312,17 +540,32 @@ impl ColumnIndex {
 static INDEX_BUILDS_FOR_TEST: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The target range per row, as the scalar builtin reads it.
+struct TargetLane {
+    values: Vec<f64>,
+    valid: Vec<bool>,
+    /// Codes of the rows that hold an error; these rows are not valid.
+    errors: rustc_hash::FxHashMap<u32, u8>,
+}
+
+/// The largest verdict signature, and the most signatures, that an index keeps results for.
+const MEMO_KEY_LIMIT: usize = 4096;
+const MEMO_ENTRY_LIMIT: usize = 1024;
+
 pub(super) struct CriteriaIndex {
     rows: usize,
     chunks: Vec<(usize, usize)>,
     columns: Vec<ColumnIndex>,
-    target: Option<AstNodeId>,
-    /// Target number lane per row (value, valid), on first use.
-    target_lane: std::sync::OnceLock<Option<(Vec<f64>, Vec<bool>)>>,
+    target: Option<computed_columns::ColumnRange>,
+    /// Target lane per row, on first use.
+    target_lane: std::sync::OnceLock<Option<TargetLane>>,
     /// Rows grouped by their tuple of classes, per class-kind signature
     /// (text or number per criterion), on first use; `None` when there are
     /// too many tuples to scan per member.
     combos: std::sync::Mutex<Vec<ComboEntry>>,
+    /// Results by verdict signature (what every criterion admits, per class): members whose criteria admit the
+    /// same classes select the same rows, so a run with few distinct criteria reduces once for each.
+    memo: std::sync::Mutex<std::collections::HashMap<Vec<bool>, Option<LiteralValue>>>,
     /// Whether members group rows by class tuple: the grouping's pass over
     /// the rows pays only across a long run (`COMBO_MIN_RUN`).
     group: bool,
@@ -350,7 +593,7 @@ impl<R> Engine<R>
 where
     R: EvaluationContext,
 {
-    fn criteria_view<'c>(
+    pub(super) fn criteria_view<'c>(
         &'c self,
         ds: &DataStore,
         arg: AstNodeId,
@@ -369,6 +612,42 @@ where
         INDEX_BUILDS_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The criteria calls inside a run's template that can take an index
+    /// (see [`CriteriaPlan::nested`]).
+    pub(super) fn plan_nested_criteria(
+        &self,
+        ds: &DataStore,
+        template: AstNodeId,
+        bound: &[AstNodeId],
+        sheet: crate::SheetId,
+    ) -> Vec<NestedCriteria> {
+        use crate::engine::named_range::NamedDefinition;
+        let names = |name: &str| {
+            self.graph
+                .resolve_name_entry(name, sheet)
+                .is_some_and(|named| match &named.definition {
+                    NamedDefinition::Cell(_) => true,
+                    NamedDefinition::Literal(value) => !matches!(value, LiteralValue::Array(_)),
+                    _ => false,
+                })
+        };
+        CriteriaPlan::nested(
+            &self.resolved_functions,
+            self.operation_diagnostic_collector.is_some(),
+            ds,
+            template,
+            bound,
+            &names,
+        )
+        .into_iter()
+        .map(|(node, plan)| NestedCriteria {
+            node,
+            plan,
+            index: std::sync::OnceLock::new(),
+        })
+        .collect()
+    }
+
     /// Build the run's index, or `None` where the plan declines.
     pub(super) fn build_criteria_index(
         &self,
@@ -376,14 +655,26 @@ where
         ds: &DataStore,
         current_sheet: &str,
         run_len: u32,
+        resolve: computed_columns::Resolve<'_>,
     ) -> Option<CriteriaIndex> {
-        let views: Vec<RangeView<'_>> = plan
+        if !computed_columns::is_long_enough(plan, ds, run_len) {
+            return None;
+        }
+        let ranges: Vec<computed_columns::ColumnRange> = plan
             .criteria
             .iter()
-            .map(|&(range, _)| self.criteria_view(ds, range, current_sheet))
+            .map(|&(range, _)| resolve(range))
             .collect::<Option<_>>()?;
-        let target = match plan.target {
-            Some(t) => Some(self.criteria_view(ds, t, current_sheet)?),
+        let target_range = match plan.target {
+            Some(target) => Some(resolve(target)?),
+            None => None,
+        };
+        let views: Vec<RangeView<'_>> = ranges
+            .iter()
+            .map(|range| range.view(self, ds, current_sheet))
+            .collect::<Option<_>>()?;
+        let target = match &target_range {
+            Some(t) => Some(t.view(self, ds, current_sheet)?),
             None => None,
         };
         let (rows, cols) = views[0].dims();
@@ -417,10 +708,9 @@ where
         if next != rows {
             return None;
         }
-        let columns = plan
-            .criteria
-            .iter()
-            .map(|&(range, _)| ColumnIndex {
+        let columns = ranges
+            .into_iter()
+            .map(|range| ColumnIndex {
                 range,
                 numbers: std::sync::OnceLock::new(),
                 texts: std::sync::OnceLock::new(),
@@ -434,9 +724,10 @@ where
             rows,
             chunks,
             columns,
-            target: plan.target,
+            target: target_range,
             target_lane: std::sync::OnceLock::new(),
             combos: std::sync::Mutex::new(Vec::new()),
+            memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             group: run_len >= COMBO_MIN_RUN,
         })
     }
@@ -506,11 +797,11 @@ where
         index: &'i CriteriaIndex,
         ds: &DataStore,
         sheet: &str,
-    ) -> Option<&'i (Vec<f64>, Vec<bool>)> {
+    ) -> Option<&'i TargetLane> {
         index
             .target_lane
             .get_or_init(|| {
-                let v = self.criteria_view(ds, index.target?, sheet)?;
+                let v = index.target.as_ref()?.view(self, ds, sheet)?;
                 let mut values = Vec::with_capacity(index.rows);
                 let mut valid = Vec::with_capacity(index.rows);
                 for &(start, len) in &index.chunks {
@@ -529,17 +820,28 @@ where
                         Some(_) => return None,
                     }
                 }
-                // Numeric nulls include errors. The scalar evaluator checks
-                // whether each error's row actually matches the criteria.
+                // Numeric nulls include errors. Keep their codes, so that a
+                // member fails only when an error's row matches its criteria.
+                let mut errors = rustc_hash::FxHashMap::default();
                 if valid.contains(&false)
                     && v.try_for_each_error_piece(4096, &mut |lane| {
                         Ok(lane.null_count() < lane.len())
                     })
                     .ok()?
                 {
-                    return None;
+                    for segment in v.errors_slices() {
+                        let (start, len, lanes) = segment.ok()?;
+                        let lane = lanes.first()?;
+                        for i in (0..len).filter(|&i| lane.is_valid(i)) {
+                            errors.insert((start + i) as u32, lane.value(i));
+                        }
+                    }
                 }
-                Some((values, valid))
+                Some(TargetLane {
+                    values,
+                    valid,
+                    errors,
+                })
             })
             .as_ref()
     }
@@ -569,6 +871,15 @@ where
                 .ok()?
                 .into_literal();
             let pred = crate::args::parse_criteria_for(&value, self.config.date_system).ok()?;
+            // The builtin answers a `COUNTIF` of an equality from the sorted counts of its range, which is
+            // faster than this index (1,000 formulas over 100,000 rows: 5 ms against 11 ms).
+            if plan.single
+                && plan.agg == Agg::Count
+                && rows >= crate::builtins::math::criteria_aggregates::EQUALITY_COUNTS_MIN_ELEMENTS
+                && crate::builtins::utils::EqualityCounts::answers(&pred)
+            {
+                return None;
+            }
             if plan.single
                 && plan.agg == Agg::Count
                 && crate::builtins::utils::criteria_match_for(
@@ -595,14 +906,15 @@ where
                 P::Gt(n) | P::Ge(n) | P::Lt(n) | P::Le(n) => {
                     number_verdicts(column.numbers(self, ds, sheet, rows)?, &pred, *n)?
                 }
-                // `=n` matches numeric and date text by value and `<>n`
-                // matches every non-number row but numeric text: decline when
-                // the column has such text, else the null class is all-unequal.
+                // `=n` matches numeric and date text by value, so decline when the
+                // column has such text. `<>n` matches every row but the numbers
+                // equal to n, text included (measured in Excel): the null class
+                // is all-unequal.
                 P::Eq(LiteralValue::Number(_) | LiteralValue::Int(_))
                 | P::Ne(LiteralValue::Number(_) | LiteralValue::Int(_)) => {
-                    if column.has_numeric_text(self, ds, sheet, rows)?
-                        || (matches!(pred, P::Eq(_))
-                            && column.has_date_text(self, ds, sheet, rows)?)
+                    if matches!(pred, P::Eq(_))
+                        && (column.has_numeric_text(self, ds, sheet, rows)?
+                            || column.has_date_text(self, ds, sheet, rows)?)
                     {
                         return None;
                     }
@@ -624,6 +936,42 @@ where
             };
             verdicts.push(verdict);
         }
+        // A member whose criteria admit the same classes as an earlier one reduces the same rows. The key is
+        // the verdict of every class, so it is small for a column of few distinct values only.
+        let key_len: usize = verdicts.iter().map(|v| v.0.len() + 2).sum();
+        let key = (key_len <= MEMO_KEY_LIMIT).then(|| {
+            let mut key = Vec::with_capacity(key_len);
+            for (per_class, null_match, is_text) in &verdicts {
+                key.extend_from_slice(per_class);
+                key.push(*null_match);
+                key.push(*is_text);
+            }
+            key
+        });
+        if let Some(key) = &key
+            && let Ok(memo) = index.memo.lock()
+            && let Some(known) = memo.get(key)
+        {
+            return known.clone();
+        }
+        let value = self.criteria_member_rows(plan, index, ds, sheet, &verdicts);
+        if let Some(key) = key
+            && let Ok(mut memo) = index.memo.lock()
+            && memo.len() < MEMO_ENTRY_LIMIT
+        {
+            memo.insert(key, value.clone());
+        }
+        value
+    }
+
+    fn criteria_member_rows(
+        &self,
+        plan: &CriteriaPlan,
+        index: &CriteriaIndex,
+        ds: &DataStore,
+        sheet: &str,
+        verdicts: &[(Vec<bool>, bool, bool)],
+    ) -> Option<LiteralValue> {
         // Rows grouped by class tuple: a member's matching rows are the
         // tuples every verdict admits (no per-row checks).
         let kinds: smallvec::SmallVec<[bool; 4]> = verdicts.iter().map(|v| v.2).collect();
@@ -636,7 +984,7 @@ where
             let admitted = |classes: &[u32]| {
                 classes
                     .iter()
-                    .zip(&verdicts)
+                    .zip(verdicts)
                     .all(|(&class, (per_class, null_match, _))| {
                         if class == u32::MAX {
                             *null_match
@@ -784,14 +1132,21 @@ where
         if plan.agg == Agg::Count {
             return Some(LiteralValue::Number(rows.count() as f64));
         }
-        let (values, valid) = self.target_lane(index, ds, sheet)?;
+        let target = self.target_lane(index, ds, sheet)?;
         let mut sum = 0.0;
         let mut count = 0usize;
         // The target lane stores +0 for each invalid number. This is the
         // scalar builtin's sequential addition order across chunk boundaries.
+        // Rows come in order, so the first matched error is the result.
         for row in rows {
-            sum += values[row as usize];
-            count += usize::from(valid[row as usize]);
+            let is_number = target.valid[row as usize];
+            if !is_number && let Some(&code) = target.errors.get(&row) {
+                return Some(LiteralValue::Error(ExcelError::new(
+                    crate::arrow_store::unmap_error_code(code),
+                )));
+            }
+            sum += target.values[row as usize];
+            count += usize::from(is_number);
         }
         Some(match plan.agg {
             Agg::Sum => crate::builtins::utils::aggregate_result(sum),

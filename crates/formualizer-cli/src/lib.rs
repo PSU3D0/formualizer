@@ -544,6 +544,9 @@ where
             .read_to_end(&mut source)?;
             recalculate_xlsx_bytes(&source, options)
         } else {
+            // Windows cannot replace a file that has an open handle: close the
+            // prefix probe before the output is renamed over the input.
+            drop(file);
             recalculate_xlsx_file(&input, output.as_deref(), options)
         }
     });

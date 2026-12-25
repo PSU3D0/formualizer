@@ -6,7 +6,7 @@
 //! NETWORKDAYS.INTL, WORKDAY.INTL
 
 mod date_parts;
-mod date_time;
+pub(crate) mod date_time;
 mod date_value;
 mod edate_eomonth;
 pub(in crate::builtins) mod excel_day;

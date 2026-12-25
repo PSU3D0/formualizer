@@ -606,3 +606,40 @@ fn invariant_nested_logical_returns_normalize_signed_zero_through_edits() {
         }
     }
 }
+
+/// `@` over a call that gives a range takes the cell in the member's own row,
+/// so a call around it has another value in each row.
+#[test]
+fn implicit_intersection_of_a_range_result_is_not_one_value_for_the_run() {
+    for formula in [
+        "=B{r}*0+MATCH(@INDEX($A$1:$A$40,0),$A$1:$A$40,0)",
+        "=IFERROR(MATCH(@INDEX($A$1:$A$40,0),$A$1:$A$40,0)/1,-1)",
+        "=B{r}*0+ABS(@INDEX($A$1:$A$40,0))",
+    ] {
+        for family in [true, false] {
+            let mut e = Engine::new(
+                TestWorkbook::new(),
+                EvalConfig {
+                    enable_parallel: false,
+                    family_execution: family,
+                    ..arrow_eval_config()
+                },
+            );
+            for row in 1..=40 {
+                e.set_cell_value("Sheet1", row, 1, LiteralValue::Number(f64::from(row)))
+                    .unwrap();
+                let text = formula.replace("{r}", &row.to_string());
+                e.set_cell_formula("Sheet1", row, 3, parse(&text).unwrap())
+                    .unwrap();
+            }
+            e.evaluate_all().unwrap();
+            for row in 1..=40 {
+                assert_eq!(
+                    e.get_cell_value("Sheet1", row, 3),
+                    Some(LiteralValue::Number(f64::from(row))),
+                    "{formula}, family={family}, row {row}"
+                );
+            }
+        }
+    }
+}

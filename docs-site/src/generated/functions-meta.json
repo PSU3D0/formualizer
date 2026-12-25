@@ -5714,7 +5714,7 @@
     "shortSummary": "Calculates the constant payment amount for a fixed-rate annuity or loan.",
     "signature": "=PMT(rate, nper, pv, [fv], [type])",
     "typeName": "PmtFn",
-    "uniqueShare": 0.6808510638297872,
+    "uniqueShare": 0.7359154929577465,
     "variadic": false
   },
   "financial/ppmt": {
@@ -6584,19 +6584,19 @@
     "shortSummary": "Calculates annualized internal rate of return for irregularly dated cash flows.",
     "signature": "=XIRR(values, dates, [guess])",
     "typeName": "XirrFn",
-    "uniqueShare": 0.782051282051282,
+    "uniqueShare": 0.8517441860465116,
     "variadic": false
   },
   "financial/xnpv": {
-    "argSchema": "rate{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; values{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; dates{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
+    "argSchema": "rate{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; values{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; dates{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}",
     "args": [
       {
         "by_ref": false,
-        "coercion": "NumberLenientText",
+        "coercion": "None",
         "default": null,
         "has_default": false,
         "kinds": [
-          "number"
+          "any"
         ],
         "max": null,
         "name": "rate",
@@ -6646,7 +6646,7 @@
     "shortSummary": "Calculates annualized net present value for irregularly dated cash flows.",
     "signature": "=XNPV(rate, values, dates)",
     "typeName": "XnpvFn",
-    "uniqueShare": 0.7339055793991416,
+    "uniqueShare": 0.8238636363636364,
     "variadic": false
   },
   "financial/yield": {
@@ -8181,7 +8181,7 @@
     "shortSummary": "Returns the value for the first TRUE condition in condition-value pairs.",
     "signature": "=IFS(logical_test1, value_if_true1, [(logical_test2, value_if_true2), ...])",
     "typeName": "IfsFn",
-    "uniqueShare": 0.65,
+    "uniqueShare": 0.6650717703349283,
     "variadic": true
   },
   "logical-ext/not": {
@@ -10148,7 +10148,7 @@
     "shortSummary": "Returns a subset from the start or end of rows and optional columns.",
     "signature": "=TAKE(array, rows, [columns])",
     "typeName": "TakeFn",
-    "uniqueShare": 0.694300518134715,
+    "uniqueShare": 0.719047619047619,
     "variadic": false
   },
   "lookup/tocol": {
@@ -10729,7 +10729,7 @@
     "shortSummary": "Looks up a value in one array and returns the aligned value from another array.",
     "signature": "=XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
     "typeName": "XLookupFn",
-    "uniqueShare": 0.5386221294363257,
+    "uniqueShare": 0.5636743215031316,
     "variadic": false
   },
   "lookup/xmatch": {
@@ -10806,7 +10806,7 @@
     "shortSummary": "Returns the 1-based position of a value in a one-dimensional lookup array.",
     "signature": "=XMATCH(lookup_value, lookup_array, [match_mode], [search_mode])",
     "typeName": "XMatchFn",
-    "uniqueShare": 0.5533769063180828,
+    "uniqueShare": 0.6425925925925926,
     "variadic": false
   },
   "math/abs": {
@@ -11410,7 +11410,7 @@
     "shortSummary": "Returns the average of cells that satisfy a single criterion.",
     "signature": "=AVERAGEIF(range, criteria, [average_range])",
     "typeName": "AverageIfFn",
-    "uniqueShare": 0.3677685950413223,
+    "uniqueShare": 0.3588709677419355,
     "variadic": false
   },
   "math/averageifs": {
@@ -11505,7 +11505,7 @@
     "shortSummary": "Returns the average of cells that satisfy multiple criteria.",
     "signature": "=AVERAGEIFS(average_range, criteria_range1, criteria1, [(criteria_range2, criteria2), ...])",
     "typeName": "AverageIfsFn",
-    "uniqueShare": 0.30275229357798167,
+    "uniqueShare": 0.29464285714285715,
     "variadic": true
   },
   "math/base": {
@@ -12173,7 +12173,7 @@
     "shortSummary": "Counts cells in a range that satisfy a single criterion.",
     "signature": "=COUNTIF(range, criteria)",
     "typeName": "CountIfFn",
-    "uniqueShare": 0.5608465608465608,
+    "uniqueShare": 0.5435897435897435,
     "variadic": false
   },
   "math/countifs": {
@@ -12254,7 +12254,7 @@
     "shortSummary": "Counts cells that satisfy all supplied criteria pairs.",
     "signature": "=COUNTIFS(criteria_range1, criteria1, [(criteria_range2, criteria2), ...])",
     "typeName": "CountIfsFn",
-    "uniqueShare": 0.5982142857142857,
+    "uniqueShare": 0.5826086956521739,
     "variadic": true
   },
   "math/csc": {
@@ -14194,7 +14194,7 @@
     "shortSummary": "Adds values that satisfy a single criterion.",
     "signature": "=SUMIF(range, criteria, [sum_range])",
     "typeName": "SumIfFn",
-    "uniqueShare": 0.34913793103448276,
+    "uniqueShare": 0.3403361344537815,
     "variadic": false
   },
   "math/sumifs": {
@@ -14289,7 +14289,7 @@
     "shortSummary": "Adds values that satisfy multiple criteria.",
     "signature": "=SUMIFS(sum_range, criteria_range1, criteria1, [(criteria_range2, criteria2), ...])",
     "typeName": "SumIfsFn",
-    "uniqueShare": 0.2857142857142857,
+    "uniqueShare": 0.2777777777777778,
     "variadic": true
   },
   "math/sumproduct": {
@@ -14914,7 +14914,7 @@
     "shortSummary": "Returns the value or reference at a 1-based row and column within an array or range.",
     "signature": "=INDEX(array, row_num, [column_num], [area_num])",
     "typeName": "IndexFn",
-    "uniqueShare": 0.8061797752808989,
+    "uniqueShare": 0.8312958435207825,
     "variadic": false
   },
   "reference-fns/indirect": {
@@ -19537,7 +19537,7 @@
     "shortSummary": "Multiplies all numeric arguments and returns their product.",
     "signature": "=PRODUCT(number1, [number2], ...)",
     "typeName": "ProductFn",
-    "uniqueShare": 0.5586206896551724,
+    "uniqueShare": 0.6047904191616766,
     "variadic": true
   },
   "stats/quartile-exc": {

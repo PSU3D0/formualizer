@@ -725,13 +725,15 @@ pub struct XMatchFn;
 /// # Remarks
 /// - Defaults: `match_mode=0` (exact), `search_mode=1` (first-to-last).
 /// - A blank or omitted lookup value selects a blank candidate; numeric zero and empty text remain distinct.
-/// - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard.
+/// - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard, `3` regular expression.
+/// - Match mode `3` searches each cell's text for the pattern anywhere in it (unanchored) and is case-sensitive; numbers are matched as their text, and blank and error cells never match. An invalid pattern returns `#VALUE!`. Search modes `2` and `-2` return `#VALUE!` with it.
+/// - An array of `match_mode` or `search_mode` values (or of lookup values) returns one position for each element, as in Excel.
 /// - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1` and `1` only).
 /// - Match modes `-1` and `1` compare across types in Excel's order: numbers and dates < text < `FALSE` < `TRUE` < errors < blank cells. Text uses Excel's collation and is never read as a number. A blank lookup value ranks above every value.
 /// - Search modes `1` and `-1` need no sorted data: the first equal cell wins, otherwise the closest value, the first one met among equals.
-/// - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the position the search lands on, and the search can still find no match (`#N/A`).
+/// - Search modes `2` and `-2` binary-search as Excel does, in exact mode (`0`) too: on data sorted in that direction they find the exact value or the next one (modes `-1`, `1`). They do not reject data because it is unsorted, but on such data the result is the position the search lands on, and in exact mode a value that is present can return `#N/A`.
 /// - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
-/// - Exact and wildcard modes scan: `2` first-to-last, `-2` last-to-first.
+/// - Wildcard mode scans: `1` first-to-last, `-1` last-to-first.
 /// - `lookup_array` must be a single row or single column, otherwise returns `#VALUE!`.
 /// - Not found returns `#N/A`.
 ///
@@ -771,7 +773,7 @@ pub struct XMatchFn;
 ///   - q: "How do search_mode values affect duplicate matches?"
 ///     a: "search_mode=1 returns the first qualifying match, while search_mode=-1 scans from the end and returns the last qualifying match."
 ///   - q: "Do search modes 2 and -2 need sorted data?"
-///     a: "In match modes -1 and 1 they binary-search, as in Excel, and do not reject data because it is unsorted: on data sorted in the search direction the result is the exact or next value; on unsorted data it is the position the search lands on, and the search can still find no match (#N/A). Exact and wildcard modes scan instead. Search modes 1 and -1 need no order."
+///     a: "They binary-search, as in Excel, and do not reject data because it is unsorted: on data sorted in the search direction the result is the exact or next value; on unsorted data it is the position the search lands on, and the search can still find no match (#N/A), even in exact mode for a value that is present. Wildcard and regular-expression modes do not search in binary. Search modes 1 and -1 need no order."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: XMATCH
@@ -784,6 +786,9 @@ pub struct XMatchFn;
 /// Caps: PURE, LOOKUP
 /// [formualizer-docgen:schema:end]
 impl Function for XMatchFn {
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Lookup)
+    }
     func_caps!(PURE, LOOKUP, MAY_SPILL);
     fn name(&self) -> &'static str {
         "XMATCH"
@@ -858,25 +863,214 @@ impl Function for XMatchFn {
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        // An array of lookup values gives an array of positions, as in Excel.
-        match lookup_value_arg(&args[0])? {
-            LiteralValue::Array(needles) => {
-                let cost = super::lookup_utils::lookup_cost(&args[1]);
-                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
-                    XMatchFn::lookup_one(args, ctx, needle)
-                })
-            }
-            lookup_value => XMatchFn::lookup_one(args, ctx, lookup_value),
+        // An array of lookup values, of match modes or of search modes gives an array of
+        // positions, one for each element, as in Excel.
+        let lookup_value = lookup_value_arg(&args[0])?;
+        let match_modes = Self::mode_grid(args, 2, 0, ctx)?;
+        let search_modes = Self::mode_grid(args, 3, 1, ctx)?;
+        let needle_dims = match &lookup_value {
+            LiteralValue::Array(rows) => (rows.len(), rows.first().map_or(0, |row| row.len())),
+            _ => (1, 1),
+        };
+        if needle_dims == (1, 1) && match_modes.dims() == (1, 1) && search_modes.dims() == (1, 1) {
+            let needle = match lookup_value {
+                LiteralValue::Array(mut rows) if !rows.is_empty() && !rows[0].is_empty() => {
+                    rows.swap_remove(0).swap_remove(0)
+                }
+                other => other,
+            };
+            return XMatchFn::lookup_one(
+                args,
+                ctx,
+                needle,
+                match_modes.at(0, 0),
+                search_modes.at(0, 0),
+            );
         }
+        let rows = needle_dims
+            .0
+            .max(match_modes.dims().0)
+            .max(search_modes.dims().0);
+        let cols = needle_dims
+            .1
+            .max(match_modes.dims().1)
+            .max(search_modes.dims().1);
+        let needles = match lookup_value {
+            LiteralValue::Array(needles) => needles,
+            scalar => vec![vec![scalar]],
+        };
+        // Each argument repeats along an axis of length one and has no value past its end.
+        let broadcast = |dims: (usize, usize), row: usize, col: usize| -> Option<(usize, usize)> {
+            let row = if dims.0 == 1 { 0 } else { row };
+            let col = if dims.1 == 1 { 0 } else { col };
+            (row < dims.0 && col < dims.1).then_some((row, col))
+        };
+        // The cap is checked before anything is sized from the arguments.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            rows,
+            cols,
+            ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        let grid: Vec<Vec<LiteralValue>> = vec![vec![LiteralValue::Empty; cols]; rows];
+        let cost = super::lookup_utils::lookup_cost(&args[1]);
+        let mut next = 0usize;
+        super::lookup_utils::lift_lookup_values(ctx, grid, cost, |_| {
+            let (row, col) = (next / cols, next % cols);
+            next += 1;
+            let element = (
+                broadcast(needle_dims, row, col),
+                broadcast(match_modes.dims(), row, col),
+                broadcast(search_modes.dims(), row, col),
+            );
+            match element {
+                (Some(n), Some(m), Some(s)) => XMatchFn::lookup_one(
+                    args,
+                    ctx,
+                    needles[n.0][n.1].clone(),
+                    match_modes.at(m.0, m.1),
+                    search_modes.at(s.0, s.1),
+                ),
+                _ => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Na),
+                ))),
+            }
+        })
+    }
+}
+
+/// The modes of one `XMATCH` argument, each element a rounded-down number or the error that
+/// its value is.
+struct ModeGrid {
+    rows: usize,
+    cols: usize,
+    modes: Vec<Result<i64, ExcelError>>,
+}
+
+impl ModeGrid {
+    fn dims(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    fn at(&self, row: usize, col: usize) -> Result<i64, ExcelError> {
+        self.modes[row * self.cols + col].clone()
     }
 }
 
 impl XMatchFn {
+    fn value_error<'b>() -> crate::traits::CalcValue<'b> {
+        crate::traits::CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+            ExcelErrorKind::Value,
+        )))
+    }
+
+    /// The regular expression a lookup value is, as text (`None` for a blank).
+    fn pattern_text(needle: &LiteralValue) -> Option<String> {
+        match needle {
+            LiteralValue::Empty => None,
+            other => Some(crate::coercion::to_text_invariant(other)),
+        }
+    }
+
+    /// The position an exact or wildcard search finds through the run's cached
+    /// lookup index, the one `MATCH` and `XLOOKUP` read; `None` when the search
+    /// is left to the walk. The index answers exactly the walk's question when:
+    /// the lookup array is a worksheet reference (a computed array has no
+    /// cached index); the lookup value is not blank (the walk selects a blank
+    /// candidate for it, which the index never holds); the search is a scan
+    /// (`1`, `2` forward; `-1`, `-2` reverse, as the walk treats them for exact
+    /// matches); and the lookup value has no wildcard to expand (`*`, `?`, `~`
+    /// in text, in wildcard mode). The index is absent for a table with an error
+    /// cell, a volatile cell, a whole-axis tail, a short table or a cache with
+    /// no room: the walk answers those.
+    fn indexed_exact_position<'b>(
+        lookup_array: &ArgumentHandle<'_, 'b>,
+        ctx: &dyn FunctionContext<'b>,
+        lookup_view: &crate::engine::range_view::RangeView<'b>,
+        needle: &LiteralValue,
+        wildcard: bool,
+        vertical: bool,
+        search_mode: i64,
+    ) -> Option<Option<usize>> {
+        // A scan reads the index; a binary search reads the cells.
+        let reverse = match search_mode {
+            1 => false,
+            -1 => true,
+            _ => return None,
+        };
+        let expands_wildcard = wildcard
+            && matches!(needle, LiteralValue::Text(text) if text.contains(['*', '?', '~']));
+        if expands_wildcard || matches!(needle, LiteralValue::Empty) {
+            return None;
+        }
+        let (rows, cols) = lookup_view.dims();
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        if !matches!(
+            lookup_array.bare_reference(),
+            Some(ReferenceType::Cell { .. } | ReferenceType::Range { .. })
+        ) {
+            return None;
+        }
+        let axis = if vertical {
+            LookupAxis::ColumnInView(0)
+        } else {
+            LookupAxis::RowInView(0)
+        };
+        let index = ctx.get_lookup_index(lookup_view, axis)?;
+        Some(if reverse {
+            index.find_last_exact(needle)
+        } else {
+            index.find_first_exact(needle)
+        })
+    }
+
+    /// The `index`th argument as a grid of modes: `default` when it is omitted, else each
+    /// element's number rounded down. An element that is no number is its own error.
+    fn mode_grid<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        index: usize,
+        default: i64,
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<ModeGrid, ExcelError> {
+        if index >= args.len() || args[index].is_omitted() {
+            return Ok(ModeGrid {
+                rows: 1,
+                cols: 1,
+                modes: vec![Ok(default)],
+            });
+        }
+        let view = args[index].range_view_or_scalar()?;
+        let (rows, cols) = view.dims();
+        // An array of modes is a materialized array: the cap comes before the copy.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            rows,
+            cols,
+            ctx.materialized_array_cells(),
+        ) {
+            return Err(error);
+        }
+        let mut modes = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                modes.push(
+                    crate::coercion::to_number_lenient(&view.get_cell(row, col))
+                        .map(|number| number.floor() as i64),
+                );
+            }
+        }
+        Ok(ModeGrid { rows, cols, modes })
+    }
+
     /// One `XMATCH` of a single lookup value (the arity is already checked).
     fn lookup_one<'b>(
         args: &[ArgumentHandle<'_, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
         lookup_value: LiteralValue,
+        match_mode: Result<i64, ExcelError>,
+        search_mode: Result<i64, ExcelError>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(ref e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -915,36 +1109,83 @@ impl XMatchFn {
             declared_cols
         };
 
-        let match_mode = if args.len() >= 3 {
-            // Defensive: value() currently materializes omission as Number(0), so this is redundant.
-            if args[2].is_omitted() {
-                0
-            } else {
-                match args[2].value()?.into_literal() {
-                    LiteralValue::Int(i) => i,
-                    LiteralValue::Number(n) => n as i64,
-                    _ => 0,
-                }
-            }
-        } else {
-            0
+        // Excel reads each mode as a number rounded down (-0.5 is -1); a mode that is
+        // left out takes its default, a blank cell or `""` does not. A wildcard or a
+        // regular-expression search does not search in binary.
+        let match_mode = match match_mode {
+            Ok(mode @ -1..=3) => mode,
+            _ => return Ok(Self::value_error()),
         };
-        let search_mode = if args.len() >= 4 {
-            match args[3].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 1,
-            }
-        } else {
-            1
+        let search_mode = match search_mode {
+            Ok(mode @ (-2 | -1 | 1 | 2)) => mode,
+            _ => return Ok(Self::value_error()),
         };
+        if match_mode >= 2 && search_mode.abs() == 2 {
+            return Ok(Self::value_error());
+        }
 
         let wildcard = match_mode == 2;
         let needle = lookup_value;
 
         let mut found: Option<usize> = None;
 
-        if match_mode == 0 || wildcard {
+        if match_mode == 3 {
+            let Some(pattern) = Self::pattern_text(&needle) else {
+                return Ok(Self::value_error());
+            };
+            let Some(regex) = crate::builtins::text::regex_extract::build_regex(&pattern, false)
+            else {
+                return Ok(Self::value_error());
+            };
+            let cost = crate::builtins::text::regex_extract::SearchCost {
+                token: ctx.cancellation_token(),
+                program_bytes: regex.memory_usage().max(1) as u64,
+            };
+            let cell_text = |i: usize| {
+                let value = if vertical {
+                    lookup_view.get_cell(i, 0)
+                } else {
+                    lookup_view.get_cell(0, i)
+                };
+                match value {
+                    LiteralValue::Empty | LiteralValue::Error(_) => None,
+                    other => Some(crate::coercion::to_text_invariant(&other)),
+                }
+            };
+            let positions: Vec<usize> = if search_mode == -1 {
+                (0..lookup_len).rev().collect()
+            } else {
+                (0..lookup_len).collect()
+            };
+            for position in positions {
+                let Some(text) = cell_text(position) else {
+                    continue;
+                };
+                cost.charge(text.len(), 1)?;
+                if regex.is_match(text.as_str()) {
+                    found = Some(position);
+                    break;
+                }
+            }
+        } else if match_mode == 0 && search_mode.abs() == 2 {
+            // Excel binary-searches in exact mode: ascending for 2, descending for -2, whatever
+            // the order of the cells. On data in the other order a present value is not found.
+            found = find_next_match(
+                lookup_len,
+                declared_len,
+                |i| {
+                    if vertical {
+                        lookup_view.get_cell(i, 0)
+                    } else {
+                        lookup_view.get_cell(0, i)
+                    }
+                },
+                &needle,
+                Neighbour::Exact,
+                SearchMode::from_code(search_mode),
+                ctx.date_system(),
+            );
+        } else if match_mode == 0 || wildcard {
             // Exact match or wildcard match
             if matches!(needle, LiteralValue::Empty) {
                 found = find_semantic_empty(
@@ -958,6 +1199,16 @@ impl XMatchFn {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Na),
                 )));
+            } else if let Some(position) = Self::indexed_exact_position(
+                &args[1],
+                ctx,
+                &lookup_view,
+                &needle,
+                wildcard,
+                vertical,
+                search_mode,
+            ) {
+                found = position;
             } else if search_mode == 1 || search_mode == 2 {
                 // Forward search (first to last) or binary ascending (treated as forward for exact)
                 if lookup_rows > 0 && lookup_cols > 0 {
@@ -965,32 +1216,17 @@ impl XMatchFn {
                         &lookup_view,
                         &needle,
                         wildcard,
-                        _ctx.date_system(),
+                        ctx.date_system(),
                     )?;
                 }
-            } else if search_mode == -1 || search_mode == -2 {
+            } else {
                 // Reverse search (last to first) or binary descending (treated as reverse for exact)
                 found = super::lookup_utils::find_last_exact_index_in_view(
                     &lookup_view,
                     &needle,
                     wildcard,
-                    _ctx.date_system(),
+                    ctx.date_system(),
                 )?;
-            } else {
-                // Fallback linear scan
-                let prepared_matcher =
-                    PreparedLookupMatcher::new(&needle, wildcard, _ctx.date_system());
-                for i in 0..lookup_len {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
             }
         } else if let Some(neighbour) = Neighbour::from_match_mode(match_mode) {
             // The cells past the view, up to the declared length, are blank.
@@ -1007,7 +1243,7 @@ impl XMatchFn {
                 &needle,
                 neighbour,
                 SearchMode::from_code(search_mode),
-                _ctx.date_system(),
+                ctx.date_system(),
             );
         } else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4079,7 +4315,8 @@ pub struct TakeFn;
 /// # Remarks
 /// - Positive counts take from the start; negative counts take from the end.
 /// - Provide at least one row or column count.
-/// - Absolute counts larger than the source dimension return `#VALUE!`.
+/// - A count larger than the source dimension keeps the whole dimension, as in Excel.
+/// - A whole-column or whole-row reference has its full sheet height or width.
 /// - Empty selections return `#CALC!`.
 ///
 /// # Examples
@@ -4114,8 +4351,8 @@ pub struct TakeFn;
 /// faq:
 ///   - q: "How are negative rows or columns interpreted?"
 ///     a: "Negative counts take from the end of the array, so TAKE(...,-1) returns the last row and TAKE(...,,-1) returns the last column."
-///   - q: "When does TAKE return #VALUE!?"
-///     a: "If the absolute requested row or column count exceeds source dimensions, TAKE returns #VALUE!."
+///   - q: "What if the count is larger than the array?"
+///     a: "TAKE keeps the whole array, as in Excel."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TAKE
@@ -4176,12 +4413,19 @@ impl Function for TakeFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        dispatch_take_or_drop(self, args, ctx, take_window)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let view = match args[0].range_view_or_scalar() {
+        let view = match args[0].range_view_or_scalar_with_sheet_bounds() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -4189,78 +4433,283 @@ impl Function for TakeFn {
         if rows == 0 || cols == 0 {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
-        };
-        let take_rows = if args[1].is_omitted() {
-            height
-        } else {
-            num(&args[1])?
-        };
-        let take_cols = args
-            .get(2)
-            .filter(|arg| !arg.is_omitted())
-            .map(num)
-            .transpose()?;
-
-        if take_rows.unsigned_abs() > height.unsigned_abs() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-
-        let (row_start, row_end) = if take_rows >= 0 {
-            (0usize, take_rows as usize)
-        } else {
-            ((height + take_rows) as usize, height as usize)
-        };
-
-        let (col_start, col_end) = if let Some(tc) = take_cols {
-            if tc.unsigned_abs() > width.unsigned_abs() {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-            if tc >= 0 {
-                (0usize, tc as usize)
-            } else {
-                ((width + tc) as usize, width as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        if row_start >= row_end || col_start >= col_end {
+        let window = take_window(args, rows, cols)?;
+        if window.is_empty() {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        if let Some(e) = view.window_materialization_error(
-            row_start,
-            col_start,
-            row_end - row_start,
-            col_end - col_start,
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(kept_window_of_view(&view, window, _ctx.date_system()))
     }
+}
+
+/// The part of an array that `TAKE` or `DROP` keeps: rows `row_start..row_end` and columns
+/// `column_start..column_end` (end exclusive), counted from the top left of the array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptWindow {
+    row_start: usize,
+    row_end: usize,
+    column_start: usize,
+    column_end: usize,
+}
+
+impl KeptWindow {
+    fn height(&self) -> usize {
+        self.row_end.saturating_sub(self.row_start)
+    }
+
+    fn width(&self) -> usize {
+        self.column_end.saturating_sub(self.column_start)
+    }
+
+    /// A window with no row or no column, which `TAKE` and `DROP` report as `#CALC!`.
+    fn is_empty(&self) -> bool {
+        self.height() == 0 || self.width() == 0
+    }
+}
+
+/// A row or column count of `TAKE` or `DROP`, truncated toward zero; a value that is not a
+/// number counts as 0.
+fn signed_count_argument(count_argument: &ArgumentHandle<'_, '_>) -> Result<i64, ExcelError> {
+    Ok(match count_argument.value()?.into_literal() {
+        LiteralValue::Int(count) => count,
+        LiteralValue::Number(count) => count as i64,
+        _ => 0,
+    })
+}
+
+/// The window `TAKE` keeps of a `height` by `width` array. A count past the array keeps the
+/// whole axis, as in Excel; an omitted count keeps the whole axis.
+fn take_window(
+    args: &[ArgumentHandle<'_, '_>],
+    height: usize,
+    width: usize,
+) -> Result<KeptWindow, ExcelError> {
+    let signed_height = height as i64;
+    let signed_width = width as i64;
+    let take_rows = if args[1].is_omitted() {
+        signed_height
+    } else {
+        signed_count_argument(&args[1])?
+    };
+    let take_columns = args
+        .get(2)
+        .filter(|count_argument| !count_argument.is_omitted())
+        .map(signed_count_argument)
+        .transpose()?;
+
+    // Excel keeps the whole array when more rows or columns are asked for than it has.
+    let take_rows = take_rows.clamp(-signed_height, signed_height);
+    let (row_start, row_end) = if take_rows >= 0 {
+        (0usize, take_rows as usize)
+    } else {
+        ((signed_height + take_rows) as usize, height)
+    };
+    let (column_start, column_end) = match take_columns {
+        Some(take_columns) => {
+            let take_columns = take_columns.clamp(-signed_width, signed_width);
+            if take_columns >= 0 {
+                (0usize, take_columns as usize)
+            } else {
+                ((signed_width + take_columns) as usize, width)
+            }
+        }
+        None => (0usize, width),
+    };
+    Ok(KeptWindow {
+        row_start,
+        row_end,
+        column_start,
+        column_end,
+    })
+}
+
+/// The window `DROP` keeps of a `height` by `width` array.
+fn drop_window(
+    args: &[ArgumentHandle<'_, '_>],
+    height: usize,
+    width: usize,
+) -> Result<KeptWindow, ExcelError> {
+    let signed_height = height as i64;
+    let signed_width = width as i64;
+    let drop_rows = signed_count_argument(&args[1])?;
+    let drop_columns = if args.len() >= 3 {
+        Some(signed_count_argument(&args[2])?)
+    } else {
+        None
+    };
+    let (row_start, row_end) = if drop_rows >= 0 {
+        (drop_rows.min(signed_height) as usize, height)
+    } else {
+        (0usize, (signed_height + drop_rows).max(0) as usize)
+    };
+    let (column_start, column_end) = match drop_columns {
+        Some(drop_columns) if drop_columns >= 0 => (drop_columns.min(signed_width) as usize, width),
+        Some(drop_columns) => (0usize, (signed_width + drop_columns).max(0) as usize),
+        None => (0usize, width),
+    };
+    Ok(KeptWindow {
+        row_start,
+        row_end,
+        column_start,
+        column_end,
+    })
+}
+
+/// The window `TAKE` or `DROP` keeps of a `height` by `width` array, given the call's arguments.
+type ChooseKeptWindow =
+    fn(&[ArgumentHandle<'_, '_>], usize, usize) -> Result<KeptWindow, ExcelError>;
+
+/// Dispatch of `TAKE` and `DROP`. A reference argument is narrowed to the kept rectangle before
+/// anything reads it ([`kept_window_of_reference`]). The default dispatch would first resolve
+/// the whole reference to validate it, which reads a whole column and records a read of every
+/// used cell in it, the formula's own cell included. Every other call is validated against the
+/// schema and evaluated, as the default dispatch does.
+fn dispatch_take_or_drop<'a, 'b, 'c>(
+    function: &dyn Function,
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    choose_window: ChooseKeptWindow,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    // Only the arities the schema accepts; validation reports the others.
+    if (2..=3).contains(&args.len())
+        && let Some(result) = kept_window_of_reference(&args[0], ctx, |height, width| {
+            choose_window(args, height, width)
+        })
+    {
+        return Ok(function.apply_format_propagation(result));
+    }
+    use crate::args::{ValidationOptions, validate_and_prepare_inline};
+    if let Err(error) = validate_and_prepare_inline(
+        args,
+        function.arg_schema(),
+        ValidationOptions {
+            warn_only: false,
+            min_args: function.min_args(),
+        },
+    ) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+    function
+        .eval(args, ctx)
+        .map(|result| function.apply_format_propagation(result))
+}
+
+/// `TAKE` or `DROP` of a reference, with the kept rectangle worked out from the reference's
+/// bounds so that only that rectangle is read: a whole column reads only its used rows, the
+/// blank rows below them stay virtual, and a runtime cycle check records only the kept cells.
+/// The result is a lazy view of the workbook cells.
+///
+/// `None` hands the argument to the view path in the caller: an argument that is not a bounded
+/// reference (an array, a computed value, a defined name, a whole axis over the array budget),
+/// a count that is an error, an empty window, or a window over the array budget. The view path
+/// reports those exactly as before.
+fn kept_window_of_reference<'a, 'b>(
+    array_argument: &ArgumentHandle<'a, 'b>,
+    ctx: &dyn FunctionContext<'b>,
+    choose_window: impl FnOnce(usize, usize) -> Result<KeptWindow, ExcelError>,
+) -> Option<crate::traits::CalcValue<'b>> {
+    if !array_argument.may_return_reference() {
+        return None;
+    }
+    let Ok(FunctionResolution::Reference(reference)) = array_argument.resolve_reference_or_value()
+    else {
+        return None;
+    };
+    let array_cell_budget = ctx.materialized_array_cells();
+    let bounded_reference =
+        crate::reference::bounded_whole_axis(&reference, Some(array_cell_budget))
+            .unwrap_or(reference);
+    let ReferenceType::Range {
+        sheet,
+        start_row: Some(start_row),
+        start_col: Some(start_column),
+        end_row: Some(end_row),
+        end_col: Some(end_column),
+        ..
+    } = bounded_reference
+    else {
+        return None;
+    };
+    let height = usize::try_from(end_row.checked_sub(start_row)?.checked_add(1)?).ok()?;
+    let width = usize::try_from(end_column.checked_sub(start_column)?.checked_add(1)?).ok()?;
+    let window = choose_window(height, width).ok()?;
+    if window.is_empty()
+        || crate::engine::resource_ledger::materialized_cells_exceed(
+            window.height(),
+            window.width(),
+            array_cell_budget,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let offset = |position: usize| u32::try_from(position).ok();
+    let kept_reference = ReferenceType::Range {
+        sheet,
+        start_row: Some(start_row.checked_add(offset(window.row_start)?)?),
+        start_col: Some(start_column.checked_add(offset(window.column_start)?)?),
+        end_row: Some(start_row.checked_add(offset(window.row_end - 1)?)?),
+        end_col: Some(start_column.checked_add(offset(window.column_end - 1)?)?),
+        start_row_abs: false,
+        start_col_abs: false,
+        end_row_abs: false,
+        end_col_abs: false,
+    };
+    let kept_view = ctx
+        .resolve_range_view(&kept_reference, ctx.current_sheet())
+        .ok()?;
+    let kept_view = array_argument.with_context_cancel_token(kept_view);
+    if kept_view.dims() != (window.height(), window.width()) {
+        return None;
+    }
+    Some(single_cell_as_scalar(kept_view, ctx.date_system()))
+}
+
+/// The `window` of `view` that `TAKE` or `DROP` keeps. A view of workbook cells is narrowed
+/// without copying; an array or a computed view is copied into a dense array. Both are held
+/// to the array budget of a dense copy.
+fn kept_window_of_view<'b>(
+    view: &crate::engine::range_view::RangeView<'b>,
+    window: KeptWindow,
+    date_system: crate::engine::DateSystem,
+) -> crate::traits::CalcValue<'b> {
+    if let Some(error) = view.window_materialization_error(
+        window.row_start,
+        window.column_start,
+        window.height(),
+        window.width(),
+    ) {
+        return crate::traits::CalcValue::Scalar(LiteralValue::Error(error));
+    }
+    if view.is_sheet_backed() {
+        let kept_view = view.sub_view(
+            window.row_start,
+            window.column_start,
+            window.height(),
+            window.width(),
+        );
+        return single_cell_as_scalar(kept_view, date_system);
+    }
+    let mut kept_rows: Vec<Vec<LiteralValue>> = Vec::with_capacity(window.height());
+    for row in window.row_start..window.row_end {
+        let mut kept_row: Vec<LiteralValue> = Vec::with_capacity(window.width());
+        for column in window.column_start..window.column_end {
+            kept_row.push(view.get_cell(row, column));
+        }
+        kept_rows.push(kept_row);
+    }
+    collapse_if_scalar(kept_rows, date_system)
+}
+
+/// A one-cell view as the scalar a dense `TAKE` or `DROP` result of one cell gives; any larger
+/// view unchanged.
+fn single_cell_as_scalar<'b>(
+    view: crate::engine::range_view::RangeView<'b>,
+    date_system: crate::engine::DateSystem,
+) -> crate::traits::CalcValue<'b> {
+    if view.dims() == (1, 1) {
+        return collapse_if_scalar(vec![vec![view.get_cell(0, 0)]], date_system);
+    }
+    crate::traits::CalcValue::Range(view)
 }
 
 /* ───────────────────────── DROP() ───────────────────────── */
@@ -4368,12 +4817,19 @@ impl Function for DropFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        dispatch_take_or_drop(self, args, ctx, drop_window)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let view = match args[0].range_view_or_scalar() {
+        let view = match args[0].range_view_or_scalar_with_sheet_bounds() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -4381,62 +4837,11 @@ impl Function for DropFn {
         if rows == 0 || cols == 0 {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
-        };
-        let drop_rows = num(&args[1])?;
-        let drop_cols = if args.len() >= 3 {
-            Some(num(&args[2])?)
-        } else {
-            None
-        };
-
-        let (row_start, row_end) = if drop_rows >= 0 {
-            (drop_rows.min(height) as usize, height as usize)
-        } else {
-            (0usize, (height + drop_rows).max(0) as usize)
-        };
-
-        let (col_start, col_end) = if let Some(dc) = drop_cols {
-            if dc >= 0 {
-                (dc.min(width) as usize, width as usize)
-            } else {
-                (0usize, (width + dc).max(0) as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        if row_start >= row_end || col_start >= col_end {
+        let window = drop_window(args, rows, cols)?;
+        if window.is_empty() {
             return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
-
-        if let Some(e) = view.window_materialization_error(
-            row_start,
-            col_start,
-            row_end - row_start,
-            col_end - col_start,
-        ) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(kept_window_of_view(&view, window, _ctx.date_system()))
     }
 }
 

@@ -455,6 +455,13 @@ pub(crate) fn criteria_match_for(
         P::Eq(t) => values_equal_invariant(t, v) || number_equals_date_text(t, v, system),
         // Not the complement of `Eq`: Excel's `<>10/26/1999` still counts the
         // text cell `10/26/1999`, because only `=n` reads date text (#576).
+        // A number is never equal to text, so `<>3` counts a cell holding the text "3" (measured in Excel);
+        // `=3` reads that text as a number.
+        P::Ne(LiteralValue::Number(_) | LiteralValue::Int(_))
+            if matches!(v, LiteralValue::Text(_)) =>
+        {
+            true
+        }
         P::Ne(t) => !values_equal_invariant(t, v),
         P::Gt(n) => {
             criteria_number(v).is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, *n).is_gt())
@@ -494,8 +501,8 @@ fn value_to_number(v: &LiteralValue) -> Result<f64, ExcelError> {
 
 /// The number an `=n` criterion sees in a text cell: numeric text (`"5"`),
 /// else date or time text (`"10/26/1999"`, `"1999-10-27"`) as its serial in
-/// `system` (`criteria_date_text_serial`). `<>n` reads numeric text only
-/// (`criteria_numeric_text`), as in Excel. The text stays text everywhere
+/// `system` (`criteria_date_text_serial`). `<>n` reads no text: a number is never
+/// equal to text, so it counts numeric text (measured in Excel 16.0). The text stays text everywhere
 /// else (`ISTEXT`, `>`/`<` comparisons skip it).
 pub(crate) fn criteria_text_number(text: &str, system: DateSystem) -> Option<f64> {
     criteria_numeric_text(text).or_else(|| crate::coercion::date_text_serial(system, text))

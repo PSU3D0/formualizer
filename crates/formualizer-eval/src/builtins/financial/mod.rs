@@ -5,7 +5,7 @@
 
 mod bonds;
 mod depreciation;
-mod tvm;
+pub(crate) mod tvm;
 
 pub fn register_builtins() {
     bonds::register_builtins();

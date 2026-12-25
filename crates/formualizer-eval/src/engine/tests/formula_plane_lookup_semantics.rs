@@ -956,14 +956,16 @@ fn x_function_semantic_blank_scan_controls() {
             LookupExpected::Number(4.0),
         ),
         (
-            "XMATCH forward alias",
+            // Excel binary-searches in exact mode (measured): on a blank needle over
+            // blank, 0, blank, "" it lands on the third cell going up and the first going down.
+            "XMATCH binary ascending",
             "=XMATCH(F1,A1:A4,0,2)",
-            LookupExpected::Number(1.0),
+            LookupExpected::Number(3.0),
         ),
         (
-            "XMATCH reverse alias",
+            "XMATCH binary descending",
             "=XMATCH(F1,A1:A4,0,-2)",
-            LookupExpected::Number(3.0),
+            LookupExpected::Number(1.0),
         ),
         (
             "XLOOKUP forward alias",
@@ -1483,14 +1485,14 @@ fn assert_blank_zero_lookup_matrix_cold_and_warm(max_threads: Option<usize>) {
         if cache_max_bytes == 0 {
             assert_eq!(first.builds, 0, "threads {max_threads:?}: {first:?}");
             assert_eq!(first.hits, 0, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.misses, 160, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.skipped_cap, 160, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.misses, 240, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.skipped_cap, 240, "threads {max_threads:?}: {first:?}");
         } else {
             // Bounded VLOOKUP/HLOOKUP search only their 1D key axis, so they
             // share the 4 lookup-index entries with MATCH/XMATCH/XLOOKUP
             // instead of building 4 duplicate 2D table entries.
             assert_eq!(first.builds, 4, "threads {max_threads:?}: {first:?}");
-            assert_eq!(first.hits, 144, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.hits, 224, "threads {max_threads:?}: {first:?}");
             assert_eq!(first.entries_count, 4, "threads {max_threads:?}: {first:?}");
         }
 
@@ -1503,14 +1505,14 @@ fn assert_blank_zero_lookup_matrix_cold_and_warm(max_threads: Option<usize>) {
         assert_eq!(warm.builds, 0, "threads {max_threads:?}: {warm:?}");
         assert_eq!(
             warm.misses,
-            if cache_max_bytes == 0 { 160 } else { 0 },
+            if cache_max_bytes == 0 { 240 } else { 0 },
             "threads {max_threads:?}: {warm:?}"
         );
         if cache_max_bytes == 0 {
             assert_eq!(warm.hits, 0, "threads {max_threads:?}: {warm:?}");
-            assert_eq!(warm.skipped_cap, 160, "threads {max_threads:?}: {warm:?}");
+            assert_eq!(warm.skipped_cap, 240, "threads {max_threads:?}: {warm:?}");
         } else {
-            assert_eq!(warm.hits, 160, "threads {max_threads:?}: {warm:?}");
+            assert_eq!(warm.hits, 240, "threads {max_threads:?}: {warm:?}");
             assert_eq!(
                 warm.entries_count, first.entries_count,
                 "threads {max_threads:?}: {warm:?}"

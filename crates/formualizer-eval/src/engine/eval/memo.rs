@@ -179,10 +179,12 @@ impl MemoPlan {
                 },
                 AstNodeData::UnaryOp { operator, expr_id } => {
                     use formualizer_parse::parser::UnaryOperator as U;
-                    // Arithmetic reads its operand's value; `#` and `@`
-                    // read the reference.
+                    // Arithmetic reads its operand's value; `#` reads the
+                    // reference. `@` over a range takes the cell in the
+                    // member's own row, which no key says.
                     let usage = match operator {
                         U::Plus | U::Minus | U::Percent => ArgUse::Content,
+                        U::ImplicitIntersection => return None,
                         _ => ArgUse::Address,
                     };
                     visit(functions, ds, *expr_id, false, usage, keys, worth)?
@@ -255,6 +257,14 @@ pub(super) fn arg_use(function: &str, index: usize, outer: ArgUse) -> ArgUse {
     match name.as_str() {
         "IF" | "CHOOSE" => {
             if index == 0 {
+                Content
+            } else {
+                outer
+            }
+        }
+        // The conditions are read by value; each value argument can be the result.
+        "IFS" => {
+            if index.is_multiple_of(2) {
                 Content
             } else {
                 outer
@@ -424,6 +434,8 @@ pub(super) struct SharedMemo {
     seen: std::sync::atomic::AtomicUsize,
     /// The run's criteria index (built by the first chunk that needs it).
     pub(super) criteria: std::sync::OnceLock<Option<super::criteria::CriteriaIndex>>,
+    /// The criteria calls inside a larger formula, each with its index.
+    pub(super) nested_criteria: std::sync::OnceLock<Vec<super::criteria::NestedCriteria>>,
     /// The run's invariant call values (computed by the first chunk that
     /// reaches a member with the template's literals).
     pub(super) invariant: std::sync::OnceLock<crate::interpreter::InvariantValues>,
@@ -433,6 +445,50 @@ pub(super) struct SharedMemo {
     pub(super) broadcast_result: std::sync::OnceLock<Option<(LiteralValue, Option<FormatId>)>>,
     /// Members of the whole run the chunks were split from.
     pub(super) run_len: u32,
+}
+
+/// The [`SharedMemo`] of a run that is split into chunks. The last chunk to end drops it: with an
+/// index of every row, the memos of all the runs of a phase together would take gigabytes.
+pub(super) struct SplitMemo {
+    memo: std::sync::Mutex<Option<std::sync::Arc<SharedMemo>>>,
+    chunks_left: std::sync::atomic::AtomicU32,
+}
+
+impl SplitMemo {
+    pub(super) fn new(run_len: u32, chunks: u32) -> Self {
+        let memo = SharedMemo {
+            run_len,
+            ..SharedMemo::default()
+        };
+        Self {
+            memo: std::sync::Mutex::new(Some(std::sync::Arc::new(memo))),
+            chunks_left: std::sync::atomic::AtomicU32::new(chunks),
+        }
+    }
+
+    /// Evaluates one chunk, which counts as done afterwards.
+    pub(super) fn with_chunk<Output>(
+        &self,
+        evaluate: impl FnOnce(Option<&SharedMemo>) -> Output,
+    ) -> Output {
+        let lock = || self.memo.lock().unwrap_or_else(|error| error.into_inner());
+        let memo = lock().clone();
+        let output = evaluate(memo.as_deref());
+        drop(memo);
+        if self
+            .chunks_left
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            lock().take();
+        }
+        output
+    }
+
+    #[cfg(test)]
+    fn is_dropped(&self) -> bool {
+        self.memo.lock().unwrap().is_none()
+    }
 }
 
 /// Per-run (or per-chunk, over a shared map) memo with its give-up rule:
@@ -585,6 +641,43 @@ mod tests {
             );
         }
         assert_eq!(arg_use("IF", 0, ArgUse::Address), ArgUse::Content);
+    }
+
+    /// `IFS(c1,v1,...)` is an `IF` chain: it is a run-invariant call like `IF`, its conditions
+    /// are read by value, and each value argument passes the outer use on.
+    #[test]
+    fn ifs_arguments_are_used_like_the_arguments_of_a_nested_if() {
+        assert!(super::super::lift::INVARIANT_FUNCTIONS.contains(&"IFS"));
+        for (index, outer, expected) in [
+            (0, ArgUse::Address, ArgUse::Content),
+            (1, ArgUse::Address, ArgUse::Address),
+            (1, ArgUse::Content, ArgUse::Content),
+            (2, ArgUse::Address, ArgUse::Content),
+            (3, ArgUse::Address, ArgUse::Address),
+            (4, ArgUse::Content, ArgUse::Content),
+            (5, ArgUse::Address, ArgUse::Address),
+        ] {
+            assert_eq!(
+                arg_use("IFS", index, outer),
+                expected,
+                "IFS argument {index} used as {outer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_memo_is_shared_by_its_chunks_and_dropped_after_the_last() {
+        let split = SplitMemo::new(600, 3);
+        for chunk in 0..3 {
+            assert!(!split.is_dropped());
+            split.with_chunk(|memo| {
+                let memo = memo.unwrap();
+                assert_eq!(memo.run_len, 600);
+                let first = *memo.broadcast_eligible.get_or_init(|| chunk == 0);
+                assert!(first, "chunk {chunk} has the value of the first");
+            });
+        }
+        assert!(split.is_dropped());
     }
 
     #[test]

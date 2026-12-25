@@ -1,6 +1,7 @@
 use crate::SheetId;
 
 mod bulk_write;
+mod computed_columns;
 mod criteria;
 mod criteria_mask_cache;
 #[cfg(test)]
@@ -1264,6 +1265,8 @@ pub struct Engine<R> {
     pub(crate) numeric_commits_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     criteria_kernel_members_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    criteria_bound_calls_for_test: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     memo_hits_for_test: std::sync::atomic::AtomicU64,
     /// Authority build last compressed (`maybe_compress_formulas`).
@@ -2996,19 +2999,18 @@ fn fill_numeric_equality_nulls(
             for i in 0..mask.len() {
                 if mask.is_valid(i) {
                     out.append_value(mask.value(i));
+                } else if ne {
+                    // A number is never equal to text: `<>n` counts numeric text (measured in Excel).
+                    out.append_value(true);
                 } else if text.is_valid(i) {
-                    // `=n` reads date text too; `<>n` reads numeric text only.
-                    let number = if ne {
-                        crate::builtins::utils::criteria_numeric_text(text.value(i))
-                    } else {
-                        crate::builtins::utils::criteria_text_number(
-                            text.value(i),
-                            view.sheet().date_system,
-                        )
-                    };
+                    // `=n` reads numeric and date text.
+                    let number = crate::builtins::utils::criteria_text_number(
+                        text.value(i),
+                        view.sheet().date_system,
+                    );
                     let equal =
                         number.is_some_and(|x| crate::numeric_cmp::cmp_f64_excel_15(x, n).is_eq());
-                    out.append_value(equal != ne);
+                    out.append_value(equal);
                 } else {
                     out.append_value(ne);
                 }
@@ -3607,6 +3609,8 @@ where
             numeric_commits_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             criteria_kernel_members_for_test: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            criteria_bound_calls_for_test: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             memo_hits_for_test: std::sync::atomic::AtomicU64::new(0),
             compressed_at_build: None,

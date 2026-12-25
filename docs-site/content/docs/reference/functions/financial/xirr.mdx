@@ -6,9 +6,11 @@ description: "Calculates annualized internal rate of return for irregularly date
 
 Calculates annualized internal rate of return for irregularly dated cash flows.
 
-The solver finds a zero of the dated present-value equation on a 365-day basis.
- A chronological series with a single sign change uses a bracketed search.
- Other series start from the guessed rate and bracket a root if Newton iteration diverges.
+The result is the root of the dated present-value equation on a 365-day basis. By default the function
+ reproduces Excel: it bisects a bracket that starts at the guess and widens outward, and stops within about
+ `1e-8` of the root, so the result agrees with Excel to the last digit and is about `1e-8` from the exact root.
+ A series with a single sign change is solved from its root and the bisection is replayed, which costs a few
+ present-value passes instead of about thirty.
 
 The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -27,7 +29,12 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 ## Remarks
  - Output is an annualized rate.
  - Cash-flow sign convention requires at least one negative and one positive value.
- - `guess` defaults to `0.1` and can materially affect convergence.
+ - `guess` defaults to `0.1`. As in Excel it sets the first step of the bracket, so it changes the last digits of the
+   result. A guess of `1` or more with a root below 0, or a negative guess with a root above 0, returns `#NUM!`.
+   A guess of `0` acts as `1e-5`.
+ - Build with `RUSTFLAGS="--cfg precise_xirr"` to solve to a `1e-12` tolerance instead of Excel's `1e-8`.
+ - Where Excel returns a rate near 0 for a series that has a root below 0 (some series with many outflows), this
+   function returns the root.
 
 ## Error cases
 
@@ -45,17 +52,17 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 />
 
 <FunctionExample
-  title={"Choose a different initial guess for the numerical solver."}
+  title={"Choose a different initial guess; the result differs in the eighth digit, as in Excel."}
   formula={"=XIRR(A1:A3,B1:B3,0.15)"}
   grid={{"A1":"-100","A2":"60","A3":"55","B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)","B3":"=DATE(2025,5,1)"}}
-  expected={"0.153661543130875"}
+  expected={"0.153661541640759"}
 />
 
 <FunctionExample
   title={"Use the minimum schedule of one outflow and one inflow."}
   formula={"=XIRR(A1:A2,B1:B2)"}
   grid={{"A1":"-100","A2":"60","B1":"=DATE(2024,1,1)","B2":"=DATE(2024,9,1)"}}
-  expected={"-0.534267988055944"}
+  expected={"-0.534267992526293"}
 />
 
 <FunctionExample
@@ -69,14 +76,14 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
   title={"Find the annualized return on four receipts spaced 365 days apart."}
   formula={"=XIRR({-10000,2750,4250,3250,2750}, {0,365,730,1095,1460})"}
   grid={{}}
-  expected={"0.115412783250213"}
+  expected={"0.115412777662277"}
 />
 
 <FunctionExample
   title={"Find the annualized return on unequally spaced receipts from a 10% starting guess."}
   formula={"=XIRR({-5000,1200,1800,2400}, {0,180,365,730}, 0.1)"}
   grid={{}}
-  expected={"0.0600182950496673"}
+  expected={"0.0600182920694351"}
 />
 
 ## Related functions
