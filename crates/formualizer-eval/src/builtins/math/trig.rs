@@ -2239,7 +2239,7 @@ impl Function for CothFn {
             )));
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            x.cosh() / s,
+            1.0 / x.tanh(),
         )))
     }
 }
