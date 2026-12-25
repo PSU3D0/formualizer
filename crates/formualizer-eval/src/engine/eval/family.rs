@@ -186,7 +186,7 @@ where
         // nothing; expensive members pass 1.
         let run_chunk = ((total / tasks) as u32).clamp(min_chunk.max(1), 256);
         // A split run's chunks share one memo (see `memo.rs`).
-        let mut memos: Vec<super::memo::SharedMemo> = Vec::new();
+        let mut memos: Vec<super::memo::SplitMemo> = Vec::new();
         let mut split: Vec<(LayerUnit, Option<usize>)> = Vec::with_capacity(units.len());
         for &unit in units {
             match unit {
@@ -195,9 +195,8 @@ where
                 LayerUnit::Run(run)
                     if run.len > run_chunk && !self.is_growing_sum_run(layer, run) =>
                 {
-                    let mut memo = super::memo::SharedMemo::default();
-                    memo.run_len = run.len;
-                    memos.push(memo);
+                    let chunks = run.len.div_ceil(run_chunk);
+                    memos.push(super::memo::SplitMemo::new(run.len, chunks));
                     let memo = Some(memos.len() - 1);
                     let mut k = 0;
                     while k < run.len {
@@ -242,7 +241,13 @@ where
                             Other(smallvec::smallvec![(vertex, value)])
                         }
                         LayerUnit::Run(_) => {
-                            self.evaluate_unit_immutable_memo(layer, unit, memo.map(|k| &memos[k]))?
+                            let evaluate = |memo: Option<&_>| {
+                                self.evaluate_unit_immutable_memo(layer, unit, memo)
+                            };
+                            match memo {
+                                Some(k) => memos[k].with_chunk(evaluate)?,
+                                None => evaluate(None)?,
+                            }
                         }
                     };
                     out.push(result);
@@ -390,7 +395,9 @@ where
             crate::function::catch_function_panic(criteria_name, || match &criteria_plan {
                 Some(plan) => {
                     let run_len = shared_memo.map_or(run.len, |shared| shared.run_len);
-                    let build = || self.build_criteria_index(plan, ds, sheet_name, run_len);
+                    let resolve = |arg| self.run_column(run, anchor, arg);
+                    let build =
+                        || self.build_criteria_index(plan, ds, sheet_name, run_len, &resolve);
                     match shared_memo {
                         Some(shared) => shared.criteria.get_or_init(build).as_ref(),
                         None => local_index.get_or_init(build).as_ref(),
@@ -528,6 +535,11 @@ where
                 .map(|c| c.scope(crate::operation_diagnostics::Mode::Speculative));
             let criteria_value = crate::function::catch_function_panic(criteria_name, || {
                 match (&criteria_plan, criteria_index) {
+                    (Some(plan), Some(_))
+                        if super::computed_columns::is_other_column(plan, ds, &interpreter) =>
+                    {
+                        None
+                    }
                     (Some(plan), Some(index)) => self.criteria_member(
                         plan,
                         index,

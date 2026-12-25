@@ -1042,6 +1042,12 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Whether the member has other literals than the template of its family.
+    pub(crate) fn has_own_literals(&self) -> bool {
+        self.parameter_bindings
+            .is_some_and(|bindings| !bindings.literal_slots_by_node.is_empty())
+    }
+
     /// This interpreter without the run's indexed calls.
     #[cfg(debug_assertions)]
     pub(crate) fn without_indexed_calls(&self) -> Self {

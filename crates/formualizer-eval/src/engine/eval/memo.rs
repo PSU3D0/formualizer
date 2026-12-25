@@ -179,10 +179,12 @@ impl MemoPlan {
                 },
                 AstNodeData::UnaryOp { operator, expr_id } => {
                     use formualizer_parse::parser::UnaryOperator as U;
-                    // Arithmetic reads its operand's value; `#` and `@`
-                    // read the reference.
+                    // Arithmetic reads its operand's value; `#` reads the
+                    // reference. `@` over a range takes the cell in the
+                    // member's own row, which no key says.
                     let usage = match operator {
                         U::Plus | U::Minus | U::Percent => ArgUse::Content,
+                        U::ImplicitIntersection => return None,
                         _ => ArgUse::Address,
                     };
                     visit(functions, ds, *expr_id, false, usage, keys, worth)?
@@ -445,6 +447,50 @@ pub(super) struct SharedMemo {
     pub(super) run_len: u32,
 }
 
+/// The [`SharedMemo`] of a run that is split into chunks. The last chunk to end drops it: with an
+/// index of every row, the memos of all the runs of a phase together would take gigabytes.
+pub(super) struct SplitMemo {
+    memo: std::sync::Mutex<Option<std::sync::Arc<SharedMemo>>>,
+    chunks_left: std::sync::atomic::AtomicU32,
+}
+
+impl SplitMemo {
+    pub(super) fn new(run_len: u32, chunks: u32) -> Self {
+        let memo = SharedMemo {
+            run_len,
+            ..SharedMemo::default()
+        };
+        Self {
+            memo: std::sync::Mutex::new(Some(std::sync::Arc::new(memo))),
+            chunks_left: std::sync::atomic::AtomicU32::new(chunks),
+        }
+    }
+
+    /// Evaluates one chunk, which counts as done afterwards.
+    pub(super) fn with_chunk<Output>(
+        &self,
+        evaluate: impl FnOnce(Option<&SharedMemo>) -> Output,
+    ) -> Output {
+        let lock = || self.memo.lock().unwrap_or_else(|error| error.into_inner());
+        let memo = lock().clone();
+        let output = evaluate(memo.as_deref());
+        drop(memo);
+        if self
+            .chunks_left
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            lock().take();
+        }
+        output
+    }
+
+    #[cfg(test)]
+    fn is_dropped(&self) -> bool {
+        self.memo.lock().unwrap().is_none()
+    }
+}
+
 /// Per-run (or per-chunk, over a shared map) memo with its give-up rule:
 /// after `MEMO_WARMUP` members, more than half of them bringing a new key
 /// stops keying (the key costs one extra evaluation of the varying arguments
@@ -617,6 +663,21 @@ mod tests {
                 "IFS argument {index} used as {outer:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_split_memo_is_shared_by_its_chunks_and_dropped_after_the_last() {
+        let split = SplitMemo::new(600, 3);
+        for chunk in 0..3 {
+            assert!(!split.is_dropped());
+            split.with_chunk(|memo| {
+                let memo = memo.unwrap();
+                assert_eq!(memo.run_len, 600);
+                let first = *memo.broadcast_eligible.get_or_init(|| chunk == 0);
+                assert!(first, "chunk {chunk} has the value of the first");
+            });
+        }
+        assert!(split.is_dropped());
     }
 
     #[test]

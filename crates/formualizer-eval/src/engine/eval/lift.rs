@@ -346,7 +346,9 @@ impl LiftProgram {
                 _ => false,
             },
             Some(AstNodeData::UnaryOp { operator, expr_id }) => {
-                (broadcast_root.is_none() || static_unary(*operator).is_some())
+                // `@` over a call that gives a range takes the cell in the member's own row.
+                !matches!(operator, UnaryOperator::ImplicitIntersection)
+                    && (broadcast_root.is_none() || static_unary(*operator).is_some())
                     && Self::invariant_in(functions, ds, *expr_id, false, broadcast_root, names)
             }
             Some(AstNodeData::BinaryOp {

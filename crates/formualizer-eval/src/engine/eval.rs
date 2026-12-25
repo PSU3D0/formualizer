@@ -1,6 +1,7 @@
 use crate::SheetId;
 
 mod bulk_write;
+mod computed_columns;
 mod criteria;
 mod criteria_mask_cache;
 #[cfg(test)]

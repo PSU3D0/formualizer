@@ -95,14 +95,26 @@ where
             return Ok(None);
         };
         let ds = self.engine.graph.data_store();
+        if computed_columns::is_other_column(&call.plan, ds, interpreter) {
+            return Ok(None);
+        }
         let collector = self.engine.operation_diagnostic_collector.as_ref();
         let probe = collector.map(|c| c.scope(crate::operation_diagnostics::Mode::Speculative));
         let value = crate::function::catch_function_panic("CRITERIA", || {
             let index = call
                 .index
                 .get_or_init(|| {
-                    self.engine
-                        .build_criteria_index(&call.plan, ds, self.sheet, self.run_len)
+                    let resolve = |arg| {
+                        let reg = self.engine.graph.sheet_reg();
+                        computed_columns::resolve(ds, reg, interpreter, arg, (row_delta, col_delta))
+                    };
+                    self.engine.build_criteria_index(
+                        &call.plan,
+                        ds,
+                        self.sheet,
+                        self.run_len,
+                        &resolve,
+                    )
                 })
                 .as_ref()?;
             self.engine.criteria_member(
@@ -216,6 +228,7 @@ fn one_value(
 }
 
 fn column_height(ds: &DataStore, arg: AstNodeId) -> Option<u32> {
+    let arg = computed_columns::written_columns(ds, arg);
     let AstNodeData::Reference {
         ref_type: CompactRefType::Range {
             start_row, end_row, ..
@@ -259,6 +272,15 @@ fn invariant_column(ds: &DataStore, arg: AstNodeId) -> bool {
 }
 
 impl CriteriaPlan {
+    pub(super) fn ranges(&self) -> impl Iterator<Item = AstNodeId> + '_ {
+        let criteria = self.criteria.iter().map(|&(range, _)| range);
+        criteria.chain(self.target)
+    }
+
+    pub(super) fn criteria(&self) -> impl Iterator<Item = AstNodeId> + '_ {
+        self.criteria.iter().map(|&(_, criterion)| criterion)
+    }
+
     /// Diagnostic fallback may repeat only pure criterion expressions.
     pub(super) fn diagnostic_replay_safe(
         &self,
@@ -355,6 +377,10 @@ impl CriteriaPlan {
             }
             _ => return None,
         };
+        let invariant_column = |ds, arg| {
+            invariant_column(ds, arg)
+                || (!evidence && computed_columns::is_computed_column(functions, ds, arg))
+        };
         let mut criteria: smallvec::SmallVec<[(AstNodeId, AstNodeId); 4]> =
             smallvec::SmallVec::new();
         for pair in pairs.chunks(2) {
@@ -435,7 +461,7 @@ impl<K> Classes<K> {
 /// One criteria column's classes, each kind built on first use (a
 /// column read only by text criteria never indexes its numbers).
 struct ColumnIndex {
-    range: AstNodeId,
+    range: computed_columns::ColumnRange,
     numbers: std::sync::OnceLock<Option<Classes<f64>>>,
     texts: std::sync::OnceLock<Option<Classes<String>>>,
     /// Whether any text in the column reads as a number (`"5"`), on first
@@ -457,7 +483,7 @@ impl ColumnIndex {
         rows: usize,
     ) -> Option<&Classes<f64>> {
         self.numbers
-            .get_or_init(|| index_numbers(&engine.criteria_view(ds, self.range, sheet)?, rows))
+            .get_or_init(|| index_numbers(&self.range.view(engine, ds, sheet)?, rows))
             .as_ref()
     }
 
@@ -469,7 +495,7 @@ impl ColumnIndex {
         rows: usize,
     ) -> Option<&Classes<String>> {
         self.texts
-            .get_or_init(|| index_texts(&engine.criteria_view(ds, self.range, sheet)?, rows))
+            .get_or_init(|| index_texts(&self.range.view(engine, ds, sheet)?, rows))
             .as_ref()
     }
 
@@ -530,7 +556,7 @@ pub(super) struct CriteriaIndex {
     rows: usize,
     chunks: Vec<(usize, usize)>,
     columns: Vec<ColumnIndex>,
-    target: Option<AstNodeId>,
+    target: Option<computed_columns::ColumnRange>,
     /// Target lane per row, on first use.
     target_lane: std::sync::OnceLock<Option<TargetLane>>,
     /// Rows grouped by their tuple of classes, per class-kind signature
@@ -567,7 +593,7 @@ impl<R> Engine<R>
 where
     R: EvaluationContext,
 {
-    fn criteria_view<'c>(
+    pub(super) fn criteria_view<'c>(
         &'c self,
         ds: &DataStore,
         arg: AstNodeId,
@@ -629,14 +655,26 @@ where
         ds: &DataStore,
         current_sheet: &str,
         run_len: u32,
+        resolve: computed_columns::Resolve<'_>,
     ) -> Option<CriteriaIndex> {
-        let views: Vec<RangeView<'_>> = plan
+        if !computed_columns::is_long_enough(plan, ds, run_len) {
+            return None;
+        }
+        let ranges: Vec<computed_columns::ColumnRange> = plan
             .criteria
             .iter()
-            .map(|&(range, _)| self.criteria_view(ds, range, current_sheet))
+            .map(|&(range, _)| resolve(range))
             .collect::<Option<_>>()?;
-        let target = match plan.target {
-            Some(t) => Some(self.criteria_view(ds, t, current_sheet)?),
+        let target_range = match plan.target {
+            Some(target) => Some(resolve(target)?),
+            None => None,
+        };
+        let views: Vec<RangeView<'_>> = ranges
+            .iter()
+            .map(|range| range.view(self, ds, current_sheet))
+            .collect::<Option<_>>()?;
+        let target = match &target_range {
+            Some(t) => Some(t.view(self, ds, current_sheet)?),
             None => None,
         };
         let (rows, cols) = views[0].dims();
@@ -670,10 +708,9 @@ where
         if next != rows {
             return None;
         }
-        let columns = plan
-            .criteria
-            .iter()
-            .map(|&(range, _)| ColumnIndex {
+        let columns = ranges
+            .into_iter()
+            .map(|range| ColumnIndex {
                 range,
                 numbers: std::sync::OnceLock::new(),
                 texts: std::sync::OnceLock::new(),
@@ -687,7 +724,7 @@ where
             rows,
             chunks,
             columns,
-            target: plan.target,
+            target: target_range,
             target_lane: std::sync::OnceLock::new(),
             combos: std::sync::Mutex::new(Vec::new()),
             memo: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -764,7 +801,7 @@ where
         index
             .target_lane
             .get_or_init(|| {
-                let v = self.criteria_view(ds, index.target?, sheet)?;
+                let v = index.target.as_ref()?.view(self, ds, sheet)?;
                 let mut values = Vec::with_capacity(index.rows);
                 let mut valid = Vec::with_capacity(index.rows);
                 for &(start, len) in &index.chunks {
