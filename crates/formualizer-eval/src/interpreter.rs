@@ -3222,30 +3222,24 @@ impl<'a> Interpreter<'a> {
         &self,
         node: &ASTNode,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        if self.disable_ast_planner {
-            return self.eval_tree_uncached(node);
-        }
-
-        // Plan-aware evaluation: build a plan for this node and execute accordingly.
-        // Provide the planner with a lightweight range-dimension probe and function lookup
-        // so it can select chunked reduction and arg-parallel strategies where appropriate.
-        let current_sheet = self.current_sheet.to_string();
-        let range_probe = |reference: &ReferenceType| {
-            probe_range_dimensions(self.context, &current_sheet, reference)
+        // Only argument prewarming consumes an AST strategy; other roots recurse
+        // through the ordinary evaluator and would discard the entire plan.
+        let strategy = if !self.disable_ast_planner
+            && matches!(&node.node_type, ASTNodeType::Function { name, .. }
+                if self.ast_can_prewarm_args(name))
+        {
+            let range_probe = |reference: &ReferenceType| {
+                probe_range_dimensions(self.context, self.current_sheet, reference)
+            };
+            let fn_lookup = |ns: &str, name: &str| self.ast_function_arc(ns, name);
+            let mut planner = crate::planner::Planner::new(crate::planner::PlanConfig::default())
+                .with_range_probe(&range_probe)
+                .with_function_lookup(&fn_lookup);
+            Some(planner.plan(node).root.strategy)
+        } else {
+            None
         };
-        let fn_lookup = |ns: &str, name: &str| self.ast_function_arc(ns, name);
 
-        let mut planner = crate::planner::Planner::new(crate::planner::PlanConfig::default())
-            .with_range_probe(&range_probe)
-            .with_function_lookup(&fn_lookup);
-        let plan = planner.plan(node);
-        self.eval_with_plan(node, &plan.root)
-    }
-
-    fn eval_tree_uncached(
-        &self,
-        node: &ASTNode,
-    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         let _frame = self.enter_tree_frame(node)?;
         match &node.node_type {
             ASTNodeType::Literal(v) => Ok(crate::traits::CalcValue::Scalar(v.clone())),
@@ -3256,81 +3250,44 @@ impl<'a> Interpreter<'a> {
             }
             ASTNodeType::UnaryOp { op, expr } => self.eval_unary(*op, expr),
             ASTNodeType::BinaryOp { op, left, right } => self.eval_binary(*op, left, right),
-            ASTNodeType::Function { name, args } => self.eval_function_to_calc(name, args),
-            ASTNodeType::Call { callee, args } => self.eval_postfix_call(callee, args),
-            ASTNodeType::Array(rows) => self.eval_array_literal_to_calc(rows),
-        }
-    }
-
-    fn eval_with_plan(
-        &self,
-        node: &ASTNode,
-        plan_node: &crate::planner::PlanNode,
-    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        let _frame = self.enter_tree_frame(node)?;
-        match &node.node_type {
-            ASTNodeType::Literal(v) => Ok(crate::traits::CalcValue::Scalar(v.clone())),
-            ASTNodeType::Omitted => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0))),
-            ASTNodeType::Reference { reference, .. } => self.eval_ast_reference_to_calc(reference),
-            ASTNodeType::UnaryOp { op, expr } if *op == UnaryOperator::Spill => {
-                self.eval_reference_to_calc(&self.ast_spill_reference(expr)?)
-            }
-            ASTNodeType::UnaryOp { op, expr } => {
-                // For now, reuse existing unary implementation (which recurses).
-                // In a later phase, we can map plan_node.children[0].
-                self.eval_unary(*op, expr)
-            }
-            ASTNodeType::BinaryOp { op, left, right } => self.eval_binary(*op, left, right),
             ASTNodeType::Function { name, args } => {
-                let strategy = plan_node.strategy;
-                if let Some(fun) = self.ast_function(name) {
-                    use crate::function::FnCaps;
-                    use crate::planner::ExecStrategy;
-                    let caps = crate::external_callbacks::metadata(
-                        &*fun,
-                        crate::function::FnCaps::empty,
-                        || fun.caps(),
-                    );
-
-                    // Short-circuit or volatile: always sequential
-                    if caps.contains(FnCaps::SHORT_CIRCUIT) || caps.contains(FnCaps::VOLATILE) {
-                        return self.eval_function_to_calc(name, args);
-                    }
-
-                    // Windowed/chunked strategies are handled by the unified `eval()` path.
-
-                    // Arg-parallel: prewarm subexpressions and then dispatch
-                    if matches!(strategy, ExecStrategy::ArgParallel)
-                        && caps.contains(FnCaps::PARALLEL_ARGS)
-                    {
-                        // Sequential prewarm of subexpressions (safe without Sync bounds)
-                        for arg in args {
-                            match &arg.node_type {
-                                ASTNodeType::Reference { reference, .. } => {
-                                    if let Ok(reference) = self.effective_reference(reference) {
-                                        let _ = self.context.resolve_range_view_at(
-                                            &reference,
-                                            self.current_sheet,
-                                            self.current_cell,
-                                        );
-                                    }
-                                }
-                                _ => {
-                                    let _ = self.evaluate_ast_uncached(arg);
+                // Planning can record a capability callback failure. Recheck the
+                // guarded metadata before evaluating any arguments speculatively.
+                if matches!(strategy, Some(crate::planner::ExecStrategy::ArgParallel))
+                    && self.ast_can_prewarm_args(name)
+                {
+                    // Sequential prewarm of subexpressions (safe without Sync bounds).
+                    for arg in args {
+                        match &arg.node_type {
+                            ASTNodeType::Reference { reference, .. } => {
+                                if let Ok(reference) = self.effective_reference(reference) {
+                                    let _ = self.context.resolve_range_view_at(
+                                        &reference,
+                                        self.current_sheet,
+                                        self.current_cell,
+                                    );
                                 }
                             }
+                            _ => {
+                                let _ = self.evaluate_ast_uncached(arg);
+                            }
                         }
-                        return self.eval_function_to_calc(name, args);
                     }
-
-                    // Default path
-                    return self.eval_function_to_calc(name, args);
                 }
                 self.eval_function_to_calc(name, args)
             }
             ASTNodeType::Call { callee, args } => self.eval_postfix_call(callee, args),
             ASTNodeType::Array(rows) => self.eval_array_literal_to_calc(rows),
         }
+    }
+
+    fn ast_can_prewarm_args(&self, name: &str) -> bool {
+        use crate::function::FnCaps;
+        self.ast_function(name).is_some_and(|fun| {
+            let caps = crate::external_callbacks::metadata(&*fun, FnCaps::empty, || fun.caps());
+            caps.contains(FnCaps::PARALLEL_ARGS)
+                && !caps.intersects(FnCaps::SHORT_CIRCUIT | FnCaps::VOLATILE)
+        })
     }
 
     /* ===================  reference  =================== */
@@ -4622,6 +4579,151 @@ fn shift_axis_within(
 fn unsupported_reference_relocation_error() -> ExcelError {
     ExcelError::new(ExcelErrorKind::Ref)
         .with_message("Unsupported reference relocation for FormulaPlane span evaluation")
+}
+
+#[cfg(test)]
+mod ast_planning_tests {
+    use super::*;
+    use crate::function::{FnCaps, Function};
+    use crate::test_workbook::TestWorkbook;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn unused_ast_plans_do_not_probe_skipped_ranges() {
+        crate::builtins::load_builtins();
+        for (formula, expected) in [
+            ("=IF(TRUE,7,SUM(A:A))", LiteralValue::Number(7.0)),
+            ("=IF(TRUE,7,SUM(A:A))+1", LiteralValue::Number(8.0)),
+            ("=-IF(TRUE,7,SUM(A:A))", LiteralValue::Number(-7.0)),
+            ("={IF(TRUE,7,SUM(A:A))}", LiteralValue::Number(7.0)),
+            (
+                "=LAMBDA(x,IF(TRUE,x,SUM(A:A)))(7)",
+                LiteralValue::Number(7.0),
+            ),
+        ] {
+            let probes = Arc::new(AtomicUsize::new(0));
+            let workbook = TestWorkbook::new().with_sheet_bounds_counter(Arc::clone(&probes));
+            let ast = formualizer_parse::parser::parse(formula).unwrap();
+            let actual = workbook
+                .interpreter()
+                .evaluate_ast_uncached(&ast)
+                .unwrap()
+                .into_literal();
+            assert_eq!(actual, expected, "{formula}");
+            assert_eq!(probes.load(Ordering::Relaxed), 0, "{formula}");
+        }
+    }
+
+    struct ConstantFunction {
+        name: &'static str,
+        caps: FnCaps,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Function for ConstantFunction {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn caps(&self) -> FnCaps {
+            self.caps
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _: &'c [ArgumentHandle<'a, 'b>],
+            _: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(7.0)))
+        }
+    }
+
+    struct LateCapsFault(AtomicUsize);
+
+    impl Function for LateCapsFault {
+        fn name(&self) -> &'static str {
+            "SUMIFS"
+        }
+        fn caps(&self) -> FnCaps {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                FnCaps::PARALLEL_ARGS
+            } else {
+                panic!("late capability failure")
+            }
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _: &'c [ArgumentHandle<'a, 'b>],
+            _: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+            panic!("a function with failed metadata must not execute")
+        }
+    }
+
+    #[test]
+    fn late_ast_capability_fault_does_not_prewarm_children() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let workbook = TestWorkbook::new()
+            .with_function(Arc::new(LateCapsFault(AtomicUsize::new(0))))
+            .with_function(Arc::new(ConstantFunction {
+                name: "COUNTED",
+                caps: FnCaps::empty(),
+                calls: Arc::clone(&calls),
+            }));
+        let ast =
+            formualizer_parse::parser::parse("=SUMIFS(COUNTED(),COUNTED(),COUNTED())").unwrap();
+        let _scope = crate::external_callbacks::enter(Arc::default());
+        let result = workbook.interpreter().evaluate_ast_uncached(&ast);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let error = match result {
+            Err(error) => error,
+            Ok(value) => match value.into_literal() {
+                LiteralValue::Error(error) => error,
+                other => panic!("expected a typed callback failure, got {other:?}"),
+            },
+        };
+        assert!(matches!(
+            error.extra(),
+            formualizer_common::ExcelErrorExtra::FunctionPanicked { function, .. }
+                if function == "SUMIFS"
+        ));
+    }
+
+    #[test]
+    fn ast_prewarming_uses_runtime_capabilities_under_binary_roots() {
+        for (caps, expected_calls) in [
+            (FnCaps::PARALLEL_ARGS, 3),
+            (FnCaps::empty(), 0),
+            (FnCaps::PARALLEL_ARGS | FnCaps::SHORT_CIRCUIT, 0),
+            (FnCaps::PARALLEL_ARGS | FnCaps::VOLATILE, 0),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let workbook = TestWorkbook::new()
+                // Override a builtin to exercise runtime capability resolution.
+                // SUMIFS' estimated cost selects ArgParallel with three children.
+                .with_function(Arc::new(ConstantFunction {
+                    name: "SUMIFS",
+                    caps,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }))
+                .with_function(Arc::new(ConstantFunction {
+                    name: "COUNTED",
+                    caps: FnCaps::empty(),
+                    calls: Arc::clone(&calls),
+                }));
+            let ast = formualizer_parse::parser::parse("=SUMIFS(COUNTED(),COUNTED(),COUNTED())+1")
+                .unwrap();
+            assert_eq!(
+                workbook
+                    .interpreter()
+                    .evaluate_ast_uncached(&ast)
+                    .unwrap()
+                    .into_literal(),
+                LiteralValue::Number(8.0),
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{caps:?}");
+        }
+    }
 }
 
 #[cfg(test)]
