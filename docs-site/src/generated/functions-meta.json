@@ -2637,10 +2637,10 @@
     "name": "CONVERT",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/engineering.rs",
-    "shortSummary": "Converts a numeric value from one supported unit to another.",
+    "shortSummary": "Converts a number from one unit to another.",
     "signature": "=CONVERT(number, from_unit, to_unit)",
     "typeName": "ConvertFn",
-    "uniqueShare": 0.6586826347305389,
+    "uniqueShare": 0.8173076923076923,
     "variadic": false
   },
   "engineering/dec2bin": {

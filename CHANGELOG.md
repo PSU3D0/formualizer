@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+### Correctness
+
+- `CONVERT` knows all units, aliases and prefixes of Excel. Before, it only had 22 names for lengths, weights and temperatures. `"oz"` is the fluid ounce as in Excel, so `=CONVERT(1,"oz","g")` is now `#N/A` and the ounce of weight is `"ozm"`. A logical `number` is `#VALUE!`. (#853)
+
 ## [0.18.0] - 2026-12-17
 
 Formualizer 0.18.0 speeds up recalculation of running totals, repeated formulas and what-if tables. It adds `REGEXEXTRACT`, editor diagnostics and formula repair, and fixes cases where edits left stale results or produced false circular references.
