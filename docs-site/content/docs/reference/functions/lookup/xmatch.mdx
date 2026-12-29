@@ -27,15 +27,17 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
  - Defaults: `match_mode=0` (exact), `search_mode=1` (first-to-last).
  - A blank or omitted lookup value selects a blank candidate; numeric zero and empty text remain distinct.
  - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard.
- - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1` and `1` only).
+ - `search_mode`: `1` first-to-last, `-1` last-to-first, `2` binary search ascending, `-2` binary search descending (binary in match modes `-1`, `0` and `1`).
  - Match modes `-1` and `1` compare across types in Excel's order: numbers and dates &lt; text &lt; `FALSE` &lt; `TRUE` &lt; errors &lt; blank cells. Text uses Excel's collation and is never read as a number. A blank lookup value ranks above every value.
  - Search modes `1` and `-1` need no sorted data: the first equal cell wins, otherwise the closest value, the first one met among equals.
- - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the position the search lands on, and the search can still find no match (`#N/A`).
+ - In match modes `-1` and `1`, search modes `2` and `-2` binary-search as Excel does: on data sorted in that direction they find the exact or next value. They do not reject data because it is unsorted, but on such data the result is the position the search lands on, and the search can miss a value the data holds (`#N/A`).
  - The blank cells after the data of a whole column or row, or of a longer range, take part as blank cells.
- - Exact and wildcard modes scan: `2` first-to-last, `-2` last-to-first.
+ - Exact mode (`0`) with search mode `2` or `-2` runs the same binary search with no next-value fallback: when it meets no equal cell, the result is `#N/A`. It steers by Excel's order across types but matches as the other exact searches do: text case-insensitively, never a text against a number, and a non-blank lookup value never a blank cell. On data sorted in the search direction it finds the value (the first of equal values ascending, the last descending), except for some texts where exact equality and the sort order disagree, such as `straße` and `strasse` or fullwidth letters; on unsorted data it can miss a value the data holds.
+ - A blank or omitted lookup value in exact mode is not binary-searched: it keeps the scan for a blank cell, in search modes `2` and `-2` too.
 
 ## Error cases
 
+ - Wildcard mode (`2`) with search mode `2` or `-2` returns `#VALUE!`, as in Excel.
  - `lookup_array` must be a single row or single column, otherwise returns `#VALUE!`.
  - Not found returns `#N/A`.
 
@@ -103,7 +105,7 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 search_mode=1 returns the first qualifying match, while search_mode=-1 scans from the end and returns the last qualifying match.
 
 ### Do search modes 2 and -2 need sorted data?
-In match modes -1 and 1 they binary-search, as in Excel, and do not reject data because it is unsorted: on data sorted in the search direction the result is the exact or next value; on unsorted data it is the position the search lands on, and the search can still find no match (#N/A). Exact and wildcard modes scan instead. Search modes 1 and -1 need no order.
+In match modes -1 and 1 they binary-search, as in Excel, and do not reject data because it is unsorted: on data sorted in the search direction the result is the exact or next value; on unsorted data it is the position the search lands on, and the search can still find no match (#N/A). Exact mode (0) binary-searches the same way, so on unsorted data it can miss a value the data holds; wildcard mode (2) returns #VALUE!. Search modes 1 and -1 need no order.
 
 ## Implementation
 

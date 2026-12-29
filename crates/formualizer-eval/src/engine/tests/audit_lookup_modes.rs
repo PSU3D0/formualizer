@@ -186,13 +186,13 @@ fn xlookup_descending_approximate_smaller_larger_and_endpoints() {
 #[test]
 fn xlookup_scan_direction_and_duplicates() {
     // Search modes 1 and -1 take the first equal cell met in their direction.
-    // Search modes 2 and -2 binary-search as Excel does: on sorted data the
-    // equal cell they keep is the first of the run ascending, the last
-    // descending; exact mode (0) still scans (#839 changes only -1 and 1).
+    // Search modes 2 and -2 binary-search as Excel does, in all three match
+    // modes: on sorted data the equal cell they keep is the first of the run
+    // ascending, the last descending.
     for mode in [0, -1, 1] {
         assert_grid(
             &format!("=XLOOKUP(2,{{3;2;2;1}},{{30;21;22;10}},,{mode},-2)"),
-            &[&[if mode == 0 { 21. } else { 22. }]],
+            &[&[22.]],
         );
         assert_grid(
             &format!("=XLOOKUP(2,{{1;2;2;3}},{{10;21;22;30}},,{mode},2)"),
