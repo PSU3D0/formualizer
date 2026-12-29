@@ -192,18 +192,17 @@ fn every_date_argument_reads_date_text_as_its_serial() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-/// Text that is not a date stays #VALUE!. Date text before the epoch is a
-/// negative serial, so YEAR rejects it with #NUM!, as Google Sheets does
-/// (Excel 2609: #VALUE!; #576).
+/// Text that is not a date stays #VALUE!, and so does date text before the
+/// epoch, as in Excel (#576, #760).
 #[test]
-fn plain_text_is_a_value_error_and_pre_1900_text_a_num_error() {
+fn plain_text_and_pre_1900_text_are_value_errors() {
     let value = Expected::Error(ExcelErrorKind::Value);
     check(&[
         ("=YEAR(A4)", value),
         ("=EDATE(A4,1)", value),
         ("=DAYS(A4,A1)", value),
         ("=NETWORKDAYS(A1,A4)", value),
-        ("=YEAR(A5)", Expected::Error(ExcelErrorKind::Num)),
+        ("=YEAR(A5)", value),
     ]);
 }
 
