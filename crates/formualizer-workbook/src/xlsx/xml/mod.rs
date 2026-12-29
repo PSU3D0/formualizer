@@ -725,6 +725,7 @@ fn walk_inner<'a, const CDATA: u8>(
     // every attribute is unprefixed and cannot declare a binding.
     let mut scoped_depths = Vec::new();
     let mut sheet_data_generation = None;
+    let mut formula_payload_started = false;
     loop {
         if events & 1023 == 0 {
             checkpoint(&options.cancel)?;
@@ -823,6 +824,9 @@ fn walk_inner<'a, const CDATA: u8>(
                     }
                 }
                 path.push(element);
+                if path.len() == 5 && path[4].ns.is_main() && path[4].local == "f" {
+                    formula_payload_started = false;
+                }
                 if !empty && !fast {
                     scoped_depths.push(path.len());
                 }
@@ -861,6 +865,9 @@ fn walk_inner<'a, const CDATA: u8>(
                 if path.is_empty() {
                     return Err(unsupported("unbalanced XML", "XLSX XML"));
                 }
+                if path.len() == 5 && path[4].ns.is_main() && path[4].local == "f" {
+                    formula_payload_started = false;
+                }
                 visit(
                     &path,
                     Node {
@@ -889,6 +896,9 @@ fn walk_inner<'a, const CDATA: u8>(
                 if path.is_empty() && !value.trim().is_empty() {
                     return Err(unsupported("text outside XML root", "XLSX XML"));
                 }
+                if path.len() == 5 && path[4].ns.is_main() && path[4].local == "f" {
+                    formula_payload_started = true;
+                }
                 visit(
                     &path,
                     Node {
@@ -898,12 +908,28 @@ fn walk_inner<'a, const CDATA: u8>(
                     },
                 )?;
             }
-            Event::CData(_) => {
+            Event::CData(data) => {
                 if CDATA == 0 {
-                    return Err(unsupported(
-                        "CDATA is not supported by the ingestion view",
-                        "XLSX XML",
-                    ));
+                    let in_formula = path.len() == 5
+                        && path[0].ns.is_main()
+                        && path[0].local == "worksheet"
+                        && path[1].ns.is_main()
+                        && path[1].local == "sheetData"
+                        && path[2].ns.is_main()
+                        && path[2].local == "row"
+                        && path[3].ns.is_main()
+                        && path[3].local == "c"
+                        && path[4].ns.is_main()
+                        && path[4].local == "f";
+                    if !in_formula {
+                        return Err(unsupported(
+                            "CDATA is not supported by the ingestion view",
+                            "XLSX XML",
+                        ));
+                    }
+                    if formula_payload_started {
+                        return Err(unsupported("nested formula/cache content", "worksheet"));
+                    }
                 }
                 if path.is_empty() {
                     return Err(unsupported("CDATA outside XML root", "XLSX XML"));
@@ -915,6 +941,19 @@ fn walk_inner<'a, const CDATA: u8>(
                         Node {
                             kind: Kind::Text(Cow::Borrowed(&text[span.clone()])),
                             span,
+                            fast_attributes: None,
+                        },
+                    )?;
+                } else {
+                    let value = data.xml11_content().map_err(backend)?;
+                    if let Cow::Owned(ref decoded) = value {
+                        valid_text(decoded)?;
+                    }
+                    visit(
+                        &path,
+                        Node {
+                            kind: Kind::Text(value),
+                            span: start + 9..end.saturating_sub(3),
                             fast_attributes: None,
                         },
                     )?;

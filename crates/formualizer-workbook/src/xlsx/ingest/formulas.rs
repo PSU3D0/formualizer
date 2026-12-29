@@ -58,6 +58,7 @@ impl EvaluationTexts {
         loop {
             match reader.read_event().map_err(xml_error)? {
                 Event::Text(t) => text.push_str(&t.xml10_content().map_err(xml_error)?),
+                Event::CData(t) => text.push_str(&t.xml10_content().map_err(xml_error)?),
                 Event::GeneralRef(r) => match r.decode().map_err(xml_error)?.as_ref() {
                     "amp" => text.push('&'),
                     "lt" => text.push('<'),

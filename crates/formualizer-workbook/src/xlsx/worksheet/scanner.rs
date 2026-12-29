@@ -286,10 +286,15 @@ fn scan_inner<const COUNT_PATHS: bool, const STRICT: bool>(
             }
             Event::CData(data) => {
                 if STRICT {
-                    return Err(unsupported(
-                        "CDATA is not supported by the ingestion view",
-                        "XLSX XML",
-                    ));
+                    if cursor.position != Position::CellFormula {
+                        return Err(unsupported(
+                            "CDATA is not supported by the ingestion view",
+                            "XLSX XML",
+                        ));
+                    }
+                    if !sheet.open_cell.formula.text.is_empty() {
+                        return Err(unsupported("nested formula/cache content", "worksheet"));
+                    }
                 }
                 if lexical.path.is_empty() {
                     return Err(unsupported("CDATA outside XML root", "XLSX XML"));
