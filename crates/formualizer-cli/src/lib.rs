@@ -544,6 +544,9 @@ where
             .read_to_end(&mut source)?;
             recalculate_xlsx_bytes(&source, options)
         } else {
+            // Close INPUT before it may be replaced: Windows refuses to rename
+            // over a file that is still open.
+            drop(file);
             recalculate_xlsx_file(&input, output.as_deref(), options)
         }
     });
