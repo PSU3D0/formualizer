@@ -1284,7 +1284,7 @@ fn test_list_builtin_functions_matches_the_rust_catalog() {
     let list: js_sys::Array = list_builtin_functions().unwrap().dyn_into().unwrap();
     let rust = formualizer::eval::builtins::catalog();
     assert_eq!(list.length() as usize, rust.len());
-    assert_eq!(list.length(), 435);
+    assert_eq!(list.length(), 439);
 
     let entries = list
         .iter()

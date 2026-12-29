@@ -1,0 +1,91 @@
+---
+title: "MMULT"
+seoTitle: "MMULT function: formula syntax and examples"
+description: "Multiplies two matrices. =MMULT(array1, array2)"
+---
+
+Multiplies two matrices.
+
+The result has the rows of `array1` and the columns of `array2`. Each value is the sum of a
+ row of `array1` times a column of `array2`.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MMULT(array1, array2)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array1` | number (range) | Required | — |
+| `array2` | number (range) | Required | — |
+
+## Remarks
+ - `array1` needs as many columns as `array2` has rows, otherwise the result is `#VALUE!`.
+ - An error in one of the cells is returned as it is.
+ - Returns one `#NUM!` when a number in the result is too large.
+
+## Error cases
+
+ - Every cell must hold a number. Blank cells, text and logical values return `#VALUE!`.
+
+## Examples
+
+<FunctionExample
+  title={"Multiply two matrices with two rows and columns."}
+  formula={"=MMULT({1,2;3,4},{5,6;7,8})"}
+  grid={{}}
+  expected={"{19, 22; 43, 50}"}
+/>
+
+<FunctionExample
+  title={"A row times a column gives one number."}
+  formula={"=MMULT({1,2,3},{4;5;6})"}
+  grid={{}}
+  expected={"32"}
+/>
+
+<FunctionExample
+  title={"Two single numbers are simply multiplied."}
+  formula={"=MMULT({3},{4})"}
+  grid={{}}
+  expected={"12"}
+/>
+
+<FunctionExample
+  title={"The first array has two columns but the second one has only one row."}
+  formula={"=MMULT({1,2},{3,4})"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+<FunctionExample
+  title={"Two matrices with two rows and columns"}
+  formula={"=MMULT({1,3;7,2},{2,0;0,2})"}
+  grid={{}}
+  expected={"{2, 6; 14, 4}"}
+/>
+
+<FunctionExample
+  title={"Weights times returns"}
+  formula={"=MMULT(A1:B1,D1:D2)"}
+  grid={{"A1":"0.6","B1":"0.4","D1":"0.05","D2":"0.1"}}
+  expected={"0.07"}
+/>
+
+## Related functions
+
+- [MINVERSE](/docs/reference/functions/math/minverse)
+- [TRANSPOSE](/docs/reference/functions/lookup/transpose)
+- [SUMPRODUCT](/docs/reference/functions/math/sumproduct)
+
+## FAQ
+
+### Why does `MMULT` return `#VALUE!` for a range with blank cells?
+Excel only multiplies cells that hold numbers. Use `N` or `--` on the range, or fill the blanks with `0`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/math/matrix.rs)

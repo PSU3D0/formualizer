@@ -13063,6 +13063,40 @@
     "uniqueShare": 0.48095238095238096,
     "variadic": true
   },
+  "math/mdeterm": {
+    "argSchema": "array{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "range"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "math",
+    "implementationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "maxArgs": 1,
+    "minArgs": 1,
+    "name": "MDETERM",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "shortSummary": "Returns the determinant of a square matrix.",
+    "signature": "=MDETERM(array)",
+    "typeName": "MdetermFn",
+    "uniqueShare": 0.5031847133757962,
+    "variadic": false
+  },
   "math/min": {
     "argSchema": "number1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; number2{kinds=number,required=false,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
     "args": [
@@ -13112,6 +13146,88 @@
     "typeName": "MinFn",
     "uniqueShare": 0.48095238095238096,
     "variadic": true
+  },
+  "math/minverse": {
+    "argSchema": "array{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "array",
+        "repeating": null,
+        "required": true,
+        "shape": "range"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "math",
+    "implementationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "maxArgs": 1,
+    "minArgs": 1,
+    "name": "MINVERSE",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "shortSummary": "Returns the inverse of a square matrix.",
+    "signature": "=MINVERSE(array)",
+    "typeName": "MinverseFn",
+    "uniqueShare": 0.6086956521739131,
+    "variadic": false
+  },
+  "math/mmult": {
+    "argSchema": "array1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; array2{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "array1",
+        "repeating": null,
+        "required": true,
+        "shape": "range"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "array2",
+        "repeating": null,
+        "required": true,
+        "shape": "range"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "math",
+    "implementationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "maxArgs": 2,
+    "minArgs": 2,
+    "name": "MMULT",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "shortSummary": "Multiplies two matrices.",
+    "signature": "=MMULT(array1, array2)",
+    "typeName": "MmultFn",
+    "uniqueShare": 0.7163461538461539,
+    "variadic": false
   },
   "math/mod": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; divisor{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -13257,6 +13373,40 @@
     "typeName": "MultinomialFn",
     "uniqueShare": 0.5915492957746479,
     "variadic": true
+  },
+  "math/munit": {
+    "argSchema": "dimension{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "dimension",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "math",
+    "implementationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "maxArgs": 1,
+    "minArgs": 1,
+    "name": "MUNIT",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/math/matrix.rs",
+    "shortSummary": "Returns the identity matrix of a given size.",
+    "signature": "=MUNIT(dimension)",
+    "typeName": "MunitFn",
+    "uniqueShare": 0.6959459459459459,
+    "variadic": false
   },
   "math/odd": {
     "argSchema": "number{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
@@ -14338,7 +14488,7 @@
     "shortSummary": "Multiplies aligned values across arrays and returns the sum of those products.",
     "signature": "=SUMPRODUCT(array1, [array2], ...)",
     "typeName": "SumProductFn",
-    "uniqueShare": 0.6979166666666666,
+    "uniqueShare": 0.6767676767676768,
     "variadic": true
   },
   "math/sumsq": {

@@ -184,8 +184,8 @@
     "sha256": "456e5388dd42ea13517efb497f2533e0a45ee7d7e3ca4df215cc42598c576834"
   },
   "docs-site/content/docs/reference/functions/a-z.mdx": {
-    "date": "2026-12-14",
-    "sha256": "9caa918ccc34b09ec510a1c0933c29cec39f1bd5c234d69d42c26f8f83e56306"
+    "date": "2026-12-29",
+    "sha256": "e73905833f3da00d3c31c480daaa9f1d016b8a9962291533b7b631e9223586c7"
   },
   "docs-site/content/docs/reference/functions/database/daverage.mdx": {
     "date": "2026-12-17",
@@ -1216,8 +1216,8 @@
     "sha256": "f00f002318b9f541485833912e88854137698b18ce5c483cdd96ca2809250681"
   },
   "docs-site/content/docs/reference/functions/math/index.mdx": {
-    "date": "2026-11-18",
-    "sha256": "0540a111d50fad65e6c0edc2014d8659cbcdb1e85ab3503255ad466528920167"
+    "date": "2026-12-29",
+    "sha256": "42614ea2b5c48976bd79ccb8b9ec153f0125422f03c032d5aaa25e5363b405fa"
   },
   "docs-site/content/docs/reference/functions/math/int.mdx": {
     "date": "2026-12-17",
@@ -1247,13 +1247,25 @@
     "date": "2026-12-17",
     "sha256": "ee373f7f44391d597c179a1bd6079f4db755b5c7dee60071fea6c4264b218026"
   },
+  "docs-site/content/docs/reference/functions/math/mdeterm.mdx": {
+    "date": "2026-12-29",
+    "sha256": "e89e23649101e923c2f1c2766d80281e688f5c195864b23dc3ce09482ea35bc9"
+  },
   "docs-site/content/docs/reference/functions/math/meta.json": {
-    "date": "2026-03-24",
-    "sha256": "2315b386b4d3bcbe959e4ec91252e8e2a476777355e4a74bb9405592841a3f0b"
+    "date": "2026-12-29",
+    "sha256": "6576ea7151b1947683170961c989fcb91e9f1ae2f41f83b2b133305e5d9e1485"
   },
   "docs-site/content/docs/reference/functions/math/min.mdx": {
     "date": "2026-12-17",
     "sha256": "d0166f0839c576f473fa57a1eef334b3a24d8587f3ee8ce56abe32945a0c3844"
+  },
+  "docs-site/content/docs/reference/functions/math/minverse.mdx": {
+    "date": "2026-12-29",
+    "sha256": "dc76f56daaaef3fc1cf1c8f4880e5b889635b30926ca0ad1dcdfc4f35abbb7d3"
+  },
+  "docs-site/content/docs/reference/functions/math/mmult.mdx": {
+    "date": "2026-12-29",
+    "sha256": "7f4b0dc8595db1b6508c7dec617aa78b85fd1161137912be3b808f911bdd131c"
   },
   "docs-site/content/docs/reference/functions/math/mod.mdx": {
     "date": "2026-12-17",
@@ -1266,6 +1278,10 @@
   "docs-site/content/docs/reference/functions/math/multinomial.mdx": {
     "date": "2026-12-17",
     "sha256": "f2dfd9ef2d4d5d4c17ac2242bcaf3fda8073c3e87ac1315d03d60b98fa633151"
+  },
+  "docs-site/content/docs/reference/functions/math/munit.mdx": {
+    "date": "2026-12-29",
+    "sha256": "8973c0330fb43f4a802294c3ea8123dbe3b8921c4fd4a5b9a1c9f088cb4c2383"
   },
   "docs-site/content/docs/reference/functions/math/odd.mdx": {
     "date": "2026-12-17",
@@ -1356,8 +1372,8 @@
     "sha256": "5a425e39b0faaa16410596be00c9d6146428fde23d4d181e5f5eb8511bf25deb"
   },
   "docs-site/content/docs/reference/functions/math/sumproduct.mdx": {
-    "date": "2026-12-17",
-    "sha256": "179ee63be1db993515e8240d401543089a5104d3ea89afc2283fe0e53de2b834"
+    "date": "2026-12-29",
+    "sha256": "5716d0d3b23a90c17fa499f04d6023504f6157e821c48f7b39418e93a3080487"
   },
   "docs-site/content/docs/reference/functions/math/sumsq.mdx": {
     "date": "2026-12-17",
