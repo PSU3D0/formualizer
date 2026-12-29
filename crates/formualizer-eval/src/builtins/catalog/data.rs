@@ -80,7 +80,7 @@ pub(super) static CATALOG: &[F] = &[
     F::new("CONCATENATE", &[], "Legacy function that joins multiple scalar values as text.", 1, None, &[A::new("text1", true), A::new("text2", false)], Some(R::new(1, 1)), false, "text/concatenate"),
     F::new("CONFIDENCE.NORM", &["CONFIDENCE"], "Returns the half-width of a confidence interval using a normal critical value.", 3, Some(3), &[A::new("alpha", true), A::new("standard_dev", true), A::new("size", true)], None, false, "stats/confidence-norm"),
     F::new("CONFIDENCE.T", &[], "Returns the half-width of a confidence interval using a t critical value.", 3, Some(3), &[A::new("alpha", true), A::new("standard_dev", true), A::new("size", true)], None, false, "stats/confidence-t"),
-    F::new("CONVERT", &[], "Converts a numeric value from one supported unit to another.", 3, Some(3), &[A::new("number", true), A::new("from_unit", true), A::new("to_unit", true)], None, false, "engineering/convert"),
+    F::new("CONVERT", &[], "Converts a number from one unit to another.", 3, Some(3), &[A::new("number", true), A::new("from_unit", true), A::new("to_unit", true)], None, false, "engineering/convert"),
     F::new("CORREL", &[], "Returns the Pearson correlation coefficient between two numeric arrays.", 2, Some(2), &[A::new("array1", true), A::new("array2", true)], None, false, "stats/correl"),
     F::new("COS", &[], "Returns the cosine of an angle in radians.", 1, Some(1), &[A::new("number", true)], None, false, "math/cos"),
     F::new("COSH", &[], "Returns the hyperbolic cosine of a number.", 1, Some(1), &[A::new("number", true)], None, false, "math/cosh"),

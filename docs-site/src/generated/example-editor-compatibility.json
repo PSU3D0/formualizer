@@ -81,6 +81,13 @@
       "wasm": "-42.0594943047239"
     },
     {
+      "name": "CONVERT",
+      "formula": "=CONVERT(1,\"cup\",\"oz\")",
+      "grid": {},
+      "native": "8",
+      "wasm": "#N/A"
+    },
+    {
       "name": "IMCOT",
       "formula": "=IMCOT(\"3+4i\")",
       "grid": {},
