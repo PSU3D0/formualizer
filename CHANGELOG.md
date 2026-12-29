@@ -4,23 +4,17 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
-### Correctness
-
-- Fixed loading an XLSX file with external links, when no host function or alias is registered, while another thread loads the builtin functions (for example, by building an engine). The loader could find `IFERROR` missing from the registry and refuse a formula with `#REF!`, even when it read no linked workbook, as in `=IFERROR(Twin,99)` over a workbook name. Builtin load passes now run one at a time, and the loader waits for a running pass, then loads the builtins only when no function or alias is registered.
-### Fixed
-
-- `DATEVALUE`, `VALUE` and arithmetic on date text return `#VALUE!` for a date before 1900-01-01 (1904-01-01 in the 1904 system) instead of a zero or negative serial. Date functions reading such text return `#VALUE!` instead of `#NUM!`. (#760)
-- `CONVERT` knows all units, aliases and prefixes of Excel. Before, it only had 22 names for lengths, weights and temperatures. `"oz"` is the fluid ounce as in Excel, so `=CONVERT(1,"oz","g")` is now `#N/A` and the ounce of weight is `"ozm"`. A logical `number` is `#VALUE!`. (#853)
 ### Added
 
 - Added the coupon functions `COUPPCD`, `COUPNCD`, `COUPNUM`, `COUPDAYS`, `COUPDAYBS` and `COUPDAYSNC`.
+- Added the matrix functions `MMULT`, `MINVERSE`, `MDETERM` and `MUNIT`.
 
 ### Correctness
 
+- Fixed loading an XLSX file with external links, when no host function or alias is registered, while another thread loads the builtin functions (for example, by building an engine). The loader could find `IFERROR` missing from the registry and refuse a formula with `#REF!`, even when it read no linked workbook, as in `=IFERROR(Twin,99)` over a workbook name. Builtin load passes now run one at a time, and the loader waits for a running pass, then loads the builtins only when no function or alias is registered.
+- `DATEVALUE`, `VALUE` and arithmetic on date text return `#VALUE!` for a date before 1900-01-01 (1904-01-01 in the 1904 system) instead of a zero or negative serial. Date functions reading such text return `#VALUE!` instead of `#NUM!`. (#760)
+- `CONVERT` knows all units, aliases and prefixes of Excel. Before, it only had 22 names for lengths, weights and temperatures. `"oz"` is the fluid ounce as in Excel, so `=CONVERT(1,"oz","g")` is now `#N/A` and the ounce of weight is `"ozm"`. A logical `number` is `#VALUE!`. (#853)
 - Fixed the US 30/360 day count of `PRICE` and `YIELD` when the last coupon was on the last day of February and the settlement is on the 31st. `=PRICE(DATE(2007,10,31),DATE(2008,2,29),0.07,0.03,130,1,0)` is 130.9686 as in Excel, not 130.9769.
-### Added
-
-- Added the matrix functions `MMULT`, `MINVERSE`, `MDETERM` and `MUNIT`.
 - Fixed exact `XLOOKUP` and `XMATCH` with search mode `2` or `-2` scanning linearly. They now run Excel's binary search, as match modes `-1` and `1` do: over 3, 8, 1, 9, 5, 2, 7, `=XLOOKUP(5,A1:A7,B1:B7,,0,2)` is `#N/A`, as in Excel. Wildcard mode with search mode `2` or `-2` returns `#VALUE!`, as in Excel. **Behaviour change:** an exact search with `2` or `-2` over unsorted data, or data with blanks or errors, can now return `#N/A` or another position; on data sorted in the search direction (descending), `-2` finds the last of a run of equal values; wildcard mode with `2` or `-2` returns `#VALUE!`, also for a blank lookup value.
 - Fixed `XMATCH` reading `match_mode` and `search_mode` numbers leniently: it truncated them toward zero and a search mode such as `0` or `3` searched first to last. `XLOOKUP` and `XMATCH` now read both modes as Excel does: a mode reads as its floor (`-0.1` is `-1`), text reads as in arithmetic (`"1/1/1900"` is `1`), and a mode outside the allowed values returns `#VALUE!`. Both modes are read before either is checked, and before the lookup array's shape: `=XMATCH(2,{1,2;3,4},0,NA())` is `#N/A`, as in Excel. **Behaviour change:** `XMATCH` with such a mode returns `#VALUE!` instead of a position, and fractional modes that returned `#VALUE!` now find a match. Regex mode `3` and array or range modes remain unsupported.
 
