@@ -1,6 +1,12 @@
 {
   "version": "0.14.0",
   "unavailableFunctions": [
+    "COUPDAYBS",
+    "COUPDAYS",
+    "COUPDAYSNC",
+    "COUPNCD",
+    "COUPNUM",
+    "COUPPCD",
     "BYCOL",
     "BYROW",
     "MAKEARRAY",
@@ -142,6 +148,258 @@
       "grid": {},
       "native": "-0.000187346204629478-0.999355987381473j",
       "wasm": "-0.000187346204629488-0.999355987381473j"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "35",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "36",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "0",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "71",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 0)",
+      "grid": {},
+      "native": "70",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "182",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "181",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 3)",
+      "grid": {},
+      "native": "182.5",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "145",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "146",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "110",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2011,1,25), DATE(2011,11,15), 2, 0)",
+      "grid": {},
+      "native": "110",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45488",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=TEXT(COUPNCD(DATE(2024,2,20),DATE(2027,8,31),2),\"yyyy-mm-dd\")",
+      "grid": {},
+      "native": "2024-02-29",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45672",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2027,1,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "40678",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2028,3,15), DATE(2030,2,28), 2)",
+      "grid": {},
+      "native": "46996",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "6",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),4)",
+      "grid": {},
+      "native": "12",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2026,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 2, 1)",
+      "grid": {},
+      "native": "4",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 4, 1)",
+      "grid": {},
+      "native": "8",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45306",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=TEXT(COUPPCD(DATE(2024,2,20),DATE(2027,8,31),2),\"yyyy-mm-dd\")",
+      "grid": {},
+      "native": "2023-08-31",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45488",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2027,1,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "40497",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2027,3,1), DATE(2030,8,30), 2)",
+      "grid": {},
+      "native": "46446",
+      "wasm": "#NAME?"
     },
     {
       "name": "PRICE",

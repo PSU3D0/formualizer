@@ -4352,7 +4352,7 @@
     "shortSummary": "Returns accrued interest for a coupon-bearing security.",
     "signature": "=ACCRINT(issue, first_interest, settlement, rate, par, frequency, [basis], [calc_method])",
     "typeName": "AccrintFn",
-    "uniqueShare": 0.7125,
+    "uniqueShare": 0.6708333333333333,
     "variadic": false
   },
   "financial/accrintm": {
@@ -4443,6 +4443,462 @@
     "signature": "=ACCRINTM(issue, settlement, rate, par, [basis])",
     "typeName": "AccrintmFn",
     "uniqueShare": 0.6898395721925134,
+    "variadic": false
+  },
+  "financial/coupdaybs": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPDAYBS",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns the number of days from the last coupon to the settlement date.",
+    "signature": "=COUPDAYBS(settlement, maturity, frequency, [basis])",
+    "typeName": "CoupdaybsFn",
+    "uniqueShare": 0.265,
+    "variadic": false
+  },
+  "financial/coupdays": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPDAYS",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns the number of days in the coupon period that holds the settlement date.",
+    "signature": "=COUPDAYS(settlement, maturity, frequency, [basis])",
+    "typeName": "CoupdaysFn",
+    "uniqueShare": 0.43089430894308944,
+    "variadic": false
+  },
+  "financial/coupdaysnc": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPDAYSNC",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns the number of days from the settlement date to the next coupon.",
+    "signature": "=COUPDAYSNC(settlement, maturity, frequency, [basis])",
+    "typeName": "CoupdaysncFn",
+    "uniqueShare": 0.33783783783783783,
+    "variadic": false
+  },
+  "financial/coupncd": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPNCD",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns the first coupon date after the settlement date.",
+    "signature": "=COUPNCD(settlement, maturity, frequency, [basis])",
+    "typeName": "CoupncdFn",
+    "uniqueShare": 0.2911392405063291,
+    "variadic": false
+  },
+  "financial/coupnum": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPNUM",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns how many coupons are still to come between settlement and maturity.",
+    "signature": "=COUPNUM(settlement, maturity, frequency, [basis])",
+    "typeName": "CoupnumFn",
+    "uniqueShare": 0.44390243902439025,
+    "variadic": false
+  },
+  "financial/couppcd": {
+    "argSchema": "settlement{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; maturity{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; frequency{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; basis{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}",
+    "args": [
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "settlement",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "DateTimeSerial",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "maturity",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "frequency",
+        "repeating": null,
+        "required": true,
+        "shape": "scalar"
+      },
+      {
+        "by_ref": false,
+        "coercion": "NumberLenientText",
+        "default": null,
+        "has_default": false,
+        "kinds": [
+          "number"
+        ],
+        "max": null,
+        "name": "basis",
+        "repeating": null,
+        "required": false,
+        "shape": "scalar"
+      }
+    ],
+    "caps": [
+      "PURE"
+    ],
+    "category": "financial",
+    "implementationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "maxArgs": 4,
+    "minArgs": 3,
+    "name": "COUPPCD",
+    "noindex": true,
+    "registrationSource": "crates/formualizer-eval/src/builtins/financial/coupons.rs",
+    "shortSummary": "Returns the last coupon date on or before the settlement date.",
+    "signature": "=COUPPCD(settlement, maturity, frequency, [basis])",
+    "typeName": "CouppcdFn",
+    "uniqueShare": 0.27586206896551724,
     "variadic": false
   },
   "financial/cumipmt": {

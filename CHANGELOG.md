@@ -11,6 +11,13 @@ All notable changes to Formualizer will be documented in this file.
 
 - `DATEVALUE`, `VALUE` and arithmetic on date text return `#VALUE!` for a date before 1900-01-01 (1904-01-01 in the 1904 system) instead of a zero or negative serial. Date functions reading such text return `#VALUE!` instead of `#NUM!`. (#760)
 - `CONVERT` knows all units, aliases and prefixes of Excel. Before, it only had 22 names for lengths, weights and temperatures. `"oz"` is the fluid ounce as in Excel, so `=CONVERT(1,"oz","g")` is now `#N/A` and the ounce of weight is `"ozm"`. A logical `number` is `#VALUE!`. (#853)
+### Added
+
+- Added the coupon functions `COUPPCD`, `COUPNCD`, `COUPNUM`, `COUPDAYS`, `COUPDAYBS` and `COUPDAYSNC`.
+
+### Correctness
+
+- Fixed the US 30/360 day count of `PRICE` and `YIELD` when the last coupon was on the last day of February and the settlement is on the 31st. `=PRICE(DATE(2007,10,31),DATE(2008,2,29),0.07,0.03,130,1,0)` is 130.9686 as in Excel, not 130.9769.
 
 ## [0.18.0] - 2026-12-17
 

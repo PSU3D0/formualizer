@@ -779,6 +779,24 @@ alternate | =<FUNCTION>(DATE(2024,1,1),DATE(2024,7,1),0.06,1000,3) | Use the act
 boundary | =<FUNCTION>(DATE(2024,1,1),DATE(2024,1,2),0.06,1000) | Accrue interest for just one day.
 error | =<FUNCTION>(DATE(2024,7,1),DATE(2024,1,1),0.06,1000) | Settlement before issue is outside the valid date order.
 
+COUPDAYBS COUPDAYS COUPDAYSNC:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Count days for a settlement in February when every month has 30.
+alternate | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2,1) | Count the actual days of the calendar instead.
+boundary | =<FUNCTION>(DATE(2024,7,15),DATE(2027,1,15),2) | Settle on the day of a coupon.
+error | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),3) | A frequency of three is outside the supported coupon schedules.
+
+COUPNCD COUPPCD:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Find the coupon date next to a settlement in February as a date serial.
+alternate | =TEXT(<FUNCTION>(DATE(2024,2,20),DATE(2027,8,31),2),"yyyy-mm-dd") | Read the date as text for a bond that pays on the last day of February and August.
+boundary | =<FUNCTION>(DATE(2024,7,15),DATE(2027,1,15),2) | Settle on the day of a coupon.
+error | =<FUNCTION>(DATE(2027,1,15),DATE(2027,1,15),2) | Maturity must follow settlement.
+
+COUPNUM:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Count the semiannual coupons left until January 2027.
+alternate | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),4) | Count the coupons of a bond that pays every quarter.
+boundary | =<FUNCTION>(DATE(2026,7,15),DATE(2027,1,15),2) | Settle on the last coupon date before maturity, so only the final one is left.
+error | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),3) | A frequency of three is outside the supported coupon schedules.
+
 CUMIPMT CUMPRINC:
 ordinary | =<FUNCTION>(0.05/12,36,10000,1,12,0) | Calculate the portion paid during the first year of a three-year loan.
 alternate | =<FUNCTION>(0.05/12,36,10000,1,12,1) | Move payments to the beginning of each month.

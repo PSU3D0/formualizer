@@ -184,8 +184,8 @@
     "sha256": "456e5388dd42ea13517efb497f2533e0a45ee7d7e3ca4df215cc42598c576834"
   },
   "docs-site/content/docs/reference/functions/a-z.mdx": {
-    "date": "2026-12-14",
-    "sha256": "9caa918ccc34b09ec510a1c0933c29cec39f1bd5c234d69d42c26f8f83e56306"
+    "date": "2026-12-29",
+    "sha256": "76ec5951ceb5e2b7d35fb53c6b84f1c7eef8e02c907539c81b17cba69c6c6c2c"
   },
   "docs-site/content/docs/reference/functions/database/daverage.mdx": {
     "date": "2026-12-17",
@@ -583,6 +583,30 @@
     "date": "2026-12-17",
     "sha256": "3542fabed625d266113ff12c99fa7bf2774b35b3ca7470d7cfe2db65e6b538e7"
   },
+  "docs-site/content/docs/reference/functions/financial/coupdaybs.mdx": {
+    "date": "2026-12-29",
+    "sha256": "364a37c7d6b0def92105525b8a490e8fac76fe28faab47749f444539f0f66a62"
+  },
+  "docs-site/content/docs/reference/functions/financial/coupdays.mdx": {
+    "date": "2026-12-29",
+    "sha256": "f1092e3293e17fe78af495a511e773f600e2a825ff60e368d87e0c8f0088237f"
+  },
+  "docs-site/content/docs/reference/functions/financial/coupdaysnc.mdx": {
+    "date": "2026-12-29",
+    "sha256": "edd555ea24dfac5d24e7afd47c0afa2df8115f6d1b0826a869284f8f38c57cb8"
+  },
+  "docs-site/content/docs/reference/functions/financial/coupncd.mdx": {
+    "date": "2026-12-29",
+    "sha256": "085f9b4192827b35cd30bece6e2ffe43be6a1f78f633557a6b43a0e2531b6951"
+  },
+  "docs-site/content/docs/reference/functions/financial/coupnum.mdx": {
+    "date": "2026-12-29",
+    "sha256": "dc100ec2f126a8354b8d2ffced27e7021d2b204614554c615cfed969f77116a2"
+  },
+  "docs-site/content/docs/reference/functions/financial/couppcd.mdx": {
+    "date": "2026-12-29",
+    "sha256": "892c18fb8fc23deede5ced836e857347408443f96c7275ed38aa211d497010a4"
+  },
   "docs-site/content/docs/reference/functions/financial/cumipmt.mdx": {
     "date": "2026-12-17",
     "sha256": "aee6cee85a98128128ec0578d08ab88c50f219d594acb8d506b49cefb71b4069"
@@ -616,8 +640,8 @@
     "sha256": "6ea0832cdd6dd16e71b12fc94906e325f8390eb5671a0e8e048b7b2e9a3b52bc"
   },
   "docs-site/content/docs/reference/functions/financial/index.mdx": {
-    "date": "2026-11-18",
-    "sha256": "f1ec29aeb088d552332e7f872204c4ed12d1cf819662794b4393c6551e51028b"
+    "date": "2026-12-29",
+    "sha256": "3cf3f814644afae642798929733c1e79b78db41f63592f78ce77ce6b3d8c8f4c"
   },
   "docs-site/content/docs/reference/functions/financial/ipmt.mdx": {
     "date": "2026-12-17",
@@ -632,8 +656,8 @@
     "sha256": "35816dc4e0250a2de9a72f144a3c914230725a89bb17f176e60c5f45961bf8f7"
   },
   "docs-site/content/docs/reference/functions/financial/meta.json": {
-    "date": "2026-03-24",
-    "sha256": "8d1650e2b942a80ff0b9bde9301b7239956e4547d31133afe68052408aec79c4"
+    "date": "2026-12-29",
+    "sha256": "27440ee0863122a939b7a97c7f131f3c8fda7952233a7d59064eaf30c3a78301"
   },
   "docs-site/content/docs/reference/functions/financial/mirr.mdx": {
     "date": "2026-12-17",
