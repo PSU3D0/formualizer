@@ -72,13 +72,11 @@ fn days_30_360_us(start: &ExcelDay, end: &ExcelDay) -> i32 {
     if start_is_last_feb && end_is_last_feb {
         ed = 30;
     }
-    if start_is_last_feb {
-        sd = 30;
-    }
+    // Excel looks at the start day before it moves the end of February here.
     if ed == 31 && sd >= 30 {
         ed = 30;
     }
-    if sd == 31 {
+    if start_is_last_feb || sd == 31 {
         sd = 30;
     }
 
@@ -1295,6 +1293,20 @@ mod tests {
         }
         // Large but representable inputs still price.
         assert_number("=PRICE(39493,42689,0.05,1E308,100,2)", -1.25);
+    }
+
+    /// Prices from Excel. From a coupon on 28 February 2007 to 31 October it
+    /// counts 241 days with basis 0, not 240.
+    #[test]
+    fn price_counts_days_from_the_end_of_february_like_excel() {
+        assert_number(
+            "=PRICE(DATE(2007,10,31),DATE(2008,2,29),0.07,0.03,130,1,0)",
+            130.968645882,
+        );
+        assert_number(
+            "=PRICE(DATE(2004,3,31),DATE(2008,2,29),0.1,0.03,100,1,0)",
+            125.4797494,
+        );
     }
 
     #[test]
