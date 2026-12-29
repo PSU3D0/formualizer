@@ -1,4 +1,12 @@
 {
+  "CONTRIBUTING.md": {
+    "date": "2026-12-21",
+    "sha256": "79301ae14b69687eea37bb5982bf66dab35a32d072ee6ef7a347317219a47f3e"
+  },
+  "docs-site/content/docs/contributing.mdx": {
+    "date": "2026-12-21",
+    "sha256": "2b8fa2e545ed62f2681bc38956f5b9d3132c0fdbbadc02bfcc1b0f9e7b936eb3"
+  },
   "docs-site/content/docs/core-concepts/dependency-graph-and-recalc.mdx": {
     "date": "2026-11-21",
     "sha256": "8106ecb36fab93fdbf044f95c5164edfcf1e1c585b51496190ac84796e7c136b"
@@ -72,8 +80,8 @@
     "sha256": "52c2611cb2cc7b1ad9d1f4bb64d3ece8e895b75298ffa2145a359fa1cf1b80e6"
   },
   "docs-site/content/docs/index.mdx": {
-    "date": "2026-02-23",
-    "sha256": "0e0c526b0bd052816a28498e64c04de90400be9e5a3fd7cd9f92bb3559b28776"
+    "date": "2026-12-21",
+    "sha256": "1d6551b459f2b0223e3bcefccc9b66bc9cd092efd4644c133e40d570689aa20d"
   },
   "docs-site/content/docs/introduction/architecture-at-a-glance.mdx": {
     "date": "2026-02-22",
@@ -100,8 +108,8 @@
     "sha256": "6eaa328290056f66fec9da084ac2dda5901d9d11deb1f38f77fa72d25c26be76"
   },
   "docs-site/content/docs/meta.json": {
-    "date": "2026-10-03",
-    "sha256": "4566252b71186fba2c75679315cc0fd2aa08ec43c78c3100bdd84cee9799bcc3"
+    "date": "2026-12-21",
+    "sha256": "1fe588301d2196ac1fc8e29ebc2c731254212edb0b3ee8d90c44195b038fd025"
   },
   "docs-site/content/docs/playground/formula-sandbox.mdx": {
     "date": "2026-02-22",
