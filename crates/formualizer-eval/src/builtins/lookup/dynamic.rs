@@ -3510,6 +3510,7 @@ pub struct UniqueFn;
 ///
 /// # Remarks
 /// - Defaults: `by_col=FALSE`, `exactly_once=FALSE`.
+/// - Both flags accept numbers (nonzero is TRUE) and the text `"TRUE"` or `"FALSE"`. Other text returns `#VALUE!`.
 /// - With `by_col=FALSE`, uniqueness is evaluated by full rows.
 /// - With `by_col=TRUE`, uniqueness is evaluated by full columns.
 /// - With `exactly_once=TRUE`, only entries with frequency 1 are returned.
@@ -3630,16 +3631,13 @@ impl Function for UniqueFn {
             ));
         }
 
-        let by_col = if args.len() >= 2 {
-            matches!(args[1].value()?.into_literal(), LiteralValue::Boolean(true))
-        } else {
-            false
+        // Excel reads both flags as logicals, so 1 and "TRUE" count too.
+        let flag = |index: usize| match args.get(index).filter(|arg| !arg.is_omitted()) {
+            Some(arg) => crate::coercion::to_logical(&arg.value()?.into_literal()),
+            None => Ok(false),
         };
-        let exactly_once = if args.len() >= 3 {
-            matches!(args[2].value()?.into_literal(), LiteralValue::Boolean(true))
-        } else {
-            false
-        };
+        let by_col = flag(1)?;
+        let exactly_once = flag(2)?;
 
         let date_system = _ctx.date_system();
         // Folding text can expand it. Bound each temporary key and charge
@@ -5264,6 +5262,73 @@ mod tests {
             }
             other => panic!("expected array got {other:?}"),
         }
+    }
+
+    /// Results of desktop Excel 16.105.3 for Mac (en_US), except for the
+    /// omitted flags.
+    #[test]
+    fn unique_flags_coerce_to_logical() {
+        crate::builtins::load_builtins();
+        let mut wb = TestWorkbook::new()
+            .with_cell_a1("Sheet1", "F1", LiteralValue::Empty)
+            .with_cell_a1("Sheet1", "F2", LiteralValue::Text("TRUE".into()))
+            .with_cell_a1("Sheet1", "F3", LiteralValue::Text("abc".into()))
+            .with_cell_a1("Sheet1", "F4", LiteralValue::Number(1.0));
+        for (row, n) in [7, 7, 8, 9, 9].into_iter().enumerate() {
+            wb = wb.with_cell("Sheet1", row as u32 + 1, 1, LiteralValue::Int(n));
+        }
+        for row in 1..=2 {
+            for (col, n) in [(2, 4), (3, 4), (4, 5)] {
+                wb = wb.with_cell("Sheet1", row, col, LiteralValue::Int(n));
+            }
+        }
+        let ctx = wb.interpreter();
+        let eval = |formula: &str| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap())
+                .and_then(|v| match v.into_literal() {
+                    LiteralValue::Error(e) => Err(e),
+                    LiteralValue::Int(n) => Ok(n as f64),
+                    LiteralValue::Number(n) => Ok(n),
+                    other => panic!("{formula}: {other:?}"),
+                })
+                .map_err(|e| e.kind)
+        };
+        let (yes, no) = (Ok(true), Ok(false));
+        let value = Err(ExcelErrorKind::Value);
+        for (flag, expected) in [
+            ("TRUE", yes),
+            ("1", yes),
+            ("2", yes),
+            ("-1", yes),
+            ("0.5", yes),
+            ("\"TRUE\"", yes),
+            ("\"true\"", yes),
+            ("F2", yes),
+            ("F4", yes),
+            ("FALSE", no),
+            ("0", no),
+            ("\"FALSE\"", no),
+            ("F1", no),
+            ("", no),
+            ("\"1\"", value),
+            ("\"abc\"", value),
+            ("\"\"", value),
+            ("F3", value),
+            ("B1:C1", value),
+            ("1/0", Err(ExcelErrorKind::Div)),
+        ] {
+            assert_eq!(
+                eval(&format!("=ROWS(UNIQUE(A1:A5,FALSE,{flag}))")),
+                expected.map(|on| if on { 1.0 } else { 3.0 }),
+                "exactly_once={flag}"
+            );
+            assert_eq!(
+                eval(&format!("=COLUMNS(UNIQUE(B1:D2,{flag}))")),
+                expected.map(|on| if on { 2.0 } else { 3.0 }),
+                "by_col={flag}"
+            );
+        }
+        assert_eq!(eval("=ROWS(UNIQUE(A1:A5,,1))"), Ok(1.0));
     }
 
     #[test]
