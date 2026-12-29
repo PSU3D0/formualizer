@@ -1056,9 +1056,16 @@ pub struct EvalConfig {
     /// default, so a rewrite refreshes the cell's dependents and is logged.
     ///
     /// Leave it off when a rewrite must rerun a custom function whose result
-    /// changes between calls. Replacing a registered function still refreshes
-    /// its callers. Function providers that report no semantic revision never
-    /// skip a write.
+    /// changes between calls. Function providers that report no semantic
+    /// revision never skip a write.
+    ///
+    /// Function changes refresh formulas at the next evaluation or edit, even
+    /// when no cell is written. A global function refreshes its callers. A
+    /// provider reports only that something changed, so registering any
+    /// workbook function reruns every formula that calls a function.
+    ///
+    /// Bulk writes through `Workbook` follow this setting. The engine's own
+    /// `set_region_*` methods always write.
     pub skip_unchanged_literal_writes: bool,
 }
 

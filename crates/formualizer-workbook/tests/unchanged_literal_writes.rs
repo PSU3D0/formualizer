@@ -3,7 +3,9 @@
 //! unaffected. See `Engine::is_unchanged_literal_write`.
 
 use formualizer_common::ExcelError;
-use formualizer_workbook::{CustomFnOptions, LiteralValue, Workbook, WorkbookConfig};
+use formualizer_workbook::{
+    BulkCellTag, CellBatch, ColumnData, CustomFnOptions, LiteralValue, Workbook, WorkbookConfig,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -356,5 +358,136 @@ fn default_rewrites_refresh_dependents_and_are_logged() {
         .unwrap();
         wb.redo().unwrap();
         assert_eq!(wb.get_value(SHEET, 1, 1), Some(LiteralValue::Number(1.)));
+    }
+}
+
+fn number_batch<'a>(
+    rows: &'a [u32],
+    cols: &'a [u32],
+    tags: &'a [u8],
+    numbers: &'a [f64],
+) -> CellBatch<'a> {
+    CellBatch {
+        rows,
+        cols,
+        tags,
+        numbers,
+        text_bytes: &[],
+        text_offsets: &[],
+    }
+}
+
+/// Every bulk method leaves history alone when it changes nothing, and still
+/// clears redo when it changes something.
+#[test]
+fn bulk_resends_follow_the_same_history_rule() {
+    /// Writes a number to A1 and returns whether history was cleared.
+    type Send = fn(&mut Workbook, f64) -> bool;
+    const NUMBER: u8 = BulkCellTag::Number as u8;
+    let sends: [(&str, Send); 3] = [
+        ("set_values", |wb, n| {
+            wb.set_values(SHEET, 1, 1, &[vec![LiteralValue::Number(n)]])
+                .unwrap()
+                .history_cleared
+        }),
+        ("set_columns", |wb, n| {
+            let column = ColumnData::Float64 {
+                values: &[n],
+                validity: None,
+            };
+            wb.set_columns(SHEET, 1, 1, &[column])
+                .unwrap()
+                .history_cleared
+        }),
+        ("set_cells", |wb, n| {
+            wb.set_cells(SHEET, &number_batch(&[1], &[1], &[NUMBER], &[n]))
+                .unwrap()
+                .history_cleared
+        }),
+    ];
+    for logged in [false, true] {
+        for (name, send) in sends {
+            for (value, after_redo) in [(1., 2.), (3., 3.)] {
+                let (mut wb, calls) = workbook(logged);
+                build(&mut wb);
+                for n in [1., 2.] {
+                    wb.action("change", |a| {
+                        a.set_value(SHEET, 1, 1, LiteralValue::Number(n))
+                    })
+                    .unwrap();
+                }
+                wb.undo().unwrap();
+                wb.evaluate_all().unwrap();
+                let (seq, called) = (wb.changelog().next_seq(), calls.load(Ordering::SeqCst));
+
+                let cleared = send(&mut wb, value);
+                wb.evaluate_all().unwrap();
+                let context = format!("{name}, value={value}, logged={logged}");
+                let changed = value != 1.;
+                assert_eq!(cleared, changed && !logged, "{context}");
+                assert_eq!(
+                    wb.changelog().next_seq() != seq,
+                    changed && logged,
+                    "{context}"
+                );
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    called + usize::from(changed),
+                    "{context}"
+                );
+                // A cleared history refuses redo; an empty one does nothing.
+                let _ = wb.redo();
+                assert_eq!(
+                    wb.get_value(SHEET, 1, 1),
+                    Some(LiteralValue::Number(after_redo)),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// The last write to a repeated cell wins even when it matches the old value.
+#[test]
+fn repeated_cells_in_a_batch_keep_the_last_write() {
+    const NUMBER: u8 = BulkCellTag::Number as u8;
+    for logged in [false, true] {
+        for (first, last) in [(2., 1.), (1., 2.), (1., 1.)] {
+            let (mut wb, _) = workbook(logged);
+            wb.set_value(SHEET, 1, 1, LiteralValue::Number(1.)).unwrap();
+            wb.set_cells(
+                SHEET,
+                &number_batch(&[1, 1], &[1, 1], &[NUMBER; 2], &[first, last]),
+            )
+            .unwrap();
+            assert_eq!(
+                wb.get_value(SHEET, 1, 1),
+                Some(LiteralValue::Number(last)),
+                "{first} then {last}, logged={logged}"
+            );
+        }
+    }
+}
+
+/// An action that writes nothing clears redo in both logging modes. One whose
+/// only writes were skipped does not (`identical_resend_preserves_redo_and_audit_log`).
+#[test]
+fn explicitly_empty_action_clears_redo() {
+    for logged in [false, true] {
+        let (mut wb, _) = workbook(logged);
+        for n in [1., 2.] {
+            wb.action("change", |a| {
+                a.set_value(SHEET, 1, 1, LiteralValue::Number(n))
+            })
+            .unwrap();
+        }
+        wb.undo().unwrap();
+        wb.action("empty", |_| Ok(())).unwrap();
+        wb.redo().unwrap();
+        assert_eq!(
+            wb.get_value(SHEET, 1, 1),
+            Some(LiteralValue::Number(1.)),
+            "logged={logged}"
+        );
     }
 }

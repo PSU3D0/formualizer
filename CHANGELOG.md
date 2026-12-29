@@ -6,7 +6,7 @@ All notable changes to Formualizer will be documented in this file.
 
 ### Added
 
-- Added `EvalConfig::skip_unchanged_literal_writes`, off by default. When it is on, rewriting a cell with the plain literal it already holds recalculates nothing, logs nothing and keeps undo and redo history. Replacing a registered function still refreshes its callers, including those that reach it through a defined name. (#828)
+- Added `EvalConfig::skip_unchanged_literal_writes`, off by default. When it is on, rewriting a cell with the plain literal it already holds recalculates nothing, logs nothing and keeps undo and redo history. This covers single writes, actions and the workbook's bulk writes. Replacing a registered function still refreshes its callers, including those that reach it through a defined name. (#828)
 
 ## [0.18.0] - 2026-12-17
 

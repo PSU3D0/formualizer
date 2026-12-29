@@ -1603,6 +1603,15 @@ where
         &self.name
     }
 
+    /// Whether this action dropped a write under
+    /// `EvalConfig::skip_unchanged_literal_writes`. Lets a caller that keeps
+    /// its own history tell that apart from an action that wrote nothing.
+    #[doc(hidden)]
+    #[inline]
+    pub fn skipped_unchanged_literal(&self) -> bool {
+        self.skipped_literal
+    }
+
     /// Read access to the engine inside the action: its state includes the
     /// edits this action has made so far.
     #[inline]
