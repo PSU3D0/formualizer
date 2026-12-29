@@ -23288,10 +23288,10 @@
     "name": "TRIM",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
-    "shortSummary": "Removes leading/trailing whitespace and collapses internal runs to single spaces.",
+    "shortSummary": "Removes leading and trailing spaces and collapses internal runs to single spaces.",
     "signature": "=TRIM(text)",
     "typeName": "TrimFn",
-    "uniqueShare": 0.6438356164383562,
+    "uniqueShare": 0.695906432748538,
     "variadic": false
   },
   "text/unichar": {
