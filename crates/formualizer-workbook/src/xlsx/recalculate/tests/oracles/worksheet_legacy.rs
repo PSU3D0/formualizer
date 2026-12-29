@@ -726,7 +726,10 @@ fn scan_inner(
                             });
                         }
                         "is" => {
-                            if cell.inline.is_some() || cell.value.is_some() {
+                            if cell.inline.is_some()
+                                || (cell.value.is_some()
+                                    && cell.kind.as_deref() == Some("inlineStr"))
+                            {
                                 return Err(unsupported(
                                     "duplicate/ambiguous inline cache",
                                     "worksheet",
