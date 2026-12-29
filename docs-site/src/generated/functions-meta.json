@@ -11617,7 +11617,7 @@
     "shortSummary": "Rounds a number up to the nearest multiple of a significance.",
     "signature": "=CEILING(number, significance)",
     "typeName": "CeilingFn",
-    "uniqueShare": 0.3333333333333333,
+    "uniqueShare": 0.3005181347150259,
     "variadic": false
   },
   "math/ceiling-math": {
@@ -12599,7 +12599,7 @@
     "shortSummary": "Rounds a number down to the nearest multiple of a significance.",
     "signature": "=FLOOR(number, significance)",
     "typeName": "FloorFn",
-    "uniqueShare": 0.35555555555555557,
+    "uniqueShare": 0.32160804020100503,
     "variadic": false
   },
   "math/floor-math": {

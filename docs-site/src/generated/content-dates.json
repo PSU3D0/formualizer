@@ -1120,8 +1120,8 @@
     "sha256": "a7651b2e3506b22bcbca8c8c5e09759f8b971e7846535dc3da94a81418302001"
   },
   "docs-site/content/docs/reference/functions/math/ceiling.mdx": {
-    "date": "2026-12-17",
-    "sha256": "8ab9e46b6da2a3fabb5287dec2c512ca175d99e2cc5e6a064f3ef3a53c2974b0"
+    "date": "2026-12-29",
+    "sha256": "19d683ba6ea009ed8b24a7a71d83625b562fdeb1bdf6b1fbc3d50d843bb4a7ba"
   },
   "docs-site/content/docs/reference/functions/math/combin.mdx": {
     "date": "2026-12-17",
@@ -1208,8 +1208,8 @@
     "sha256": "2fb65b1edd62f0f33bad164d8e8a6f8cbf6201592ea623a4780a868eb3ef955b"
   },
   "docs-site/content/docs/reference/functions/math/floor.mdx": {
-    "date": "2026-12-17",
-    "sha256": "896beeeaa8c17cd500cbc12590e37c0429f1318a94fe61df7aff2482d173c0cd"
+    "date": "2026-12-29",
+    "sha256": "a1388bc3a89c19cba39c32c16af2058447a6f7f8003e036eecd0ed6565282f05"
   },
   "docs-site/content/docs/reference/functions/math/gcd.mdx": {
     "date": "2026-12-17",
