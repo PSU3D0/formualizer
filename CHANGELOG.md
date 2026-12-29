@@ -18,6 +18,9 @@ All notable changes to Formualizer will be documented in this file.
 ### Correctness
 
 - Fixed the US 30/360 day count of `PRICE` and `YIELD` when the last coupon was on the last day of February and the settlement is on the 31st. `=PRICE(DATE(2007,10,31),DATE(2008,2,29),0.07,0.03,130,1,0)` is 130.9686 as in Excel, not 130.9769.
+### Added
+
+- Added the matrix functions `MMULT`, `MINVERSE`, `MDETERM` and `MUNIT`.
 
 ## [0.18.0] - 2026-12-17
 

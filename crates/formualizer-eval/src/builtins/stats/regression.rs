@@ -29,14 +29,22 @@ use crate::traits::{ArgumentHandle, CalcValue};
 use formualizer_common::{ExcelError, LiteralValue};
 
 /// A dense row-major matrix read from one argument.
-struct Matrix {
-    rows: usize,
-    cols: usize,
-    data: Vec<f64>,
+pub(in crate::builtins) struct Matrix {
+    pub(in crate::builtins) rows: usize,
+    pub(in crate::builtins) cols: usize,
+    pub(in crate::builtins) data: Vec<f64>,
 }
 
 impl Matrix {
-    fn get(&self, r: usize, c: usize) -> f64 {
+    pub(in crate::builtins) fn zeros(rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            data: vec![0.0; rows * cols],
+        }
+    }
+
+    pub(in crate::builtins) fn get(&self, r: usize, c: usize) -> f64 {
         self.data[r * self.cols + c]
     }
 }
@@ -95,7 +103,7 @@ fn cell_number(
 }
 
 /// Read an array argument; every cell must be a number.
-fn read_matrix(arg: &ArgumentHandle<'_, '_>) -> Result<Matrix, ExcelError> {
+pub(in crate::builtins) fn read_matrix(arg: &ArgumentHandle<'_, '_>) -> Result<Matrix, ExcelError> {
     let date_system = arg.date_system();
     if let Some(rows) = arg.inline_array_literal()? {
         let cols = rows.first().map_or(0, Vec::len);

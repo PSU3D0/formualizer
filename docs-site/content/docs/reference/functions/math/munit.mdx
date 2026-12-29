@@ -1,0 +1,87 @@
+---
+title: "MUNIT"
+seoTitle: "MUNIT function: formula syntax and examples"
+description: "Returns the identity matrix of a given size. =MUNIT(dimension)"
+---
+
+Returns the identity matrix of a given size.
+
+The diagonal holds `1` and all other cells hold `0`.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MUNIT(dimension)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `dimension` | number | Required | — |
+
+## Remarks
+ - `dimension` is truncated to an integer.
+
+## Error cases
+
+ - Returns `#VALUE!` when `dimension` is below `1`.
+
+## Examples
+
+<FunctionExample
+  title={"Two rows and columns with ones on the diagonal."}
+  formula={"=MUNIT(2)"}
+  grid={{}}
+  expected={"{1, 0; 0, 1}"}
+/>
+
+<FunctionExample
+  title={"The size is truncated to three."}
+  formula={"=MUNIT(3.9)"}
+  grid={{}}
+  expected={"{1, 0, 0; 0, 1, 0; 0, 0, 1}"}
+/>
+
+<FunctionExample
+  title={"The smallest identity matrix is the number one."}
+  formula={"=MUNIT(1)"}
+  grid={{}}
+  expected={"1"}
+/>
+
+<FunctionExample
+  title={"A matrix needs at least one row."}
+  formula={"=MUNIT(0)"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+<FunctionExample
+  title={"Identity matrix with three rows and columns"}
+  formula={"=MUNIT(3)"}
+  grid={{}}
+  expected={"{1, 0, 0; 0, 1, 0; 0, 0, 1}"}
+/>
+
+<FunctionExample
+  title={"Five on the diagonal"}
+  formula={"=MUNIT(2)*5"}
+  grid={{}}
+  expected={"{5, 0; 0, 5}"}
+/>
+
+## Related functions
+
+- [MMULT](/docs/reference/functions/math/mmult)
+- [MINVERSE](/docs/reference/functions/math/minverse)
+- [MAKEARRAY](/docs/reference/functions/lambda/makearray)
+
+## FAQ
+
+### How large can `dimension` be?
+The matrix has to fit on a sheet and in the limit for arrays of the workbook, otherwise the result is an error.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/math/matrix.rs)

@@ -1,0 +1,82 @@
+---
+title: "MINVERSE"
+seoTitle: "MINVERSE function: formula syntax and examples"
+description: "Returns the inverse of a square matrix. =MINVERSE(array)"
+---
+
+Returns the inverse of a square matrix.
+
+A matrix times its inverse is the identity matrix. With it `MMULT` solves a system of linear
+ equations.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MINVERSE(array)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array` | number (range) | Required | — |
+
+## Remarks
+ - The matrix needs as many rows as columns, otherwise the result is `#VALUE!`.
+
+## Error cases
+
+ - Every cell must hold a number. Blank cells, text and logical values return `#VALUE!`.
+ - Returns `#NUM!` when the matrix has no inverse.
+
+## Examples
+
+<FunctionExample
+  title={"Invert a matrix with two rows and columns."}
+  formula={"=MINVERSE({4,-1;2,0})"}
+  grid={{}}
+  expected={"{0, 0.5; -1, 2}"}
+/>
+
+<FunctionExample
+  title={"The inverse of a diagonal matrix divides one by each number."}
+  formula={"=MINVERSE({2,0,0;0,4,0;0,0,5})"}
+  grid={{}}
+  expected={"{0.5, 0, 0; 0, 0.25, 0; 0, 0, 0.2}"}
+/>
+
+<FunctionExample
+  title={"The inverse of a single number is one divided by it."}
+  formula={"=MINVERSE({4})"}
+  grid={{}}
+  expected={"0.25"}
+/>
+
+<FunctionExample
+  title={"The second row is twice the first one, so there is no inverse."}
+  formula={"=MINVERSE({1,2;2,4})"}
+  grid={{}}
+  expected={"#NUM!"}
+/>
+
+<FunctionExample
+  title={"Solve 2x + y = 5 and x - y = 1"}
+  formula={"=MMULT(MINVERSE({2,1;1,-1}),{5;1})"}
+  grid={{}}
+  expected={"{2; 1}"}
+/>
+
+## Related functions
+
+- [MMULT](/docs/reference/functions/math/mmult)
+- [MDETERM](/docs/reference/functions/math/mdeterm)
+- [MUNIT](/docs/reference/functions/math/munit)
+
+## FAQ
+
+### When does a matrix have no inverse?
+When one row is a combination of the others, for example twice another row. `MDETERM` is `0` then.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/math/matrix.rs)

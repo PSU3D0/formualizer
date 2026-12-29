@@ -2829,7 +2829,10 @@ pub(crate) mod tests {
             "TREND",
             "GROWTH",
             "LOGEST",
+            "MINVERSE",
+            "MMULT",
             "MODE.MULT",
+            "MUNIT",
             "REGEXEXTRACT",
             "TEXTSPLIT",
         ] {
