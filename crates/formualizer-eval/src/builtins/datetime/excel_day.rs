@@ -35,7 +35,7 @@ impl ExcelDay {
         })
     }
 
-    pub(super) fn to_serial(self, system: DateSystem) -> Result<f64, ExcelError> {
+    pub(in crate::builtins) fn to_serial(self, system: DateSystem) -> Result<f64, ExcelError> {
         // As in DATE, offset from the first of the month on the serial timeline.
         let first =
             NaiveDate::from_ymd_opt(self.year, self.month, 1).ok_or_else(ExcelError::new_num)?;

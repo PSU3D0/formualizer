@@ -23,7 +23,7 @@ fn coerce_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
 /// Day count basis calculation
 /// Returns (num_days, year_basis) for the given basis type
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum DayCountBasis {
+pub(super) enum DayCountBasis {
     UsNasd30360 = 0,   // US (NASD) 30/360
     ActualActual = 1,  // Actual/actual
     Actual360 = 2,     // Actual/360
@@ -32,7 +32,7 @@ enum DayCountBasis {
 }
 
 impl DayCountBasis {
-    fn from_int(basis: i32) -> Result<Self, ExcelError> {
+    pub(super) fn from_int(basis: i32) -> Result<Self, ExcelError> {
         match basis {
             0 => Ok(DayCountBasis::UsNasd30360),
             1 => Ok(DayCountBasis::ActualActual),
@@ -45,7 +45,7 @@ impl DayCountBasis {
 }
 
 /// Calculate days between two dates using the specified basis
-fn days_between(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> i32 {
+pub(super) fn days_between(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> i32 {
     match basis {
         DayCountBasis::UsNasd30360 => days_30_360_us(start, end),
         DayCountBasis::ActualActual | DayCountBasis::Actual360 | DayCountBasis::Actual365 => {
@@ -152,16 +152,30 @@ fn year_fraction(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> f64 
 /// Find the coupon date before settlement date
 // All coupon dates are relative to the original anchor. Stepping from a
 // previously clamped February date loses the anchor's day or end-of-month rule.
-fn coupon_date(anchor: ExcelDay, months: i32) -> ExcelDay {
+pub(super) fn coupon_date(anchor: ExcelDay, months: i32) -> ExcelDay {
     anchor.shift_months(months, anchor.is_last_of_month())
 }
 
 // Periods from the previous coupon (on or before the date) to the anchor.
 // Negative counts allow ACCRINT to use the schedule after first interest.
-fn coupon_period_index(date: ExcelDay, anchor: ExcelDay, months: i32) -> i32 {
+pub(super) fn coupon_period_index(date: ExcelDay, anchor: ExcelDay, months: i32) -> i32 {
     let month_difference = (anchor.year - date.year) * 12 + anchor.month as i32 - date.month as i32;
     let periods = month_difference.div_euclid(months);
     periods + i32::from(coupon_date(anchor, -periods * months) > date)
+}
+
+/// Length of the coupon period between two coupon dates.
+pub(super) fn period_days(
+    previous: &ExcelDay,
+    next: &ExcelDay,
+    frequency: i32,
+    basis: DayCountBasis,
+) -> f64 {
+    match basis {
+        DayCountBasis::ActualActual => next.days_since(*previous) as f64,
+        DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
+        _ => 360.0 / f64::from(frequency),
+    }
 }
 
 /// Returns accrued interest for a coupon-bearing security.
@@ -605,11 +619,7 @@ fn calculate_price(
     let previous = coupon_date(*maturity, -n * months);
     let next = coupon_date(*maturity, -(n - 1) * months);
     let elapsed = f64::from(days_between(&previous, settlement, basis));
-    let period_days = match basis {
-        DayCountBasis::ActualActual => next.days_since(previous) as f64,
-        DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
-        _ => 360.0 / f64::from(frequency),
-    };
+    let period_days = period_days(&previous, &next, frequency, basis);
     let accrued = coupon * (elapsed / period_days);
     let dsn = (period_days - elapsed) / period_days;
 

@@ -1,0 +1,91 @@
+---
+title: "COUPNCD"
+seoTitle: "COUPNCD function: formula syntax and examples"
+description: "Returns the first coupon date after the settlement date. =COUPNCD(settlement, maturity, frequency, [basis])"
+---
+
+Returns the first coupon date after the settlement date.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=COUPNCD(settlement, maturity, frequency, [basis])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `settlement` | number | Required | — |
+| `maturity` | number | Required | — |
+| `frequency` | number | Required | — |
+| `basis` | number | Optional | — |
+
+## Remarks
+ - The result is a date serial in the workbook's date system. Format the cell as a date to read it.
+ - A settlement on a coupon date returns the date after it.
+ - A date can be a serial, a date value or date text such as `"2024-03-01"`. `maturity` must be after `settlement`.
+ - `frequency` must be `1` (annual), `2` (semiannual) or `4` (quarterly).
+ - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
+
+## Examples
+
+<FunctionExample
+  title={"Find the coupon date next to a settlement in February as a date serial."}
+  formula={"=COUPNCD(DATE(2024,2,20),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"45488"}
+/>
+
+<FunctionExample
+  title={"Read the date as text for a bond that pays on the last day of February and August."}
+  formula={"=TEXT(COUPNCD(DATE(2024,2,20),DATE(2027,8,31),2),\"yyyy-mm-dd\")"}
+  grid={{}}
+  expected={"2024-02-29"}
+/>
+
+<FunctionExample
+  title={"Settle on the day of a coupon."}
+  formula={"=COUPNCD(DATE(2024,7,15),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"45672"}
+/>
+
+<FunctionExample
+  title={"Maturity must follow settlement."}
+  formula={"=COUPNCD(DATE(2027,1,15),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"#NUM!"}
+/>
+
+<FunctionExample
+  title={"Coupon after 25 January 2011 for a bond that matures on 15 November"}
+  formula={"=COUPNCD(DATE(2011,1,25), DATE(2011,11,15), 2, 1)"}
+  grid={{}}
+  expected={"40678"}
+/>
+
+<FunctionExample
+  title={"A bond that matures on the last day of a month always pays on the last day"}
+  formula={"=COUPNCD(DATE(2028,3,15), DATE(2030,2,28), 2)"}
+  grid={{}}
+  expected={"46996"}
+/>
+
+## Related functions
+
+- [COUPPCD](/docs/reference/functions/financial/couppcd)
+- [COUPDAYSNC](/docs/reference/functions/financial/coupdaysnc)
+- [PRICE](/docs/reference/functions/financial/price)
+
+## FAQ
+
+### What is the next coupon after the last one?
+The maturity date itself, because the last coupon is paid with the redemption.
+
+### Which inputs return `#NUM!`?
+A `maturity` that is not after `settlement`, another `frequency` than `1`, `2` or `4` and a `basis` outside `0` to `4`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/financial/coupons.rs)
