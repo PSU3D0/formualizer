@@ -745,17 +745,17 @@ struct LocalNames {
 }
 impl LocalNames {
     fn new(names: &[(String, String, Option<usize>)], parsed: &[Option<ASTNode>]) -> Self {
-        // Load stock builtins only when the registry holds no registration.
-        // When it holds registrations without the stock builtins (a host
-        // registered functions before any engine was built), calls do not
-        // resolve, so the proof fails and formulas keep today's refusal. A
-        // registration made concurrently with this first load can still be
-        // replaced, as engine construction replaces it; inserting only missing
-        // builtins under the registry write lock in `formualizer-eval` is a
-        // separate follow-up.
-        if formualizer_eval::function_registry::snapshot_registered().is_empty() {
-            formualizer_eval::builtins::load_builtins();
-        }
+        // Load stock builtins only when the registry holds no registration;
+        // this waits for a load pass running on another thread (engine
+        // construction), whose partly filled registry would otherwise skip the
+        // load and fail the proof. When the registry holds registrations
+        // without the stock builtins (a host registered functions before any
+        // engine was built), calls do not resolve, so the proof fails and
+        // formulas keep today's refusal. A host registration made concurrently
+        // with this first load can still be replaced, as engine construction
+        // replaces it; inserting only missing builtins under the registry
+        // write lock in `formualizer-eval` is a separate follow-up.
+        formualizer_eval::builtins::load_builtins_into_empty_registry();
         let mut leaves = HashMap::new();
         for ((name, text, scope), ast) in names.iter().zip(parsed) {
             let is_leaf = absolute_local_leaf(text, ast.as_ref());
