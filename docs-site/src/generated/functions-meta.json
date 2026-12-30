@@ -9187,7 +9187,7 @@
     "shortSummary": "Returns one value from a list using a 1-based index.",
     "signature": "=CHOOSE(index_num, value1, [value2], ...)",
     "typeName": "ChooseFn",
-    "uniqueShare": 0.6651162790697674,
+    "uniqueShare": 0.7154150197628458,
     "variadic": true
   },
   "lookup/choosecols": {
