@@ -8175,7 +8175,8 @@ impl Function for ChisqTestFn {
 /// Collect numeric inputs applying Excel "A"-variant semantics:
 /// - Range references: include numbers as-is, booleans as 0/1, text as 0. Errors propagate.
 ///   Blank cells are skipped.
-/// - Direct scalar arguments: same coercion as standard collect_numeric_stats.
+/// - Direct scalar arguments: numbers, booleans and numeric text count as their number.
+///   Any other text is `#VALUE!`; only text inside a range or an array counts as 0.
 fn collect_numeric_a(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
     let mut out = Vec::new();
     for a in args {
@@ -8223,11 +8224,7 @@ fn collect_numeric_a(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
             let v = scalar_like_value(a)?;
             match v {
                 LiteralValue::Error(e) => return Err(e),
-                other => {
-                    if let Ok(n) = coerce_num(&other) {
-                        out.push(n);
-                    }
-                }
+                other => out.push(coerce_num(&other)?),
             }
         }
     }
@@ -8287,12 +8284,12 @@ fn gamma_inv_helper(p: f64, alpha: f64, beta: f64) -> Option<f64> {
 /// # Formula example
 /// ```excel
 /// # returns: 1
-/// =AVERAGEA(TRUE,2,"x")
+/// =AVERAGEA({TRUE,2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Average with logical and text coercion"
-/// formula: '=AVERAGEA(TRUE,2,"x")'
+/// formula: '=AVERAGEA({TRUE,2,"x"})'
 /// expected: 1
 /// ```
 ///
@@ -8303,7 +8300,7 @@ fn gamma_inv_helper(p: f64, alpha: f64, beta: f64) -> Option<f64> {
 ///   - MINA
 /// faq:
 ///   - q: "How does AVERAGEA treat text and booleans?"
-///     a: "TRUE counts as 1, FALSE and text count as 0, and blanks are ignored."
+///     a: "In a range or an array, TRUE counts as 1, FALSE and text count as 0, and blanks are ignored. Text typed as an argument has to be a number: AVERAGEA(1,\"2\") is 1.5 and AVERAGEA(1,\"x\") is #VALUE!."
 /// ```
 #[derive(Debug)]
 pub struct AverageAFn;
@@ -8354,12 +8351,12 @@ impl Function for AverageAFn {
 /// # Formula example
 /// ```excel
 /// # returns: 1
-/// =MAXA(TRUE,-2,"x")
+/// =MAXA({TRUE,-2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Maximum with logical and text coercion"
-/// formula: '=MAXA(TRUE,-2,"x")'
+/// formula: '=MAXA({TRUE,-2,"x"})'
 /// expected: 1
 /// ```
 ///
@@ -8419,12 +8416,12 @@ impl Function for MaxAFn {
 /// # Formula example
 /// ```excel
 /// # returns: -2
-/// =MINA(TRUE,-2,"x")
+/// =MINA({TRUE,-2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Minimum with logical and text coercion"
-/// formula: '=MINA(TRUE,-2,"x")'
+/// formula: '=MINA({TRUE,-2,"x"})'
 /// expected: -2
 /// ```
 ///
@@ -8484,12 +8481,12 @@ impl Function for MinAFn {
 /// # Formula example
 /// ```excel
 /// # returns: 1
-/// =STDEVA(TRUE,2,"x")
+/// =STDEVA({TRUE,2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Sample deviation with coerced values"
-/// formula: '=STDEVA(TRUE,2,"x")'
+/// formula: '=STDEVA({TRUE,2,"x"})'
 /// expected: 1
 /// ```
 ///
@@ -8555,12 +8552,12 @@ impl Function for StdevAFn {
 /// # Formula example
 /// ```excel
 /// # returns: 0.816496580927726
-/// =STDEVPA(TRUE,2,"x")
+/// =STDEVPA({TRUE,2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Population deviation with coerced values"
-/// formula: '=STDEVPA(TRUE,2,"x")'
+/// formula: '=STDEVPA({TRUE,2,"x"})'
 /// expected: 0.816496580927726
 /// ```
 ///
@@ -8626,12 +8623,12 @@ impl Function for StdevPAFn {
 /// # Formula example
 /// ```excel
 /// # returns: 1
-/// =VARA(TRUE,2,"x")
+/// =VARA({TRUE,2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Sample variance with coerced values"
-/// formula: '=VARA(TRUE,2,"x")'
+/// formula: '=VARA({TRUE,2,"x"})'
 /// expected: 1
 /// ```
 ///
@@ -8697,12 +8694,12 @@ impl Function for VarAFn {
 /// # Formula example
 /// ```excel
 /// # returns: 0.6666666666666666
-/// =VARPA(TRUE,2,"x")
+/// =VARPA({TRUE,2,"x"})
 /// ```
 ///
 /// ```yaml,sandbox
 /// title: "Population variance with coerced values"
-/// formula: '=VARPA(TRUE,2,"x")'
+/// formula: '=VARPA({TRUE,2,"x"})'
 /// expected: 0.6666666666666666
 /// ```
 ///
