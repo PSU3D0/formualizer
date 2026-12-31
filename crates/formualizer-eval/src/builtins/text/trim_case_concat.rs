@@ -117,11 +117,12 @@ fn for_each_expanded_value(
 
 #[derive(Debug)]
 pub struct TrimFn;
-/// Removes leading/trailing whitespace and collapses internal runs to single spaces.
+/// Removes leading and trailing spaces and collapses internal runs to single spaces.
 ///
 /// # Remarks
-/// - Leading and trailing whitespace is removed.
-/// - Consecutive whitespace inside the text is collapsed to one ASCII space.
+/// - Leading and trailing ASCII spaces (code 32) are removed.
+/// - Consecutive ASCII spaces inside the text are collapsed to one.
+/// - Tabs, line breaks, no-break spaces and other Unicode spaces are kept.
 /// - Non-text inputs are coerced to text before trimming.
 /// - Errors are propagated unchanged.
 ///
@@ -145,8 +146,8 @@ pub struct TrimFn;
 ///   - TEXTJOIN
 ///   - SUBSTITUTE
 /// faq:
-///   - q: "What whitespace does TRIM normalize?"
-///     a: "It trims edges and collapses internal whitespace runs to single spaces."
+///   - q: "Why does TRIM leave some spaces in place?"
+///     a: "It only handles the ASCII space. Replace others first, for example `TRIM(SUBSTITUTE(A1,UNICHAR(160),\" \"))` for no-break spaces."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TRIM
@@ -177,8 +178,10 @@ impl Function for TrimFn {
         let s = to_text(&args[0])?;
         let mut out = String::new();
         let mut prev_space = false;
+        // Excel's TRIM only knows the ASCII space: tabs, line breaks and
+        // no-break spaces are ordinary characters to it.
         for ch in s.chars() {
-            if ch.is_whitespace() {
+            if ch == ' ' {
                 prev_space = true;
             } else {
                 if prev_space && !out.is_empty() {
@@ -188,9 +191,7 @@ impl Function for TrimFn {
                 prev_space = false;
             }
         }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            out.trim().into(),
-        )))
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
     }
 }
 
@@ -778,6 +779,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, LiteralValue::Text("a b".into()));
+    }
+
+    /// Results of desktop Excel 16.105.3 for Mac (en_US).
+    #[test]
+    fn trim_keeps_every_space_but_the_ascii_one() {
+        crate::builtins::load_builtins();
+        let wb = TestWorkbook::new();
+        let ctx = wb.interpreter();
+        let eval = |formula: String| {
+            ctx.evaluate_ast(&formualizer_parse::parser::parse(&formula).unwrap())
+                .unwrap()
+                .into_literal()
+        };
+        let text = LiteralValue::Text;
+        // Tab, line breaks, next line, no-break, em, zero-width and ideographic spaces.
+        for code in [9, 10, 11, 12, 13, 133, 160, 8195, 8203, 12288] {
+            let c = char::from_u32(code).unwrap();
+            for (argument, expected) in [
+                (format!("\"a\"&UNICHAR({code})&\"b\""), format!("a{c}b")),
+                (
+                    format!("UNICHAR({code})&\"a\"&UNICHAR({code})"),
+                    format!("{c}a{c}"),
+                ),
+                (
+                    format!("\"a  \"&UNICHAR({code})&\"  b\""),
+                    format!("a {c} b"),
+                ),
+            ] {
+                let formula = format!("=TRIM({argument})");
+                assert_eq!(eval(formula.clone()), text(expected), "{formula}");
+            }
+        }
+        assert_eq!(eval("=TRIM(\"   \")".into()), text(String::new()));
     }
 
     #[test]
