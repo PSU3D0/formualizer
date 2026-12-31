@@ -689,6 +689,10 @@ pub struct DependencyGraph {
     /// by structural edits. An anchor leaves it when it commits a spill
     /// free of foreign formulas or its spill is cleared.
     spill_intruded_anchors: FxHashSet<VertexId>,
+    /// Anchors whose formula was written after their spill was committed
+    /// (filled with `spill_intruded_anchors`). The next evaluation decides
+    /// whether the old spill has to go before the new formula runs.
+    replaced_spill_anchors: Vec<VertexId>,
 
     /// Declared dynamic-array anchors (imported source spill identity, for
     /// example XLSX XLDAPR cell metadata): formula vertex -> the cell it was
@@ -2054,6 +2058,7 @@ impl DependencyGraph {
             spill_cell_to_anchor: std::collections::HashMap::with_hasher(CoordBuildHasher),
             spill_cells_by_sheet: FxHashMap::default(),
             spill_intruded_anchors: FxHashSet::default(),
+            replaced_spill_anchors: Vec::new(),
             declared_dynamic_anchors: FxHashMap::default(),
             admission_budget_override: None,
             first_load_assume_new: false,
@@ -5815,6 +5820,12 @@ impl DependencyGraph {
         if self.spill_cell_to_anchor.is_empty() {
             return Vec::new();
         }
+        self.replaced_spill_anchors.extend(
+            self.vertex_formulas
+                .touched()
+                .iter()
+                .filter(|vertex| self.spill_anchor_to_cells.contains_key(vertex)),
+        );
         let owners: Vec<VertexId> = self
             .vertex_formulas
             .touched()
@@ -5829,6 +5840,38 @@ impl DependencyGraph {
             .into_iter()
             .filter(|&owner| self.spill_intruded_anchors.insert(owner))
             .collect()
+    }
+
+    /// Take the anchors whose formula was replaced over a live spill and is
+    /// still to be evaluated.
+    pub(crate) fn take_replaced_spill_anchors(&mut self) -> Vec<VertexId> {
+        let mut anchors = std::mem::take(&mut self.replaced_spill_anchors);
+        anchors.sort_unstable();
+        anchors.dedup();
+        anchors.retain(|&v| self.is_spill_anchor(v) && self.is_dirty(v));
+        anchors
+    }
+
+    /// Keep `anchor` for the next [`Self::take_replaced_spill_anchors`].
+    pub(crate) fn keep_replaced_spill_anchor(&mut self, anchor: VertexId) {
+        self.replaced_spill_anchors.push(anchor);
+    }
+
+    /// Whether a formula or a spill that does not yield to `anchor` still
+    /// holds `cell`, on which `anchor` waits.
+    pub(crate) fn spill_blocker_stands(&self, anchor: VertexId, cell: &CellRef) -> bool {
+        if self.is_foreign_formula_cell(cell, anchor) {
+            return true;
+        }
+        let key = |cell: CellRef| (cell.sheet_id, cell.coord.col(), cell.coord.row());
+        let Some(&owner) = self.spill_cell_to_anchor.get(cell) else {
+            return false;
+        };
+        owner != anchor
+            && self
+                .get_cell_ref(owner)
+                .zip(self.get_cell_ref(anchor))
+                .is_some_and(|(owner, anchor)| key(owner) <= key(anchor))
     }
 
     /// A structural edit is about to move cells: any committed spill may

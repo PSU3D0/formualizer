@@ -28,6 +28,10 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed the `by_col` and `exactly_once` flags of `UNIQUE` to accept numbers and the text `"TRUE"` and `"FALSE"`. Other text and ranges of several cells return `#VALUE!`. (#898)
 - Fixed `CEILING`, `FLOOR` and their `.MATH`, `.PRECISE` and `ISO` forms moving a decimal multiple by a whole step, as in `=FLOOR(0.7,0.1)`. A result that overflows is `#NUM!`. (#899)
 - Fixed `IRR` returning `#NUM!` where Excel finds a rate. It now takes up to 100 steps from the guess instead of 20, then tries once more from a low rate. Formulas that hid the error, such as `IFERROR(IRR(…),0)`, can change. (#900)
+- Fixed `evaluate_all` failing for the whole workbook with "did not converge after 5 replans" when a formula blocks a spill that it also reads. The blocked cell is `#SPILL!` and everything else calculates. (#904)
+- Fixed references to whole columns and rows, such as `=COUNTA(B:B)`, missing cells spilled by a formula that itself reads a spill. (#905)
+- Fixed a formula that replaces a spilling one reading the values the old spill left behind. `=SEQUENCE(3)` in `A1`, replaced with `=A3`, is now `0`. (#906)
+- `evaluate_all_with_delta` and the other delta calls now report the cells of a spill that was removed by clearing, overwriting or replacing its anchor. (#907)
 
 ## [0.18.0] - 2026-12-17
 
