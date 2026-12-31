@@ -1318,16 +1318,46 @@ fn range_cash_flows(
     })
 }
 
-/// Solve the periodic NPV equation from the user's guess. Excel returns
-/// #NUM! when its iteration diverges even if another starting rate converges.
+/// Newton steps [`irr_solve`] takes from the caller's guess.
+///
+/// Microsoft documents 20 tries, but Excel also answers schedules that need
+/// more than 50 plain Newton steps, such as 20 flows with a guess of -0.9.
+const IRR_STEPS: usize = 100;
+
+/// Where [`irr_solve`] starts again when the guess leads nowhere, and for how
+/// many steps. Excel's method is not published. These values were fitted to
+/// its results: it finds a rate near -84% from any guess, yet returns `#NUM!`
+/// for similar flows whose rate is near -55% or -98%, so a longer or wider
+/// search would answer where Excel does not.
+const IRR_RESTART: (f64, usize) = (-0.82, 10);
+
+/// Solve the periodic NPV equation from the user's guess, then once more from
+/// [`IRR_RESTART`]. Excel returns `#NUM!` for some flows that do have a rate.
 fn irr_solve(
     cashflows: &[f64],
     guess: f64,
     token: Option<&CancelToken>,
 ) -> Result<f64, ExcelError> {
-    let mut rate = guess;
+    let (restart, restart_steps) = IRR_RESTART;
+    for (start, steps) in [(guess, IRR_STEPS), (restart, restart_steps)] {
+        if let Some(rate) = irr_newton(cashflows, start, steps, token)? {
+            return Ok(rate);
+        }
+    }
+    Err(ExcelError::new_num())
+}
+
+/// The rate Newton's method reaches from `start`, or `None` when it diverges
+/// or runs out of steps.
+fn irr_newton(
+    cashflows: &[f64],
+    start: f64,
+    steps: usize,
+    token: Option<&CancelToken>,
+) -> Result<Option<f64>, ExcelError> {
+    let mut rate = start;
     let mut previous = None;
-    for _ in 0..20 {
+    for _ in 0..steps {
         if !valid_return_rate(rate) {
             break;
         }
@@ -1347,7 +1377,7 @@ fn irr_solve(
             }
         }
         if npv == 0.0 {
-            return Ok(rate);
+            return Ok(Some(rate));
         }
         // Long schedules can have very steep discount curves. Shorten a
         // Newton step that worsens the residual before taking a new one.
@@ -1362,7 +1392,7 @@ fn irr_solve(
             break;
         }
         if next > -1.0 && (next - rate).abs() < 1e-12 {
-            return Ok(next);
+            return Ok(Some(next));
         }
         previous = Some((rate, npv.abs()));
         rate = if next <= -1.0 {
@@ -1371,7 +1401,7 @@ fn irr_solve(
             next
         };
     }
-    Err(ExcelError::new_num())
+    Ok(None)
 }
 
 /// Calculates periodic internal rate of return for regularly spaced cash flows.
@@ -1384,7 +1414,7 @@ fn irr_solve(
 /// - Blank, text, and logical entries in arrays and ranges are ignored; zeros count as cash flows.
 /// - The first error in the values is returned. A scalar first argument returns `#VALUE!`.
 /// - A callable value input returns `#CALC!`.
-/// - Returns `#NUM!` if cash flows lack both signs or the solver fails to converge in 20 iterations.
+/// - Returns `#NUM!` if cash flows lack both signs or the solver finds no rate from the guess or its one restart.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1404,7 +1434,7 @@ fn irr_solve(
 ///   - XIRR
 /// faq:
 ///   - q: "Why can `IRR` return `#NUM!` even with numeric cash flows?"
-///     a: "The Newton solve can fail if derivative terms become unstable or no convergent root is reached from the chosen guess."
+///     a: "The flows may have no rate, or the solver may not reach it from the chosen guess. Excel also returns `#NUM!` for some flows that have a rate; try a guess closer to the expected result."
 /// ```
 #[derive(Debug)]
 pub struct IrrFn;

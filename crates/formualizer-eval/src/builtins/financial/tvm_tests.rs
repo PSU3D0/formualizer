@@ -62,18 +62,55 @@ fn mirr_charges_work_for_ignored_cells() {
 fn periodic_and_dated_returns_have_distinct_convergence() {
     let cashflows = [-2200.0, -180.0, -140.0, -90.0, -40.0, 10.0];
     let dates = [0.0, 365.0, 730.0, 1096.0, 1461.0, 1826.0];
-    assert_eq!(
-        irr_solve(&cashflows, 0.1, None).unwrap_err().kind,
-        ExcelErrorKind::Num
-    );
     close(
-        irr_solve(&cashflows, -0.83, None).unwrap(),
+        irr_solve(&cashflows, 0.1, None).unwrap(),
         -0.8358845875019987,
     );
     close(
         xirr_solve(&cashflows, &dates, 0.1, None).unwrap(),
         -0.8358302572412981,
     );
+}
+
+/// Results of Excel for Mac 16.105.3, from issue #900.
+#[test]
+fn irr_finds_or_misses_the_rate_as_excel_does() {
+    let ending = |last: f64| [-2200.0, -180.0, -140.0, -90.0, -40.0, last];
+    for guess in [
+        0.1, 0.0, -0.1, -0.3, -0.5, -0.7, -0.8, -0.9, -0.99, 1.0, 10.0,
+    ] {
+        let rate = irr_solve(&ending(10.0), guess, None).unwrap();
+        assert!((rate + 0.8358845875).abs() < 1e-10, "{guess}: {rate}");
+    }
+    for (flows, guess, expected) in [
+        (&ending(1.0)[..], 0.1, None),
+        (&ending(1.0), -0.5, None),
+        (&ending(100.0), 0.1, None),
+        (&ending(100.0), -0.5, Some(-0.5458534802)),
+        (&ending(500.0), 0.1, Some(-0.3104296840)),
+        (&ending(500.0), -0.5, Some(-0.3104296840)),
+        (&[-1000.0, 1.0], 0.1, Some(-0.999)),
+        (&[-5000.0, 10.0, 10.0, 10.0, 10.0], 0.1, Some(-0.7747374827)),
+        (&[1.0, -3.0, 2.5], 0.1, None),
+    ] {
+        match (irr_solve(flows, guess, None), expected) {
+            (Ok(rate), Some(want)) => {
+                assert!((rate - want).abs() < 1e-10, "{flows:?} {guess}: {rate}")
+            }
+            (Err(error), None) => assert_eq!(error.kind, ExcelErrorKind::Num),
+            (got, want) => panic!("{flows:?} {guess}: {got:?}, expected {want:?}"),
+        }
+    }
+}
+
+/// Excel answers long schedules from a guess of -0.9, which takes Newton's
+/// method far more than the 20 tries Microsoft documents.
+#[test]
+fn irr_converges_on_a_long_schedule_from_a_distant_guess() {
+    let mut flows = vec![100.0; 23];
+    flows[0] = -1000.0;
+    let near = irr_solve(&flows, 0.1, None).unwrap();
+    close(irr_solve(&flows, -0.9, None).unwrap(), near);
 }
 
 #[test]

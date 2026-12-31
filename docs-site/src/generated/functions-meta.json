@@ -5676,7 +5676,7 @@
     "shortSummary": "Calculates periodic internal rate of return for regularly spaced cash flows.",
     "signature": "=IRR(values, [guess])",
     "typeName": "IrrFn",
-    "uniqueShare": 0.7269076305220884,
+    "uniqueShare": 0.7481481481481481,
     "variadic": false
   },
   "financial/ispmt": {

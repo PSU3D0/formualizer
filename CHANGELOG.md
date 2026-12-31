@@ -8,11 +8,13 @@ All notable changes to Formualizer will be documented in this file.
 
 - Added the coupon functions `COUPPCD`, `COUPNCD`, `COUPNUM`, `COUPDAYS`, `COUPDAYBS` and `COUPDAYSNC`.
 - Added the matrix functions `MMULT`, `MINVERSE`, `MDETERM` and `MUNIT`.
+- Added `EvalConfig::skip_unchanged_literal_writes`, off by default. When it is on, rewriting a cell with the plain literal it already holds recalculates nothing, logs nothing and keeps undo and redo history. This covers single writes, actions and the workbook's bulk writes. Replacing a registered function still refreshes its callers, including those that reach it through a defined name. (#828)
 
 ### Performance
 
 - Sped up What-If data tables whose trials read ranges holding formulas or the substituted input. A trial now reads the live sheet plus its own values instead of copying the sheet for each range; `RangeView::sheet()` still returns the patched sheet, built on first use.
 - Sped up `MAP` and `LAMBDA` bodies: the evaluator no longer plans expressions whose arguments it cannot evaluate ahead. (#895)
+- Sped up opening workbooks with many array formulas through the source-preserving path. Declaring each array formula no longer walks the formulas that depend on it. (#861)
 
 ### Correctness
 
@@ -25,6 +27,7 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed `TRIM` to remove only the ASCII space, as Excel does. **Behaviour change:** tabs, line breaks, no-break spaces and other Unicode spaces are now kept. (#897)
 - Fixed the `by_col` and `exactly_once` flags of `UNIQUE` to accept numbers and the text `"TRUE"` and `"FALSE"`. Other text and ranges of several cells return `#VALUE!`. (#898)
 - Fixed `CEILING`, `FLOOR` and their `.MATH`, `.PRECISE` and `ISO` forms moving a decimal multiple by a whole step, as in `=FLOOR(0.7,0.1)`. A result that overflows is `#NUM!`. (#899)
+- Fixed `IRR` returning `#NUM!` where Excel finds a rate. It now takes up to 100 steps from the guess instead of 20, then tries once more from a low rate. Formulas that hid the error, such as `IFERROR(IRR(…),0)`, can change. (#900)
 
 ## [0.18.0] - 2026-12-17
 

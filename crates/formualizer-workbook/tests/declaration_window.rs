@@ -555,3 +555,123 @@ fn eligible_load_skips_the_walks_of_known_readers() {
         }
     }
 }
+
+fn pack_preserving_xlsx(rows_xml: &str) -> Vec<u8> {
+    let metadata = format!(
+        "<metadata xmlns=\"{MAIN}\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" cellMeta=\"1\"/></metadataTypes><futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata><cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>"
+    );
+    let parts = vec![
+        (
+            "[Content_Types].xml",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/></Types>".to_owned(),
+        ),
+        (
+            "_rels/.rels",
+            format!("<Relationships xmlns=\"{RELS}\"><Relationship Id=\"book\" Type=\"{OFFICE}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ),
+        (
+            "xl/workbook.xml",
+            format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{OFFICE}\"><sheets><sheet name=\"Probe\" sheetId=\"1\" r:id=\"sheet\"/></sheets></workbook>"),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            format!("<Relationships xmlns=\"{RELS}\"><Relationship Id=\"sheet\" Type=\"{OFFICE}/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"meta\" Type=\"{OFFICE}/sheetMetadata\" Target=\"metadata.xml\"/></Relationships>"),
+        ),
+        ("xl/metadata.xml", metadata),
+        (
+            "xl/worksheets/sheet1.xml",
+            format!("<worksheet xmlns=\"{MAIN}\"><sheetData>{rows_xml}</sheetData></worksheet>"),
+        ),
+    ];
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn chain_with_hashref_rows_xml(with_arrays: bool) -> String {
+    let mut rows = String::new();
+    for r in 1..=200u32 {
+        rows.push_str(&format!(r#"<row r="{r}">"#));
+        if with_arrays {
+            rows.push_str(&format!(
+                r#"<c r="A{r}" cm="1"><f t="array" ref="A{r}">B{r}+1</f><v>999</v></c>"#
+            ));
+        } else {
+            rows.push_str(&format!(r#"<c r="A{r}"><f>B{r}+1</f><v>999</v></c>"#));
+        }
+        rows.push_str(&format!(r#"<c r="B{r}"><v>1</v></c>"#));
+        let d_formula = if r == 1 {
+            "SUM(A1:A200)".to_string()
+        } else {
+            format!("D{}+1", r - 1)
+        };
+        rows.push_str(&format!(r#"<c r="D{r}"><f>{d_formula}</f><v>999</v></c>"#));
+        if r == 1 {
+            rows.push_str(r#"<c r="E1"><f>SUM(A1#)</f><v>999</v></c>"#);
+        }
+        rows.push_str("</row>");
+    }
+    rows
+}
+
+#[test]
+fn open_preserving_declares_anchors_without_dependency_walks() {
+    let array_bytes = pack_preserving_xlsx(&chain_with_hashref_rows_xml(true));
+    let plain_bytes = pack_preserving_xlsx(&chain_with_hashref_rows_xml(false));
+
+    for deferred in [false, true] {
+        let mut options = formualizer_workbook::XlsxRecalculateOptions::workbook();
+        options.eval_config.defer_graph_building = deferred;
+
+        let mut array_wb = Workbook::open_preserving(array_bytes.clone(), options.clone()).unwrap();
+        let mut plain_wb = Workbook::open_preserving(plain_bytes.clone(), options).unwrap();
+
+        assert_eq!(
+            array_wb.engine().dirty_propagation_visits(),
+            0,
+            "open_preserving(deferred={deferred}): declaring 200 array anchors must not walk dependents"
+        );
+        assert_eq!(
+            plain_wb.engine().dirty_propagation_visits(),
+            0,
+            "open_preserving(deferred={deferred}): plain workbook load must not walk dependents"
+        );
+
+        array_wb.evaluate_all().unwrap();
+        plain_wb.evaluate_all().unwrap();
+        assert_eq!(
+            array_wb.get_value("Probe", 1, 5),
+            Some(LiteralValue::Number(2.0)),
+            "open_preserving(deferred={deferred}): E1 = SUM(A1#) before edit"
+        );
+        assert_eq!(
+            array_wb.get_value("Probe", 200, 4),
+            plain_wb.get_value("Probe", 200, 4),
+            "open_preserving(deferred={deferred}): chain tail D200 matches plain workbook"
+        );
+
+        let visits_before_edit = array_wb.engine().dirty_propagation_visits();
+        array_wb
+            .set_value("Probe", 1, 2, LiteralValue::Number(5.0))
+            .unwrap();
+        assert!(
+            array_wb.engine().dirty_propagation_visits() > visits_before_edit,
+            "open_preserving(deferred={deferred}): post-load edit of B1 must walk dependents"
+        );
+        array_wb.evaluate_all().unwrap();
+        assert_eq!(
+            array_wb.get_value("Probe", 1, 5),
+            Some(LiteralValue::Number(6.0)),
+            "open_preserving(deferred={deferred}): E1 = SUM(A1#) after B1 = 5"
+        );
+        assert_eq!(
+            array_wb.get_value("Probe", 200, 4),
+            Some(LiteralValue::Number(603.0)),
+            "open_preserving(deferred={deferred}): chain tail D200 after B1 = 5"
+        );
+    }
+}
