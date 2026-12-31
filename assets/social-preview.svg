@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none">
+  <title>Formualizer — The fastest open-source spreadsheet engine</title>
+  <metadata>
+    Render from the repository root (Inter 4.1 static TTFs from https://github.com/rsms/inter/releases/tag/v4.1, extras/ttf/):
+    npx --yes @resvg/resvg-js-cli@2.6.2-beta.1 --no-system-font --font-dir &lt;inter-ttf-dir&gt; --font-default-family Inter --log-level warn assets/social-preview.svg assets/social-preview.png
+  </metadata>
+
+  <defs>
+    <!-- Canvas navy gradient from docs-site/src/app/icon.svg -->
+    <linearGradient id="bg-navy" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14182B"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+
+    <!-- Subtle ambient glows behind the right-half mark (kept inside 80px safe area) -->
+    <radialGradient id="glow-blue" cx="955" cy="336" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E55F7" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#40D2D4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#3E55F7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-gold" cx="1078" cy="218" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCC85C" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#FC9F3A" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#FC9F3A" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft elliptical fade mask for the right-half spreadsheet grid -->
+    <radialGradient id="grid-fade" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="54%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="80%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect x="708" y="84" width="488" height="472" fill="url(#grid-fade)"/>
+    </mask>
+
+    <!-- Soft elevation shadow in canvas coordinates so the large mark rises from the grid -->
+    <filter id="mark-shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feOffset dx="0" dy="12" in="SourceAlpha" result="off"/>
+      <feGaussianBlur stdDeviation="12" in="off" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="0 0 0 0 0.01  0 0 0 0 0.02  0 0 0 0 0.06  0 0 0 0.58 0" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Brand gradients from docs-site/src/app/icon.svg (64x64 local user space); the rim is a little brighter than the favicon's to read at this size -->
+    <linearGradient id="fz-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14182B"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+    <linearGradient id="fz-rim" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="fz-gold" x1="39.4" y1="13" x2="52.4" y2="23.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCC85C"/>
+      <stop offset="100%" stop-color="#FC9F3A"/>
+    </linearGradient>
+    <linearGradient id="fz-blue" x1="15.4" y1="27" x2="44.4" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E55F7"/>
+      <stop offset="100%" stop-color="#40D2D4"/>
+    </linearGradient>
+
+    <!-- Pill chip fill -->
+    <linearGradient id="chip-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.095"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark navy canvas -->
+  <rect width="1280" height="640" fill="url(#bg-navy)"/>
+
+  <!-- Ambient glows behind the right-half emblem -->
+  <circle cx="955" cy="336" r="220" fill="url(#glow-blue)"/>
+  <circle cx="1078" cy="218" r="118" fill="url(#glow-gold)"/>
+
+  <!-- Right half: faint spreadsheet grid inside the 80px safe area -->
+  <g mask="url(#grid-mask)">
+    <!-- Subtle highlighted cells echoing brand palette -->
+    <rect x="772" y="196" width="60" height="36" fill="#3E55F7" fill-opacity="0.14"/>
+    <rect x="832" y="124" width="60" height="36" fill="#FFFFFF" fill-opacity="0.06"/>
+    <rect x="1072" y="196" width="60" height="36" fill="#FCC85C" fill-opacity="0.14"/>
+    <rect x="1012" y="412" width="60" height="36" fill="#40D2D4" fill-opacity="0.13"/>
+    <rect x="952" y="412" width="60" height="36" fill="#3E55F7" fill-opacity="0.12"/>
+    <rect x="892" y="448" width="60" height="36" fill="#FFFFFF" fill-opacity="0.055"/>
+    <rect x="1072" y="304" width="60" height="36" fill="#40D2D4" fill-opacity="0.09"/>
+
+    <!-- Grid lines: 60x36 spreadsheet cells across x=712..1192, y=88..556 -->
+    <path d="M712 88V556 M772 88V556 M832 88V556 M892 88V556 M952 88V556 M1012 88V556 M1072 88V556 M1132 88V556 M1192 88V556
+             M712 88H1192 M712 124H1192 M712 160H1192 M712 196H1192 M712 232H1192 M712 268H1192 M712 304H1192
+             M712 340H1192 M712 376H1192 M712 412H1192 M712 448H1192 M712 484H1192 M712 520H1192 M712 556H1192"
+          stroke="#94A3B8" stroke-opacity="0.30" stroke-width="1"/>
+
+    <!-- Faint active cell frame with fill handle -->
+    <rect x="1012" y="412" width="60" height="36" stroke="#40D2D4" stroke-opacity="0.42" stroke-width="1.25"/>
+    <rect x="1069" y="445" width="6" height="6" fill="#40D2D4" fill-opacity="0.65"/>
+  </g>
+
+  <!-- Right half: large F mark rising from the grid (scaled 8.5x from icon.svg) -->
+  <g filter="url(#mark-shadow)">
+    <g id="large-mark" transform="translate(694, 62) scale(8.5)">
+      <polygon points="19.2,13 38.7,13 36.5,23 17,23" fill="#F8FAFC"/>
+      <polygon points="41.7,13 53.2,13 51,23 39.5,23" fill="url(#fz-gold)"/>
+      <polygon points="16.12,27 42.62,27 40.42,37 13.92,37" fill="url(#fz-blue)"/>
+      <polygon points="13.04,41 25.04,41 22.84,51 10.84,51" fill="#F8FAFC"/>
+    </g>
+  </g>
+
+  <!-- Left column: small icon + wordmark, tagline, three pill chips -->
+  <g id="left-column">
+    <!-- Small logo mark (scaled 1.0625x from icon.svg -> 68x68) -->
+    <g transform="translate(88, 138) scale(1.0625)">
+      <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="url(#fz-bg)" stroke="url(#fz-rim)" stroke-width="1.5"/>
+      <polygon points="19.2,13 38.7,13 36.5,23 17,23" fill="#F8FAFC"/>
+      <polygon points="41.7,13 53.2,13 51,23 39.5,23" fill="url(#fz-gold)"/>
+      <polygon points="16.12,27 42.62,27 40.42,37 13.92,37" fill="url(#fz-blue)"/>
+      <polygon points="13.04,41 25.04,41 22.84,51 10.84,51" fill="#F8FAFC"/>
+    </g>
+
+    <!-- Wordmark -->
+    <text x="176" y="198" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="70" font-weight="700" letter-spacing="-1.8">Formualizer</text>
+
+    <!-- Tagline (two lines, no trailing period) -->
+    <text x="88" y="280" fill="#D8E1EC" font-family="Inter, sans-serif" font-size="40" font-weight="400" letter-spacing="-0.6">The fastest open-source</text>
+    <text x="88" y="332" fill="#D8E1EC" font-family="Inter, sans-serif" font-size="40" font-weight="400" letter-spacing="-0.6">spreadsheet engine</text>
+
+    <!-- Pill chip 1: Rust · Python · WASM -->
+    <g transform="translate(88, 386)">
+      <rect x="0.75" y="0.75" width="312.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#FCC85C"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">Rust · Python · WASM</text>
+    </g>
+
+    <!-- Pill chip 2: Arrow-powered -->
+    <g transform="translate(88, 452)">
+      <rect x="0.75" y="0.75" width="242.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#40D2D4"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">Arrow-powered</text>
+    </g>
+
+    <!-- Pill chip 3: 400+ Excel functions -->
+    <g transform="translate(346, 452)">
+      <rect x="0.75" y="0.75" width="308.5" height="50.5" rx="25.25" fill="url(#chip-fill)" stroke="#CBD5E1" stroke-opacity="0.24" stroke-width="1.5"/>
+      <circle cx="23.5" cy="26" r="4.5" fill="#637BFF"/>
+      <text x="38.5" y="34.5" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.25">400+ Excel functions</text>
+    </g>
+  </g>
+</svg>
