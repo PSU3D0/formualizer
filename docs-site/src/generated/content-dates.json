@@ -948,8 +948,8 @@
     "sha256": "b626898d86ecb38108fb912da02099ca065af86222495e96a1ed9566772881e6"
   },
   "docs-site/content/docs/reference/functions/lookup/choose.mdx": {
-    "date": "2026-12-17",
-    "sha256": "d4d77519f7978754355326fc4ad722a5ce94380efc5918298c4c3319282cd612"
+    "date": "2026-12-30",
+    "sha256": "4a4278761fe76a9b051d6cf830f87580715330fbf5fb181791a0f690f00389ff"
   },
   "docs-site/content/docs/reference/functions/lookup/choosecols.mdx": {
     "date": "2026-12-17",
@@ -1496,8 +1496,8 @@
     "sha256": "0c63710e5b82e0f23ed3f9dde78ee6f8f6434b65f8b0d511160885471ef8443d"
   },
   "docs-site/content/docs/reference/functions/stats/averagea.mdx": {
-    "date": "2026-12-17",
-    "sha256": "0903ec3d3a9b5d4a3bb3bc6a994813d0947d3df1c3d6db8e3d12353a911a07db"
+    "date": "2026-12-30",
+    "sha256": "685e45717c10b7fe573eaf3d7a33187657a651a4f239ac30600c8a72504a0642"
   },
   "docs-site/content/docs/reference/functions/stats/beta-dist.mdx": {
     "date": "2026-12-17",

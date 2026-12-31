@@ -75,7 +75,7 @@ Formualizer accepts calls such as `(TRUE,2,"x")`. Excel returns `#VALUE!` for th
 ## FAQ
 
 ### How does AVERAGEA treat text and booleans?
-TRUE counts as 1, FALSE and text count as 0, and blanks are ignored.
+In a range or an array, TRUE counts as 1, FALSE and text count as 0, and blanks are ignored. Text typed as an argument has to be a number: AVERAGEA(1,"2") is 1.5 and AVERAGEA(1,"x") is #VALUE!.
 
 ## Implementation
 

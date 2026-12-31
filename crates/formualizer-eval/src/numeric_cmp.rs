@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 
 use arrow_array::{Array as _, BooleanArray, Float64Array};
 use arrow_buffer::BooleanBuffer;
-use formualizer_common::LiteralValue;
+use formualizer_common::{ExcelError, LiteralValue};
 
 use crate::args::CriteriaPredicate;
 use crate::builtins::math::numeric::fifteen_digit_view;
@@ -37,30 +37,55 @@ pub(crate) fn canonicalize_zero(n: f64) -> f64 {
 /// canonicalized with the formula result.
 #[inline]
 pub(crate) fn canonicalize_zero_result(value: CalcValue<'_>) -> CalcValue<'_> {
+    map_result(value, |value| {
+        if let LiteralValue::Number(n) = value {
+            *n = canonicalize_zero(*n);
+        }
+    })
+}
+
+/// [`canonicalize_zero_result`] for a builtin, where a number that is too
+/// large or undefined is `#NUM!`, as in Excel.
+#[inline]
+pub(crate) fn canonicalize_result(value: CalcValue<'_>) -> CalcValue<'_> {
+    map_result(value, canonicalize_number)
+}
+
+/// [`canonicalize_result`] for a literal, including the elements of an array.
+#[inline]
+pub(crate) fn canonicalize_result_literal(value: LiteralValue) -> LiteralValue {
+    map_literal(value, canonicalize_number)
+}
+
+#[inline]
+fn canonicalize_number(value: &mut LiteralValue) {
+    if let LiteralValue::Number(n) = value {
+        if n.is_finite() {
+            *n = canonicalize_zero(*n);
+        } else {
+            *value = LiteralValue::Error(ExcelError::new_num());
+        }
+    }
+}
+
+#[inline]
+fn map_result(value: CalcValue<'_>, f: impl Fn(&mut LiteralValue)) -> CalcValue<'_> {
     match value {
-        CalcValue::Scalar(v) => CalcValue::Scalar(canonicalize_zero_literal(v)),
+        CalcValue::Scalar(v) => CalcValue::Scalar(map_literal(v, f)),
         CalcValue::AnnotatedScalar(v, format) => {
-            CalcValue::AnnotatedScalar(canonicalize_zero_literal(v), format)
+            CalcValue::AnnotatedScalar(map_literal(v, f), format)
         }
         other => other,
     }
 }
 
-/// [`canonicalize_zero`] for a literal, including the elements of an array.
 #[inline]
-pub(crate) fn canonicalize_zero_literal(value: LiteralValue) -> LiteralValue {
-    match value {
-        LiteralValue::Number(n) => LiteralValue::Number(canonicalize_zero(n)),
-        LiteralValue::Array(mut rows) => {
-            for cell in rows.iter_mut().flatten() {
-                if let LiteralValue::Number(n) = cell {
-                    *n = canonicalize_zero(*n);
-                }
-            }
-            LiteralValue::Array(rows)
-        }
-        other => other,
+fn map_literal(mut value: LiteralValue, f: impl Fn(&mut LiteralValue)) -> LiteralValue {
+    match &mut value {
+        LiteralValue::Array(rows) => rows.iter_mut().flatten().for_each(f),
+        scalar => f(scalar),
     }
+    value
 }
 
 /// Compare two `f64` values using Excel's 15-significant-digit decimal

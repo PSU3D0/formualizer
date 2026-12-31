@@ -32,6 +32,8 @@ Can return a reference when evaluated in a reference context.
  - `index_num` is 1-based and is truncated to an integer.
  - Numeric text and booleans are converted to numbers. Errors in `index_num` propagate.
  - The selected argument is returned as-is, including non-text/non-numeric values.
+ - An array of indexes returns an array with one result per index. Single rows and columns
+   repeat to fill it, so `CHOOSE({1,2},B1:B3,A1:A3)` puts the two columns side by side.
 
 ## Error cases
 
@@ -72,6 +74,13 @@ Can return a reference when evaluated in a reference context.
   formula={"=CHOOSE(3,10,20,30,40)"}
   grid={{}}
   expected={"30"}
+/>
+
+<FunctionExample
+  title={"Look up to the left"}
+  formula={"=VLOOKUP(\"b\",CHOOSE({1,2},B1:B2,A1:A2),2,FALSE)"}
+  grid={{"A1":"10","A2":"20","B1":"\"a\"","B2":"\"b\""}}
+  expected={"20"}
 />
 
 ## Related functions

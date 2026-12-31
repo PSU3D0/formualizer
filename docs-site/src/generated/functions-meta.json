@@ -9187,7 +9187,7 @@
     "shortSummary": "Returns one value from a list using a 1-based index.",
     "signature": "=CHOOSE(index_num, value1, [value2], ...)",
     "typeName": "ChooseFn",
-    "uniqueShare": 0.6651162790697674,
+    "uniqueShare": 0.7154150197628458,
     "variadic": true
   },
   "lookup/choosecols": {
@@ -15798,7 +15798,7 @@
     "shortSummary": "Returns the arithmetic mean while treating logical values and text as numeric inputs.",
     "signature": "=AVERAGEA(value1, [value2], ...)",
     "typeName": "AverageAFn",
-    "uniqueShare": 0.536144578313253,
+    "uniqueShare": 0.5925925925925926,
     "variadic": true
   },
   "stats/beta-dist": {

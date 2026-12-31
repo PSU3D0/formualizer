@@ -7,9 +7,14 @@
 //! - Can return references, not just values
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::collapse_if_scalar;
+use crate::broadcast::broadcast_shape;
+use crate::builtins::utils::{CancelPoll, collapse_if_scalar, materialized_shape_too_large};
+use crate::engine::CancelToken;
+use crate::engine::range_view::{
+    TailPos, TailedOperand, build_tailed_range_view, combined_active_dims,
+};
 use crate::function::{Function, FunctionResolution, resolution_to_reference};
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, is_spreadsheet_error};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -29,6 +34,8 @@ pub struct ChooseRowsFn;
 /// - Indexes less than 1 or greater than the number of choices return `#VALUE!`.
 /// - Numeric text and booleans are converted to numbers. Errors in `index_num` propagate.
 /// - The selected argument is returned as-is, including non-text/non-numeric values.
+/// - An array of indexes returns an array with one result per index. Single rows and columns
+///   repeat to fill it, so `CHOOSE({1,2},B1:B3,A1:A3)` puts the two columns side by side.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -41,6 +48,17 @@ pub struct ChooseRowsFn;
 /// title: "Use numeric choices"
 /// formula: '=CHOOSE(3,10,20,30,40)'
 /// expected: 30
+/// ```
+///
+/// ```yaml,sandbox
+/// title: "Look up to the left"
+/// grid:
+///   A1: 10
+///   B1: "a"
+///   A2: 20
+///   B2: "b"
+/// formula: '=VLOOKUP("b",CHOOSE({1,2},B1:B2,A1:A2),2,FALSE)'
+/// expected: 20
 /// ```
 ///
 /// ```yaml,docs
@@ -135,10 +153,11 @@ impl Function for ChooseFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        match choose_index(args) {
-            Ok(index) => args[index].value(),
+        match choose_selection(args) {
+            Ok(Selection::One(index)) => args[index].value(),
+            Ok(Selection::Elementwise(selector)) => eval_array_choose(args, ctx, selector),
             Err(error) if !crate::traits::is_spreadsheet_error(&error) => Err(error),
             Err(error) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
         }
@@ -147,10 +166,13 @@ impl Function for ChooseFn {
 
 fn resolve_choose_reference_or_value<'b>(
     args: &[ArgumentHandle<'_, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<FunctionResolution<'b>, ExcelError> {
-    match choose_index(args) {
-        Ok(index) => args[index].resolve_reference_or_value(),
+    match choose_selection(args) {
+        Ok(Selection::One(index)) => args[index].resolve_reference_or_value(),
+        Ok(Selection::Elementwise(selector)) => {
+            eval_array_choose(args, ctx, selector).map(FunctionResolution::Value)
+        }
         Err(error) if !crate::traits::is_spreadsheet_error(&error) => Err(error),
         Err(error) => Ok(FunctionResolution::Value(crate::traits::CalcValue::Scalar(
             LiteralValue::Error(error),
@@ -158,15 +180,116 @@ fn resolve_choose_reference_or_value<'b>(
     }
 }
 
-fn choose_index(args: &[ArgumentHandle<'_, '_>]) -> Result<usize, ExcelError> {
+/// What `index_num` selects: one argument, or one argument per element.
+enum Selection<'b> {
+    One(usize),
+    Elementwise(TailedOperand<'b>),
+}
+
+fn choose_selection<'b>(args: &[ArgumentHandle<'_, 'b>]) -> Result<Selection<'b>, ExcelError> {
     let [selector, _, ..] = args else {
         return Err(ExcelError::new_value());
     };
-    let index = crate::coercion::to_number_lenient(&selector.value()?.into_literal())? as usize;
-    if !(1..args.len()).contains(&index) {
+    let selector = TailedOperand::from_calc_value(selector.value()?);
+    // An array of one element selects like a scalar, so it can still return a reference.
+    if selector.dims() == (1, 1) {
+        choose_index(&selector.get_core(0, 0), args.len()).map(Selection::One)
+    } else {
+        Ok(Selection::Elementwise(selector))
+    }
+}
+
+fn choose_index(selector: &LiteralValue, arity: usize) -> Result<usize, ExcelError> {
+    let index = crate::coercion::to_number_lenient(selector)? as usize;
+    if !(1..arity).contains(&index) {
         return Err(ExcelError::new_value());
     }
     Ok(index)
+}
+
+/// `CHOOSE({1,2}, …)`: each element of the index picks the value at the same
+/// position of its choice, and single rows and columns repeat. Choices that no
+/// element picks are not evaluated.
+#[inline(never)]
+fn eval_array_choose<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    selector: TailedOperand<'b>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let token = ctx.cancellation_token();
+    let is_cancelled = || token.as_ref().is_some_and(CancelToken::is_cancelled);
+    let mut poll = CancelPoll::new(&is_cancelled);
+    poll.advance(0)?;
+    let budget = ctx.materialized_array_cells();
+    if let Some(error) = materialized_shape_too_large(selector.dims(), budget) {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+
+    let mut picked = vec![false; args.len()];
+    let mut pick = |cell: &LiteralValue| -> Result<(), ExcelError> {
+        poll.advance(1)?;
+        match choose_index(cell, args.len()) {
+            Ok(index) => picked[index] = true,
+            Err(error) if !is_spreadsheet_error(&error) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
+    };
+    let (active_rows, active_cols) = selector.active_dims();
+    for r in 0..active_rows {
+        for c in 0..active_cols {
+            pick(&selector.get_core(r, c))?;
+        }
+    }
+    if let TailedOperand::Range(ref view) = selector {
+        view.for_each_tail_entry(|cell, _| pick(cell))?;
+    }
+
+    // Slot 0 is the index itself; an unpicked choice only contributes a singleton shape.
+    let mut operands = Vec::with_capacity(args.len());
+    operands.push(selector);
+    for (arg, picked) in args.iter().zip(&picked).skip(1) {
+        operands.push(if *picked {
+            TailedOperand::from_calc_value(arg.value()?)
+        } else {
+            TailedOperand::Scalar(LiteralValue::Empty)
+        });
+    }
+    let shapes: Vec<_> = operands.iter().map(TailedOperand::dims).collect();
+    let shape = match broadcast_shape(&shapes) {
+        Ok(shape) => shape,
+        Err(error) => return Ok(CalcValue::Scalar(LiteralValue::Error(error))),
+    };
+    if let Some(error) = materialized_shape_too_large(shape, budget) {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+
+    let at = |operand: &TailedOperand<'_>, pos: TailPos| match pos {
+        TailPos::Core(r, c) => operand.get_core(r, c),
+        TailPos::Right(r) => operand.get_right_tail(r),
+        TailPos::Bottom(c) => operand.get_bottom_tail(c),
+        TailPos::Corner => operand.get_corner_tail(),
+    };
+    let active = combined_active_dims(shape, &operands.iter().collect::<Vec<_>>());
+    let view = build_tailed_range_view(
+        shape,
+        active,
+        ctx.date_system(),
+        ctx.cancellation_token(),
+        budget,
+        ctx.materialized_array_text_bytes(),
+        |pos| {
+            let value = match choose_index(&at(&operands[0], pos), operands.len()) {
+                Ok(index) => at(&operands[index], pos),
+                Err(error) => LiteralValue::Error(error),
+            };
+            match value {
+                LiteralValue::Error(error) if !is_spreadsheet_error(&error) => Err(error),
+                value => Ok(value),
+            }
+        },
+    )?;
+    Ok(CalcValue::Range(view))
 }
 
 /* ───────────────────────── CHOOSECOLS() / CHOOSEROWS() ───────────────────────── */
@@ -901,5 +1024,68 @@ mod tests {
             LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value),
             other => panic!("expected #VALUE! got {other:?}"),
         }
+    }
+
+    fn eval_with_columns(formula: &str) -> LiteralValue {
+        crate::builtins::load_builtins();
+        let mut wb = TestWorkbook::new();
+        for (row, (number, key)) in [(10, "a"), (20, "b"), (30, "c")].into_iter().enumerate() {
+            let row = row as u32 + 1;
+            wb = wb
+                .with_cell_a1("Sheet1", format!("A{row}"), LiteralValue::Int(number))
+                .with_cell_a1("Sheet1", format!("B{row}"), LiteralValue::Text(key.into()));
+        }
+        let ast = formualizer_parse::parser::Parser::new(formula)
+            .unwrap()
+            .parse()
+            .unwrap();
+        wb.interpreter().evaluate_ast(&ast).unwrap().into_literal()
+    }
+
+    fn number(value: &LiteralValue) -> f64 {
+        crate::coercion::to_number_lenient(value).unwrap_or_else(|_| panic!("{value:?}"))
+    }
+
+    #[test]
+    fn choose_array_index_picks_per_element() {
+        for (formula, expected) in [
+            (r#"=VLOOKUP("b",CHOOSE({1,2},B1:B3,A1:A3),2,FALSE)"#, 20.0),
+            // Whole columns stay cheap: only their used part is built.
+            (r#"=VLOOKUP("c",CHOOSE({1,2},B:B,A:A),2,FALSE)"#, 30.0),
+            ("=ROWS(CHOOSE({1,2},B1:B3,A1:A3))", 3.0),
+            ("=COLUMNS(CHOOSE({1,2},B1:B3,A1:A3))", 2.0),
+            ("=SUM(CHOOSE({1,2},10,20))", 30.0),
+            ("=SUM(CHOOSE({1;2;1},10,20))", 40.0),
+            ("=SUM(CHOOSE({1,2},A1:A3,1))", 63.0),
+            // The index can be a range as well.
+            ("=SUM(CHOOSE(A1:A3/10,1,2,4))", 7.0),
+        ] {
+            assert_eq!(number(&eval_with_columns(formula)), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn choose_array_index_keeps_errors_in_their_cells() {
+        let LiteralValue::Array(rows) = eval_with_columns("=CHOOSE({1,3,0},10,20)") else {
+            panic!("expected an array");
+        };
+        assert_eq!(rows[0][0], LiteralValue::Number(10.0));
+        for cell in &rows[0][1..] {
+            assert!(
+                matches!(cell, LiteralValue::Error(error) if error.kind == ExcelErrorKind::Value),
+                "{cell:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn choose_array_index_does_not_evaluate_unpicked_choices() {
+        // 1/0 is never picked, so nothing in the result is an error.
+        assert_eq!(
+            number(&eval_with_columns("=SUM(CHOOSE({1,3},10,1/0,20))")),
+            30.0
+        );
+        // An array of one element still returns a reference.
+        assert_eq!(number(&eval_with_columns("=ROW(CHOOSE({2},A1,A3))")), 3.0);
     }
 }
