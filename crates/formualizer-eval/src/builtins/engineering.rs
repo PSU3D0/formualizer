@@ -9,6 +9,7 @@ use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 mod transcendental;
+mod units;
 
 /// Helper to convert to integer for bitwise operations
 /// Excel's bitwise functions only work with non-negative integers up to 2^48
@@ -5142,177 +5143,18 @@ fn complex_tan_parts(a: f64, b: f64, reciprocal: bool) -> (f64, f64) {
 
 /* ─────────────────────────── Unit Conversion (CONVERT) ──────────────────────────── */
 
-/// Unit categories for CONVERT function
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum UnitCategory {
-    Length,
-    Mass,
-    Temperature,
-}
-
-/// Information about a unit
-struct UnitInfo {
-    category: UnitCategory,
-    /// Conversion factor to base unit (meters for length, grams for mass)
-    /// For temperature, this is special-cased
-    to_base: f64,
-}
-
-/// Get unit info for a given unit string
-fn get_unit_info(unit: &str) -> Option<UnitInfo> {
-    // Length units (base: meter)
-    match unit {
-        // Metric length
-        "m" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 1.0,
-        }),
-        "km" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 1000.0,
-        }),
-        "cm" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 0.01,
-        }),
-        "mm" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 0.001,
-        }),
-        // Imperial length
-        "mi" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 1609.344,
-        }),
-        "ft" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 0.3048,
-        }),
-        "in" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 0.0254,
-        }),
-        "yd" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 0.9144,
-        }),
-        "Nmi" => Some(UnitInfo {
-            category: UnitCategory::Length,
-            to_base: 1852.0,
-        }),
-
-        // Mass units (base: gram)
-        "g" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 1.0,
-        }),
-        "kg" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 1000.0,
-        }),
-        "mg" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 0.001,
-        }),
-        "lbm" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 453.59237,
-        }),
-        "oz" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 28.349523125,
-        }),
-        "ozm" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 28.349523125,
-        }),
-        "ton" => Some(UnitInfo {
-            category: UnitCategory::Mass,
-            to_base: 907184.74,
-        }),
-
-        // Temperature units (special handling)
-        "C" | "cel" => Some(UnitInfo {
-            category: UnitCategory::Temperature,
-            to_base: 0.0, // Special-cased
-        }),
-        "F" | "fah" => Some(UnitInfo {
-            category: UnitCategory::Temperature,
-            to_base: 0.0, // Special-cased
-        }),
-        "K" | "kel" => Some(UnitInfo {
-            category: UnitCategory::Temperature,
-            to_base: 0.0, // Special-cased
-        }),
-
-        _ => None,
-    }
-}
-
-/// Normalize temperature unit name
-fn normalize_temp_unit(unit: &str) -> &str {
-    match unit {
-        "C" | "cel" => "C",
-        "F" | "fah" => "F",
-        "K" | "kel" => "K",
-        _ => unit,
-    }
-}
-
-/// Convert temperature between units
-fn convert_temperature(value: f64, from: &str, to: &str) -> f64 {
-    let from = normalize_temp_unit(from);
-    let to = normalize_temp_unit(to);
-
-    if from == to {
-        return value;
-    }
-
-    // First convert to Celsius
-    let celsius = match from {
-        "C" => value,
-        "F" => (value - 32.0) * 5.0 / 9.0,
-        "K" => value - 273.15,
-        _ => value,
-    };
-
-    // Then convert from Celsius to target
-    match to {
-        "C" => celsius,
-        "F" => celsius * 9.0 / 5.0 + 32.0,
-        "K" => celsius + 273.15,
-        _ => celsius,
-    }
-}
-
-/// Convert a value between units
-fn convert_units(value: f64, from: &str, to: &str) -> Result<f64, ExcelError> {
-    let from_info = get_unit_info(from).ok_or_else(ExcelError::new_na)?;
-    let to_info = get_unit_info(to).ok_or_else(ExcelError::new_na)?;
-
-    // Check category compatibility
-    if from_info.category != to_info.category {
-        return Err(ExcelError::new_na());
-    }
-
-    // Handle temperature specially
-    if from_info.category == UnitCategory::Temperature {
-        return Ok(convert_temperature(value, from, to));
-    }
-
-    // For other units: convert to base, then to target
-    let base_value = value * from_info.to_base;
-    Ok(base_value / to_info.to_base)
-}
-
-/// Converts a numeric value from one supported unit to another.
+/// Converts a number from one unit to another.
 ///
-/// Supports a focused set of length, mass, and temperature units.
+/// Knows all units and aliases of Excel for weight, distance, time, pressure, force, energy,
+/// power, magnetism, temperature, volume, area, information and speed.
 ///
 /// # Remarks
-/// - `number` is numerically coerced; unit arguments must be text.
-/// - Returns `#N/A` for unknown units or incompatible unit categories.
-/// - Temperature conversions support `C/cel`, `F/fah`, and `K/kel`.
+/// - Unit names are case-sensitive: `"Pa"` is pascal and `"PA"` is unknown.
+/// - Metric units accept a prefix from `Y` (10^24) to `y` (10^-24), such as `"km"`, `"ml"`, `"cm^2"` or `"kWh"`. The prefix of an area or a cubed length counts for each side, so `"km2"` is a million square meters.
+/// - `"bit"` and `"byte"` also accept `ki`, `Mi`, `Gi`, `Ti`, `Pi`, `Ei`, `Zi` and `Yi`, such as `"kibyte"`.
+/// - `"oz"` is the fluid ounce. The ounce of weight is `"ozm"`.
+/// - Returns `#N/A` for unknown units, for a prefix that the unit does not accept and for units of different groups.
+/// - Returns `#VALUE!` when `number` is a logical value or text that is not a number.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -5326,6 +5168,12 @@ fn convert_units(value: f64, from: &str, to: &str) -> Result<f64, ExcelError> {
 /// formula: "=CONVERT(32,\"F\",\"C\")"
 /// expected: 0
 /// ```
+///
+/// ```yaml,sandbox
+/// title: "Cups to fluid ounces"
+/// formula: "=CONVERT(1,\"cup\",\"oz\")"
+/// expected: 8
+/// ```
 /// ```yaml,docs
 /// related:
 ///   - DEC2BIN
@@ -5333,7 +5181,9 @@ fn convert_units(value: f64, from: &str, to: &str) -> Result<f64, ExcelError> {
 ///   - DEC2OCT
 /// faq:
 ///   - q: "When does `CONVERT` return `#N/A`?"
-///     a: "Unknown unit tokens, non-text unit arguments, or mixing incompatible categories (for example length to mass) return `#N/A`."
+///     a: "Unknown unit tokens, non-text unit arguments, a prefix on a unit that is not metric (`\"kmi\"`) and incompatible groups (for example length to mass) return `#N/A`."
+///   - q: "Which name wins when a unit could also be read as a prefix and a unit?"
+///     a: "The whole name. `\"min\"` is a minute and not a thousandth of an inch, `\"cal\"` is a calorie and `\"ft\"` is a foot."
 /// ```
 #[derive(Debug)]
 pub struct ConvertFn;
@@ -5368,6 +5218,7 @@ impl Function for ConvertFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
+            LiteralValue::Boolean(_) => return Err(ExcelError::new_value()),
             other => coerce_num(&other)?,
         };
 
@@ -5397,12 +5248,10 @@ impl Function for ConvertFn {
             }
         };
 
-        match convert_units(value, &from_unit, &to_unit) {
-            Ok(result) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                result,
-            ))),
-            Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        }
+        let result = units::convert(value, &from_unit, &to_unit).ok_or_else(ExcelError::new_na)?;
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            result,
+        )))
     }
 }
 
@@ -5881,6 +5730,28 @@ mod tests {
                 "=IMPRODUCT(A2,A6)",
                 LiteralValue::Error(ExcelError::new_value()),
             ),
+        ] {
+            assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn convert_reads_its_arguments_like_excel() {
+        let error = |error: ExcelError| LiteralValue::Error(error);
+        for (formula, expected) in [
+            ("=CONVERT(1,\"cup\",\"oz\")", LiteralValue::Number(8.0)),
+            ("=CONVERT(\"2\",\"km\",\"m\")", LiteralValue::Number(2000.0)),
+            ("=CONVERT(A1,\"km\",\"m\")", LiteralValue::Number(0.0)),
+            ("=CONVERT(A3,\"km\",\"m\")", LiteralValue::Number(3000.0)),
+            (
+                "=CONVERT(TRUE,\"km\",\"m\")",
+                error(ExcelError::new_value()),
+            ),
+            ("=CONVERT(A6,\"km\",\"m\")", error(ExcelError::new_value())),
+            ("=CONVERT(A2,\"km\",\"m\")", error(ExcelError::new_value())),
+            ("=CONVERT(1,\"oz\",\"g\")", error(ExcelError::new_na())),
+            ("=CONVERT(1,\"kmi\",\"m\")", error(ExcelError::new_na())),
+            ("=CONVERT(1,1,\"m\")", error(ExcelError::new_na())),
         ] {
             assert_eq!(eval_complex_in_engine(formula), expected, "{formula}");
         }

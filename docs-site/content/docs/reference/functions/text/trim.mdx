@@ -1,10 +1,10 @@
 ---
 title: "TRIM"
 seoTitle: "TRIM function: formula syntax and examples"
-description: "Removes leading/trailing whitespace and collapses internal runs to single spaces. =TRIM(text)"
+description: "Removes leading and trailing spaces and collapses internal runs to single spaces. =TRIM(text)"
 ---
 
-Removes leading/trailing whitespace and collapses internal runs to single spaces.
+Removes leading and trailing spaces and collapses internal runs to single spaces.
 
 The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
 
@@ -23,8 +23,9 @@ The Formualizer engine in this repository at 0.18.0 plus unreleased changes comp
 Can return text.
 
 ## Remarks
- - Leading and trailing whitespace is removed.
- - Consecutive whitespace inside the text is collapsed to one ASCII space.
+ - Leading and trailing ASCII spaces (code 32) are removed.
+ - Consecutive ASCII spaces inside the text are collapsed to one.
+ - Tabs, line breaks, no-break spaces and other Unicode spaces are kept.
  - Non-text inputs are coerced to text before trimming.
  - Errors are propagated unchanged.
 
@@ -80,8 +81,8 @@ Can return text.
 
 ## FAQ
 
-### What whitespace does TRIM normalize?
-It trims edges and collapses internal whitespace runs to single spaces.
+### Why does TRIM leave some spaces in place?
+It only handles the ASCII space. Replace others first, for example `TRIM(SUBSTITUTE(A1,UNICHAR(160)," "))` for no-break spaces.
 
 ## Implementation
 

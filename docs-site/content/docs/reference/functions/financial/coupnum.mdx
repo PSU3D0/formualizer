@@ -1,0 +1,90 @@
+---
+title: "COUPNUM"
+seoTitle: "COUPNUM function: formula syntax and examples"
+description: "Returns how many coupons are still to come between settlement and maturity. =COUPNUM(settlement, maturity, frequency, [basis])"
+---
+
+Returns how many coupons are still to come between settlement and maturity.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=COUPNUM(settlement, maturity, frequency, [basis])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `settlement` | number | Required | — |
+| `maturity` | number | Required | — |
+| `frequency` | number | Required | — |
+| `basis` | number | Optional | — |
+
+## Remarks
+ - The coupon at maturity counts. One on the settlement date does not.
+ - A date can be a serial, a date value or date text such as `"2024-03-01"`. `maturity` must be after `settlement`.
+ - `frequency` must be `1` (annual), `2` (semiannual) or `4` (quarterly).
+ - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
+
+## Examples
+
+<FunctionExample
+  title={"Count the semiannual coupons left until January 2027."}
+  formula={"=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"6"}
+/>
+
+<FunctionExample
+  title={"Count the coupons of a bond that pays every quarter."}
+  formula={"=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),4)"}
+  grid={{}}
+  expected={"12"}
+/>
+
+<FunctionExample
+  title={"Settle on the last coupon date before maturity, so only the final one is left."}
+  formula={"=COUPNUM(DATE(2026,7,15),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"1"}
+/>
+
+<FunctionExample
+  title={"A frequency of three is outside the supported coupon schedules."}
+  formula={"=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),3)"}
+  grid={{}}
+  expected={"#NUM!"}
+/>
+
+<FunctionExample
+  title={"Coupons of a semiannual bond over almost two years"}
+  formula={"=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 2, 1)"}
+  grid={{}}
+  expected={"4"}
+/>
+
+<FunctionExample
+  title={"Quarterly coupons over the same time"}
+  formula={"=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 4, 1)"}
+  grid={{}}
+  expected={"8"}
+/>
+
+## Related functions
+
+- [COUPPCD](/docs/reference/functions/financial/couppcd)
+- [COUPNCD](/docs/reference/functions/financial/coupncd)
+- [PRICE](/docs/reference/functions/financial/price)
+
+## FAQ
+
+### Does the basis change the number of coupons?
+No. It is checked but only the dates and the frequency count.
+
+### Which inputs return `#NUM!`?
+A `maturity` that is not after `settlement`, another `frequency` than `1`, `2` or `4` and a `basis` outside `0` to `4`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/financial/coupons.rs)

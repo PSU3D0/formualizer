@@ -849,12 +849,18 @@ impl<'a, const STRICT: bool> SheetState<'a, STRICT> {
                     });
                 }
                 Local::Is => {
-                    if STRICT && (cell.inline.is_some() || cell.value.is_some()) {
+                    // `t` selects the payload: a `<v>` read under any other
+                    // type outlives a stale `<is>` left after it.
+                    let typed_value =
+                        cell.value.is_some() && cell.kind.as_deref() != Some("inlineStr");
+                    if STRICT && (cell.inline.is_some() || (cell.value.is_some() && !typed_value)) {
                         return Err(unsupported("duplicate/ambiguous inline cache", "worksheet"));
                     }
                     if !STRICT {
                         self.open_cell.inline_text = emission::DisplayString::default();
-                        cell.value = None;
+                        if !typed_value {
+                            cell.value = None;
+                        }
                     }
                     cell.inline = Some(span.clone());
                 }

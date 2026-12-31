@@ -18,6 +18,7 @@ const ROOTS: &[&str] = &[
     "docs-site/src/app/(home)/spreadsheet-engine-for-ai-agents/page.tsx",
     "docs",
     "skills/formualizer-recalc",
+    "CONTRIBUTING.md",
 ];
 
 #[derive(Deserialize, Serialize)]

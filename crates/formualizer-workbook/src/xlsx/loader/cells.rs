@@ -449,6 +449,7 @@ pub(super) fn scan(
                 };
                 count_cell(pos)?;
                 let mut value = Value::Empty;
+                let mut has_value = false;
                 let mut formula = None;
                 let mut data_table = None;
                 let table_member = sink.reader_values.is_none()
@@ -638,9 +639,16 @@ pub(super) fn scan(
                             xml.read_to_end(e.name())?;
                         }
                         Event::Start(e) if e.local_name().as_ref() == b"is" => {
-                            value = Value::Text(Cow::Owned(read_string(xml, e.name())?));
+                            // `t` selects the payload: a `<v>` read under any
+                            // other type outlives a stale `<is>` left after it.
+                            if has_value && !matches!(kind, Some(b"inlineStr" | b"is")) {
+                                xml.read_to_end(e.name())?;
+                            } else {
+                                value = Value::Text(Cow::Owned(read_string(xml, e.name())?));
+                            }
                         }
                         Event::Start(e) if e.local_name().as_ref() == b"v" => {
+                            has_value = true;
                             value = read_value(xml, e.name(), kind)?;
                             if matches!(kind, Some(b"inlineStr" | b"is")) {
                                 value = Value::Empty;

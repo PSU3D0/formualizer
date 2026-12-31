@@ -36,6 +36,7 @@ IMPOWER: inumber, number
 IMPRODUCT IMSUM: inumber1, [inumber2], ...
 ACCRINT: issue, first_interest, settlement, rate, par, frequency, [basis], [calc_method]
 ACCRINTM: issue, settlement, rate, par, [basis]
+COUPDAYBS COUPDAYS COUPDAYSNC COUPNCD COUPNUM COUPPCD: settlement, maturity, frequency, [basis]
 CUMIPMT CUMPRINC: rate, nper, pv, start_period, end_period, type
 DB: cost, salvage, life, period, [month]
 DDB: cost, salvage, life, period, [factor]
@@ -131,8 +132,11 @@ DECIMAL: text, radix
 DEGREES RADIANS: angle
 GCD LCM: number1, [number2], ...
 LOG: number, [base]
+MDETERM MINVERSE: array
+MMULT: array1, array2
 MOD: number, divisor
 MROUND: number, multiple
+MUNIT: dimension
 POWER: number, power
 QUOTIENT: numerator, denominator
 ROMAN: number, [form]

@@ -292,7 +292,7 @@ pub(super) fn value<'a>(
     text: Cow<'a, str>,
     inline: DisplayString<'a>,
 ) -> Value<'a> {
-    if cell.inline.is_some() {
+    if cell.inline.is_some() && cell.value.is_none() {
         return Value::Text(Cow::Owned(inline.finish()));
     }
     let Some(v) = &cell.value else {

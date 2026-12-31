@@ -1659,6 +1659,33 @@ fn stale_cache_and_untouched_members_and_metadata() {
         out.bytes
     );
 }
+/// Editors can drop the workbook's sheetMetadata relationship and content
+/// type yet leave `xl/metadata.xml` in the ZIP. Unreferenced, it is just an
+/// unrelated member: kept as it was, not read as sheet metadata.
+#[test]
+fn unreferenced_metadata_member_is_kept_and_not_read() {
+    let metadata = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<metadata xmlns=\"{MAIN}\"><metadataTypes count=\"0\"/></metadata>"
+    );
+    let mut p = parts("<row r=\"1\"><c r=\"A1\"><v>21</v></c><c r=\"B1\"><f>A1*2</f></c></row>");
+    p.insert("xl/metadata.xml".into(), metadata.clone());
+    let out = recalculate_xlsx_bytes(&pack(&p), XlsxRecalculateOptions::default()).unwrap();
+    assert_eq!(out.cache_cells_changed, 1);
+    assert!(member(&out.bytes, SHEET).contains("<c r=\"B1\"><f>A1*2</f><v>42</v></c>"));
+    assert_eq!(member(&out.bytes, "xl/metadata.xml"), metadata);
+    // Still refused while the content types declare it as sheet metadata.
+    let types = p.get_mut("[Content_Types].xml").unwrap();
+    *types = types.replace(
+        "</Types>",
+        "<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/></Types>",
+    );
+    assert!(matches!(
+        recalculate_xlsx_bytes(&pack(&p), XlsxRecalculateOptions::default()),
+        Err(formualizer_workbook::IoError::Unsupported { feature, .. })
+            if feature == "unrelated sheet metadata part"
+    ));
+}
+
 #[test]
 fn exact_noops() {
     for input in [
