@@ -921,6 +921,31 @@ impl Function for ModFn {
 
 /* ───────────────────── Additional Math / Rounding ───────────────────── */
 
+/// `number` rounded to a multiple of `significance` with `round`, as the
+/// CEILING and FLOOR families do.
+///
+/// The quotient is rounded to 15 significant digits first. Binary division
+/// puts `0.7 / 0.1` just below 7, and rounding that directly would move an
+/// exact decimal multiple by a whole step. Anything that overflows on the way
+/// is `#NUM!`, even if `number` itself is a multiple.
+fn round_to_multiple(
+    number: f64,
+    significance: f64,
+    round: fn(f64) -> f64,
+) -> Result<f64, ExcelError> {
+    let mut quotient = number / significance;
+    if quotient != 0.0 && quotient.is_finite() {
+        let (coefficient, exponent) = fifteen_digit_view(quotient.abs(), false);
+        quotient = round(decimal_to_f64(coefficient, exponent).copysign(quotient));
+    }
+    let result = quotient * significance;
+    if result.is_finite() {
+        Ok(result)
+    } else {
+        Err(ExcelError::new_num())
+    }
+}
+
 #[derive(Debug)]
 pub struct CeilingFn; // CEILING(number, [significance]) legacy rounding
 /// Rounds a number up to the nearest multiple of a significance.
@@ -931,6 +956,7 @@ pub struct CeilingFn; // CEILING(number, [significance]) legacy rounding
 /// - If `significance` is omitted, `1` is used.
 /// - Zero significance returns zero. A positive number with negative significance returns `#NUM!`.
 /// - Two negative arguments round away from zero. Positive significance rounds toward positive infinity.
+/// - The quotient is read at 15 significant digits, so a decimal multiple such as 0.7 with significance 0.1 stays where it is.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1012,54 +1038,14 @@ impl Function for CeilingFn {
         }
         let away_from_zero = n < 0.0 && sig < 0.0;
         sig = sig.abs();
-        let quotient = n / sig;
-        if away_from_zero
-            && n.is_finite()
-            && sig.is_finite()
-            && quotient.is_finite()
-            && Self::is_decimal_multiple(-n, sig)
-        {
-            // Binary division can place an exact decimal multiple just below
-            // an integer. Keep its original bits instead of flooring past it.
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n)));
-        }
-        let k = if away_from_zero {
-            quotient.floor()
+        let round = if away_from_zero {
+            f64::floor
         } else {
-            quotient.ceil()
+            f64::ceil
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            k * sig,
+            round_to_multiple(n, sig, round)?,
         )))
-    }
-}
-
-impl CeilingFn {
-    /// Test exact divisibility in the same 15-significant-digit decimal view
-    /// used by the ROUND family. Both arguments are positive and finite.
-    /// Testing the operands avoids rounding a genuinely nonintegral quotient
-    /// to an integer merely because it is close to one.
-    fn is_decimal_multiple(magnitude: f64, significance: f64) -> bool {
-        let (number, number_exponent) = fifteen_digit_view(magnitude, true);
-        let (unit, unit_exponent) = fifteen_digit_view(significance, true);
-        if number_exponent < unit_exponent {
-            // Both coefficients have 15 digits, so magnitude < significance.
-            return false;
-        }
-        let modulus = u128::from(unit);
-        let mut remainder = u128::from(number) % modulus;
-        let mut power = 10_u128 % modulus;
-        let mut exponent = (number_exponent - unit_exponent) as u64;
-        // Compute (number * 10^exponent) % unit without constructing a huge
-        // power of ten. Reduced factors are < 10^15, so products fit u128.
-        while exponent != 0 {
-            if exponent & 1 != 0 {
-                remainder = remainder * power % modulus;
-            }
-            power = power * power % modulus;
-            exponent >>= 1;
-        }
-        remainder == 0
     }
 }
 
@@ -1160,11 +1146,11 @@ impl Function for CeilingMathFn {
         let result = if sig == 0.0 {
             0.0
         } else if n >= 0.0 {
-            (n / sig).ceil() * sig
+            round_to_multiple(n, sig, f64::ceil)?
         } else if mode_nonzero {
-            (n / sig).floor() * sig /* away from zero */
+            round_to_multiple(n, sig, f64::floor)? /* away from zero */
         } else {
-            (n / sig).ceil() * sig /* toward +inf (less negative) */
+            round_to_multiple(n, sig, f64::ceil)? /* toward +inf (less negative) */
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
@@ -1182,6 +1168,7 @@ pub struct FloorFn; // FLOOR(number,[significance])
 /// - If `significance` is omitted, `1` is used.
 /// - Zero significance returns `#DIV/0!` for a nonzero number.
 /// - A positive number with negative significance returns `#NUM!`. Two negative arguments round toward zero.
+/// - The quotient is read at 15 significant digits, so a decimal multiple such as 0.7 with significance 0.1 stays where it is.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -1266,9 +1253,8 @@ impl Function for FloorFn {
                 ExcelError::from_error_string("#DIV/0!"),
             )));
         }
-        let k = (n / sig).floor();
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-            k * sig,
+            round_to_multiple(n, sig, f64::floor)?,
         )))
     }
 }
@@ -1370,11 +1356,11 @@ impl Function for FloorMathFn {
         let result = if sig == 0.0 {
             0.0
         } else if n >= 0.0 {
-            (n / sig).floor() * sig
+            round_to_multiple(n, sig, f64::floor)?
         } else if mode_nonzero {
-            (n / sig).ceil() * sig
+            round_to_multiple(n, sig, f64::ceil)?
         } else {
-            (n / sig).floor() * sig
+            round_to_multiple(n, sig, f64::floor)?
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
@@ -3237,7 +3223,7 @@ impl Function for CeilingPreciseFn {
         } else {
             1.0
         };
-        let result = (n / sig).ceil() * sig;
+        let result = round_to_multiple(n, sig, f64::ceil)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
         )))
@@ -3324,7 +3310,7 @@ impl Function for FloorPreciseFn {
         } else {
             1.0
         };
-        let result = (n / sig).floor() * sig;
+        let result = round_to_multiple(n, sig, f64::floor)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
         )))
@@ -3411,7 +3397,7 @@ impl Function for IsoCeilingFn {
         } else {
             1.0
         };
-        let result = (n / sig).ceil() * sig;
+        let result = round_to_multiple(n, sig, f64::ceil)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
         )))

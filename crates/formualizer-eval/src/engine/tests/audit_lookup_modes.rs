@@ -100,49 +100,142 @@ fn ceiling_both_negative_rounds_away_from_zero() {
     assert_grid("=CEILING(-4,-2)", &[&[-4.]]);
 }
 
-#[test]
-fn ceiling_both_negative_decimal_exact_multiples() {
-    // Decimal exact multiples must retain the original value, even when
-    // binary division lands just beyond the integral quotient.
+/// Results of desktop Excel 16.105.3 for Mac (en_US). Excel multiplies the
+/// rounded quotient back, so `FLOOR(0.7,0.1)` has the bits of `7*0.1`.
+fn assert_excel_multiples(cases: &[(&str, f64)]) {
     let mut failures = Vec::new();
-    for (number, significance, expected) in [
-        ("-0.07", "-0.01", -0.07_f64),
-        ("-0.14", "-0.01", -0.14),
-        ("-0.28", "-0.01", -0.28),
-        ("-0.7", "-0.01", -0.7),
-        ("-0.9", "-0.3", -0.9),
-        ("-0.21", "-0.03", -0.21),
-        ("-7e-20", "-1e-20", -7e-20),
-    ] {
-        let formula = format!("=CEILING({number},{significance})");
-        let actual = evaluate(&formula).get_cell_value("Sheet1", 1, 1).unwrap();
+    for (formula, expected) in cases {
+        let actual = evaluate(formula).get_cell_value("Sheet1", 1, 1).unwrap();
         if !matches!(actual, LiteralValue::Number(n) if n.to_bits() == expected.to_bits()) {
-            failures.push(format!("{formula}: expected {expected}, got {actual:?}"));
+            failures.push(format!("{formula}: expected {expected:?}, got {actual:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
-fn ceiling_both_negative_decimal_nearby_nonmultiples() {
-    // Distinct values on either side remain distinct at the engine's
-    // 15-significant-digit decimal precision; do not snap their quotients.
-    for (number, significance, expected) in [
-        ("-0.0699999999999999", "-0.01", -0.07),
-        ("-0.0700000000000001", "-0.01", -0.08),
-        ("-0.139999999999999", "-0.01", -0.14),
-        ("-0.140000000000001", "-0.01", -0.15),
-        ("-0.279999999999999", "-0.01", -0.28),
-        ("-0.280000000000001", "-0.01", -0.29),
-        ("-0.899999999999999", "-0.3", -3.0 * 0.3),
-        ("-0.900000000000001", "-0.3", -1.2),
+fn ceiling_and_floor_keep_decimal_exact_multiples() {
+    assert_excel_multiples(&[
+        ("=FLOOR(0.7,0.1)", 0.7000000000000001),
+        ("=FLOOR(0.29,0.01)", 0.29),
+        ("=FLOOR(4.35,0.01)", 4.3500000000000005),
+        ("=FLOOR(1.4,0.2)", 1.4000000000000001),
+        ("=FLOOR(6.6,1.1)", 6.6000000000000005),
+        ("=FLOOR(-0.7,0.1)", -0.7000000000000001),
+        ("=FLOOR(-0.3,-0.1)", -0.30000000000000004),
+        ("=CEILING(0.1+0.2,0.1)", 0.30000000000000004),
+        ("=CEILING(-0.3,0.1)", -0.30000000000000004),
+        ("=CEILING(-0.7,-0.1)", -0.7000000000000001),
+        ("=CEILING(-0.07,-0.01)", -0.07),
+        ("=CEILING(-0.14,-0.01)", -0.14),
+        ("=CEILING(-0.28,-0.01)", -0.28),
+        ("=CEILING(-0.7,-0.01)", -0.7000000000000001),
+        ("=CEILING(-0.9,-0.3)", -0.8999999999999999),
+        ("=CEILING(-0.21,-0.03)", -0.21),
+        ("=CEILING(-7e-20,-1e-20)", -7e-20),
+        ("=FLOOR.MATH(0.7,0.1)", 0.7000000000000001),
+        ("=FLOOR.MATH(-0.7,0.1,1)", -0.7000000000000001),
+        ("=CEILING.MATH(0.1+0.2,0.1)", 0.30000000000000004),
+        ("=CEILING.MATH(-0.3,0.1,1)", -0.30000000000000004),
+        ("=FLOOR.PRECISE(0.29,0.01)", 0.29),
+        ("=CEILING.PRECISE(0.1+0.2,0.1)", 0.30000000000000004),
+        ("=ISO.CEILING(0.1+0.2,0.1)", 0.30000000000000004),
+    ]);
+}
+
+#[test]
+fn ceiling_and_floor_read_the_quotient_at_fifteen_digits() {
+    assert_excel_multiples(&[
+        // These quotients are not whole at 15 significant digits.
+        ("=CEILING(-0.0699999999999999,-0.01)", -0.07),
+        ("=CEILING(-0.0700000000000001,-0.01)", -0.08),
+        ("=CEILING(-0.139999999999999,-0.01)", -0.14),
+        ("=CEILING(-0.140000000000001,-0.01)", -0.15),
+        ("=CEILING(-0.279999999999999,-0.01)", -0.28),
+        ("=CEILING(-0.280000000000001,-0.01)", -0.29),
+        ("=FLOOR(0.279999999999999,0.01)", 0.27),
+        ("=FLOOR(0.89999999999999,0.3)", 0.6),
+        ("=FLOOR(0.2999999,0.1)", 0.2),
+        // These are, although the numbers differ from a multiple at 15 digits.
+        ("=CEILING(-0.899999999999999,-0.3)", -0.8999999999999999),
+        ("=CEILING(-0.900000000000001,-0.3)", -0.8999999999999999),
+        ("=CEILING(0.900000000000001,0.3)", 0.8999999999999999),
+        ("=FLOOR(0.899999999999999,0.3)", 0.8999999999999999),
+    ]);
+
+    // Numbers either side of the cutoff, and past 15 digits.
+    for (number, floor, ceiling) in [
+        (3.000000000000004, 3.0, 3.0),
+        (3.000000000000006, 3.0, 4.0),
+        (2.999999999999996, 3.0, 3.0),
+        (2.999999999999994, 2.0, 3.0),
+        (12345678.00000004, 12345678.0, 12345678.0),
+        (12345678.00000006, 12345678.0, 12345679.0),
+        (12345677.99999996, 12345678.0, 12345678.0),
+        (12345677.99999994, 12345677.0, 12345678.0),
+        (123456789012345.5, 123456789012346.0, 123456789012346.0),
+        (123456789012345.25, 123456789012345.0, 123456789012345.0),
+        (999999999999999.5, 1e15, 1e15),
+        (1234567890123456.0, 1234567890123460.0, 1234567890123460.0),
     ] {
-        // Preserve the existing binary multiplication for nonmultiples;
-        // the -0.3 control expects exactly the product of -3 and 0.3.
-        assert_grid(
-            &format!("=CEILING({number},{significance})"),
-            &[&[expected]],
-        );
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(number))
+            .unwrap();
+        for (row, formula) in [(1, "=FLOOR(A1,1)"), (2, "=CEILING(A1,1)")] {
+            engine
+                .set_cell_formula("Sheet1", row, 2, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for (row, expected) in [(1, floor), (2, ceiling)] {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", row, 2),
+                Some(LiteralValue::Number(expected)),
+                "row {row} of {number:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ceiling_and_floor_overflow_is_a_num_error() {
+    // The last two quotients are finite until they are rounded to 15 digits.
+    for (number, significance) in [
+        (1e300, 1e-20),
+        (f64::MAX, 1.0),
+        (1.7976931348623157e307, 0.1),
+    ] {
+        for (function, sign) in [
+            ("FLOOR", 1.0),
+            ("FLOOR", -1.0),
+            ("CEILING", 1.0),
+            ("CEILING", -1.0),
+            ("FLOOR.MATH", 1.0),
+            ("CEILING.MATH", 1.0),
+        ] {
+            let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+            for (column, value) in [(1, sign * number), (2, significance)] {
+                engine
+                    .set_cell_value("Sheet1", 1, column, LiteralValue::Number(value))
+                    .unwrap();
+            }
+            engine
+                .set_cell_formula(
+                    "Sheet1",
+                    1,
+                    3,
+                    parse(format!("={function}(A1,B1)")).unwrap(),
+                )
+                .unwrap();
+            engine.evaluate_all().unwrap();
+            let actual = engine.get_cell_value("Sheet1", 1, 3);
+            assert!(
+                matches!(&actual, Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Num),
+                "{function}({:?},{significance:?}): {actual:?}",
+                sign * number
+            );
+        }
     }
 }
 
