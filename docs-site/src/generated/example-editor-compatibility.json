@@ -737,6 +737,18 @@
       "wasm": "#NAME?"
     },
     {
+      "name": "CHOOSE",
+      "formula": "=VLOOKUP(\"b\",CHOOSE({1,2},B1:B2,A1:A2),2,FALSE)",
+      "grid": {
+        "A1": "10",
+        "A2": "20",
+        "B1": "\"a\"",
+        "B2": "\"b\""
+      },
+      "native": "20",
+      "wasm": "#REF!"
+    },
+    {
       "name": "EXPAND",
       "formula": "=EXPAND({1;2},3,2,0)",
       "grid": {},
