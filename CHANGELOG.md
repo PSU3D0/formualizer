@@ -32,6 +32,9 @@ All notable changes to Formualizer will be documented in this file.
 - Fixed references to whole columns and rows, such as `=COUNTA(B:B)`, missing cells spilled by a formula that itself reads a spill. (#905)
 - Fixed a formula that replaces a spilling one reading the values the old spill left behind. `=SEQUENCE(3)` in `A1`, replaced with `=A3`, is now `0`. (#906)
 - `evaluate_all_with_delta` and the other delta calls now report the cells of a spill that was removed by clearing, overwriting or replacing its anchor. (#907)
+- Fixed builtin functions returning infinity or not-a-number, as in `=SINH(1000)` or a `PRODUCT` that overflows. They now return `#NUM!`, as in Excel. A function registered by the host keeps the number it returns, but a builtin that passes it on does not: over a host function that returns infinity, `=IFERROR(HOST_INFINITY(),77)` is `#NUM!`. (#890)
+- Fixed `AVERAGEA`, `MAXA`, `MINA`, `STDEVA`, `STDEVPA`, `VARA` and `VARPA` skipping text typed as an argument that is not a number. They now return `#VALUE!`; text in a range or an array still counts as `0`. (#909)
+- Fixed `CHOOSE` with an array index, which now returns one result per element. A left lookup such as `=VLOOKUP(x,CHOOSE({1,2},C1:C9,A1:A9),2,FALSE)` works. (#908)
 
 ## [0.18.0] - 2026-12-17
 

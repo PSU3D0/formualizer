@@ -1637,9 +1637,10 @@ impl Lane {
                 _ => None,
             };
             match value {
-                // A function's result is never `-0.0`, as in the walk.
-                Some(v) => out.vals[i] = crate::numeric_cmp::canonicalize_zero(v),
-                None => out.walk.push(i as u32),
+                // A function's result is never `-0.0`, as in the walk, which
+                // turns a non-finite one into #NUM!.
+                Some(v) if v.is_finite() => out.vals[i] = crate::numeric_cmp::canonicalize_zero(v),
+                _ => out.walk.push(i as u32),
             }
         }
         out

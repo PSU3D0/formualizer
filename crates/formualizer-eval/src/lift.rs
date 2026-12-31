@@ -426,5 +426,5 @@ fn first_value(value: CalcValue<'_>) -> LiteralValue {
             scalar => scalar,
         },
     };
-    crate::numeric_cmp::canonicalize_zero_literal(value)
+    crate::numeric_cmp::canonicalize_result_literal(value)
 }

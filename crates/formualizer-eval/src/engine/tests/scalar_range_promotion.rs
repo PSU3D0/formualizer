@@ -134,3 +134,28 @@ fn arraytotext_still_propagates_an_error_argument() {
         other => panic!("expected #N/A, got {other:?}"),
     }
 }
+
+/// Text typed as an argument of an "A" function has to be a number, while the
+/// same text inside an array or a range counts as 0.
+#[test]
+fn a_variants_reject_typed_text_that_is_not_a_number() {
+    for name in [
+        "AVERAGEA", "MAXA", "MINA", "STDEVA", "STDEVPA", "VARA", "VARPA",
+    ] {
+        let typed = eval(&format!("={name}(1,2,\"x\")"));
+        assert!(
+            matches!(&typed, LiteralValue::Error(error) if error.kind == ExcelErrorKind::Value),
+            "{name}: {typed:?}"
+        );
+        assert_eq!(
+            eval(&format!("={name}(1,2,\"3\")")),
+            eval(&format!("={name}(1,2,3)")),
+            "{name}"
+        );
+        assert_eq!(
+            eval(&format!("={name}({{1,2,\"x\"}})")),
+            eval(&format!("={name}(1,2,0)")),
+            "{name}"
+        );
+    }
+}
