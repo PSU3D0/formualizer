@@ -419,7 +419,7 @@ pub(super) static CATALOG: &[F] = &[
     F::new("TOROW", &[], "Converts an array or range into a single row.", 1, Some(3), &[A::new("array", true), A::new("ignore", false), A::new("scan_by_column", false)], None, false, "lookup/torow"),
     F::new("TRANSPOSE", &[], "Swaps rows and columns in an input range.", 1, Some(1), &[A::new("array", true)], None, false, "lookup/transpose"),
     F::new("TREND", &[], "Returns fitted y-values along a linear trend derived from known data.", 1, Some(4), &[A::new("known_ys", true), A::new("known_xs", false), A::new("new_xs", false), A::new("const", false)], None, false, "stats/trend"),
-    F::new("TRIM", &[], "Removes leading/trailing whitespace and collapses internal runs to single spaces.", 1, Some(1), &[A::new("text", true)], None, false, "text/trim"),
+    F::new("TRIM", &[], "Removes leading and trailing spaces and collapses internal runs to single spaces.", 1, Some(1), &[A::new("text", true)], None, false, "text/trim"),
     F::new("TRIMMEAN", &[], "Returns the mean after trimming a percentage of values from both tails.", 2, Some(2), &[A::new("array", true), A::new("percent", true)], None, false, "stats/trimmean"),
     F::new("TRUE", &[], "Returns the logical constant TRUE.", 0, Some(0), &[], None, false, "logical/true"),
     F::new("TRUNC", &[], "Truncates a number toward zero, optionally at a specified digit position.", 1, Some(2), &[A::new("number", true), A::new("num_digits", false)], None, false, "math/trunc"),

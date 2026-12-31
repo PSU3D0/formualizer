@@ -92,6 +92,33 @@ fn check_error<R: EvaluationContext>(e: &Engine<R>, row: u32, name: &str) {
     );
 }
 #[test]
+fn ast_caps_metadata_faults_remain_typed_and_recoverable() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut engine = Engine::new(
+        TestWorkbook::new().with_function(Arc::new(Metadata {
+            mode: 0,
+            armed: Arc::clone(&armed),
+        })),
+        EvalConfig::default(),
+    );
+    let formula = parse("=LAMBDA(x,FAULT_METADATA())(1)").unwrap();
+    engine
+        .set_cell_formula("Sheet1", 1, 1, formula.clone())
+        .unwrap();
+    armed.store(true, Ordering::SeqCst);
+    engine.evaluate_all().unwrap();
+    check_error(&engine, 1, "FAULT_METADATA");
+
+    armed.store(false, Ordering::SeqCst);
+    engine.set_cell_formula("Sheet1", 1, 1, formula).unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(7.)),
+    );
+}
+
+#[test]
 fn runtime_metadata_faults_are_request_scoped_cell_failures() {
     for mode in 0..7 {
         for family in [false, true] {

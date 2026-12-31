@@ -10828,7 +10828,7 @@
     "shortSummary": "Returns distinct rows or columns from a range.",
     "signature": "=UNIQUE(array, [by_col], [exactly_once])",
     "typeName": "UniqueFn",
-    "uniqueShare": 0.7660550458715596,
+    "uniqueShare": 0.7829787234042553,
     "variadic": false
   },
   "lookup/vlookup": {
@@ -12073,7 +12073,7 @@
     "shortSummary": "Rounds a number up to the nearest multiple of a significance.",
     "signature": "=CEILING(number, significance)",
     "typeName": "CeilingFn",
-    "uniqueShare": 0.3333333333333333,
+    "uniqueShare": 0.3005181347150259,
     "variadic": false
   },
   "math/ceiling-math": {
@@ -13055,7 +13055,7 @@
     "shortSummary": "Rounds a number down to the nearest multiple of a significance.",
     "signature": "=FLOOR(number, significance)",
     "typeName": "FloorFn",
-    "uniqueShare": 0.35555555555555557,
+    "uniqueShare": 0.32160804020100503,
     "variadic": false
   },
   "math/floor-math": {
@@ -23894,10 +23894,10 @@
     "name": "TRIM",
     "noindex": false,
     "registrationSource": "crates/formualizer-eval/src/builtins/text/trim_case_concat.rs",
-    "shortSummary": "Removes leading/trailing whitespace and collapses internal runs to single spaces.",
+    "shortSummary": "Removes leading and trailing spaces and collapses internal runs to single spaces.",
     "signature": "=TRIM(text)",
     "typeName": "TrimFn",
-    "uniqueShare": 0.6438356164383562,
+    "uniqueShare": 0.695906432748538,
     "variadic": false
   },
   "text/unichar": {

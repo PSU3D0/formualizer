@@ -392,7 +392,7 @@ where
             if v.dims() != (rows, cols)
                 || cols != 1
                 || rows < 2
-                || v.start_row() + rows > v.sheet().nrows as usize
+                || v.start_row() + rows > v.sheet_nrows() as usize
             {
                 return None;
             }

@@ -12,6 +12,8 @@ pub(super) mod guarded;
 mod kernels;
 mod lift;
 mod memo;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod trial_range_work;
 use crate::arrow_store::{OverlayFragment, OverlayValue, SheetStore};
 #[cfg(test)]
 use crate::engine::Scheduler;
@@ -41,6 +43,8 @@ use crate::engine::used_extent::{
 use crate::engine::virtual_deps::VirtualDepBuilder;
 pub use bulk_write::{BulkCellTag, BulkColumn, CellBatch, PackedColumnBlock, WriteRangeReport};
 use family::{FamilyOutput, LayerUnit, layer_units, unit_members};
+#[cfg(any(test, feature = "test-support"))]
+pub use trial_range_work::TrialRangeWork;
 
 #[path = "freshness.rs"]
 mod freshness;
@@ -1350,6 +1354,8 @@ pub struct Engine<R> {
 
     // Runtime-cycle SCC evaluation telemetry (RFC #112, Stage 2)
     last_cycle_telemetry: CycleTelemetry,
+    #[cfg(any(test, feature = "test-support"))]
+    trial_range_counter: std::sync::OnceLock<Arc<trial_range_work::TrialRangeCounter>>,
 
     // C0 evaluation-resource observability. IDs are never reset or reused.
     next_evaluation_resource_request_id: u64,
@@ -3003,7 +3009,7 @@ fn fill_numeric_equality_nulls(
                     } else {
                         crate::builtins::utils::criteria_text_number(
                             text.value(i),
-                            view.sheet().date_system,
+                            view.date_system(),
                         )
                     };
                     let equal =
@@ -3188,7 +3194,7 @@ fn compute_criteria_mask(
                             text.iter().flatten().any(|t| {
                                 crate::builtins::utils::criteria_date_text_serial(
                                     t,
-                                    view.sheet().date_system,
+                                    view.date_system(),
                                 )
                                 .is_some()
                             })
@@ -3198,8 +3204,7 @@ fn compute_criteria_mask(
         };
         if mixed || (numeric_text_equality && date_text()) {
             // Stopping here gives no mask; the caller's cell walk then stops too.
-            let matcher =
-                crate::builtins::utils::CriteriaMatcher::new(pred, view.sheet().date_system);
+            let matcher = crate::builtins::utils::CriteriaMatcher::new(pred, view.date_system());
             let is_cancelled = || view.criteria_cache_cancelled();
             let mut poll = crate::builtins::utils::CancelPoll::new(&is_cancelled);
             let mut mask = BooleanBuilder::new();
@@ -3648,6 +3653,8 @@ where
             last_virtual_dep_telemetry: VirtualDepTelemetry::default(),
             virtual_dep_fallback_activations: 0,
             last_cycle_telemetry: CycleTelemetry::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            trial_range_counter: std::sync::OnceLock::new(),
             next_evaluation_resource_request_id: 1,
             poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -3742,6 +3749,20 @@ where
     /// or when `enable_virtual_dep_telemetry` is off).
     pub fn last_cycle_telemetry(&self) -> &CycleTelemetry {
         &self.last_cycle_telemetry
+    }
+
+    /// Enable data-table range work counts for the lifetime of this engine.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn enable_trial_range_counting(&self) {
+        self.trial_range_counter.get_or_init(Arc::default);
+    }
+
+    /// Read the work counts without changing the engine's counting state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trial_range_work(&self) -> TrialRangeWork {
+        self.trial_range_counter
+            .get()
+            .map_or_else(TrialRangeWork::default, |work| work.snapshot())
     }
 
     /// Resource observations for the most recently completed public evaluation request.
@@ -4804,7 +4825,7 @@ where
         axis: LookupAxis,
         scc: Option<&LiveEdgeCollector>,
     ) -> Option<Arc<LookupIndex>> {
-        if view.tail().is_some() {
+        if view.has_trial_overlay() || view.tail().is_some() {
             return None;
         }
         let (rows, cols) = view.dims();
@@ -12578,7 +12599,7 @@ where
         view: &RangeView<'_>,
         mode: VisibilityMaskMode,
     ) -> Option<std::sync::Arc<arrow_array::BooleanArray>> {
-        let sheet_rows = view.sheet().nrows as usize;
+        let sheet_rows = view.sheet_nrows() as usize;
         if sheet_rows == 0 || view.start_row() >= sheet_rows {
             return Some(std::sync::Arc::new(arrow_array::BooleanArray::new_null(0)));
         }
@@ -22176,7 +22197,7 @@ where
         }
         // If the view is logically open-ended without a synthetic tail and the backing sheet has
         // no physical rows, treat the mask as empty (0-len) rather than building a huge mask.
-        let sheet_rows = view.sheet().nrows as usize;
+        let sheet_rows = view.sheet_nrows() as usize;
         if view.tail().is_none() && (sheet_rows == 0 || view.start_row() >= sheet_rows) {
             return Some(std::sync::Arc::new(arrow_array::BooleanArray::new_null(0)));
         }
