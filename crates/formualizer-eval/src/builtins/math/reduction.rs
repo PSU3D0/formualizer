@@ -148,7 +148,7 @@ impl Function for MinFn {
                             }
                         }
                     }
-                    let date_system = view.sheet().date_system;
+                    let date_system = view.date_system();
                     view.for_each_tail_entry(|val, _| {
                         if let Some(n) =
                             crate::engine::range_view::range_numeric_value(val, date_system)
@@ -327,7 +327,7 @@ impl Function for MaxFn {
                             }
                         }
                     }
-                    let date_system = view.sheet().date_system;
+                    let date_system = view.date_system();
                     view.for_each_tail_entry(|val, _| {
                         if let Some(n) =
                             crate::engine::range_view::range_numeric_value(val, date_system)

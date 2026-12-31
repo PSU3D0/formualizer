@@ -14,6 +14,7 @@ mod common;
 mod cross_sheet_named_range_first_cell;
 mod current_read_closure;
 mod cycle_detection;
+mod data_table_replay;
 mod database_blank_semantics;
 mod database_criteria_excel;
 mod date_arithmetic_negative_serial;

@@ -223,8 +223,7 @@ fn parse_criteria_range(
 
             has_any_criteria = true;
             if let Some(column) = db_col {
-                let predicate =
-                    parse_database_criteria(&crit_val, criteria_view.sheet().date_system)?;
+                let predicate = parse_database_criteria(&crit_val, criteria_view.date_system())?;
                 row_criteria.push(Criterion::Field {
                     column: *column,
                     predicate,
@@ -263,7 +262,7 @@ fn row_matches_criteria(
                     criteria_match_for(
                         predicate,
                         &db_view.get_cell(row, *column),
-                        db_view.sheet().date_system,
+                        db_view.date_system(),
                     )
                 }
                 Criterion::Formula { ast, cell } => {
