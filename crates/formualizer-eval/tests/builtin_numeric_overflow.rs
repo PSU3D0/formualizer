@@ -87,22 +87,26 @@ fn numeric_overflow_does_not_redefine_host_nonfinite_or_udf_policy() {
     engine
         .set_cell_value("S", 2, 1, LiteralValue::Number(f64::NAN))
         .unwrap();
-    formula(&mut engine, 1, 2, "=EXP(A1)");
-    formula(&mut engine, 1, 3, "=POWER(A1,2)");
-    formula(&mut engine, 1, 4, "=IFERROR(HOST_INFINITY(),77)");
-    formula(&mut engine, 2, 2, "=EXP(A2)");
+    formula(&mut engine, 1, 2, "=HOST_INFINITY()");
+    formula(&mut engine, 1, 3, "=EXP(A1)");
+    formula(&mut engine, 1, 4, "=POWER(A1,2)");
+    formula(&mut engine, 1, 5, "=IFERROR(HOST_INFINITY(),77)");
+    formula(&mut engine, 2, 3, "=EXP(A2)");
     engine.evaluate_all().unwrap();
-    for col in 1..=4 {
+    // Values from the host stay as they are.
+    for col in 1..=2 {
         assert_eq!(
             engine.get_cell_value("S", 1, col),
             Some(LiteralValue::Number(f64::INFINITY))
         );
     }
-    for col in 1..=2 {
-        match engine.get_cell_value("S", 2, col).unwrap() {
-            LiteralValue::Number(n) => assert!(n.is_nan()),
-            other => panic!("expected host NaN, got {other:?}"),
-        }
+    match engine.get_cell_value("S", 2, 1).unwrap() {
+        LiteralValue::Number(n) => assert!(n.is_nan()),
+        other => panic!("expected host NaN, got {other:?}"),
+    }
+    // A builtin function never returns them.
+    for (row, col) in [(1, 3), (1, 4), (1, 5), (2, 3)] {
+        assert_num(engine.get_cell_value("S", row, col).unwrap());
     }
 }
 
