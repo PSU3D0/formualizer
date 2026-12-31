@@ -10,3 +10,6 @@ allowBuilds:
 # patched 8.5 line as well as the direct dependency. Verified by the static build.
 overrides:
   postcss: ^8.5.31
+  # fumadocs-ui reaches parse5 7 through rehype-raw; GHSA-wp8c-jm64-5g84 is fixed
+  # in 8.1.1. Verified by the static build.
+  parse5: ^8.1.1

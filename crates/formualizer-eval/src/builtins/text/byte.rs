@@ -431,6 +431,8 @@ mod tests {
 
     fn eval(formula: &str) -> LiteralValue {
         let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(crate::builtins::text::FindFn))
+            .with_function(std::sync::Arc::new(crate::builtins::text::SearchFn))
             .with_function(std::sync::Arc::new(super::FindBFn))
             .with_function(std::sync::Arc::new(super::LeftBFn))
             .with_function(std::sync::Arc::new(super::LenBFn))
@@ -461,5 +463,19 @@ mod tests {
         );
         assert_eq!(eval("=FINDB(\"CD\",\"abcDEFCD\")"), LiteralValue::Int(7));
         assert_eq!(eval("=SEARCHB(\"d?f\",\"abcDEF\")"), LiteralValue::Int(4));
+    }
+
+    #[test]
+    fn find_and_search_starts_past_usize_are_value_errors() {
+        // 4,294,967,297 - 1 is 2^32, which would wrap to 0 on a 32-bit usize.
+        for name in ["FIND", "FINDB", "SEARCH", "SEARCHB"] {
+            for start in ["4294967297", "9223372036854775807"] {
+                assert_eq!(
+                    eval(&format!("={name}(\"a\",\"a\",{start})")),
+                    LiteralValue::Error(formualizer_common::ExcelError::new_value()),
+                    "{name} with start {start}"
+                );
+            }
+        }
     }
 }

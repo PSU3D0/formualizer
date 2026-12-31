@@ -4383,6 +4383,8 @@ pub(crate) fn cmp_f64(a: f64, b: f64, op: BinaryOperator) -> bool {
 }
 
 /// `base ^ exponent` as Excel computes it, before the finite-result check.
+/// For integer powers below the magnitude cutoff, preserve Excel's
+/// multiplication order so subsequent formulas see the same low bits.
 /// A negative base with a fractional exponent has a real result only when
 /// the exponent is the reciprocal of an odd integer (`(-8)^(1/3)` is -2,
 /// `(-32)^0.2` is -2): Excel reads `1/exponent` at 15 significant digits,
@@ -4403,6 +4405,37 @@ pub(crate) fn excel_pow(base: f64, exponent: f64) -> Result<f64, ExcelError> {
             return Err(ExcelError::new_num());
         }
         return Ok(-(-base).powf(exponent));
+    }
+    // Excel rounds each multiply, squaring from the low bit up and
+    // taking the reciprocal last. Neither powf nor powi promises that order.
+    // At |n| = 2^32 - 1 Excel switches away from squaring (measured
+    // with 1.00000001 on both sides of the boundary).
+    if base.is_finite()
+        && base != 0.0
+        && exponent.abs() < f64::from(u32::MAX)
+        && exponent.fract() == 0.0
+    {
+        let mut n = exponent.abs() as u32;
+        let mut factor = base;
+        let mut product = 1.0;
+        while n != 0 {
+            if n & 1 != 0 {
+                product *= factor;
+            }
+            n >>= 1;
+            if n != 0 {
+                factor *= factor;
+            }
+        }
+        let value = if exponent < 0.0 {
+            product.recip()
+        } else {
+            product
+        };
+        // Keep the existing overflow, underflow and subnormal handling.
+        if product.is_normal() && value.is_normal() {
+            return Ok(value);
+        }
     }
     Ok(base.powf(exponent))
 }

@@ -933,7 +933,7 @@ pub(super) fn discover(
             }
         }
     }
-    let metadata = sheet_metadata_part(archive, &relations)?;
+    let metadata = sheet_metadata_part(archive, &relations, options)?;
     let data = read_part(
         archive,
         "xl/workbook.xml",
@@ -1449,12 +1449,16 @@ pub(super) fn check_package(bytes: &[u8], options: &XlsxRecalculateOptions) -> R
     Ok(())
 }
 /// Exactly zero or one internal sheetMetadata relationship whose target
-/// exists; no metadata member may exist without that relationship.
+/// exists. An `xl/metadata.xml` without that relationship is an unrelated
+/// member unless the content types still declare it as sheet metadata.
 fn sheet_metadata_part(
-    archive: &Archive<'_>,
+    archive: &mut Archive<'_>,
     relations: &BTreeMap<String, Relationship>,
+    options: &XlsxRecalculateOptions,
 ) -> Result<Option<String>, IoError> {
-    use crate::xlsx::recalculate::dynamic_metadata::SHEET_METADATA_RELATIONSHIP;
+    use crate::xlsx::recalculate::dynamic_metadata::{
+        METADATA_PART, SHEET_METADATA_CONTENT_TYPE, SHEET_METADATA_RELATIONSHIP,
+    };
     let mut part = None;
     for rel in relations
         .values()
@@ -1478,13 +1482,13 @@ fn sheet_metadata_part(
     {
         return Err(unsupported("missing sheet metadata part", name));
     }
-    if archive.file_names().any(|n| n == "xl/metadata.xml")
-        && part.as_deref() != Some("xl/metadata.xml")
+    if archive.file_names().any(|n| n == METADATA_PART)
+        && part.as_deref() != Some(METADATA_PART)
+        && content_types::overrides_of_type(archive, SHEET_METADATA_CONTENT_TYPE, options)?
+            .iter()
+            .any(|name| name == METADATA_PART)
     {
-        return Err(unsupported(
-            "unrelated sheet metadata part",
-            "xl/metadata.xml",
-        ));
+        return Err(unsupported("unrelated sheet metadata part", METADATA_PART));
     }
     Ok(part)
 }

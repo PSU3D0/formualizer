@@ -1,6 +1,12 @@
 {
   "version": "0.14.0",
   "unavailableFunctions": [
+    "COUPDAYBS",
+    "COUPDAYS",
+    "COUPDAYSNC",
+    "COUPNCD",
+    "COUPNUM",
+    "COUPPCD",
     "BYCOL",
     "BYROW",
     "MAKEARRAY",
@@ -10,6 +16,10 @@
     "EXPAND",
     "WRAPCOLS",
     "WRAPROWS",
+    "MDETERM",
+    "MINVERSE",
+    "MMULT",
+    "MUNIT",
     "AREAS",
     "SINGLE",
     "REGEXEXTRACT"
@@ -81,6 +91,13 @@
       "wasm": "-42.0594943047239"
     },
     {
+      "name": "CONVERT",
+      "formula": "=CONVERT(1,\"cup\",\"oz\")",
+      "grid": {},
+      "native": "8",
+      "wasm": "#N/A"
+    },
+    {
       "name": "IMCOT",
       "formula": "=IMCOT(\"3+4i\")",
       "grid": {},
@@ -135,6 +152,258 @@
       "grid": {},
       "native": "-0.000187346204629478-0.999355987381473j",
       "wasm": "-0.000187346204629488-0.999355987381473j"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "35",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "36",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "0",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "71",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYBS",
+      "formula": "=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 0)",
+      "grid": {},
+      "native": "70",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "182",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "181",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYS",
+      "formula": "=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 3)",
+      "grid": {},
+      "native": "182.5",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "145",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),2,1)",
+      "grid": {},
+      "native": "146",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "180",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "110",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPDAYSNC",
+      "formula": "=COUPDAYSNC(DATE(2011,1,25), DATE(2011,11,15), 2, 0)",
+      "grid": {},
+      "native": "110",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45488",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=TEXT(COUPNCD(DATE(2024,2,20),DATE(2027,8,31),2),\"yyyy-mm-dd\")",
+      "grid": {},
+      "native": "2024-02-29",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45672",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2027,1,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "40678",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNCD",
+      "formula": "=COUPNCD(DATE(2028,3,15), DATE(2030,2,28), 2)",
+      "grid": {},
+      "native": "46996",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "6",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),4)",
+      "grid": {},
+      "native": "12",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2026,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2024,2,20),DATE(2027,1,15),3)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 2, 1)",
+      "grid": {},
+      "native": "4",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPNUM",
+      "formula": "=COUPNUM(DATE(2007,1,25), DATE(2008,11,15), 4, 1)",
+      "grid": {},
+      "native": "8",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2024,2,20),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45306",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=TEXT(COUPPCD(DATE(2024,2,20),DATE(2027,8,31),2),\"yyyy-mm-dd\")",
+      "grid": {},
+      "native": "2023-08-31",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2024,7,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "45488",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2027,1,15),DATE(2027,1,15),2)",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2011,1,25), DATE(2011,11,15), 2, 1)",
+      "grid": {},
+      "native": "40497",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "COUPPCD",
+      "formula": "=COUPPCD(DATE(2027,3,1), DATE(2030,8,30), 2)",
+      "grid": {},
+      "native": "46446",
+      "wasm": "#NAME?"
     },
     {
       "name": "PRICE",
@@ -612,6 +881,172 @@
       "grid": {},
       "native": "#DIV/0!",
       "wasm": "#NUM!"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({2,1;1,3})",
+      "grid": {},
+      "native": "5",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({1,2,3;3,4,-2;2,3.5,6})",
+      "grid": {},
+      "native": "-5.5",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({7})",
+      "grid": {},
+      "native": "7",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({1,2,3;4,5,6})",
+      "grid": {},
+      "native": "#VALUE!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({3,6,1;1,1,0;3,10,2})",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MDETERM",
+      "formula": "=MDETERM({3,6;6,12})",
+      "grid": {},
+      "native": "0",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MINVERSE",
+      "formula": "=MINVERSE({4,-1;2,0})",
+      "grid": {},
+      "native": "{0, 0.5; -1, 2}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MINVERSE",
+      "formula": "=MINVERSE({2,0,0;0,4,0;0,0,5})",
+      "grid": {},
+      "native": "{0.5, 0, 0; 0, 0.25, 0; 0, 0, 0.2}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MINVERSE",
+      "formula": "=MINVERSE({4})",
+      "grid": {},
+      "native": "0.25",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MINVERSE",
+      "formula": "=MINVERSE({1,2;2,4})",
+      "grid": {},
+      "native": "#NUM!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MINVERSE",
+      "formula": "=MMULT(MINVERSE({2,1;1,-1}),{5;1})",
+      "grid": {},
+      "native": "{2; 1}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT({1,2;3,4},{5,6;7,8})",
+      "grid": {},
+      "native": "{19, 22; 43, 50}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT({1,2,3},{4;5;6})",
+      "grid": {},
+      "native": "32",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT({3},{4})",
+      "grid": {},
+      "native": "12",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT({1,2},{3,4})",
+      "grid": {},
+      "native": "#VALUE!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT({1,3;7,2},{2,0;0,2})",
+      "grid": {},
+      "native": "{2, 6; 14, 4}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MMULT",
+      "formula": "=MMULT(A1:B1,D1:D2)",
+      "grid": {
+        "A1": "0.6",
+        "B1": "0.4",
+        "D1": "0.05",
+        "D2": "0.1"
+      },
+      "native": "0.07",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(2)",
+      "grid": {},
+      "native": "{1, 0; 0, 1}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(3.9)",
+      "grid": {},
+      "native": "{1, 0, 0; 0, 1, 0; 0, 0, 1}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(1)",
+      "grid": {},
+      "native": "1",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(0)",
+      "grid": {},
+      "native": "#VALUE!",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(3)",
+      "grid": {},
+      "native": "{1, 0, 0; 0, 1, 0; 0, 0, 1}",
+      "wasm": "#NAME?"
+    },
+    {
+      "name": "MUNIT",
+      "formula": "=MUNIT(2)*5",
+      "grid": {},
+      "native": "{5, 0; 0, 5}",
+      "wasm": "#NAME?"
     },
     {
       "name": "AREAS",

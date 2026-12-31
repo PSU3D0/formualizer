@@ -1,0 +1,91 @@
+---
+title: "COUPDAYS"
+seoTitle: "COUPDAYS function: formula syntax and examples"
+description: "Returns the number of days in the coupon period that holds the settlement date. =COUPDAYS(settlement, maturity, frequency, [basis])"
+---
+
+Returns the number of days in the coupon period that holds the settlement date.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=COUPDAYS(settlement, maturity, frequency, [basis])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `settlement` | number | Required | — |
+| `maturity` | number | Required | — |
+| `frequency` | number | Required | — |
+| `basis` | number | Optional | — |
+
+## Remarks
+ - Only basis `1` counts the actual days between the two coupons. The others divide a year of 360 or 365 days by the frequency, which can give half a day.
+ - For a bond that matures on the 29th, 30th or 31st, basis `1` can be a few days off the difference between `COUPNCD` and `COUPPCD`. Excel has the same difference.
+ - A date can be a serial, a date value or date text such as `"2024-03-01"`. `maturity` must be after `settlement`.
+ - `frequency` must be `1` (annual), `2` (semiannual) or `4` (quarterly).
+ - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
+
+## Examples
+
+<FunctionExample
+  title={"Count days for a settlement in February when every month has 30."}
+  formula={"=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"180"}
+/>
+
+<FunctionExample
+  title={"Count the actual days of the calendar instead."}
+  formula={"=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),2,1)"}
+  grid={{}}
+  expected={"182"}
+/>
+
+<FunctionExample
+  title={"Settle on the day of a coupon."}
+  formula={"=COUPDAYS(DATE(2024,7,15),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"180"}
+/>
+
+<FunctionExample
+  title={"A frequency of three is outside the supported coupon schedules."}
+  formula={"=COUPDAYS(DATE(2024,2,20),DATE(2027,1,15),3)"}
+  grid={{}}
+  expected={"#NUM!"}
+/>
+
+<FunctionExample
+  title={"Actual days between the coupons in November and May"}
+  formula={"=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)"}
+  grid={{}}
+  expected={"181"}
+/>
+
+<FunctionExample
+  title={"Half a year of 365 days"}
+  formula={"=COUPDAYS(DATE(2011,1,25), DATE(2011,11,15), 2, 3)"}
+  grid={{}}
+  expected={"182.5"}
+/>
+
+## Related functions
+
+- [COUPDAYBS](/docs/reference/functions/financial/coupdaybs)
+- [COUPDAYSNC](/docs/reference/functions/financial/coupdaysnc)
+- [PRICE](/docs/reference/functions/financial/price)
+
+## FAQ
+
+### Why can the result have a fraction?
+With basis `3` a semiannual period is half of 365 days and a quarterly one is 91.25 days.
+
+### Which inputs return `#NUM!`?
+A `maturity` that is not after `settlement`, another `frequency` than `1`, `2` or `4` and a `basis` outside `0` to `4`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/financial/coupons.rs)

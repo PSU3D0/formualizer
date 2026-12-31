@@ -14,12 +14,12 @@
       "unzipper": "0.12.5"
     },
     "archiver-utils": {
-      "glob": "14.0.9"
+      "glob": "15.0.16"
     }
   },
   "dependencies": {
     "exceljs": "^4.4.0",
     "hyperformula": "^3.2.0",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.3"
   }
 }

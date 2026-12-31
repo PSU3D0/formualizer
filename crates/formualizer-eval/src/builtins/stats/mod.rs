@@ -30,7 +30,7 @@ use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 mod legacy;
-mod regression;
+pub(super) mod regression;
 
 pub(crate) fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {

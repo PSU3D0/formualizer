@@ -23,7 +23,7 @@ fn coerce_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
 /// Day count basis calculation
 /// Returns (num_days, year_basis) for the given basis type
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum DayCountBasis {
+pub(super) enum DayCountBasis {
     UsNasd30360 = 0,   // US (NASD) 30/360
     ActualActual = 1,  // Actual/actual
     Actual360 = 2,     // Actual/360
@@ -32,7 +32,7 @@ enum DayCountBasis {
 }
 
 impl DayCountBasis {
-    fn from_int(basis: i32) -> Result<Self, ExcelError> {
+    pub(super) fn from_int(basis: i32) -> Result<Self, ExcelError> {
         match basis {
             0 => Ok(DayCountBasis::UsNasd30360),
             1 => Ok(DayCountBasis::ActualActual),
@@ -45,7 +45,7 @@ impl DayCountBasis {
 }
 
 /// Calculate days between two dates using the specified basis
-fn days_between(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> i32 {
+pub(super) fn days_between(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> i32 {
     match basis {
         DayCountBasis::UsNasd30360 => days_30_360_us(start, end),
         DayCountBasis::ActualActual | DayCountBasis::Actual360 | DayCountBasis::Actual365 => {
@@ -72,13 +72,11 @@ fn days_30_360_us(start: &ExcelDay, end: &ExcelDay) -> i32 {
     if start_is_last_feb && end_is_last_feb {
         ed = 30;
     }
-    if start_is_last_feb {
-        sd = 30;
-    }
+    // Excel looks at the start day before it moves the end of February here.
     if ed == 31 && sd >= 30 {
         ed = 30;
     }
-    if sd == 31 {
+    if start_is_last_feb || sd == 31 {
         sd = 30;
     }
 
@@ -154,16 +152,30 @@ fn year_fraction(start: &ExcelDay, end: &ExcelDay, basis: DayCountBasis) -> f64 
 /// Find the coupon date before settlement date
 // All coupon dates are relative to the original anchor. Stepping from a
 // previously clamped February date loses the anchor's day or end-of-month rule.
-fn coupon_date(anchor: ExcelDay, months: i32) -> ExcelDay {
+pub(super) fn coupon_date(anchor: ExcelDay, months: i32) -> ExcelDay {
     anchor.shift_months(months, anchor.is_last_of_month())
 }
 
 // Periods from the previous coupon (on or before the date) to the anchor.
 // Negative counts allow ACCRINT to use the schedule after first interest.
-fn coupon_period_index(date: ExcelDay, anchor: ExcelDay, months: i32) -> i32 {
+pub(super) fn coupon_period_index(date: ExcelDay, anchor: ExcelDay, months: i32) -> i32 {
     let month_difference = (anchor.year - date.year) * 12 + anchor.month as i32 - date.month as i32;
     let periods = month_difference.div_euclid(months);
     periods + i32::from(coupon_date(anchor, -periods * months) > date)
+}
+
+/// Length of the coupon period between two coupon dates.
+pub(super) fn period_days(
+    previous: &ExcelDay,
+    next: &ExcelDay,
+    frequency: i32,
+    basis: DayCountBasis,
+) -> f64 {
+    match basis {
+        DayCountBasis::ActualActual => next.days_since(*previous) as f64,
+        DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
+        _ => 360.0 / f64::from(frequency),
+    }
 }
 
 /// Returns accrued interest for a coupon-bearing security.
@@ -607,11 +619,7 @@ fn calculate_price(
     let previous = coupon_date(*maturity, -n * months);
     let next = coupon_date(*maturity, -(n - 1) * months);
     let elapsed = f64::from(days_between(&previous, settlement, basis));
-    let period_days = match basis {
-        DayCountBasis::ActualActual => next.days_since(previous) as f64,
-        DayCountBasis::Actual365 => 365.0 / f64::from(frequency),
-        _ => 360.0 / f64::from(frequency),
-    };
+    let period_days = period_days(&previous, &next, frequency, basis);
     let accrued = coupon * (elapsed / period_days);
     let dsn = (period_days - elapsed) / period_days;
 
@@ -1295,6 +1303,20 @@ mod tests {
         }
         // Large but representable inputs still price.
         assert_number("=PRICE(39493,42689,0.05,1E308,100,2)", -1.25);
+    }
+
+    /// Prices from Excel. From a coupon on 28 February 2007 to 31 October it
+    /// counts 241 days with basis 0, not 240.
+    #[test]
+    fn price_counts_days_from_the_end_of_february_like_excel() {
+        assert_number(
+            "=PRICE(DATE(2007,10,31),DATE(2008,2,29),0.07,0.03,130,1,0)",
+            130.968645882,
+        );
+        assert_number(
+            "=PRICE(DATE(2004,3,31),DATE(2008,2,29),0.1,0.03,100,1,0)",
+            125.4797494,
+        );
     }
 
     #[test]

@@ -1,0 +1,86 @@
+---
+title: "MDETERM"
+seoTitle: "MDETERM function: formula syntax and examples"
+description: "Returns the determinant of a square matrix. =MDETERM(array)"
+---
+
+Returns the determinant of a square matrix.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=MDETERM(array)`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `array` | number (range) | Required | — |
+
+## Remarks
+ - The matrix needs as many rows as columns, otherwise the result is `#VALUE!`.
+ - The determinant is `0` when the matrix has no inverse. Rounding can leave a very small number instead.
+
+## Error cases
+
+ - Every cell must hold a number. Blank cells, text and logical values return `#VALUE!`.
+
+## Examples
+
+<FunctionExample
+  title={"Two times three minus one times one."}
+  formula={"=MDETERM({2,1;1,3})"}
+  grid={{}}
+  expected={"5"}
+/>
+
+<FunctionExample
+  title={"Use three rows and columns."}
+  formula={"=MDETERM({1,2,3;3,4,-2;2,3.5,6})"}
+  grid={{}}
+  expected={"-5.5"}
+/>
+
+<FunctionExample
+  title={"The determinant of a single number is the number."}
+  formula={"=MDETERM({7})"}
+  grid={{}}
+  expected={"7"}
+/>
+
+<FunctionExample
+  title={"Two rows and three columns are not square."}
+  formula={"=MDETERM({1,2,3;4,5,6})"}
+  grid={{}}
+  expected={"#VALUE!"}
+/>
+
+<FunctionExample
+  title={"Determinant of three rows and columns"}
+  formula={"=MDETERM({3,6,1;1,1,0;3,10,2})"}
+  grid={{}}
+  expected={"1"}
+/>
+
+<FunctionExample
+  title={"The second row is twice the first"}
+  formula={"=MDETERM({3,6;6,12})"}
+  grid={{}}
+  expected={"0"}
+/>
+
+## Related functions
+
+- [MINVERSE](/docs/reference/functions/math/minverse)
+- [MMULT](/docs/reference/functions/math/mmult)
+- [MUNIT](/docs/reference/functions/math/munit)
+
+## FAQ
+
+### Can `MDETERM` take an array that another function returns?
+Yes. `=MDETERM(MUNIT(3)*4)` is `64`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/math/matrix.rs)

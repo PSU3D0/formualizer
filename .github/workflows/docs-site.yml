@@ -4,8 +4,8 @@ name: Docs site
 # Deployment is not done here: Cloudflare Workers Builds deploys main through
 # its own GitHub integration, so no Cloudflare credential lives in this repo.
 # The Recalc CLI pages include docs/cli.md, docs/agents.md,
-# docs/cache-only-xlsx.md and skills/** at build time, so changes there are
-# checked too. Keep these paths in step with the Workers Builds watch paths.
+# docs/cache-only-xlsx.md and skills/** at build time, and the Contributing
+# page includes CONTRIBUTING.md, so changes there are checked too. Keep these paths in step with the Workers Builds watch paths.
 
 on:
   pull_request:
@@ -16,6 +16,7 @@ on:
       - docs/agents.md
       - docs/cache-only-xlsx.md
       - skills/**
+      - CONTRIBUTING.md
       - .github/workflows/docs-site.yml
   push:
     branches: [ main ]
@@ -26,6 +27,7 @@ on:
       - docs/agents.md
       - docs/cache-only-xlsx.md
       - skills/**
+      - CONTRIBUTING.md
       - .github/workflows/docs-site.yml
   workflow_dispatch:
 

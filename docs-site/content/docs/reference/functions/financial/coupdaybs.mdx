@@ -1,0 +1,90 @@
+---
+title: "COUPDAYBS"
+seoTitle: "COUPDAYBS function: formula syntax and examples"
+description: "Returns the number of days from the last coupon to the settlement date. =COUPDAYBS(settlement, maturity, frequency, [basis])"
+---
+
+Returns the number of days from the last coupon to the settlement date.
+
+The Formualizer engine in this repository at 0.18.0 plus unreleased changes computes the example results. Known differences from Excel are listed on this page.
+
+## Syntax
+
+`=COUPDAYBS(settlement, maturity, frequency, [basis])`
+
+## Arguments
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `settlement` | number | Required | — |
+| `maturity` | number | Required | — |
+| `frequency` | number | Required | — |
+| `basis` | number | Optional | — |
+
+## Remarks
+ - The result is `0` when the settlement is on a coupon date.
+ - A date can be a serial, a date value or date text such as `"2024-03-01"`. `maturity` must be after `settlement`.
+ - `frequency` must be `1` (annual), `2` (semiannual) or `4` (quarterly).
+ - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
+
+## Examples
+
+<FunctionExample
+  title={"Count days for a settlement in February when every month has 30."}
+  formula={"=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"35"}
+/>
+
+<FunctionExample
+  title={"Count the actual days of the calendar instead."}
+  formula={"=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),2,1)"}
+  grid={{}}
+  expected={"36"}
+/>
+
+<FunctionExample
+  title={"Settle on the day of a coupon."}
+  formula={"=COUPDAYBS(DATE(2024,7,15),DATE(2027,1,15),2)"}
+  grid={{}}
+  expected={"0"}
+/>
+
+<FunctionExample
+  title={"A frequency of three is outside the supported coupon schedules."}
+  formula={"=COUPDAYBS(DATE(2024,2,20),DATE(2027,1,15),3)"}
+  grid={{}}
+  expected={"#NUM!"}
+/>
+
+<FunctionExample
+  title={"Days since the coupon on 15 November 2010"}
+  formula={"=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 1)"}
+  grid={{}}
+  expected={"71"}
+/>
+
+<FunctionExample
+  title={"The same days when every month has 30"}
+  formula={"=COUPDAYBS(DATE(2011,1,25), DATE(2011,11,15), 2, 0)"}
+  grid={{}}
+  expected={"70"}
+/>
+
+## Related functions
+
+- [COUPDAYS](/docs/reference/functions/financial/coupdays)
+- [COUPDAYSNC](/docs/reference/functions/financial/coupdaysnc)
+- [ACCRINT](/docs/reference/functions/financial/accrint)
+
+## FAQ
+
+### What is it used for?
+Divided by `COUPDAYS` it gives the part of the coupon that the seller has earned by the settlement.
+
+### Which inputs return `#NUM!`?
+A `maturity` that is not after `settlement`, another `frequency` than `1`, `2` or `4` and a `basis` outside `0` to `4`.
+
+## Implementation
+
+[Engine source](https://github.com/psu3d0/formualizer/blob/main/crates/formualizer-eval/src/builtins/financial/coupons.rs)

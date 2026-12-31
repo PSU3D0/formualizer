@@ -714,6 +714,24 @@ alternate | =<FUNCTION>(0.01) | A positive value below one gives a negative loga
 boundary | =<FUNCTION>(1) | The logarithm of one is zero.
 error | =<FUNCTION>(0) | Zero is outside the real logarithm domain.
 
+MDETERM:
+ordinary | =<FUNCTION>({2,1;1,3}) | Two times three minus one times one.
+alternate | =<FUNCTION>({1,2,3;3,4,-2;2,3.5,6}) | Use three rows and columns.
+boundary | =<FUNCTION>({7}) | The determinant of a single number is the number.
+error | =<FUNCTION>({1,2,3;4,5,6}) | Two rows and three columns are not square.
+
+MINVERSE:
+ordinary | =<FUNCTION>({4,-1;2,0}) | Invert a matrix with two rows and columns.
+alternate | =<FUNCTION>({2,0,0;0,4,0;0,0,5}) | The inverse of a diagonal matrix divides one by each number.
+boundary | =<FUNCTION>({4}) | The inverse of a single number is one divided by it.
+error | =<FUNCTION>({1,2;2,4}) | The second row is twice the first one, so there is no inverse.
+
+MMULT:
+ordinary | =<FUNCTION>({1,2;3,4},{5,6;7,8}) | Multiply two matrices with two rows and columns.
+alternate | =<FUNCTION>({1,2,3},{4;5;6}) | A row times a column gives one number.
+boundary | =<FUNCTION>({3},{4}) | Two single numbers are simply multiplied.
+error | =<FUNCTION>({1,2},{3,4}) | The first array has two columns but the second one has only one row.
+
 MOD QUOTIENT:
 ordinary | =<FUNCTION>(17,5) | Divide two positive integers with a remainder.
 alternate | =<FUNCTION>(-17,5) | Compare the result when the first number is negative.
@@ -725,6 +743,12 @@ ordinary | =<FUNCTION>(17,5) | Round 17 to the nearest multiple of five.
 alternate | =<FUNCTION>(-17,-5) | Use negative inputs on both sides of the rounding calculation.
 boundary | =<FUNCTION>(15,5) | A value already at a multiple stays in place.
 error | =<FUNCTION>(17,-5) | Opposite signs for the number and multiple are rejected.
+
+MUNIT:
+ordinary | =<FUNCTION>(2) | Two rows and columns with ones on the diagonal.
+alternate | =<FUNCTION>(3.9) | The size is truncated to three.
+boundary | =<FUNCTION>(1) | The smallest identity matrix is the number one.
+error | =<FUNCTION>(0) | A matrix needs at least one row.
 
 PI:
 ordinary | =<FUNCTION>() | Return the constant pi at spreadsheet precision.
@@ -778,6 +802,24 @@ ordinary | =<FUNCTION>(DATE(2024,1,1),DATE(2024,7,1),0.06,1000) | Compute intere
 alternate | =<FUNCTION>(DATE(2024,1,1),DATE(2024,7,1),0.06,1000,3) | Use the actual-day count with a 365-day year.
 boundary | =<FUNCTION>(DATE(2024,1,1),DATE(2024,1,2),0.06,1000) | Accrue interest for just one day.
 error | =<FUNCTION>(DATE(2024,7,1),DATE(2024,1,1),0.06,1000) | Settlement before issue is outside the valid date order.
+
+COUPDAYBS COUPDAYS COUPDAYSNC:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Count days for a settlement in February when every month has 30.
+alternate | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2,1) | Count the actual days of the calendar instead.
+boundary | =<FUNCTION>(DATE(2024,7,15),DATE(2027,1,15),2) | Settle on the day of a coupon.
+error | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),3) | A frequency of three is outside the supported coupon schedules.
+
+COUPNCD COUPPCD:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Find the coupon date next to a settlement in February as a date serial.
+alternate | =TEXT(<FUNCTION>(DATE(2024,2,20),DATE(2027,8,31),2),"yyyy-mm-dd") | Read the date as text for a bond that pays on the last day of February and August.
+boundary | =<FUNCTION>(DATE(2024,7,15),DATE(2027,1,15),2) | Settle on the day of a coupon.
+error | =<FUNCTION>(DATE(2027,1,15),DATE(2027,1,15),2) | Maturity must follow settlement.
+
+COUPNUM:
+ordinary | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),2) | Count the semiannual coupons left until January 2027.
+alternate | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),4) | Count the coupons of a bond that pays every quarter.
+boundary | =<FUNCTION>(DATE(2026,7,15),DATE(2027,1,15),2) | Settle on the last coupon date before maturity, so only the final one is left.
+error | =<FUNCTION>(DATE(2024,2,20),DATE(2027,1,15),3) | A frequency of three is outside the supported coupon schedules.
 
 CUMIPMT CUMPRINC:
 ordinary | =<FUNCTION>(0.05/12,36,10000,1,12,0) | Calculate the portion paid during the first year of a three-year loan.

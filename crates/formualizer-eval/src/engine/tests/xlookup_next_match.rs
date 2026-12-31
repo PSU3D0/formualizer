@@ -1,7 +1,8 @@
 //! `XLOOKUP` and `XMATCH` with match mode -1 or 1 (#839): the next smaller or
 //! larger value in Excel's order, numbers < text < FALSE < TRUE < errors <
 //! blank, by a linear scan in search modes 1 and -1 and Excel's binary search
-//! in 2 and -2, with no order check.
+//! in 2 and -2, with no order check. Also match mode 0 with search mode 2 or
+//! -2, the same binary search, and wildcard mode with them (#VALUE!).
 //!
 //! Every expected value is Excel's. Unless a comment cites another source,
 //! it was measured on Excel 16.0 build 20625 (Windows, en-GB) for #839.
@@ -266,7 +267,9 @@ fn recorded_book() -> Book {
     )
     .down("Gap", "H1", &labels("k", 7))
     .down("Gap", "J1", &[n(1.0), s("=NA()"), BLANK, n(3.0)])
-    .down("Gap", "K1", &labels("e", 4));
+    .down("Gap", "K1", &labels("e", 4))
+    .down("Gap", "M1", &[n(9.0), n(8.0), BLANK, n(6.0), n(5.0)])
+    .down("Gap", "N1", &labels("dd", 5));
     // Sorted by type: 1, 2, 3, "a", "b", TRUE.
     book.down(
         "Typ",
@@ -287,6 +290,16 @@ fn recorded_book() -> Book {
         .down("Col", "B1", &labels("c", 5))
         .down("Col", "D1", &nums(&[9.0, 8.0, 7.0, 6.0, 5.0]))
         .down("Col", "E1", &labels("w", 5));
+    // Text for wildcards: Abra, Bra, Cada, Fun, Dan in A13:A17, Dan, Fun in
+    // A20:A21, numbers beside them.
+    book.down(
+        "Wc",
+        "A13",
+        &[s("Abra"), s("Bra"), s("Cada"), s("Fun"), s("Dan")],
+    )
+    .down("Wc", "B13", &nums(&[1.0, 2.0, 3.0, 4.0, 5.0]))
+    .down("Wc", "A20", &[s("Dan"), s("Fun")])
+    .down("Wc", "B20", &nums(&[1.0, 2.0]));
     book
 }
 
@@ -374,6 +387,129 @@ fn recorded_excel_datasets_give_their_values() {
         ("=XMATCH(10,Col!A:A,1,2)", n(6.0)),
         ("=XMATCH(7.1,Col!D:D,-1,-2)", na()),
         ("=XMATCH(7.1,Col!D:D,1,-2)", n(1_048_576.0)),
+    ]);
+}
+
+#[test]
+fn recorded_exact_and_wildcard_binary_cases_give_their_values() {
+    // The 19 cases of the two datasets in match mode 0 with search mode 2 or
+    // -2, and their 4 wildcard cases with 2 or -2, on the same data.
+    let cases: &[(&str, LiteralValue)] = &[
+        // held XMATCH#3: an equal run descending: its last cell
+        ("=XMATCH(7,Run!D1:D13,0,-2)", n(5.0)),
+        // held XMATCH#5, XLOOKUP#22: values sorted by type, a text key
+        ("=XMATCH(\"b\",Typ!A1:A6,0,2)", n(5.0)),
+        ("=XLOOKUP(\"b\",Typ!A1:A6,Typ!B1:B6,,0,2)", s("t5")),
+        // held XLOOKUP#16: unsorted 1, 9, 5, 2, 3, the first middle is the 5
+        ("=XLOOKUP(5,Uns!A1:A5,Uns!B1:B5,,0,2)", s("p3")),
+        // held XLOOKUP#19: 1, 2, blank, 4, 5, 6, the blank turns the search down
+        ("=XLOOKUP(5,Gap!A1:A6,Gap!B1:B6,,0,2)", na()),
+        // held-2 XLOOKUP#1 to #3: unsorted 3, 8, 1, 9, 5, 2, 7
+        ("=XLOOKUP(5,Uns!D1:D7,Uns!E1:E7,,0,2)", na()),
+        ("=XLOOKUP(8,Uns!D1:D7,Uns!E1:E7,,0,2)", s("q2")),
+        ("=XLOOKUP(1,Uns!D1:D7,Uns!E1:E7,,0,2)", na()),
+        // held-2 XLOOKUP#5, #6: a blank at the middle
+        ("=XLOOKUP(6,Gap!D1:D7,Gap!E1:E7,,0,2)", na()),
+        ("=XLOOKUP(2,Gap!D1:D7,Gap!E1:E7,,0,2)", s("h2")),
+        // held-2 XLOOKUP#9: an error at the middle
+        ("=XLOOKUP(6,Gap!G1:G7,Gap!H1:H7,,0,2)", na()),
+        // held-2 XLOOKUP#11, #12: descending 9, 8, blank, 6, 5
+        ("=XLOOKUP(6,Gap!M1:M5,Gap!N1:N5,,0,-2)", s("dd4")),
+        ("=XLOOKUP(8,Gap!M1:M5,Gap!N1:N5,,0,-2)", na()),
+        // held-2 XLOOKUP#13, #16: runs, the first ascending, the last descending
+        ("=XLOOKUP(3,Tie!A1:A7,Tie!B1:B7,,0,2)", s("a2")),
+        ("=XLOOKUP(3,Tie!D1:D7,Tie!E1:E7,,0,-2)", s("z6")),
+        // held-2 XLOOKUP#19: a reference longer than its values
+        ("=XLOOKUP(3,Len!A1:A10,Len!B1:B10,,0,2)", s("l3")),
+        // held-2 XLOOKUP#22, #24, #25: whole columns, and 9 to 5 as a range
+        ("=XLOOKUP(3,Col!A:A,Col!B:B,,0,2)", s("c3")),
+        ("=XLOOKUP(7,Col!D:D,Col!E:E,,0,-2)", na()),
+        ("=XLOOKUP(7,Col!D1:D5,Col!E1:E5,,0,-2)", s("w3")),
+        // held XLOOKUP#14, #15, XMATCH#1: wildcards with 2 or -2
+        (
+            "=XLOOKUP(\"Abra\",Wc!A13:A20,Wc!B13:B20,,2,2)",
+            err(ExcelErrorKind::Value),
+        ),
+        (
+            "=XLOOKUP(\"Dan\",Wc!A20:A21,Wc!B20:B21,,2,-2)",
+            err(ExcelErrorKind::Value),
+        ),
+        (
+            "=XMATCH(\"Abra\",Wc!A13:A17,2,2)",
+            err(ExcelErrorKind::Value),
+        ),
+        // held-2 XMATCH#5 (over labels ab1 to ab10 there; the result does
+        // not depend on the data)
+        (
+            "=XMATCH(\"a*\",Len!B1:B10,2,-2)",
+            err(ExcelErrorKind::Value),
+        ),
+        // Not recorded: the order of the checks. The wildcard #VALUE! comes
+        // before if_not_found and applies to a blank lookup value; an error
+        // lookup value and a length mismatch are checked first.
+        (
+            "=XLOOKUP(\"Abra\",Wc!A13:A17,Wc!B13:B17,\"none\",2,2)",
+            err(ExcelErrorKind::Value),
+        ),
+        (
+            "=XLOOKUP(,Wc!A13:A17,Wc!B13:B17,\"none\",2,-2)",
+            err(ExcelErrorKind::Value),
+        ),
+        ("=XLOOKUP(NA(),Wc!A13:A17,Wc!B13:B17,\"none\",2,2)", na()),
+        (
+            "=XLOOKUP(\"Abra\",Wc!A13:A17,Wc!B13:B18,\"none\",2,2)",
+            err(ExcelErrorKind::Value),
+        ),
+        // Not recorded: an empty lookup column beside a filled return column
+        // finds nothing in any search mode.
+        ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,2)", s("none")),
+        ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,-2)", s("none")),
+        ("=XLOOKUP(5,Col!Z:Z,Col!B:B,\"none\",0,1)", s("none")),
+    ];
+    recorded_book().check(cases);
+    // The length mismatch, not the wildcard rule, gives that #VALUE!. A cell
+    // keeps only the error kind, so the message is read from the interpreter.
+    let formula = "=XLOOKUP(\"Abra\",{\"Abra\";\"Bra\"},{1;2;3},\"none\",2,2)";
+    let got = TestWorkbook::new()
+        .interpreter()
+        .evaluate_ast(&parse(formula).unwrap())
+        .map(|v| v.into_literal());
+    match got {
+        Ok(LiteralValue::Error(e)) | Err(e) => {
+            assert_eq!(e.kind, ExcelErrorKind::Value, "{formula}");
+            assert_eq!(
+                e.message(),
+                Some("XLOOKUP lookup_array and return_array differ in length"),
+                "{formula}"
+            );
+        }
+        got => panic!("{formula}: got {got:?}"),
+    }
+}
+
+#[test]
+fn exact_binary_searches_differ_from_scans_in_every_path() {
+    // Each value is one the binary search gives and a forward or reverse
+    // scan does not. The XMATCH rows are XLOOKUP's recorded cases (#N/A over
+    // 3, 8, 1, 9, 5, 2, 7 and over the whole column 9 to 5), the others are
+    // derived from the recorded cases.
+    recorded_book().check(&[
+        // XMATCH: the binary branch, ascending and descending.
+        ("=XMATCH(5,{3,8,1,9,5,2,7},0,2)", na()),
+        ("=XMATCH(7,Col!D:D,0,-2)", na()),
+        // Lifted: an array of lookup values runs one search per value.
+        ("=INDEX(XMATCH({8;5},Uns!D1:D7,0,2),1)", n(2.0)),
+        ("=INDEX(XMATCH({8;5},Uns!D1:D7,0,2),2)", na()),
+        (
+            "=INDEX(XLOOKUP({8;5},Uns!D1:D7,Uns!E1:E7,\"none\",0,2),2)",
+            s("none"),
+        ),
+        // Reference form: the matched cell of the return range.
+        ("=ROW(XLOOKUP(3,Tie!D1:D7,Tie!E1:E7,,0,-2))", n(6.0)),
+        (
+            "=ROWS(XLOOKUP(5,Uns!D1:D7,Uns!E1:E7,Uns!E1:E2,0,2))",
+            n(2.0),
+        ),
     ]);
 }
 

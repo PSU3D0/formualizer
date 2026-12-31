@@ -32,10 +32,10 @@ fn set_prop(obj: &Object, key: &str, value: JsValue) {
 }
 
 #[wasm_bindgen_test]
-fn search_start_cannot_wrap_to_the_first_position() {
+fn find_and_search_starts_cannot_wrap_to_the_first_position() {
     let wb = Workbook::new(None).unwrap();
     let sheet = wb.sheet("Search".to_string()).unwrap();
-    for (index, name) in ["SEARCH", "SEARCHB"].iter().enumerate() {
+    for (index, name) in ["FIND", "FINDB", "SEARCH", "SEARCHB"].iter().enumerate() {
         let row = index as u32 + 1;
         sheet
             .set_formula(row, 1, format!(r#"{name}("a","a",4294967297)"#))
@@ -1284,7 +1284,7 @@ fn test_list_builtin_functions_matches_the_rust_catalog() {
     let list: js_sys::Array = list_builtin_functions().unwrap().dyn_into().unwrap();
     let rust = formualizer::eval::builtins::catalog();
     assert_eq!(list.length() as usize, rust.len());
-    assert_eq!(list.length(), 435);
+    assert_eq!(list.length(), 445);
 
     let entries = list
         .iter()
@@ -2156,7 +2156,10 @@ fn facade_array_fixture(grow: bool, cse: bool) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 6).unwrap());
+        .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 6).unwrap())
+        // zip otherwise records the host OS (DOS on Windows, Unix elsewhere)
+        // in "version made by", which would change the digests per platform.
+        .system(zip::System::Unix);
     for (name, body) in parts {
         zip.start_file(name, options).unwrap();
         std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
