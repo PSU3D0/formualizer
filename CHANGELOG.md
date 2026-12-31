@@ -8,11 +8,13 @@ All notable changes to Formualizer will be documented in this file.
 
 - Added the coupon functions `COUPPCD`, `COUPNCD`, `COUPNUM`, `COUPDAYS`, `COUPDAYBS` and `COUPDAYSNC`.
 - Added the matrix functions `MMULT`, `MINVERSE`, `MDETERM` and `MUNIT`.
+- Added `EvalConfig::skip_unchanged_literal_writes`, off by default. When it is on, rewriting a cell with the plain literal it already holds recalculates nothing, logs nothing and keeps undo and redo history. This covers single writes, actions and the workbook's bulk writes. Replacing a registered function still refreshes its callers, including those that reach it through a defined name. (#828)
 
 ### Performance
 
 - Sped up What-If data tables whose trials read ranges holding formulas or the substituted input. A trial now reads the live sheet plus its own values instead of copying the sheet for each range; `RangeView::sheet()` still returns the patched sheet, built on first use.
 - Sped up `MAP` and `LAMBDA` bodies: the evaluator no longer plans expressions whose arguments it cannot evaluate ahead. (#895)
+- Sped up opening workbooks with many array formulas through the source-preserving path. Declaring each array formula no longer walks the formulas that depend on it. (#861)
 
 ### Correctness
 

@@ -3259,6 +3259,7 @@ impl Workbook {
         let preserving = false;
         #[cfg(feature = "xlsx-recalc")]
         let mut invalidation: Option<String> = None;
+        let mut skipped_literal = false;
         let run = |tx: &mut formualizer_eval::engine::EngineAction<'_, WBResolver>| {
             let mut ops = TxOps { tx };
             #[cfg(feature = "xlsx-recalc")]
@@ -3278,6 +3279,7 @@ impl Workbook {
             };
             #[cfg(not(feature = "xlsx-recalc"))]
             let result = f(&mut WorkbookAction { ops: &mut ops });
+            skipped_literal = ops.tx.skipped_unchanged_literal();
             result.map_err(|e| {
                 user_err = Some(e);
                 formualizer_eval::engine::EditorError::TransactionFailed {
@@ -3285,6 +3287,8 @@ impl Workbook {
                 }
             })
         };
+        let skip_unchanged = self.engine.config.skip_unchanged_literal_writes;
+        let seq_before = self.log.next_seq();
         let outcome = if self.enable_changelog {
             self.engine
                 .action_with_logger(&mut self.log, name, run)
@@ -3313,7 +3317,12 @@ impl Workbook {
         }
         let (out, journal) = outcome.map_err(editor_error)?;
         match journal {
+            None if skip_unchanged && self.log.next_seq() == seq_before => {}
             None => self.on_forward_logged_mutation(),
+            // Only a skipped write leaves history alone. An explicitly empty
+            // action is still an action, as it is with the changelog on.
+            Some(journal)
+                if skipped_literal && journal.graph.is_empty() && journal.arrow.is_empty() => {}
             Some(journal) => {
                 self.clear_logged_history_if_non_empty();
                 // An edit of a source-preserving workbook is never undone
@@ -3617,6 +3626,15 @@ impl Workbook {
         if !self.refused_external_formulas.is_empty() {
             self.refused_external_formulas
                 .remove(&(sheet.to_string(), row, col));
+        }
+        // Opt-in: re-sending a value the cell already holds is a no-op end to
+        // end. Nothing is journalled, no dependent is dirtied and history is kept.
+        // See `Engine::is_unchanged_literal_write` for the exact conditions.
+        if self
+            .engine
+            .is_unchanged_literal_write(sheet, row, col, &value)
+        {
+            return Ok(());
         }
         self.ensure_arrow_sheet_capacity(sheet, row as usize, col as usize);
         let staged_before = self
@@ -4094,6 +4112,22 @@ impl Workbook {
                 }
             }
         }
+        let mut cells = cells;
+        if self.engine.config.skip_unchanged_literal_writes {
+            // Value-only cells that already hold their value contribute no
+            // graph edit, no journal entry and no dirty mark.
+            cells.retain(|&(r, c), d| match d {
+                crate::traits::CellData {
+                    value: Some(v),
+                    formula: None,
+                    style: None,
+                } => !self.engine.is_unchanged_literal_write(sheet, r, c, v),
+                _ => true,
+            });
+            if cells.is_empty() {
+                return Ok(());
+            }
+        }
         if self.enable_changelog {
             let sheet_id = self
                 .engine
@@ -4284,6 +4318,42 @@ impl Workbook {
         needed <= limit
     }
 
+    /// Whether a bulk write can be dropped: the option is on and every cell
+    /// already holds the plain literal the batch sends.
+    fn is_unchanged_batch(
+        &mut self,
+        sheet: &str,
+        cells: impl IntoIterator<Item = LoggedBulkItem>,
+    ) -> bool {
+        self.engine.config.skip_unchanged_literal_writes
+            && cells
+                .into_iter()
+                .all(|(r, c, v, fmt)| self.is_unchanged_bulk_cell(sheet, r, c, &v, fmt))
+    }
+
+    fn is_unchanged_bulk_cell(
+        &mut self,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        value: &LiteralValue,
+        format: Option<crate::FormatId>,
+    ) -> bool {
+        // The write would replace a refused formula with this literal.
+        #[cfg(feature = "xlsx-recalc")]
+        if !self.refused_external_formulas.is_empty()
+            && self
+                .refused_external_formulas
+                .contains_key(&(sheet.to_string(), row, col))
+        {
+            return false;
+        }
+        format.is_none_or(|f| f == crate::FormatId::GENERAL)
+            && self
+                .engine
+                .is_unchanged_literal_write(sheet, row, col, value)
+    }
+
     // Batch set values in a rectangle starting at (start_row,start_col)
     pub fn set_values(
         &mut self,
@@ -4350,6 +4420,26 @@ impl Workbook {
                 history_cleared: false,
             })
         } else {
+            let cells = rows[..=last_row_idx]
+                .iter()
+                .enumerate()
+                .flat_map(|(ri, rvals)| {
+                    rvals.iter().enumerate().map(move |(ci, v)| {
+                        let value = v.clone().finite_or_num_error();
+                        (start_row + ri as u32, start_col + ci as u32, value, None)
+                    })
+                });
+            if self.is_unchanged_batch(sheet, cells) {
+                // Every cell already holds its value: nothing to write, and
+                // history is left intact.
+                return Ok(crate::WriteRangeReport {
+                    start_row: start_row + first_row_idx as u32,
+                    start_col,
+                    end_row,
+                    end_col,
+                    history_cleared: false,
+                });
+            }
             let mut report = self
                 .engine
                 .set_region_values(sheet, start_row, start_col, rows)
@@ -4419,6 +4509,12 @@ impl Workbook {
             let r = start_row + ri as u32;
             for (ci, v) in rvals.iter().enumerate() {
                 let c = start_col + ci as u32;
+                let v = v.clone().finite_or_num_error();
+                // Cells that already hold this value contribute no graph
+                // edit, no journal entry and no dirty mark.
+                if self.engine.is_unchanged_literal_write(sheet, r, c, &v) {
+                    continue;
+                }
                 let cell = formualizer_eval::reference::CellRef::new(
                     sheet_id,
                     formualizer_eval::reference::Coord::from_excel(r, c, true, true),
@@ -4426,18 +4522,14 @@ impl Workbook {
                 let old_value = self.engine.get_cell_value(sheet, r, c);
                 let old_formula = self.engine.get_cell(sheet, r, c).and_then(|(ast, _)| ast);
                 let staged_before = self.staged_formula_cell(sheet, r, c);
-                items.push((
-                    r,
-                    c,
-                    v.clone().finite_or_num_error(),
-                    cell,
-                    old_value,
-                    old_formula,
-                    staged_before,
-                ));
+                items.push((r, c, v, cell, old_value, old_formula, staged_before));
             }
         }
 
+        if items.is_empty() && self.engine.config.skip_unchanged_literal_writes {
+            // Every cell already held its value.
+            return Ok(());
+        }
         if !items.is_empty() {
             self.on_forward_logged_mutation();
         }
@@ -4486,7 +4578,7 @@ impl Workbook {
         action_name: &str,
         max_row: u32,
         max_col: u32,
-        entries: Vec<(u32, u32, LiteralValue, Option<crate::FormatId>)>,
+        mut entries: Vec<LoggedBulkItem>,
     ) -> Result<(), IoError> {
         if entries.is_empty() {
             return Ok(());
@@ -4505,6 +4597,21 @@ impl Workbook {
             for &(r, c, _, _) in &entries {
                 this.refused_external_formulas
                     .remove(&(sheet.to_string(), r, c));
+            }
+        }
+
+        if this.engine.config.skip_unchanged_literal_writes {
+            // Drop cells that already hold their value. The last write to a
+            // repeated cell wins, so keep every write to it when any changes it.
+            let mut changed = std::collections::HashSet::new();
+            for (r, c, v, fmt) in &entries {
+                if !this.is_unchanged_bulk_cell(sheet, *r, *c, v, *fmt) {
+                    changed.insert((*r, *c));
+                }
+            }
+            entries.retain(|(r, c, _, _)| changed.contains(&(*r, *c)));
+            if entries.is_empty() {
+                return Ok(());
             }
         }
 
@@ -4715,6 +4822,23 @@ impl Workbook {
             // No rows: every batch that writes a cell returned above.
             return Ok(crate::WriteRangeReport::default());
         }
+        if nrows > 0 && self.engine.config.skip_unchanged_literal_writes {
+            // A batch that does not decode is left for the write to reject.
+            let date_system = self.engine.config.date_system;
+            let entries =
+                decode_columns_for_logged_path(start_row, start_col, columns, date_system, |fmt| {
+                    formualizer_eval::traits::EvaluationContext::format_class(&self.engine, fmt)
+                });
+            if entries.is_ok_and(|entries| self.is_unchanged_batch(sheet, entries)) {
+                return Ok(crate::WriteRangeReport {
+                    start_row,
+                    start_col,
+                    end_row: start_row + (nrows - 1) as u32,
+                    end_col: start_col + (ncols - 1) as u32,
+                    history_cleared: false,
+                });
+            }
+        }
         let bulk_cols: Vec<formualizer_eval::engine::BulkColumn<'_>> = columns
             .iter()
             .map(crate::ColumnData::as_bulk_column)
@@ -4800,6 +4924,19 @@ impl Workbook {
                 let date_system = self.engine.config.date_system;
                 let entries = decode_batch_for_logged_path(batch, date_system)?;
                 self.apply_logged_bulk_items(sheet, "batch: set cells", max_row, max_col, entries)?;
+                return Ok(crate::WriteRangeReport {
+                    start_row: min_row,
+                    start_col: min_col,
+                    end_row: max_row,
+                    end_col: max_col,
+                    history_cleared: false,
+                });
+            }
+            // A batch that does not decode is left for the write to reject.
+            if self.engine.config.skip_unchanged_literal_writes
+                && decode_batch_for_logged_path(batch, self.engine.config.date_system)
+                    .is_ok_and(|entries| self.is_unchanged_batch(sheet, entries))
+            {
                 return Ok(crate::WriteRangeReport {
                     start_row: min_row,
                     start_col: min_col,
