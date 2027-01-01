@@ -22018,8 +22018,13 @@ where
             // FORM211: a declared anchor (source spill identity) holding a
             // current scalar result is a 1x1 spill. A malformed registry
             // entry stays `#REF!`, as do blocked/error/empty results.
+            // A formula cell whose current result is a single value is a 1x1
+            // spill anchor, even when it was not declared as a dynamic array
+            // anchor. A constant or empty cell is not an anchor.
+            // See https://github.com/PSU3D0/formualizer/issues/882.
             None if !self.graph.spill_registry_has_anchor(vertex)
-                && self.graph.is_current_declared_dynamic_anchor(vertex)
+                && (self.graph.is_current_declared_dynamic_anchor(vertex)
+                    || self.graph.vertex_has_formula(vertex))
                 && self.declared_anchor_holds_scalar(anchor_cell) =>
             {
                 (anchor_cell, anchor_cell)
