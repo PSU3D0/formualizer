@@ -670,6 +670,7 @@ impl<R: EvaluationContext> Engine<R> {
             .filter(|v| !keep.contains(v) && !self.freshness.committed.contains(v))
             .collect();
         self.graph.clear_dirty_flags(&clear);
+        self.flush_spill_wakes();
         if !keep.is_empty() {
             // A volatile can enter the first pass while clean. If a barrier
             // prevented its commit, retry its readers as well: a reader may
@@ -804,6 +805,7 @@ impl<R: EvaluationContext> Engine<R> {
         deferred: &mut crate::engine::idset::DenseIdSet,
     ) -> Result<(), ExcelError> {
         debug_assert!(candidates.is_sorted());
+        self.flush_spill_wakes();
         // The cycle cleared its dirty flags at commit. Preserve later spill invalidations.
         let unflushed: Vec<_> = self.freshness.unflushed.iter().collect();
         for &v in &unflushed {
@@ -860,6 +862,7 @@ impl<R: EvaluationContext> Engine<R> {
             return;
         }
         self.freshness.armed = false;
+        self.flush_spill_wakes();
         self.freshness.spill_changes.clear();
         let committed: Vec<VertexId> = self.freshness.committed.iter().collect();
         self.freshness.committed.clear();

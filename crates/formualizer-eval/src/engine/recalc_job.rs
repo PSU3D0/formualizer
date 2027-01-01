@@ -255,6 +255,7 @@ impl<R: EvaluationContext> Engine<R> {
         let initial = self.resumable.is_none();
         if initial {
             self.begin_evaluation_request();
+            self.retire_replaced_spills(true, None)?;
             let mut state = LogicalRecalculation::default();
             let mut retained: FxHashMap<u64, Vec<VertexId>> = FxHashMap::default();
             for (&vertex, &scc) in &self.retained_scc_members {
@@ -696,6 +697,11 @@ impl<R: EvaluationContext> Engine<R> {
         s.elapsed += start.elapsed();
         let progress = self.recalc_progress();
         self.account_recalc_retained()?;
+        if collect {
+            self.record_cleared_spill_cells(&mut delta);
+        } else if phase == StepPhase::Finished {
+            self.cleared_spill_values.clear();
+        }
         let changed = Self::finish_step_delta(
             delta,
             self.recalc_options

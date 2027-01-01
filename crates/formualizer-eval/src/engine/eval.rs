@@ -1318,6 +1318,13 @@ pub struct Engine<R> {
     /// cell, keyed by that blocking cell: a change to the cell (an edit, or
     /// the other spill clearing) wakes them. Never a read dependency.
     spill_blocker_waiters: SpillBlockerWaiters,
+    /// Cells spills took or left during the current pass. Their waiters are
+    /// checked when the pass ends: a blocker that recalculates clears and
+    /// writes its cells again, which frees nothing.
+    spill_wake_scopes: Vec<StructuralScope>,
+    /// Spill cells emptied outside an evaluation pass, with the value they
+    /// had. The next delta reports those that still differ.
+    cleared_spill_values: FxHashMap<CellRef, LiteralValue>,
     /// Per-sheet row visibility sidecar state.
     row_visibility: FxHashMap<SheetId, RowVisibilityState>,
     /// Cached row visibility masks keyed by sheet/span/mode/version.
@@ -2365,7 +2372,7 @@ impl SpillBlockerWaiters {
     }
 
     /// Remove and return the anchors waiting on a cell inside `scope`.
-    fn take_affected(&mut self, scope: StructuralScope) -> Vec<VertexId> {
+    fn take_affected(&mut self, scope: StructuralScope) -> Vec<(VertexId, CellRef)> {
         let cells: Vec<CellRef> = match scope {
             StructuralScope::Cell { sheet, row, col } => {
                 match Coord::try_new(row, col, true, true) {
@@ -2423,7 +2430,7 @@ impl SpillBlockerWaiters {
             if let Some(waiters) = self.by_cell.remove(&cell) {
                 for anchor in waiters {
                     self.by_anchor.remove(&anchor);
-                    woken.push(anchor);
+                    woken.push((anchor, cell));
                 }
             }
         }
@@ -3669,6 +3676,8 @@ where
             staged_formula_index: StagedFormulaIndex::default(),
             blocked_pending_spills: Vec::new(),
             spill_blocker_waiters: SpillBlockerWaiters::default(),
+            spill_wake_scopes: Vec::new(),
+            cleared_spill_values: FxHashMap::default(),
             row_visibility: FxHashMap::default(),
             row_visibility_mask_cache: std::sync::RwLock::new(FxHashMap::default()),
             formula_parse_diagnostics: Vec::new(),
@@ -4014,6 +4023,19 @@ where
         }
         if outermost && result.is_err() {
             self.freshness_abort_pass();
+        }
+        // A full evaluation without a delta settles the workbook: the next
+        // delta starts from here.
+        if outermost
+            && result.is_ok()
+            && matches!(
+                kind,
+                EvaluationRequestKind::Full
+                    | EvaluationRequestKind::FullCancellable
+                    | EvaluationRequestKind::FullLogged
+            )
+        {
+            self.cleared_spill_values.clear();
         }
         self.evaluation_resource_request_depth =
             self.evaluation_resource_request_depth.saturating_sub(1);
@@ -4650,6 +4672,121 @@ where
         // read within this request (including SCC iteration passes) observes
         // this sample.
         self.clock.refresh();
+    }
+
+    /// Clear the old spill of each anchor whose formula was replaced and now
+    /// depends on that spill's cells, directly or through other cells and
+    /// spills: they belong to the previous formula, and the new one must read
+    /// them empty (#906). Other replaced anchors keep the old cells until
+    /// their new result commits, so readers stay ordered after them. The
+    /// reads of a dynamic formula are not known yet, so a full evaluation
+    /// always clears its cells; a targeted one leaves it to the next full one.
+    fn retire_replaced_spills(
+        &mut self,
+        full: bool,
+        mut log: Option<&mut ChangeLog>,
+    ) -> Result<(), ExcelError> {
+        let replaced = self.graph.take_replaced_spill_anchors();
+        if replaced.is_empty() || self.graph.authority_plan_store().is_err() {
+            return Ok(());
+        }
+        // One walk over all the old spills finds the anchors worth a walk of
+        // their own. Rewriting many independent spills needs no other.
+        let readers = self.old_spill_readers(&replaced);
+        for anchor in replaced {
+            let dynamic = self.graph.is_dynamic(anchor);
+            if dynamic && !full {
+                self.graph.keep_replaced_spill_anchor(anchor);
+            }
+            if (full && dynamic)
+                || (readers.contains(&anchor)
+                    && self.old_spill_readers(&[anchor]).contains(&anchor))
+            {
+                self.apply_spill_clear(anchor, None, log.as_deref_mut(), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Formulas that depend on the cells `anchors` spilled into, following
+    /// the spills of the formulas found.
+    fn old_spill_readers(&self, anchors: &[VertexId]) -> FxHashSet<VertexId> {
+        use crate::engine::authority::geom::Rect;
+        let mut seen: FxHashSet<VertexId> = FxHashSet::default();
+        let mut walked: FxHashSet<VertexId> = anchors.iter().copied().collect();
+        let mut spills = anchors.to_vec();
+        while !spills.is_empty() {
+            let mut rects: Vec<(u16, Rect)> = Vec::new();
+            for spill in spills.drain(..) {
+                let Some(cells) = self.graph.spill_cells_for_anchor(spill) else {
+                    continue;
+                };
+                // The anchor's own cell is not part of what the spill left.
+                if let Some((first, last)) = self.graph.spill_extent_for_anchor(spill) {
+                    let (r0, c0) = (first.coord.row(), first.coord.col());
+                    let (r1, c1) = (last.coord.row(), last.coord.col());
+                    if c1 > c0 {
+                        rects.push((first.sheet_id, Rect::new(r0, c0 + 1, r0, c1)));
+                    }
+                    if r1 > r0 {
+                        rects.push((first.sheet_id, Rect::new(r0 + 1, c0, r1, c1)));
+                    }
+                } else {
+                    let own = self.graph.get_cell_ref(spill);
+                    rects.extend(cells.iter().filter(|&&cell| Some(cell) != own).map(|cell| {
+                        let (row, col) = (cell.coord.row(), cell.coord.col());
+                        (cell.sheet_id, Rect::cell(row, col))
+                    }));
+                }
+            }
+            for reader in self.graph.authority_closure_of_rects(&rects) {
+                if seen.insert(reader)
+                    && self.graph.is_spill_anchor(reader)
+                    && walked.insert(reader)
+                {
+                    spills.push(reader);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Remember the value a spill cell held before it was emptied outside a
+    /// pass (#907).
+    fn note_cleared_spill_value(&mut self, cell: CellRef, old: LiteralValue) {
+        if !matches!(old, LiteralValue::Empty) {
+            self.cleared_spill_values.entry(cell).or_insert(old);
+        }
+    }
+
+    /// `cells` starts with the anchor. That cell was edited or evaluates
+    /// again, so it is reported like any other.
+    fn note_cleared_spill_cells(&mut self, cells: &[CellRef]) {
+        for &cell in cells.iter().skip(1) {
+            let sheet = self.graph.sheet_name(cell.sheet_id);
+            if let Some(old) =
+                self.read_cell_value(sheet, cell.coord.row() + 1, cell.coord.col() + 1)
+            {
+                self.note_cleared_spill_value(cell, old);
+            }
+        }
+    }
+
+    /// Report the spill cells emptied since the last delta or full
+    /// evaluation that do not hold their old value again.
+    fn record_cleared_spill_cells(&mut self, delta: &mut DeltaCollector) {
+        if delta.mode == DeltaMode::Off || self.cleared_spill_values.is_empty() {
+            return;
+        }
+        for (cell, old) in std::mem::take(&mut self.cleared_spill_values) {
+            let sheet = self.graph.sheet_name(cell.sheet_id);
+            let now = self
+                .read_cell_value(sheet, cell.coord.row() + 1, cell.coord.col() + 1)
+                .unwrap_or(LiteralValue::Empty);
+            if now != old {
+                delta.record_cell(cell.sheet_id, cell.coord.row(), cell.coord.col());
+            }
+        }
     }
 
     /// End-of-recalc redirty: volatile vertices (as always) plus members of
@@ -6962,6 +7099,9 @@ where
                 continue;
             }
             let out = if clear_only {
+                if cell != first {
+                    self.note_cleared_spill_value(*cell, v.clone());
+                }
                 LiteralValue::Empty
             } else {
                 v.clone()
@@ -15790,9 +15930,36 @@ where
         if self.spill_blocker_waiters.is_empty() {
             return;
         }
+        if self.freshness_armed() {
+            self.spill_wake_scopes.push(scope);
+            return;
+        }
         let woken = self.spill_blocker_waiters.take_affected(scope);
-        let woken: Vec<VertexId> = woken
-            .into_iter()
+        self.wake_blocked_anchors(woken.into_iter().map(|(anchor, _)| anchor));
+    }
+
+    /// End of a pass: wake the anchors whose blocking cell the pass freed.
+    /// One whose blocker only recalculated keeps waiting. Waking it would
+    /// make it, and the blocker if that reads it, run again in every pass.
+    fn flush_spill_wakes(&mut self) {
+        for scope in std::mem::take(&mut self.spill_wake_scopes) {
+            let affected = self.spill_blocker_waiters.take_affected(scope);
+            let mut woken = Vec::new();
+            for (anchor, blocker) in affected {
+                if self.graph.vertex_exists(anchor)
+                    && self.graph.spill_blocker_stands(anchor, &blocker)
+                {
+                    self.spill_blocker_waiters.wait(anchor, blocker);
+                } else {
+                    woken.push(anchor);
+                }
+            }
+            self.wake_blocked_anchors(woken.into_iter());
+        }
+    }
+
+    fn wake_blocked_anchors(&mut self, anchors: impl Iterator<Item = VertexId>) {
+        let woken: Vec<VertexId> = anchors
             .filter(|&vertex| {
                 self.graph.vertex_exists(vertex)
                     && matches!(
@@ -16633,6 +16800,7 @@ where
             );
             if is_formula {
                 engine.begin_evaluation_request();
+                engine.retire_replaced_spills(false, None)?;
                 #[cfg(any(test, feature = "legacy_oracle"))]
                 engine.graph.flush_pending_edge_deltas();
                 let roots = [crate::engine::target_preparation::TargetProducer::Legacy(
@@ -17483,6 +17651,7 @@ where
         #[cfg(any(test, feature = "legacy_oracle"))]
         self.graph.flush_pending_edge_deltas();
         let workbook_scope = matches!(scope, crate::engine::PrepareScope::Workbook);
+        self.retire_replaced_spills(workbook_scope, None)?;
         if workbook_scope {
             if let Some(delta) = delta {
                 self.evaluate_all_with_delta_collector(delta)
@@ -17560,6 +17729,7 @@ where
             engine.validate_deterministic_mode()?;
             let mut collector = DeltaCollector::new(DeltaMode::Cells);
             let result = engine.evaluate_mixed_targets(targets, Some(&mut collector))?;
+            engine.record_cleared_spill_cells(&mut collector);
             Ok((result, collector.finish_target()))
         })
     }
@@ -17847,6 +18017,7 @@ where
             } => {
                 let _source_cache = self.source_cache_session();
                 self.begin_evaluation_request();
+                self.retire_replaced_spills(true, None)?;
                 if *has_dynamic_refs {
                     self.virtual_dep_fallback_activations =
                         self.virtual_dep_fallback_activations.saturating_add(1);
@@ -18210,6 +18381,7 @@ where
     fn evaluate_all_coordinator(&mut self) -> Result<EvalResult, ExcelError> {
         self.require_unified_authority()?;
         self.begin_evaluation_request();
+        self.retire_replaced_spills(true, None)?;
         self.evaluate_all_legacy_impl()
     }
 
@@ -18342,6 +18514,7 @@ where
             engine.observe_function_semantic_epoch()?;
             let mut collector = DeltaCollector::new(DeltaMode::Cells);
             let result = engine.evaluate_all_with_delta_collector(&mut collector)?;
+            engine.record_cleared_spill_cells(&mut collector);
             Ok((result, collector.finish_target()))
         })
     }
@@ -18360,6 +18533,7 @@ where
             engine.observe_function_semantic_epoch()?;
             let mut collector = DeltaCollector::new(DeltaMode::Cells);
             let result = engine.evaluate_all_with_delta_collector(&mut collector)?;
+            engine.record_cleared_spill_cells(&mut collector);
             Ok((result, collector.finish_with_policy(policy)?))
         })
     }
@@ -18374,6 +18548,7 @@ where
         }
         self.require_unified_authority()?;
         self.begin_evaluation_request();
+        self.retire_replaced_spills(true, None)?;
         self.reset_virtual_dep_telemetry_if_disabled();
         let _span_eval = crate::engine::trace::fz_span!(
             tracing::Level::INFO,
@@ -18619,6 +18794,7 @@ where
                 .iter()
                 .map(|(sheet, row, col)| engine.get_cell_value(sheet, *row, *col))
                 .collect();
+            engine.record_cleared_spill_cells(&mut collector);
             Ok((values, collector.finish_target()))
         })
     }
@@ -18658,6 +18834,7 @@ where
             .iter()
             .map(|(s, r, c)| self.get_cell_value(s, *r, *c))
             .collect();
+        self.record_cleared_spill_cells(&mut collector);
         Ok((values, collector.finish_with_policy(policy)?))
     }
 
@@ -19905,6 +20082,7 @@ where
         }
         self.require_unified_authority()?;
         self.begin_evaluation_request();
+        self.retire_replaced_spills(true, None)?;
         self.reset_virtual_dep_telemetry_if_disabled();
         let start = crate::instant::FzInstant::now();
         let mut computed_vertices = 0;
@@ -22506,6 +22684,10 @@ where
         if spill_cells.is_empty() {
             return;
         }
+        // Edits, and cycles, which clear the spill of a member.
+        if delta.is_none() {
+            self.note_cleared_spill_cells(&spill_cells);
+        }
 
         if let Some(delta) = delta
             && delta.mode != DeltaMode::Off
@@ -22523,6 +22705,7 @@ where
         }
 
         self.graph.clear_spill_region(anchor_vertex);
+        self.forget_used_bounds_of_spill(&spill_cells, true);
         self.freshness_note_spill_change(&spill_cells, &[]);
         if let Some(scope) = Self::structural_scope_from_cells(&spill_cells) {
             self.record_structural_change(scope);
@@ -22542,6 +22725,65 @@ where
                     &empty,
                 );
             }
+        }
+    }
+
+    /// Drop the cached used bounds that a spill made wrong. Edits move the
+    /// data snapshot that keys these caches; a spill that commits or clears
+    /// during an evaluation does not, and a whole-column reader would keep
+    /// the bounds from before it (#905). Bounds that already hold the
+    /// written cells stay, as do bounds the cleared cells did not reach.
+    fn forget_used_bounds_of_spill(&mut self, cells: &[CellRef], cleared: bool) {
+        let Some(first) = cells.first() else {
+            return;
+        };
+        let sheet = first.sheet_id;
+        // A user value inside the spill leaves gaps in `cells`, also at the
+        // corners.
+        let (mut r0, mut c0, mut r1, mut c1) = (u32::MAX, u32::MAX, 0, 0);
+        for cell in cells {
+            r0 = r0.min(cell.coord.row());
+            r1 = r1.max(cell.coord.row());
+            c0 = c0.min(cell.coord.col());
+            c1 = c1.max(cell.coord.col());
+        }
+        // Bounds are inclusive; `a..=b` is what the spill covers.
+        let holds = |lo: u32, hi: u32, a: u32, b: u32| {
+            if cleared {
+                lo < a && b < hi
+            } else {
+                lo <= a && b <= hi
+            }
+        };
+        if let Ok(Some(cache)) = self.row_bounds_cache.get_mut() {
+            for col in c0..=c1 {
+                let key = (sheet as u32, col as usize);
+                let stays = match cache.map.get(&key) {
+                    Some(&(Some(lo), Some(hi))) => holds(lo, hi, r0, r1),
+                    _ => false,
+                };
+                if !stays {
+                    cache.map.remove(&key);
+                }
+            }
+        }
+        if let Ok(Some(cache)) = self.used_axis_bounds_cache.get_mut() {
+            // Keys and bounds of this cache are 1-based.
+            let stays = |key: &(SheetId, u32, u32),
+                         bounds: &Option<(u32, u32)>,
+                         span: (u32, u32),
+                         used: (u32, u32)| {
+                key.0 != sheet
+                    || key.2 <= span.0
+                    || key.1 > span.1 + 1
+                    || bounds.is_some_and(|(lo, hi)| holds(lo, hi, used.0 + 1, used.1 + 1))
+            };
+            cache
+                .row_bounds_by_col_span
+                .retain(|key, bounds| stays(key, bounds, (c0, c1), (r0, r1)));
+            cache
+                .col_bounds_by_row_span
+                .retain(|key, bounds| stays(key, bounds, (r0, r1), (c0, c1)));
         }
     }
 
@@ -23002,6 +23244,10 @@ where
                             .graph
                             .spill_cells_for_anchor(m.vertex)
                             .is_some_and(|c| !c.is_empty());
+                    if had_spill {
+                        let cells = self.graph.spill_cells_to_clear(m.vertex);
+                        self.note_cleared_spill_cells(&cells);
+                    }
                     if is_single_cell_array
                         && let Some(anchor) = m.cell
                     {
@@ -23873,6 +24119,10 @@ where
         } else {
             self.freshness_note_spill_change(&prev_spill_cells, targets);
         }
+        if prev_spill_cells != targets {
+            self.forget_used_bounds_of_spill(&prev_spill_cells, true);
+        }
+        self.forget_used_bounds_of_spill(targets, false);
         self.blocked_pending_spills
             .retain(|entry| entry.0 != anchor_vertex);
         self.spill_blocker_waiters.forget(anchor_vertex);
@@ -24552,6 +24802,9 @@ where
         if spill_cells.is_empty() {
             return Ok(());
         }
+        if delta.is_none() && !self.freshness_armed() {
+            self.note_cleared_spill_cells(&spill_cells);
+        }
         self.graph
             .authority_host_mut()
             .invalidate_observed_value(anchor_vertex);
@@ -24580,6 +24833,7 @@ where
         }
 
         self.graph.clear_spill_region(anchor_vertex);
+        self.forget_used_bounds_of_spill(&spill_cells, true);
         self.freshness_note_spill_change(&spill_cells, &[]);
         if let Some(scope) = Self::structural_scope_from_cells(&spill_cells) {
             self.record_structural_change(scope);
@@ -25323,6 +25577,7 @@ where
         log.begin_compound(format!("evaluate_all(epoch={})", self.recalc_epoch));
 
         let result = (|| -> Result<EvalResult, ExcelError> {
+            self.retire_replaced_spills(true, Some(&mut *log))?;
             loop {
                 let to_evaluate = self.full_pass_candidates(replan_iterations);
                 if to_evaluate.is_empty() {

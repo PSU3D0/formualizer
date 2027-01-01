@@ -127,6 +127,7 @@ mod spill_atomic;
 mod spill_basic;
 mod spill_blocked_by_formula;
 mod spill_config_defaults;
+mod spill_correctness_904;
 mod spill_edges;
 mod spill_intrusion_routes;
 mod spill_parallel_501;
