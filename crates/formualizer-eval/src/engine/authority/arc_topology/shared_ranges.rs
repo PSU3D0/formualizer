@@ -79,42 +79,6 @@ fn group_candidates(
     Ok((candidates, scratch))
 }
 
-// In-place heap sort lets the first failed checkpoint interrupt comparison
-// work without another scratch buffer. Equal keys need no stable ordering.
-fn sort_candidates(
-    ids: &mut [usize],
-    probes: &[Probe],
-    control: &mut PlanControl<impl FnMut(u64) -> Result<(), ExcelError>>,
-) -> Result<(), ExcelError> {
-    let key = |i: usize| (probes[i].sheet, probes[i].image);
-    let mut sift = |ids: &mut [usize], mut root: usize| -> Result<(), ExcelError> {
-        while root < ids.len() / 2 {
-            let mut child = 2 * root + 1;
-            if child + 1 < ids.len() {
-                control.tick()?;
-                if key(ids[child]) < key(ids[child + 1]) {
-                    child += 1;
-                }
-            }
-            control.tick()?;
-            if key(ids[root]) >= key(ids[child]) {
-                break;
-            }
-            ids.swap(root, child);
-            root = child;
-        }
-        Ok(())
-    };
-    for i in (0..ids.len() / 2).rev() {
-        sift(ids, i)?;
-    }
-    for end in (1..ids.len()).rev() {
-        ids.swap(0, end);
-        sift(&mut ids[..end], 0)?;
-    }
-    Ok(())
-}
-
 fn next_group<'a>(
     ids: &mut &'a [usize],
     probes: &[Probe],
@@ -221,7 +185,9 @@ pub(crate) fn plan_topology(
         &mut control,
     )?;
     let grouping_peak = add(index_bytes, buckets)?;
-    sort_candidates(&mut wide[..candidates], probes, &mut control)?;
+    control.sort_unstable_by_key(&mut wide[..candidates], |&i| {
+        (probes[i].sheet, probes[i].image)
+    })?;
     let mut shared = 0;
     let mut readers = 0;
     // Each partition pass visits the entire index, including groups filtered out.
@@ -422,13 +388,18 @@ mod tests {
             }
         };
         let mut sorting = PlanControl::new(stop).unwrap();
-        assert!(sort_candidates(&mut ids, &probes, &mut sorting).is_err());
+        assert!(
+            sorting
+                .sort_unstable_by_key(&mut ids, |&i| (probes[i].sheet, probes[i].image))
+                .is_err()
+        );
         assert!(
             ids.windows(2)
                 .any(|w| probes[w[0]].image > probes[w[1]].image)
         );
         let mut run = PlanControl::new(|_| Ok(())).unwrap();
-        sort_candidates(&mut ids, &probes, &mut run).unwrap();
+        run.sort_unstable_by_key(&mut ids, |&i| (probes[i].sheet, probes[i].image))
+            .unwrap();
         assert!(
             ids.windows(2)
                 .all(|w| probes[w[0]].image <= probes[w[1]].image)

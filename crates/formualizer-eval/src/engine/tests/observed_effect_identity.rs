@@ -127,7 +127,7 @@ fn observed_effect_native_unchanged_reads_keep_relation_revision() {
     assert!(
         e.create_evaluation_schedule(&[v])
             .unwrap()
-            .2
+            .1
             .schedule_cache_hit
     );
     let rev = e.graph.authority_host().rev_dyn();
@@ -140,7 +140,7 @@ fn observed_effect_native_unchanged_reads_keep_relation_revision() {
     assert!(
         e.create_evaluation_schedule(&[v])
             .unwrap()
-            .2
+            .1
             .schedule_cache_hit
     );
 }
@@ -152,7 +152,7 @@ fn observed_effect_cancel_must_preserve_routing_and_cache_identity() {
     assert!(
         e.create_evaluation_schedule(&[v])
             .unwrap()
-            .2
+            .1
             .schedule_cache_hit
     );
     let rev = e.graph.authority_host().rev_dyn();
@@ -170,7 +170,7 @@ fn observed_effect_cancel_must_preserve_routing_and_cache_identity() {
     assert!(
         e.create_evaluation_schedule(&[v])
             .unwrap()
-            .2
+            .1
             .schedule_cache_hit
     );
 }

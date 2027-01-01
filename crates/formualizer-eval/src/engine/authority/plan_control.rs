@@ -54,6 +54,41 @@ impl<F: FnMut(u64) -> Result<(), ExcelError>> PlanControl<F> {
         Ok(())
     }
 
+    /// In-place heap sort polls each comparison and needs no scratch buffer.
+    /// Equal keys need no stable ordering; cancellation stops at the first error.
+    pub fn sort_unstable_by_key<T, K: Ord>(
+        &mut self,
+        values: &mut [T],
+        mut key: impl FnMut(&T) -> K,
+    ) -> Result<(), ExcelError> {
+        let mut sift = |values: &mut [T], mut root: usize| -> Result<(), ExcelError> {
+            while root < values.len() / 2 {
+                let mut child = 2 * root + 1;
+                if child + 1 < values.len() {
+                    self.tick()?;
+                    if key(&values[child]) < key(&values[child + 1]) {
+                        child += 1;
+                    }
+                }
+                self.tick()?;
+                if key(&values[root]) >= key(&values[child]) {
+                    break;
+                }
+                values.swap(root, child);
+                root = child;
+            }
+            Ok(())
+        };
+        for root in (0..values.len() / 2).rev() {
+            sift(values, root)?;
+        }
+        for end in (1..values.len()).rev() {
+            values.swap(0, end);
+            sift(&mut values[..end], 0)?;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<(), ExcelError> {
         (self.checkpoint)(self.pending)?;
         self.pending = 0;

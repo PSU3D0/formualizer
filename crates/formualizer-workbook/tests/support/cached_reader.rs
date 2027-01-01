@@ -24,6 +24,8 @@ pub enum CellErrorType {
     Num,
     Null,
     Name,
+    /// Formualizer's circular-reference error (Excel has no cell code for it).
+    Circ,
 }
 #[derive(Default)]
 pub struct Range<T>(BTreeMap<(u32, u32), T>);
@@ -254,6 +256,7 @@ impl Xlsx {
                     "#NULL!" => CellErrorType::Null,
                     "#NAME?" => CellErrorType::Name,
                     "#VALUE!" => CellErrorType::Value,
+                    "#CIRC!" => CellErrorType::Circ,
                     _ => return Err(format!("unsupported cached error: {value}")),
                 }),
                 "" | "n" if value.is_empty() => Data::Empty,

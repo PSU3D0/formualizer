@@ -2857,10 +2857,8 @@ fn settle_sweep_value_dependent_branch_flips_preserve_reclassification() {
         assert_phantom_scc_telemetry(&engine, &format!("acyclic branch flip family={family}"));
         assert_eq!(t.capped_sccs, 0, "family={family}: {t:?}");
         assert_eq!(t.members_evaluated, 5, "family={family}: {t:?}");
-        assert!(
-            t.settle_passes_total >= 3,
-            "expected reclassification + extra settle pass, family={family}: {t:?}"
-        );
+        // Demand evaluation: A2 waits for A4 instead of re-running in passes.
+        assert_eq!(t.settle_passes_total, 1, "family={family}: {t:?}");
 
         // 2. Live-cycle branch flip closing `A2 -> A4 -> A3 -> A2`.
         let live_cycle_formulas = [
@@ -2920,10 +2918,10 @@ fn settle_sweep_value_dependent_branch_flips_preserve_reclassification() {
     }
 }
 
-/// Frontier-scheduler mid-settle live-cycle boundary regression (`A2 <-> A4`):
-/// Pass 2 updates `A1=100`, Pass 3 updates `A2` (flipping onto `A4`) and
-/// `A3=500`, and classification stamps `A2`/`A4` `#CIRC!` before `A4` can drop
-/// its edge to `A2`.
+/// Mid-settle boundary regression (`A2 -> A4 -> A2` only under stale
+/// values): with final values A3 = 500, so A4 takes its constant branch and
+/// never reads A2. Pass-based settling once stamped this false cycle; demand
+/// evaluation reads every guard after its input settles.
 #[test]
 fn settle_sweep_preserves_mid_settle_live_cycle_classification() {
     for family in FAMILY_MODES {
@@ -2943,27 +2941,14 @@ fn settle_sweep_preserves_mid_settle_live_cycle_classification() {
         .unwrap();
         let res = engine.evaluate_all().unwrap();
         let t = engine.last_cycle_telemetry();
-        eprintln!(
-            "[blocker1] family={family} cycle_errors={} A1={:?} A2={:?} A3={:?} A4={:?} A5={:?} telemetry={t:?}",
-            res.cycle_errors,
-            engine.get_cell_value("Sheet1", 1, 1),
-            engine.get_cell_value("Sheet1", 2, 1),
-            engine.get_cell_value("Sheet1", 3, 1),
-            engine.get_cell_value("Sheet1", 4, 1),
-            engine.get_cell_value("Sheet1", 5, 1),
-        );
-        assert_eq!(res.cycle_errors, 1, "family={family}: {t:?}");
+        assert_eq!(res.cycle_errors, 0, "family={family}: {t:?}");
         assert_eq!(num(&engine, "Sheet1", 1, 1), 100.0);
-        assert!(is_circ(&engine, "Sheet1", 2, 1), "A2 must be #CIRC!");
+        assert_eq!(num(&engine, "Sheet1", 2, 1), 50.0);
         assert_eq!(num(&engine, "Sheet1", 3, 1), 500.0);
-        assert!(is_circ(&engine, "Sheet1", 4, 1), "A4 must be #CIRC!");
+        assert_eq!(num(&engine, "Sheet1", 4, 1), 50.0);
         assert_eq!(num(&engine, "Sheet1", 5, 1), 100.0);
-        assert_eq!(t.static_sccs, 1, "family={family}: {t:?}");
-        assert_eq!(t.live_cycles_witnessed, 1, "family={family}: {t:?}");
-        assert_eq!(t.circ_cells_stamped, 2, "family={family}: {t:?}");
-        assert_eq!(t.phantom_sccs, 0, "family={family}: {t:?}");
-        assert_eq!(t.capped_sccs, 0, "family={family}: {t:?}");
-        assert_eq!(t.settle_passes_total, 4, "family={family}: {t:?}");
+        assert_phantom_scc_telemetry(&engine, &format!("family={family}"));
+        assert_eq!(t.settle_passes_total, 1, "family={family}: {t:?}");
     }
 }
 
@@ -2998,29 +2983,25 @@ fn build_hop_skew_engine(
     engine
 }
 
-/// Hop-skew ("glitch") live-cycle regression (`A6 <-> A7`): Pass 4 observes
-/// `A2=10 != A5=0` in `A6` and classifies `A6 <-> A7` as a live cycle.
+/// Hop-skew ("glitch") regression: A6 compares A2 (1 hop from A1) with A5
+/// (3 hops). Pass-based settling once saw A2 = 10, A5 = 0 and stamped a false
+/// `A6 <-> A7` cycle. With final inputs A2 = A5, so A6 never reads A7.
 #[test]
 fn settle_sweep_preserves_hop_skew_live_cycle_classification() {
     for family in FAMILY_MODES {
         let mut glitch_engine = build_hop_skew_engine(family, "=IF(A2=A5,50,A7)", &[]);
         let gres = glitch_engine.evaluate_all().unwrap();
         let gt = glitch_engine.last_cycle_telemetry();
-        assert_eq!(gres.cycle_errors, 1, "glitch family={family}: {gt:?}");
-        assert!(is_circ(&glitch_engine, "Sheet1", 6, 1), "A6 must be #CIRC!");
-        assert!(is_circ(&glitch_engine, "Sheet1", 7, 1), "A7 must be #CIRC!");
-        assert_eq!(
-            gt.live_cycles_witnessed, 1,
-            "glitch family={family}: {gt:?}"
-        );
-        assert_eq!(gt.circ_cells_stamped, 2, "glitch family={family}: {gt:?}");
+        assert_eq!(gres.cycle_errors, 0, "glitch family={family}: {gt:?}");
+        assert_eq!(num(&glitch_engine, "Sheet1", 6, 1), 50.0);
+        assert_eq!(num(&glitch_engine, "Sheet1", 7, 1), 50.0);
+        assert_phantom_scc_telemetry(&glitch_engine, &format!("glitch family={family}"));
     }
 }
 
-/// Hop-skew conditional `IFERROR` spill regression: Pass 4 observes
-/// `A2=10, A5=0` (`1/(1-(A2-A5)/10) = #DIV/0!`), takes the `2x2`
-/// `INDEX($D$1:$E$2,0,0)` array fallback, and stamps `A6` `#CIRC!` (which
-/// propagates to `A7`).
+/// Hop-skew conditional `IFERROR` spill regression: the transient
+/// `A2=10, A5=0` state would divide by zero and take the 2x2 array fallback.
+/// With final inputs the quotient is 1, so nothing spills and nothing cycles.
 #[test]
 fn settle_sweep_preserves_hop_skew_iferror_spill_classification() {
     for family in FAMILY_MODES {
@@ -3037,13 +3018,13 @@ fn settle_sweep_preserves_hop_skew_iferror_spill_classification() {
         let sres = spill_engine.evaluate_all().unwrap();
         let st = spill_engine.last_cycle_telemetry();
         assert_eq!(
-            sres.cycle_errors, 1,
+            sres.cycle_errors, 0,
             "iferror spill family={family}: {st:?}"
         );
-        assert!(is_circ(&spill_engine, "Sheet1", 6, 1), "A6 must be #CIRC!");
-        assert!(is_circ(&spill_engine, "Sheet1", 7, 1), "A7 must be #CIRC!");
+        assert_eq!(num(&spill_engine, "Sheet1", 6, 1), 1.0);
+        assert_eq!(num(&spill_engine, "Sheet1", 7, 1), 1.0);
         assert_eq!(
-            st.circ_cells_stamped, 1,
+            st.circ_cells_stamped, 0,
             "iferror spill family={family}: {st:?}"
         );
     }
