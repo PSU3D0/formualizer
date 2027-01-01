@@ -1,4 +1,72 @@
 use super::super::*;
+use crate::{LoadStrategy, NativeXlsxAdapter, SpreadsheetReader, Workbook, WorkbookConfig};
+use formualizer_common::LiteralValue;
+
+const CDATA_FORMULA_WORKBOOK: &[u8] = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Probe" sheetId="1" r:id="r1"/></sheets></workbook>"#;
+
+fn cdata_formula_worksheet() -> Vec<u8> {
+    format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1">
+    <c r="A1"><v>10</v></c>
+    <c r="B1"><f><![CDATA[IF(A1<0,"neg",A1*2)]]></f></c>
+    <c r="C1"><f><![CDATA[IF(A1<0,"{emdash}",A1*2)]]></f></c>
+  </row>
+</sheetData></worksheet>"#,
+        emdash = "\u{2014}"
+    )
+    .into_bytes()
+}
+
+fn cdata_formula_fixture() -> Vec<u8> {
+    super::names::fixture_with_sheet(CDATA_FORMULA_WORKBOOK, &cdata_formula_worksheet())
+}
+
+#[test]
+fn cdata_formula_cells_recalculate_xlsx_bytes() {
+    let bytes = cdata_formula_fixture();
+    recalculate_xlsx_bytes(&bytes, XlsxRecalculateOptions::default()).unwrap();
+}
+
+#[test]
+fn cdata_formula_cells_strict_ingestion_evaluates() {
+    let bytes = cdata_formula_fixture();
+    let options = XlsxRecalculateOptions::default();
+    let admission = admit_source(&bytes, &options).expect("admit CDATA formulas");
+    let mut ingested =
+        ingest_source(admission, &options, &mut PhaseClock::from_env()).expect("ingest");
+    evaluate(&mut ingested.engine, &options, clock_instant(&options)).expect("evaluate");
+    assert_eq!(
+        ingested.engine.get_cell_value("Probe", 1, 2),
+        Some(LiteralValue::Number(20.0)),
+        "B1"
+    );
+    assert_eq!(
+        ingested.engine.get_cell_value("Probe", 1, 3),
+        Some(LiteralValue::Number(20.0)),
+        "C1"
+    );
+}
+
+#[test]
+fn cdata_formula_cells_native_adapter_load() {
+    let bytes = cdata_formula_fixture();
+    let adapter = NativeXlsxAdapter::open_bytes(bytes).unwrap();
+    let mut wb =
+        Workbook::from_reader(adapter, LoadStrategy::EagerAll, WorkbookConfig::ephemeral())
+            .unwrap();
+    wb.evaluate_all().unwrap();
+    assert_eq!(
+        wb.get_value("Probe", 1, 2),
+        Some(LiteralValue::Number(20.0)),
+        "B1"
+    );
+    assert_eq!(
+        wb.get_value("Probe", 1, 3),
+        Some(LiteralValue::Number(20.0)),
+        "C1"
+    );
+}
 
 fn current_cse() -> Vec<u8> {
     super::names::fixture_with_sheet(

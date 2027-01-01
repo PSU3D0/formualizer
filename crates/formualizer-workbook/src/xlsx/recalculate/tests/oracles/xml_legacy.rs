@@ -120,6 +120,7 @@ pub(in crate::xlsx) fn walk(
     let mut roots = 0;
     let mut events = 0u64;
     let mut declaration = false;
+    let mut formula_payload_started = false;
     loop {
         if events & 1023 == 0 {
             checkpoint(&options.cancel)?;
@@ -195,6 +196,9 @@ pub(in crate::xlsx) fn walk(
                 }
                 let empty = matches!(event, Event::Empty(_));
                 path.push(element);
+                if path_is(&path, MAIN, &["worksheet", "sheetData", "row", "c", "f"]) {
+                    formula_payload_started = false;
+                }
                 visit(
                     &path,
                     Node {
@@ -209,6 +213,9 @@ pub(in crate::xlsx) fn walk(
             Event::End(_) => {
                 if path.is_empty() {
                     return Err(unsupported("unbalanced XML", "XLSX XML"));
+                }
+                if path_is(&path, MAIN, &["worksheet", "sheetData", "row", "c", "f"]) {
+                    formula_payload_started = false;
                 }
                 visit(
                     &path,
@@ -230,6 +237,9 @@ pub(in crate::xlsx) fn walk(
                 if path.is_empty() && !value.trim().is_empty() {
                     return Err(unsupported("text outside XML root", "XLSX XML"));
                 }
+                if path_is(&path, MAIN, &["worksheet", "sheetData", "row", "c", "f"]) {
+                    formula_payload_started = true;
+                }
                 visit(
                     &path,
                     Node {
@@ -238,13 +248,27 @@ pub(in crate::xlsx) fn walk(
                     },
                 )?;
             }
-            Event::CData(_) => {
-                // Calamine's formula/string readers ignore these events rather
-                // than concatenating their text. Never accept a divergent view.
-                return Err(unsupported(
-                    "CDATA is not supported by the ingestion view",
-                    "XLSX XML",
-                ));
+            Event::CData(data) => {
+                if !path_is(&path, MAIN, &["worksheet", "sheetData", "row", "c", "f"]) {
+                    return Err(unsupported(
+                        "CDATA is not supported by the ingestion view",
+                        "XLSX XML",
+                    ));
+                }
+                if formula_payload_started {
+                    return Err(unsupported("nested formula/cache content", "worksheet"));
+                }
+                let value = data
+                    .xml11_content()
+                    .map_err(|e| IoError::from_backend("xlsx-xml", e))?;
+                valid_text(&value)?;
+                visit(
+                    &path,
+                    Node {
+                        kind: Kind::Text(value.into_owned()),
+                        span: start + 9..end.saturating_sub(3),
+                    },
+                )?;
             }
             Event::GeneralRef(reference) => {
                 let name = reference

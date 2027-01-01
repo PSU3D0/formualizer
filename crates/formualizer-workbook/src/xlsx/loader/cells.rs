@@ -457,7 +457,7 @@ pub(super) fn scan(
                 loop {
                     match xml.read_event()? {
                         Event::Start(e) if e.local_name().as_ref() == b"f" => {
-                            let mut text = text(xml, e.name(), false)?;
+                            let mut text = text(xml, e.name(), true)?;
                             let (t, si, range) =
                                 get_attrs!(e, b"t" => t, b"si" => si, b"ref" => range)
                                     .map_err(|e| xml_error(quick_xml::Error::InvalidAttr(e)))?;
