@@ -22852,7 +22852,7 @@ where
         // `Error` evaluates on demand (section 3); `Iterate` keeps passes.
         let demand = self.config.cycle.policy == CyclePolicy::Error;
         let collector = LiveEdgeCollector::new_with_names(&cell_refs, &name_keys);
-        let collector = if demand {
+        let mut collector = if demand {
             collector.with_demand()
         } else {
             collector
@@ -22903,13 +22903,13 @@ where
                         Err(e) => LiteralValue::Error(e),
                     }
                 };
-                if demand && (stamped_open[i] || collector.blocked_on().is_some()) {
+                if demand && (stamped_open[i] || collector.is_blocked()) {
                     if let Some(error) = self.function_limit_error() {
                         return Err(error);
                     }
                     // A blocked result came from an unsettled input: discard
                     // it. A stamped member's run only discovers its edges.
-                    if collector.blocked_on().is_none() && i < recordable {
+                    if !collector.is_blocked() && i < recordable {
                         collector.finish_member_targets(&mut out_edges[i]);
                     }
                     break 'member (false, false);
@@ -23043,16 +23043,12 @@ where
             // ── 3. Error policy: demand-driven evaluation with Tarjan lowlinks
             // over the reads that actually happen. A member that reads an
             // unsettled member is abandoned (no commit, no user call) and
-            // retried once that input settles, so every committed value and
+            // retried once the whole read settles, so every committed value and
             // every cycle verdict comes from final inputs only. A read of an
             // unstamped member still open on the DFS stack is a genuine live
             // cycle: all stack entries from it up are stamped `#CIRC!` and keep
             // running only to discover their remaining reads (overlapping
             // cycles), so the verdict never depends on operand order.
-            //
-            // ponytail: a formula with k unsettled reads after an expensive
-            // prefix re-runs that prefix k+1 times; batch range targets if a
-            // workload shows it.
             const WHITE: u32 = u32::MAX;
             let mut index = vec![WHITE; n];
             let mut low = vec![0u32; n];
@@ -23093,8 +23089,18 @@ where
                         tarjan.push(x);
                     }
                     check_cancel(self)?;
-                    let _ = run_member!(x);
-                    if let Some(t) = collector.blocked_on() {
+                    // Until x completes, its edge buffer holds the pending
+                    // inputs of one read. Visit them as siblings, one at a
+                    // time, so only actual dependencies enter the DFS stack.
+                    let target = match out_edges[x].pop() {
+                        Some(t) if collector.is_ready(t) => continue,
+                        Some(t) => Some(t),
+                        None => {
+                            let _ = run_member!(x);
+                            collector.blocked_on(&mut out_edges[x])
+                        }
+                    };
+                    if let Some(t) = target {
                         let t = t as usize;
                         if index[t] == WHITE {
                             call.push(t);

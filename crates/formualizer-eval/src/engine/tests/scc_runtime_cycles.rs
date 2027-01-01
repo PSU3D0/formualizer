@@ -1943,6 +1943,57 @@ fn golden_range_reads_over_unsettled_members() {
 }
 
 #[test]
+fn range_reader_batches_unsettled_members_after_input_edit() {
+    // Exercise both the inline scan and the rectangle index. Every back
+    // edge to A1 is in an untaken branch, so only SUM needs a retry.
+    for members in [4u32, 1_000] {
+        let mut engine = runtime_engine();
+        set_formula(
+            &mut engine,
+            "Sheet1",
+            1,
+            1,
+            &format!("=SUM(A2:A{})", members + 1),
+        );
+        for row in 2..=members + 1 {
+            set_formula(&mut engine, "Sheet1", row, 1, "=IF(TRUE,E1,A1)");
+        }
+
+        for input in [1.0, 3.0] {
+            set_value(&mut engine, "Sheet1", 1, 5, LiteralValue::Number(input));
+            let result = engine.evaluate_all().unwrap();
+            assert_eq!(num(&engine, "Sheet1", 1, 1), input * members as f64);
+            assert_eq!(result.cycle_errors, 0);
+            let t = engine.last_cycle_telemetry();
+            assert_eq!(t.phantom_sccs, 1);
+            assert_eq!(t.members_evaluated, members as usize + 1);
+            assert_eq!(
+                t.member_evaluations,
+                members as usize + 2,
+                "SUM should run twice for {members} members, E1={input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn range_reader_batches_only_the_blocking_read() {
+    // Visiting A2 settles queued A3. The provisional zero sum would also
+    // read A4, but that branch is dead once the range has settled.
+    check_settle_paths_all_orders(
+        &["=IF(SUM(A2:A3)>0,1,A4)", "=A3+1", "=IF(TRUE,1,A1)", "=A1+1"],
+        1,
+        &[Some(1.), Some(2.), Some(1.), Some(2.)],
+    );
+    // A real back edge in the last queued input must not stamp its sibling.
+    check_settle_paths_all_orders(
+        &["=SUM(A2:A3)", "=IF(TRUE,1,A1)", "=IFERROR(A1,7)"],
+        1,
+        &[None, Some(1.), None],
+    );
+}
+
+#[test]
 fn golden_reader_of_a_live_cycle_propagates_circ() {
     // A3 is in the static SCC only through an untaken branch of A1; it
     // reads the live A1/A2 cycle and must receive #CIRC! without joining it.

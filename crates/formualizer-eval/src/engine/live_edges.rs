@@ -43,7 +43,7 @@
 //! recording.
 
 use super::eval::data_table::DataTableTrial;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use formualizer_common::{ExcelError, LiteralValue};
@@ -313,8 +313,6 @@ pub struct LiveEdgeCollector {
     /// Demand-driven SCC evaluation: per-member "value is final" flags.
     /// Empty unless enabled by [`Self::with_demand`].
     ready: Vec<AtomicBool>,
-    /// First member read while not ready (`u32::MAX` = none).
-    blocked: AtomicU32,
     /// Interpreter gate: [`DEFER_NONE`], [`DEFER_CALLS`] or [`DEFER_ABORT`].
     defer: AtomicU8,
 }
@@ -369,7 +367,6 @@ impl LiveEdgeCollector {
             total_members,
             state: Mutex::new(CollectorState::default()),
             ready: Vec::new(),
-            blocked: AtomicU32::new(u32::MAX),
             defer: AtomicU8::new(DEFER_NONE),
         }
     }
@@ -394,28 +391,40 @@ impl LiveEdgeCollector {
 
     /// Start a demand evaluation; `discovery` refuses user callbacks.
     pub(crate) fn begin_demand(&self, discovery: bool) {
-        self.blocked.store(u32::MAX, Ordering::Relaxed);
         self.defer.store(
             if discovery { DEFER_CALLS } else { DEFER_NONE },
             Ordering::Relaxed,
         );
     }
 
-    /// The first unready member the last evaluation read, if any.
-    pub(crate) fn blocked_on(&self) -> Option<u32> {
-        let b = self.blocked.load(Ordering::Relaxed);
-        (b != u32::MAX).then_some(b)
+    pub(crate) fn is_blocked(&self) -> bool {
+        self.defer.load(Ordering::Relaxed) == DEFER_ABORT
+    }
+
+    pub(crate) fn is_ready(&self, member: u32) -> bool {
+        self.ready[member as usize].load(Ordering::Relaxed)
+    }
+
+    /// Return the first unsettled input and stack the rest of that same
+    /// read in reverse order. Earlier reads were ready, and later reads
+    /// are ignored because they may depend on a provisional branch decision.
+    pub(crate) fn blocked_on(&mut self, pending: &mut Vec<u32>) -> Option<u32> {
+        if !self.is_blocked() {
+            return None;
+        }
+        let st = self.state.get_mut().unwrap();
+        if let [(_, to)] = st.edges[..] {
+            return Some(to);
+        }
+        pending.extend(st.edges.iter().rev().filter_map(|&(_, to)| {
+            (!self.ready[to as usize].load(Ordering::Relaxed)).then_some(to)
+        }));
+        pending.pop()
     }
 
     #[inline]
     fn check_ready(&self, to: u32) {
-        if !self.ready.is_empty()
-            && !self.ready[to as usize].load(Ordering::Relaxed)
-            && self
-                .blocked
-                .compare_exchange(u32::MAX, to, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
+        if !self.ready.is_empty() && !self.is_ready(to) {
             self.defer.store(DEFER_ABORT, Ordering::Relaxed);
         }
     }
@@ -555,10 +564,20 @@ impl LiveEdgeCollector {
             };
             to
         };
+        self.record_single(to);
+    }
+
+    fn record_single(&self, to: u32) {
         let mut st = self.state.lock().unwrap();
-        if let Some(from) = st.current {
-            st.edges.push((from, to));
+        if let Some(from) = st.current
+            && !self.is_blocked()
+        {
             self.check_ready(to);
+            if self.is_blocked() {
+                // Earlier reads are final. Only this scalar can be pending.
+                st.edges.clear();
+            }
+            st.edges.push((from, to));
         }
     }
 
@@ -574,6 +593,11 @@ impl LiveEdgeCollector {
         let Some(from) = st.current else {
             return;
         };
+        // A rectangle is one read. Finish collecting it even if its first
+        // member blocks, but never start another read after that.
+        if self.is_blocked() {
+            return;
+        }
         if self.members.len() <= RECT_INDEX_THRESHOLD {
             for (i, m) in self.members.iter().enumerate() {
                 if m.sheet_id == sheet_id
@@ -643,11 +667,7 @@ impl LiveEdgeCollector {
         let Some(&to) = self.name_index.get(folded_name) else {
             return;
         };
-        let mut st = self.state.lock().unwrap();
-        if let Some(from) = st.current {
-            st.edges.push((from, to));
-            self.check_ready(to);
-        }
+        self.record_single(to);
     }
 
     /// Drain the collected edges, leaving the collector empty (current member
