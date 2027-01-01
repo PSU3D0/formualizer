@@ -349,7 +349,8 @@ fn one_by_one_declared_anchors_resolve_as_one_cell_spills() {
     );
     with_evaluated(&undeclared, |e| {
         assert_eq!(value(e, "C10"), n(15.0));
-        assert_err(value(e, "E10"), ExcelErrorKind::Ref, "undeclared C10#");
+        // C10 still holds a formula, so it is a 1x1 anchor (#882).
+        assert_eq!(value(e, "E10"), n(15.0), "undeclared C10#");
     });
 }
 

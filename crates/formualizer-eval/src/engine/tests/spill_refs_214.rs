@@ -327,7 +327,8 @@ fn anchor_changed_to_scalar_or_value() {
     set(&mut e, "Sheet1", 1, 3, LiteralValue::Number(0.0));
     e.evaluate_all().unwrap();
     assert_eq!(get(&e, "Sheet1", 1, 1), n(0.0));
-    assert_ref(get(&e, "Sheet1", 1, 2), "scalar result");
+    // A1 still holds a formula, so it is still a 1x1 anchor (#882).
+    assert_eq!(get(&e, "Sheet1", 1, 2), n(0.0), "scalar result");
 
     set(&mut e, "Sheet1", 1, 3, LiteralValue::Number(4.0));
     e.evaluate_all().unwrap();
@@ -373,18 +374,20 @@ fn no_current_spill_policy() {
         (2, 1, "value"),
         (2, 2, "empty"),
         (2, 5, "oversized"),
-        (2, 6, "scalar formula"),
-        (2, 7, "fresh SEQUENCE(1) (deferred)"),
-        (2, 8, "1x1 array literal"),
         (3, 1, "value"),
         (3, 2, "empty"),
         (3, 5, "oversized"),
-        (3, 6, "scalar formula"),
-        (3, 7, "fresh SEQUENCE(1) (deferred)"),
-        (3, 8, "ROWS of fresh SEQUENCE(1) (deferred)"),
     ] {
         assert_ref(get(&e, "Sheet1", row, col), what);
     }
+    // A 1x1 array literal is a formula cell, so it is a 1x1 anchor (#882).
+    assert_eq!(get(&e, "Sheet1", 2, 8), n(7.0), "1x1 array literal");
+    // Formula cells with a single value are 1x1 anchors (#882).
+    assert_eq!(get(&e, "Sheet1", 2, 6), n(6.0), "scalar formula");
+    assert_eq!(get(&e, "Sheet1", 3, 6), n(6.0), "scalar formula");
+    assert_eq!(get(&e, "Sheet1", 2, 7), n(1.0), "fresh SEQUENCE(1)");
+    assert_eq!(get(&e, "Sheet1", 3, 7), n(1.0), "fresh SEQUENCE(1)");
+    assert_eq!(get(&e, "Sheet1", 3, 8), n(1.0), "ROWS of fresh SEQUENCE(1)");
 }
 
 #[test]

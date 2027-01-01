@@ -1351,12 +1351,8 @@ fn single_cell_array_in_scc_preserves_spill_identity_cold_warm_and_clears_on_sca
             !engine.graph.is_spill_anchor(b1),
             "{label}: stale 1×1 spill registration should be cleared on scalar transition"
         );
-        match engine.get_cell_value("Sheet1", 1, 3) {
-            Some(LiteralValue::Error(e)) => {
-                assert_eq!(e.kind, ExcelErrorKind::Ref, "{label} SUM(B1#)")
-            }
-            other => panic!("{label}: expected #REF! for SUM(B1#), got {other:?}"),
-        }
+        // B1 still holds a formula, so it is still a 1x1 anchor (#882).
+        assert_eq!(num(engine, "Sheet1", 1, 3), 7.0, "{label} SUM(B1#)");
     }
 }
 
@@ -1382,10 +1378,8 @@ fn same_value_spill_identity_transition_marks_intra_scc_reader_stale() {
     set_value(&mut engine, "Sheet1", 1, 4, LiteralValue::Boolean(false));
     engine.evaluate_all().unwrap();
     assert_eq!(num(&engine, "Sheet1", 1, 2), 42.0);
-    match engine.get_cell_value("Sheet1", 1, 1) {
-        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Ref),
-        other => panic!("expected #REF! after array(42)->scalar(42), got {other:?}"),
-    }
+    // B1 still holds a formula, so it is still a 1x1 anchor (#882).
+    assert_eq!(num(&engine, "Sheet1", 1, 1), 42.0);
 
     // Transition scalar(42) -> 1×1 array(42): A1 must re-evaluate back to 42.
     set_value(&mut engine, "Sheet1", 1, 4, LiteralValue::Boolean(true));
@@ -1459,7 +1453,10 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
                 assert_eq!(t.converged_sccs, 0);
                 engine.evaluate_all().unwrap();
             } else {
-                assert_eq!(t.settle_passes_total, 5);
+                // Since #882 B1 stays a 1x1 anchor when it ends as a scalar
+                // formula, so its spill identity no longer changes and the
+                // cycle settles one pass earlier.
+                assert_eq!(t.settle_passes_total, 4);
                 assert_eq!(t.converged_sccs, 1);
                 assert_eq!(t.capped_sccs, 0);
             }
@@ -1468,10 +1465,8 @@ fn iteration_waits_for_single_cell_spill_identity_to_stabilize() {
                 if ends_as_array {
                     assert_eq!(num(&engine, "Sheet1", 1, col), 42.0);
                 } else {
-                    assert!(matches!(
-                        engine.get_cell_value("Sheet1", 1, col),
-                        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Ref
-                    ));
+                    // B1 ends as a scalar formula, which is still a 1x1 anchor (#882).
+                    assert_eq!(num(&engine, "Sheet1", 1, col), 42.0);
                 }
             }
         }

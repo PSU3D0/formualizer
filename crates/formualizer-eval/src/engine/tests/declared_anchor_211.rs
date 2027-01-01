@@ -94,12 +94,14 @@ fn declared_sequence_one_is_a_one_by_one_spill() {
 }
 
 #[test]
-fn undeclared_sequence_one_stays_ref() {
+fn undeclared_sequence_one_is_a_one_by_one_spill() {
+    // #882: any formula cell is a spill anchor, so an undeclared 1x1 formula
+    // resolves A1# to its own cell.
     let mut e = engine(false);
     f(&mut e, 1, 1, "=SEQUENCE(1,1,7)");
     readers(&mut e);
     e.evaluate_all().unwrap();
-    assert_readers_ref(&e, "undeclared");
+    assert_readers(&e, 7.0, 1.0, "undeclared");
     assert_eq!(e.graph.declared_dynamic_anchor_count(), 0);
 }
 
@@ -109,7 +111,7 @@ fn declaring_after_evaluation_dirties_the_readers() {
     f(&mut e, 1, 1, "=SEQUENCE(1,1,7)");
     readers(&mut e);
     e.evaluate_all().unwrap();
-    assert_readers_ref(&e, "before declaring");
+    assert_readers(&e, 7.0, 1.0, "before declaring");
     e.declare_dynamic_array_anchor("Sheet1", 1, 1).unwrap();
     e.evaluate_all().unwrap();
     assert_readers(&e, 7.0, 1.0, "after declaring");
@@ -127,7 +129,8 @@ fn replacing_or_clearing_the_formula_drops_the_declaration() {
     f(&mut e, 1, 1, "=SEQUENCE(1,1,7)");
     e.evaluate_all().unwrap();
     assert_eq!(get(&e, 1, 1), n(7.0));
-    assert_readers_ref(&e, "after replacement");
+    // The replacement is still a formula, so it is still an anchor (#882).
+    assert_readers(&e, 7.0, 1.0, "after replacement");
     assert_eq!(e.graph.declared_dynamic_anchor_count(), 0);
 
     // Overwriting with a value.
@@ -151,7 +154,8 @@ fn replacing_or_clearing_the_formula_drops_the_declaration() {
     // (existing behavior), so re-enter the readers to observe the result.
     readers(&mut e);
     e.evaluate_all().unwrap();
-    assert_readers_ref(&e, "after bulk replacement");
+    // The replacement is still a formula, so it is still an anchor (#882).
+    assert_readers(&e, 7.0, 1.0, "after bulk replacement");
 }
 
 #[test]
@@ -289,8 +293,9 @@ fn structural_edits_that_move_the_anchor_clear_the_declaration() {
     assert_eq!(e.graph.declared_dynamic_anchor_count(), 0);
     e.evaluate_all().unwrap();
     assert_eq!(get(&e, 2, 1), n(1.0), "moved anchor");
+    // The moved cell still holds a formula, so it is still an anchor (#882).
     for col in 2..=4 {
-        assert_ref(get(&e, 2, col), &format!("row insert above: col {col}"));
+        assert_eq!(get(&e, 2, col), n(1.0), "row insert above: col {col}");
     }
     // Declaring at the new cell restores it.
     e.declare_dynamic_array_anchor("Sheet1", 2, 1).unwrap();
@@ -302,7 +307,8 @@ fn structural_edits_that_move_the_anchor_clear_the_declaration() {
     e.insert_columns("Sheet1", 1, 1).unwrap();
     assert_eq!(e.graph.declared_dynamic_anchor_count(), 0);
     e.evaluate_all().unwrap();
-    assert_ref(get(&e, 1, 3), "column insert before");
+    // The moved cell still holds a formula, so it is still an anchor (#882).
+    assert_eq!(get(&e, 1, 3), n(1.0), "column insert before");
 
     // Deleting the anchor's row removes the vertex.
     let mut e = setup();

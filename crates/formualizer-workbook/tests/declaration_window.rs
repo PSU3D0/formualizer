@@ -1,5 +1,4 @@
 #![cfg(feature = "xlsx-recalc")]
-use formualizer_common::ExcelErrorKind;
 use formualizer_eval::engine::ingest::EngineLoadStream;
 use formualizer_eval::engine::{Engine, EvalConfig};
 use formualizer_eval::test_workbook::TestWorkbook;
@@ -459,12 +458,12 @@ fn eligible_load_skips_the_walks_of_known_readers() {
             Some(LiteralValue::Number(2.0)),
             "{label}: E1 = SUM(A1#) must evaluate to 2.0 when A1 is declared as a dynamic array"
         );
-        assert!(
-            matches!(
-                plain_wb.get_value("Probe", 1, 5),
-                Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Ref
-            ),
-            "{label}: E1 = SUM(A1#) must be #REF! on plain-formula control, got {:?}",
+        // Since #882 a plain formula cell is also a 1x1 anchor, so the plain
+        // control gives the same value; the visit counts above are the proof.
+        assert_eq!(
+            plain_wb.get_value("Probe", 1, 5),
+            Some(LiteralValue::Number(2.0)),
+            "{label}: E1 = SUM(A1#) on plain-formula control, got {:?}",
             plain_wb.get_value("Probe", 1, 5)
         );
 

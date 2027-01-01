@@ -92,7 +92,44 @@ fn no_current_spill_is_ref_error() {
     wb.evaluate_all().unwrap();
     assert!(is_ref_error(wb.get_value("S", 2, 1)));
     assert!(is_ref_error(wb.get_value("S", 2, 2)));
-    // A fresh 1x1 result is a scalar and has no spill range (deferred).
-    assert!(is_ref_error(wb.get_value("S", 2, 3)));
+    // A formula whose result is a single value is a 1x1 spill anchor (#882).
+    assert_eq!(num(wb.get_value("S", 2, 3)), Some(1.0));
     assert!(is_ref_error(wb.get_value("S", 2, 4)));
+}
+
+#[test]
+fn spill_reference_to_scalar_formula_returns_its_value() {
+    // Regression test for https://github.com/PSU3D0/formualizer/issues/882:
+    // `A1#` answered #REF! when A1 held a formula with a single value.
+    // Excel treats any formula cell as an anchor, so the spill range is that
+    // one cell. A constant or empty cell is not an anchor.
+    for parallel in [false, true] {
+        let mut wb = workbook(parallel);
+        wb.set_value("S", 1, 4, LiteralValue::Text("text".into()))
+            .unwrap();
+        wb.set_formula("S", 2, 4, "=D1").unwrap();
+        wb.set_formula("S", 1, 7, "=D2#").unwrap();
+        wb.set_formula("S", 2, 7, "=ANCHORARRAY(D2)").unwrap();
+        wb.set_formula("S", 3, 4, "=1+1").unwrap();
+        wb.set_formula("S", 3, 7, "=D3#").unwrap();
+        wb.set_formula("S", 4, 7, "=ROWS(D3#)").unwrap();
+        wb.set_value("S", 5, 4, LiteralValue::Number(5.0)).unwrap();
+        wb.set_formula("S", 5, 7, "=D5#").unwrap();
+        wb.set_formula("S", 6, 7, "=D6#").unwrap();
+        wb.evaluate_all().unwrap();
+
+        assert_eq!(
+            wb.get_value("S", 1, 7),
+            Some(LiteralValue::Text("text".into()))
+        );
+        assert_eq!(
+            wb.get_value("S", 2, 7),
+            Some(LiteralValue::Text("text".into()))
+        );
+        assert_eq!(num(wb.get_value("S", 3, 7)), Some(2.0));
+        assert_eq!(num(wb.get_value("S", 4, 7)), Some(1.0));
+        // A constant and an empty cell are not anchors.
+        assert!(is_ref_error(wb.get_value("S", 5, 7)));
+        assert!(is_ref_error(wb.get_value("S", 6, 7)));
+    }
 }
