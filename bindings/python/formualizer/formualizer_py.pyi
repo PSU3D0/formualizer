@@ -2109,6 +2109,16 @@ class Workbook:
         Conservative pending rectangles; coordinates are 1-based inclusive.
         """
     def evaluate_all(self) -> None: ...
+    def evaluate_all_with_progress(self, progress: typing.Optional[typing.Callable[[builtins.int, builtins.int], None]] = None) -> None:
+        r"""
+        Evaluate everything pending, as `evaluate_all()` does, and report progress.
+        
+        `progress(done, total)` is called about 5 to 10 times a second from the thread that
+        called this method, `done` never decreasing and never above `total`, with a last call
+        `done == total` on success. If it raises, the evaluation still finishes, the workbook
+        stays complete, and the first exception is raised afterwards. It must not use this
+        workbook: that raises `RuntimeError`. `cancel()` is allowed.
+        """
     def evaluate_all_with_delta(self, *, max_delta_records: builtins.int = 1024) -> EvaluationDelta:
         r"""
         Evaluate everything that is pending, as `evaluate_all()` does, and

@@ -2313,6 +2313,7 @@ pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut
 pub fn formualizer_workbook::workbook::Workbook::unregister_wasm_module(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::update_named_range(&mut self, &str, &formualizer_common::range::RangeAddress, formualizer_workbook::traits::NamedRangeScope) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::use_wasmtime_runtime(&mut self)
+pub fn formualizer_workbook::workbook::Workbook::with_progress<T>(&mut self, core::option::Option<formualizer_eval::engine::progress::ProgressCallback>, impl core::ops::function::FnOnce(&mut Self) -> core::result::Result<T, formualizer_workbook::error::IoError>) -> core::result::Result<T, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::write_range(&mut self, &str, (u32, u32), alloc::collections::btree::map::BTreeMap<(u32, u32), formualizer_workbook::traits::CellData>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 impl core::default::Default for formualizer_workbook::workbook::Workbook
 pub fn formualizer_workbook::workbook::Workbook::default() -> Self
@@ -3868,6 +3869,7 @@ pub fn formualizer_workbook::workbook::Workbook::unregister_custom_function(&mut
 pub fn formualizer_workbook::workbook::Workbook::unregister_wasm_module(&mut self, &str) -> core::result::Result<(), formualizer_common::error::ExcelError>
 pub fn formualizer_workbook::workbook::Workbook::update_named_range(&mut self, &str, &formualizer_common::range::RangeAddress, formualizer_workbook::traits::NamedRangeScope) -> core::result::Result<(), formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::use_wasmtime_runtime(&mut self)
+pub fn formualizer_workbook::workbook::Workbook::with_progress<T>(&mut self, core::option::Option<formualizer_eval::engine::progress::ProgressCallback>, impl core::ops::function::FnOnce(&mut Self) -> core::result::Result<T, formualizer_workbook::error::IoError>) -> core::result::Result<T, formualizer_workbook::error::IoError>
 pub fn formualizer_workbook::workbook::Workbook::write_range(&mut self, &str, (u32, u32), alloc::collections::btree::map::BTreeMap<(u32, u32), formualizer_workbook::traits::CellData>) -> core::result::Result<(), formualizer_workbook::error::IoError>
 impl core::default::Default for formualizer_workbook::workbook::Workbook
 pub fn formualizer_workbook::workbook::Workbook::default() -> Self
